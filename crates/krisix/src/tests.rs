@@ -153,3 +153,5 @@ fn requirements_reject_reserved_indices_and_unrepresentable_merged_count() {
 
 #[cfg(feature = "alloc")]
 mod runtime;
+
+mod delta;

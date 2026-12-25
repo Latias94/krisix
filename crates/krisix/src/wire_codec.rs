@@ -1,4 +1,4 @@
-//! Frozen v1 binary codecs for Core `KRISIXBN v1` brains and `KRISIXCP v1` portable checkpoints.
+//! Frozen v1 binary codecs for Core `KRISIXBN v1` brains, `KRISIXCP v1` checkpoints and `KRISIXDL v1` deltas.
 //!
 //! All encoding and snapshot decoding paths are `#![no_std]` and zero-allocation, strictly
 //! little-endian, bounds-checked, and reject unknown tags, non-canonical floats, or trailing bytes.
@@ -37,12 +37,12 @@ use crate::{
     state::{ActiveExecution, AgentHeader, NO_LEASE_SLOT},
     tick::{Tick, TickDelta},
     wire::{
-        EnvelopeView, KRISIXCP_MAGIC, SectionFlags, SectionKind, SectionWriter, WireError,
-        WireLimits,
+        EnvelopeView, KRISIXCP_MAGIC, KRISIXDL_MAGIC, SectionFlags, SectionKind, SectionWriter,
+        WireError, WireLimits,
     },
 };
 
-/// Frozen Core schema version for both `KRISIXBN v1` and `KRISIXCP v1`.
+/// Frozen Core schema version for brains, checkpoints and deltas.
 pub const CORE_SCHEMA_VERSION: u16 = 1;
 
 /// Dual-mode little-endian writer: computes exact byte length when `dst` is `None`, or writes bytes.
@@ -102,6 +102,10 @@ impl<'a> ByteWriter<'a> {
     #[inline]
     fn u64(&mut self, v: u64) -> Result<(), WireError> {
         self.write_bytes(&v.to_le_bytes())
+    }
+
+    fn count(&mut self, n: usize) -> Result<(), WireError> {
+        self.u32(u32::try_from(n).map_err(|_| WireError::Overflow)?)
     }
 
     fn target(&mut self, tk: TargetKey) -> Result<(), WireError> {
@@ -198,19 +202,22 @@ impl<'a> ByteReader<'a> {
     }
 
     #[inline]
-    fn take<const N: usize>(&mut self) -> Result<[u8; N], KrisixError> {
-        let end = self
-            .pos
-            .checked_add(N)
-            .ok_or(KrisixError::Wire(WireError::Overflow))?;
-        let slice = self
-            .src
-            .get(self.pos..end)
-            .ok_or(KrisixError::Wire(WireError::OutOfBounds))?;
-        let mut out = [0u8; N];
-        out.copy_from_slice(slice);
+    fn bytes(&mut self, n: usize) -> Result<&'a [u8], KrisixError> {
+        let end = self.pos.checked_add(n).ok_or(WireError::Overflow)?;
+        let slice = self.src.get(self.pos..end).ok_or(WireError::OutOfBounds)?;
         self.pos = end;
+        Ok(slice)
+    }
+
+    #[inline]
+    fn take<const N: usize>(&mut self) -> Result<[u8; N], KrisixError> {
+        let mut out = [0u8; N];
+        out.copy_from_slice(self.bytes(N)?);
         Ok(out)
+    }
+
+    fn count(&mut self) -> Result<usize, KrisixError> {
+        usize::try_from(self.u32()?).map_err(|_| WireError::Overflow.into())
     }
 
     #[inline]
@@ -1001,166 +1008,545 @@ pub fn decode_brain_envelope_owned(
 // KRISIXCP v1 — Core KrisixSnapshot portable checkpoint codec (zero-alloc!)
 // =========================================================================
 
+fn write_limits(snap: &KrisixSnapshot<'_>, w: &mut ByteWriter<'_>) -> Result<(), WireError> {
+    w.u32(snap.max_leases)?;
+    w.u32(snap.mandatory.max_feedback)?;
+    w.u32(snap.mandatory.max_events_and_invalidations)?;
+    w.u32(snap.mandatory.max_due_deadlines)?;
+    w.u32(snap.mandatory.max_expiring_leases)?;
+    w.u32(snap.mandatory.max_extension_mandatory)
+}
+
+fn read_limits(r: &mut ByteReader<'_>) -> Result<(u32, MandatoryLimits), KrisixError> {
+    let max_leases = r.u32()?;
+    let mandatory = MandatoryLimits {
+        max_feedback: r.u32()?,
+        max_events_and_invalidations: r.u32()?,
+        max_due_deadlines: r.u32()?,
+        max_expiring_leases: r.u32()?,
+        max_extension_mandatory: r.u32()?,
+    };
+    Ok((max_leases, mandatory))
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct AgentLayout {
+    channels: u8,
+    cooldowns: usize,
+    transient: usize,
+    persistent: usize,
+    waiting_ages: usize,
+}
+
+impl AgentLayout {
+    fn of(s: &KrisixSnapshot<'_>) -> Self {
+        Self {
+            channels: s.num_channels,
+            cooldowns: s.cooldown_stride,
+            transient: s.transient_stride,
+            persistent: s.persistent_stride,
+            waiting_ages: s.waiting_age_stride,
+        }
+    }
+
+    fn bind(self, dst: &mut KrisixSnapshot<'_>) {
+        dst.num_channels = self.channels;
+        dst.cooldown_stride = self.cooldowns;
+        dst.transient_stride = self.transient;
+        dst.persistent_stride = self.persistent;
+        dst.waiting_age_stride = self.waiting_ages;
+    }
+
+    fn dimensions(self, s: &KrisixSnapshot<'_>) -> [(usize, usize); 5] {
+        [
+            (usize::from(self.channels), s.channels.len()),
+            (self.cooldowns, s.cooldowns.len()),
+            (self.transient, s.transient_slots.len()),
+            (self.persistent, s.persistent_slots.len()),
+            (self.waiting_ages, s.waiting_ages.len()),
+        ]
+    }
+
+    // A zero stride places no constraint on the number of rows.
+    fn capacity(self, s: &KrisixSnapshot<'_>) -> usize {
+        self.dimensions(s)
+            .into_iter()
+            .filter_map(|(stride, len)| len.checked_div(stride))
+            .fold(s.agents.len(), usize::min)
+    }
+
+    fn matches_slot(self, dst: &KrisixSnapshot<'_>) -> bool {
+        let current = Self::of(dst);
+        // Fresh slots have zero metadata. Check their exact preallocated dimensions.
+        current == self
+            || (current == Self::default()
+                && self
+                    .dimensions(dst)
+                    .into_iter()
+                    .all(|(stride, len)| dst.agents.len().checked_mul(stride) == Some(len)))
+    }
+}
+
+// ActiveExecution equality deliberately ignores the physical lease slot.
+#[derive(PartialEq, Eq)]
+struct AgentRecord<'a> {
+    header: AgentHeader,
+    channels: &'a [Option<ActiveExecution>],
+    transient: &'a [SlotValue],
+    persistent: &'a [SlotValue],
+    cooldowns: &'a [Tick],
+    waiting_ages: &'a [u32],
+}
+
+// Callers check all buffer dimensions before accessing any row.
+fn row(i: usize, stride: usize) -> core::ops::Range<usize> {
+    i * stride..(i + 1) * stride
+}
+
+fn agent_record<'a>(s: &'a KrisixSnapshot<'_>, i: usize) -> AgentRecord<'a> {
+    AgentRecord {
+        header: s.agents[i],
+        channels: &s.channels[row(i, usize::from(s.num_channels))],
+        transient: &s.transient_slots[row(i, s.transient_stride)],
+        persistent: &s.persistent_slots[row(i, s.persistent_stride)],
+        cooldowns: &s.cooldowns[row(i, s.cooldown_stride)],
+        waiting_ages: &s.waiting_ages[row(i, s.waiting_age_stride)],
+    }
+}
+
+fn write_agent(record: AgentRecord<'_>, w: &mut ByteWriter<'_>) -> Result<(), WireError> {
+    let a = record.header;
+    w.u64(a.id.0)?;
+    w.u32(a.phase_slot.0)?;
+    w.u32(a.cadence_period)?;
+    w.u16(a.active_scope.0)?;
+    w.u64(a.activation_id.0)?;
+    w.u64(a.last_optional_tick)?;
+    w.bool(a.sleeping)?;
+
+    for &channel in record.channels {
+        match channel {
+            None => w.u8(0)?,
+            Some(exec) => {
+                w.u8(1)?;
+                w.u64(exec.execution_id.0)?;
+                w.u64(exec.activation_id.0)?;
+                w.u16(exec.action.0)?;
+                w.target(exec.target)?;
+                w.u32(exec.resources.0)?;
+                w.u16(exec.priority)?;
+                w.u64(exec.started_tick.0)?;
+                w.u64(exec.commit_until.0)?;
+                match exec.deadline {
+                    None => w.u8(0)?,
+                    Some(d) => {
+                        w.u8(1)?;
+                        w.u64(d.0)?;
+                    }
+                }
+                // Exclude derived `lease_slot`; emit authoritative `lease_id` only!
+                w.u64(exec.lease_id)?;
+            }
+        }
+    }
+    for &value in record.transient.iter().chain(record.persistent) {
+        w.slot_value(value)?;
+    }
+    for &tick in record.cooldowns {
+        w.u64(tick.0)?;
+    }
+    for &age in record.waiting_ages {
+        w.u32(age)?;
+    }
+    Ok(())
+}
+
+fn read_agent(
+    r: &mut ByteReader<'_>,
+    id: AgentId,
+    dst: &mut KrisixSnapshot<'_>,
+    i: usize,
+    layout: AgentLayout,
+) -> Result<(), KrisixError> {
+    dst.agents[i] = AgentHeader {
+        id,
+        phase_slot: PhaseSlot(r.u32()?),
+        cadence_period: r.u32()?,
+        active_scope: ScopeId(r.u16()?),
+        activation_id: ActivationId(r.u64()?),
+        last_optional_tick: r.u64()?,
+        sleeping: r.bool()?,
+    };
+    for channel in &mut dst.channels[row(i, usize::from(layout.channels))] {
+        *channel = match r.u8()? {
+            0 => None,
+            1 => {
+                let execution_id = ExecutionId(r.u64()?);
+                let activation_id = ActivationId(r.u64()?);
+                let action = ActionId(r.u16()?);
+                let target = r.target()?;
+                let resources = ResourceMask(r.u32()?);
+                let priority = r.u16()?;
+                let started_tick = Tick(r.u64()?);
+                let commit_until = Tick(r.u64()?);
+                let deadline = match r.u8()? {
+                    0 => None,
+                    1 => Some(Tick(r.u64()?)),
+                    _ => return Err(KrisixError::Wire(WireError::InvalidFlags)),
+                };
+                let lease_id = r.u64()?;
+                Some(ActiveExecution {
+                    execution_id,
+                    activation_id,
+                    action,
+                    target,
+                    resources,
+                    priority,
+                    started_tick,
+                    commit_until,
+                    deadline,
+                    lease_slot: NO_LEASE_SLOT,
+                    lease_id,
+                })
+            }
+            _ => return Err(KrisixError::Wire(WireError::InvalidFlags)),
+        };
+    }
+    for value in &mut dst.transient_slots[row(i, layout.transient)] {
+        *value = r.slot_value()?;
+    }
+    for value in &mut dst.persistent_slots[row(i, layout.persistent)] {
+        *value = r.slot_value()?;
+    }
+    for value in &mut dst.cooldowns[row(i, layout.cooldowns)] {
+        *value = Tick(r.u64()?);
+    }
+    for value in &mut dst.waiting_ages[row(i, layout.waiting_ages)] {
+        *value = r.u32()?;
+    }
+    Ok(())
+}
+
+const LEASES: u8 = 1 << 0;
+const FEEDBACK: u8 = 1 << 1;
+const EVENTS: u8 = 1 << 2;
+const INVALIDATIONS: u8 = 1 << 3;
+const EXT_MANDATORY: u8 = 1 << 4;
+const PROPOSALS: u8 = 1 << 5;
+const COMMITTED: u8 = 1 << 6;
+const ALL_ARRAYS: u8 = 0x7f;
+
+fn changed_arrays(base: &KrisixSnapshot<'_>, target: &KrisixSnapshot<'_>) -> u8 {
+    let mut flags = 0;
+    if base.leases[..base.lease_count] != target.leases[..target.lease_count] {
+        flags |= LEASES;
+    }
+    if base.pending_feedback[..base.pending_feedback_len]
+        != target.pending_feedback[..target.pending_feedback_len]
+    {
+        flags |= FEEDBACK;
+    }
+    if base.pending_events[..base.pending_events_len]
+        != target.pending_events[..target.pending_events_len]
+    {
+        flags |= EVENTS;
+    }
+    if base.pending_invalidations[..base.pending_invalidations_len]
+        != target.pending_invalidations[..target.pending_invalidations_len]
+    {
+        flags |= INVALIDATIONS;
+    }
+    if base.pending_ext_mandatory[..base.pending_ext_mandatory_len]
+        != target.pending_ext_mandatory[..target.pending_ext_mandatory_len]
+    {
+        flags |= EXT_MANDATORY;
+    }
+    if base.pending_external_proposals[..base.pending_external_proposals_len]
+        != target.pending_external_proposals[..target.pending_external_proposals_len]
+    {
+        flags |= PROPOSALS;
+    }
+    if base.committed_events[..base.committed_events_len]
+        != target.committed_events[..target.committed_events_len]
+    {
+        flags |= COMMITTED;
+    }
+    flags
+}
+
+fn write_arrays(
+    snap: &KrisixSnapshot<'_>,
+    flags: u8,
+    w: &mut ByteWriter<'_>,
+) -> Result<(), WireError> {
+    if flags & LEASES != 0 {
+        w.count(snap.lease_count)?;
+        for i in 0..snap.lease_count {
+            let l = snap.leases[i];
+            w.u64(l.lease_id)?;
+            w.u16(l.key.pool.0)?;
+            match l.key.slot {
+                None => w.u8(0)?,
+                Some(s) => {
+                    w.u8(1)?;
+                    w.u32(s.0)?;
+                }
+            }
+            w.feedback_key(l.owner)?;
+            w.u64(l.expires_at.0)?;
+        }
+    }
+    if flags & FEEDBACK != 0 {
+        w.count(snap.pending_feedback_len)?;
+        for fb in &snap.pending_feedback[..snap.pending_feedback_len] {
+            w.feedback_key(fb.key)?;
+            w.u8(match fb.status {
+                TaskStatus::Running => 0,
+                TaskStatus::Success => 1,
+                TaskStatus::Failure => 2,
+            })?;
+        }
+    }
+    if flags & EVENTS != 0 {
+        w.count(snap.pending_events_len)?;
+        for ev in &snap.pending_events[..snap.pending_events_len] {
+            w.u64(ev.agent.0)?;
+            w.u32(ev.event_code)?;
+        }
+    }
+    if flags & INVALIDATIONS != 0 {
+        w.count(snap.pending_invalidations_len)?;
+        for inv in &snap.pending_invalidations[..snap.pending_invalidations_len] {
+            w.u64(inv.agent.0)?;
+            match inv.channel {
+                None => w.u8(0)?,
+                Some(c) => {
+                    w.u8(1)?;
+                    w.u8(c.0)?;
+                }
+            }
+        }
+    }
+    if flags & EXT_MANDATORY != 0 {
+        w.count(snap.pending_ext_mandatory_len)?;
+        for item in &snap.pending_ext_mandatory[..snap.pending_ext_mandatory_len] {
+            w.u64(item.agent.0)?;
+            w.u32(item.tag)?;
+        }
+    }
+    if flags & PROPOSALS != 0 {
+        w.count(snap.pending_external_proposals_len)?;
+        for prop in &snap.pending_external_proposals[..snap.pending_external_proposals_len] {
+            w.proposal(*prop)?;
+        }
+    }
+    if flags & COMMITTED != 0 {
+        w.count(snap.committed_events_len)?;
+        for ev in &snap.committed_events[..snap.committed_events_len] {
+            match *ev {
+                IntentEvent::Enter(slot, delivery) => {
+                    w.u8(0)?;
+                    w.intent_slot(slot)?;
+                    match delivery {
+                        EffectDelivery::Continuous => w.u8(0)?,
+                        EffectDelivery::DeduplicatedEdge { effect_id } => {
+                            w.u8(1)?;
+                            w.u64(effect_id.0)?;
+                        }
+                        EffectDelivery::DeferredUntilSettlement => w.u8(2)?,
+                    }
+                }
+                IntentEvent::Exit(key, reason) => {
+                    w.u8(1)?;
+                    w.feedback_key(key)?;
+                    w.u8(match reason {
+                        ExitReason::Success => 0,
+                        ExitReason::Failure => 1,
+                        ExitReason::Preempted => 2,
+                        ExitReason::Invalidated => 3,
+                    })?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn read_array<T: Copy + Eq>(
+    r: &mut ByteReader<'_>,
+    dst: &mut [T],
+    base: Option<&[T]>,
+    changed: bool,
+    decode: impl Fn(&mut ByteReader<'_>) -> Result<T, KrisixError>,
+) -> Result<usize, KrisixError> {
+    if !changed {
+        let src = base.ok_or(WireError::InvalidFlags)?;
+        dst.get_mut(..src.len())
+            .ok_or(KrisixError::CapacityExceeded)?
+            .copy_from_slice(src);
+        return Ok(src.len());
+    }
+    let count = r.count()?;
+    let values = dst.get_mut(..count).ok_or(KrisixError::CapacityExceeded)?;
+    for value in values.iter_mut() {
+        *value = decode(r)?;
+    }
+    if base.is_some_and(|src| src == values) {
+        return Err(WireError::InvalidFlags.into());
+    }
+    Ok(count)
+}
+
+fn read_arrays(
+    r: &mut ByteReader<'_>,
+    dst: &mut KrisixSnapshot<'_>,
+    base: Option<&KrisixSnapshot<'_>>,
+    flags: u8,
+) -> Result<(), KrisixError> {
+    dst.lease_count = read_array(
+        r,
+        &mut dst.leases,
+        base.map(|s| &s.leases[..s.lease_count]),
+        flags & LEASES != 0,
+        |r| {
+            let lease_id = r.u64()?;
+            let pool = PoolId(r.u16()?);
+            let slot = match r.u8()? {
+                0 => None,
+                1 => Some(SlotId(r.u32()?)),
+                _ => return Err(KrisixError::Wire(WireError::InvalidFlags)),
+            };
+            let owner = r.feedback_key()?;
+            let expires_at = Tick(r.u64()?);
+            Ok(LeaseRecord {
+                lease_id,
+                key: LeaseKey { pool, slot },
+                owner,
+                expires_at,
+                active: true,
+            })
+        },
+    )?;
+    dst.pending_feedback_len = read_array(
+        r,
+        &mut dst.pending_feedback,
+        base.map(|s| &s.pending_feedback[..s.pending_feedback_len]),
+        flags & FEEDBACK != 0,
+        |r| {
+            let key = r.feedback_key()?;
+            let status = match r.u8()? {
+                0 => TaskStatus::Running,
+                1 => TaskStatus::Success,
+                2 => TaskStatus::Failure,
+                _ => return Err(KrisixError::Wire(WireError::InvalidFlags)),
+            };
+            Ok(ActionFeedback { key, status })
+        },
+    )?;
+    dst.pending_events_len = read_array(
+        r,
+        &mut dst.pending_events,
+        base.map(|s| &s.pending_events[..s.pending_events_len]),
+        flags & EVENTS != 0,
+        |r| {
+            Ok(AgentEvent {
+                agent: AgentId(r.u64()?),
+                event_code: r.u32()?,
+            })
+        },
+    )?;
+    dst.pending_invalidations_len = read_array(
+        r,
+        &mut dst.pending_invalidations,
+        base.map(|s| &s.pending_invalidations[..s.pending_invalidations_len]),
+        flags & INVALIDATIONS != 0,
+        |r| {
+            let agent = AgentId(r.u64()?);
+            let channel = match r.u8()? {
+                0 => None,
+                1 => Some(ChannelId(r.u8()?)),
+                _ => return Err(KrisixError::Wire(WireError::InvalidFlags)),
+            };
+            Ok(AgentInvalidation { agent, channel })
+        },
+    )?;
+    dst.pending_ext_mandatory_len = read_array(
+        r,
+        &mut dst.pending_ext_mandatory,
+        base.map(|s| &s.pending_ext_mandatory[..s.pending_ext_mandatory_len]),
+        flags & EXT_MANDATORY != 0,
+        |r| {
+            Ok(ExtensionMandatoryItem {
+                agent: AgentId(r.u64()?),
+                tag: r.u32()?,
+            })
+        },
+    )?;
+    dst.pending_external_proposals_len = read_array(
+        r,
+        &mut dst.pending_external_proposals,
+        base.map(|s| &s.pending_external_proposals[..s.pending_external_proposals_len]),
+        flags & PROPOSALS != 0,
+        |r| r.proposal(),
+    )?;
+    dst.committed_events_len = read_array(
+        r,
+        &mut dst.committed_events,
+        base.map(|s| &s.committed_events[..s.committed_events_len]),
+        flags & COMMITTED != 0,
+        |r| {
+            Ok(match r.u8()? {
+                0 => {
+                    let slot = r.intent_slot()?;
+                    let delivery = match r.u8()? {
+                        0 => EffectDelivery::Continuous,
+                        1 => EffectDelivery::DeduplicatedEdge {
+                            effect_id: EffectId(r.u64()?),
+                        },
+                        2 => EffectDelivery::DeferredUntilSettlement,
+                        _ => return Err(KrisixError::Wire(WireError::InvalidFlags)),
+                    };
+                    IntentEvent::Enter(slot, delivery)
+                }
+                1 => {
+                    let key = r.feedback_key()?;
+                    let reason = match r.u8()? {
+                        0 => ExitReason::Success,
+                        1 => ExitReason::Failure,
+                        2 => ExitReason::Preempted,
+                        3 => ExitReason::Invalidated,
+                        _ => return Err(KrisixError::Wire(WireError::InvalidFlags)),
+                    };
+                    IntentEvent::Exit(key, reason)
+                }
+                _ => return Err(KrisixError::Wire(WireError::InvalidFlags)),
+            })
+        },
+    )?;
+    Ok(())
+}
+
 fn write_snapshot(snap: &KrisixSnapshot<'_>, w: &mut ByteWriter<'_>) -> Result<(), WireError> {
     if !snap.valid {
         return Err(WireError::InvalidFlags);
     }
     w.write_bytes(&snap.brain_hash)?;
     w.write_bytes(&snap.canonical_digest)?;
-    w.u32(snap.max_leases)?;
-    w.u32(snap.mandatory.max_feedback)?;
-    w.u32(snap.mandatory.max_events_and_invalidations)?;
-    w.u32(snap.mandatory.max_due_deadlines)?;
-    w.u32(snap.mandatory.max_expiring_leases)?;
-    w.u32(snap.mandatory.max_extension_mandatory)?;
-
+    write_limits(snap, w)?;
     w.u64(snap.min_next_tick.0)?;
     w.u64(snap.next_activation_id)?;
     w.u64(snap.next_execution_id)?;
     w.u64(snap.next_lease_id)?;
     w.u8(snap.num_channels)?;
-    w.u32(u32::try_from(snap.transient_stride).map_err(|_| WireError::Overflow)?)?;
-    w.u32(u32::try_from(snap.persistent_stride).map_err(|_| WireError::Overflow)?)?;
-    w.u32(u32::try_from(snap.cooldown_stride).map_err(|_| WireError::Overflow)?)?;
-    w.u32(u32::try_from(snap.waiting_age_stride).map_err(|_| WireError::Overflow)?)?;
-    w.u32(u32::try_from(snap.agent_count).map_err(|_| WireError::Overflow)?)?;
-
-    let num_ch = usize::from(snap.num_channels);
+    w.count(snap.transient_stride)?;
+    w.count(snap.persistent_stride)?;
+    w.count(snap.cooldown_stride)?;
+    w.count(snap.waiting_age_stride)?;
+    w.count(snap.agent_count)?;
     for i in 0..snap.agent_count {
-        let a = snap.agents[i];
-        w.u64(a.id.0)?;
-        w.u32(a.phase_slot.0)?;
-        w.u32(a.cadence_period)?;
-        w.u16(a.active_scope.0)?;
-        w.u64(a.activation_id.0)?;
-        w.u64(a.last_optional_tick)?;
-        w.bool(a.sleeping)?;
-
-        for c in 0..num_ch {
-            match snap.channels[i * num_ch + c] {
-                None => w.u8(0)?,
-                Some(exec) => {
-                    w.u8(1)?;
-                    w.u64(exec.execution_id.0)?;
-                    w.u64(exec.activation_id.0)?;
-                    w.u16(exec.action.0)?;
-                    w.target(exec.target)?;
-                    w.u32(exec.resources.0)?;
-                    w.u16(exec.priority)?;
-                    w.u64(exec.started_tick.0)?;
-                    w.u64(exec.commit_until.0)?;
-                    match exec.deadline {
-                        None => w.u8(0)?,
-                        Some(d) => {
-                            w.u8(1)?;
-                            w.u64(d.0)?;
-                        }
-                    }
-                    // Exclude derived `lease_slot`; emit authoritative `lease_id` only!
-                    w.u64(exec.lease_id)?;
-                }
-            }
-        }
-        for k in 0..snap.transient_stride {
-            w.slot_value(snap.transient_slots[i * snap.transient_stride + k])?;
-        }
-        for k in 0..snap.persistent_stride {
-            w.slot_value(snap.persistent_slots[i * snap.persistent_stride + k])?;
-        }
-        for k in 0..snap.cooldown_stride {
-            w.u64(snap.cooldowns[i * snap.cooldown_stride + k].0)?;
-        }
-        for k in 0..snap.waiting_age_stride {
-            w.u32(snap.waiting_ages[i * snap.waiting_age_stride + k])?;
-        }
+        write_agent(agent_record(snap, i), w)?;
     }
-
-    // Active leases in canonical `lease_id ASC` order
-    w.u32(u32::try_from(snap.lease_count).map_err(|_| WireError::Overflow)?)?;
-    for i in 0..snap.lease_count {
-        let l = snap.leases[i];
-        w.u64(l.lease_id)?;
-        w.u16(l.key.pool.0)?;
-        match l.key.slot {
-            None => w.u8(0)?,
-            Some(s) => {
-                w.u8(1)?;
-                w.u32(s.0)?;
-            }
-        }
-        w.feedback_key(l.owner)?;
-        w.u64(l.expires_at.0)?;
-    }
-
-    // Pending queues & committed events
-    w.u32(u32::try_from(snap.pending_feedback_len).map_err(|_| WireError::Overflow)?)?;
-    for fb in &snap.pending_feedback[..snap.pending_feedback_len] {
-        w.feedback_key(fb.key)?;
-        w.u8(match fb.status {
-            TaskStatus::Running => 0,
-            TaskStatus::Success => 1,
-            TaskStatus::Failure => 2,
-        })?;
-    }
-
-    w.u32(u32::try_from(snap.pending_events_len).map_err(|_| WireError::Overflow)?)?;
-    for ev in &snap.pending_events[..snap.pending_events_len] {
-        w.u64(ev.agent.0)?;
-        w.u32(ev.event_code)?;
-    }
-
-    w.u32(u32::try_from(snap.pending_invalidations_len).map_err(|_| WireError::Overflow)?)?;
-    for inv in &snap.pending_invalidations[..snap.pending_invalidations_len] {
-        w.u64(inv.agent.0)?;
-        match inv.channel {
-            None => w.u8(0)?,
-            Some(c) => {
-                w.u8(1)?;
-                w.u8(c.0)?;
-            }
-        }
-    }
-
-    w.u32(u32::try_from(snap.pending_ext_mandatory_len).map_err(|_| WireError::Overflow)?)?;
-    for item in &snap.pending_ext_mandatory[..snap.pending_ext_mandatory_len] {
-        w.u64(item.agent.0)?;
-        w.u32(item.tag)?;
-    }
-
-    w.u32(u32::try_from(snap.pending_external_proposals_len).map_err(|_| WireError::Overflow)?)?;
-    for prop in &snap.pending_external_proposals[..snap.pending_external_proposals_len] {
-        w.proposal(*prop)?;
-    }
-
-    w.u32(u32::try_from(snap.committed_events_len).map_err(|_| WireError::Overflow)?)?;
-    for ev in &snap.committed_events[..snap.committed_events_len] {
-        match *ev {
-            IntentEvent::Enter(slot, delivery) => {
-                w.u8(0)?;
-                w.intent_slot(slot)?;
-                match delivery {
-                    EffectDelivery::Continuous => w.u8(0)?,
-                    EffectDelivery::DeduplicatedEdge { effect_id } => {
-                        w.u8(1)?;
-                        w.u64(effect_id.0)?;
-                    }
-                    EffectDelivery::DeferredUntilSettlement => w.u8(2)?,
-                }
-            }
-            IntentEvent::Exit(key, reason) => {
-                w.u8(1)?;
-                w.feedback_key(key)?;
-                w.u8(match reason {
-                    ExitReason::Success => 0,
-                    ExitReason::Failure => 1,
-                    ExitReason::Preempted => 2,
-                    ExitReason::Invalidated => 3,
-                })?;
-            }
-        }
-    }
-
-    Ok(())
+    write_arrays(snap, ALL_ARRAYS, w)
 }
 
 /// Exact encoded byte length of a `SectionKind::CORE` checkpoint payload for `snap`.
@@ -1210,232 +1596,27 @@ pub fn decode_snapshot_payload_into(
 
     let brain_hash = r.take::<32>()?;
     let canonical_digest = r.take::<32>()?;
-    let max_leases = r.u32()?;
-    let mandatory = MandatoryLimits {
-        max_feedback: r.u32()?,
-        max_events_and_invalidations: r.u32()?,
-        max_due_deadlines: r.u32()?,
-        max_expiring_leases: r.u32()?,
-        max_extension_mandatory: r.u32()?,
-    };
+    let (max_leases, mandatory) = read_limits(&mut r)?;
     let min_next_tick = Tick(r.u64()?);
     let next_activation_id = r.u64()?;
     let next_execution_id = r.u64()?;
     let next_lease_id = r.u64()?;
-    let num_channels = r.u8()?;
-    let transient_stride =
-        usize::try_from(r.u32()?).map_err(|_| KrisixError::Wire(WireError::Overflow))?;
-    let persistent_stride =
-        usize::try_from(r.u32()?).map_err(|_| KrisixError::Wire(WireError::Overflow))?;
-    let cooldown_stride =
-        usize::try_from(r.u32()?).map_err(|_| KrisixError::Wire(WireError::Overflow))?;
-    let waiting_age_stride =
-        usize::try_from(r.u32()?).map_err(|_| KrisixError::Wire(WireError::Overflow))?;
-    let agent_count =
-        usize::try_from(r.u32()?).map_err(|_| KrisixError::Wire(WireError::Overflow))?;
-
-    let num_ch = usize::from(num_channels);
-    if agent_count > dst.agents.len()
-        || agent_count
-            .checked_mul(num_ch)
-            .is_none_or(|n| n > dst.channels.len())
-        || agent_count
-            .checked_mul(transient_stride)
-            .is_none_or(|n| n > dst.transient_slots.len())
-        || agent_count
-            .checked_mul(persistent_stride)
-            .is_none_or(|n| n > dst.persistent_slots.len())
-        || agent_count
-            .checked_mul(cooldown_stride)
-            .is_none_or(|n| n > dst.cooldowns.len())
-        || agent_count
-            .checked_mul(waiting_age_stride)
-            .is_none_or(|n| n > dst.waiting_ages.len())
-    {
+    let layout = AgentLayout {
+        channels: r.u8()?,
+        transient: r.count()?,
+        persistent: r.count()?,
+        cooldowns: r.count()?,
+        waiting_ages: r.count()?,
+    };
+    let agent_count = r.count()?;
+    if agent_count > layout.capacity(dst) {
         return Err(KrisixError::CapacityExceeded);
     }
-
     for i in 0..agent_count {
-        dst.agents[i] = AgentHeader {
-            id: AgentId(r.u64()?),
-            phase_slot: PhaseSlot(r.u32()?),
-            cadence_period: r.u32()?,
-            active_scope: ScopeId(r.u16()?),
-            activation_id: ActivationId(r.u64()?),
-            last_optional_tick: r.u64()?,
-            sleeping: r.bool()?,
-        };
-        for c in 0..num_ch {
-            dst.channels[i * num_ch + c] = match r.u8()? {
-                0 => None,
-                1 => {
-                    let execution_id = ExecutionId(r.u64()?);
-                    let activation_id = ActivationId(r.u64()?);
-                    let action = ActionId(r.u16()?);
-                    let target = r.target()?;
-                    let resources = ResourceMask(r.u32()?);
-                    let priority = r.u16()?;
-                    let started_tick = Tick(r.u64()?);
-                    let commit_until = Tick(r.u64()?);
-                    let deadline = match r.u8()? {
-                        0 => None,
-                        1 => Some(Tick(r.u64()?)),
-                        _ => return Err(KrisixError::Wire(WireError::InvalidFlags)),
-                    };
-                    let lease_id = r.u64()?;
-                    Some(ActiveExecution {
-                        execution_id,
-                        activation_id,
-                        action,
-                        target,
-                        resources,
-                        priority,
-                        started_tick,
-                        commit_until,
-                        deadline,
-                        lease_slot: NO_LEASE_SLOT,
-                        lease_id,
-                    })
-                }
-                _ => return Err(KrisixError::Wire(WireError::InvalidFlags)),
-            };
-        }
-        for k in 0..transient_stride {
-            dst.transient_slots[i * transient_stride + k] = r.slot_value()?;
-        }
-        for k in 0..persistent_stride {
-            dst.persistent_slots[i * persistent_stride + k] = r.slot_value()?;
-        }
-        for k in 0..cooldown_stride {
-            dst.cooldowns[i * cooldown_stride + k] = Tick(r.u64()?);
-        }
-        for k in 0..waiting_age_stride {
-            dst.waiting_ages[i * waiting_age_stride + k] = r.u32()?;
-        }
+        let id = AgentId(r.u64()?);
+        read_agent(&mut r, id, dst, i, layout)?;
     }
-
-    let lease_count =
-        usize::try_from(r.u32()?).map_err(|_| KrisixError::Wire(WireError::Overflow))?;
-    if lease_count > dst.leases.len() {
-        return Err(KrisixError::CapacityExceeded);
-    }
-    for i in 0..lease_count {
-        let lease_id = r.u64()?;
-        let pool = PoolId(r.u16()?);
-        let slot = match r.u8()? {
-            0 => None,
-            1 => Some(SlotId(r.u32()?)),
-            _ => return Err(KrisixError::Wire(WireError::InvalidFlags)),
-        };
-        let owner = r.feedback_key()?;
-        let expires_at = Tick(r.u64()?);
-        dst.leases[i] = LeaseRecord {
-            lease_id,
-            key: LeaseKey { pool, slot },
-            owner,
-            expires_at,
-            active: true,
-        };
-    }
-
-    let pending_feedback_len =
-        usize::try_from(r.u32()?).map_err(|_| KrisixError::Wire(WireError::Overflow))?;
-    if pending_feedback_len > dst.pending_feedback.len() {
-        return Err(KrisixError::CapacityExceeded);
-    }
-    for i in 0..pending_feedback_len {
-        let key = r.feedback_key()?;
-        let status = match r.u8()? {
-            0 => TaskStatus::Running,
-            1 => TaskStatus::Success,
-            2 => TaskStatus::Failure,
-            _ => return Err(KrisixError::Wire(WireError::InvalidFlags)),
-        };
-        dst.pending_feedback[i] = ActionFeedback { key, status };
-    }
-
-    let pending_events_len =
-        usize::try_from(r.u32()?).map_err(|_| KrisixError::Wire(WireError::Overflow))?;
-    if pending_events_len > dst.pending_events.len() {
-        return Err(KrisixError::CapacityExceeded);
-    }
-    for i in 0..pending_events_len {
-        dst.pending_events[i] = AgentEvent {
-            agent: AgentId(r.u64()?),
-            event_code: r.u32()?,
-        };
-    }
-
-    let pending_invalidations_len =
-        usize::try_from(r.u32()?).map_err(|_| KrisixError::Wire(WireError::Overflow))?;
-    if pending_invalidations_len > dst.pending_invalidations.len() {
-        return Err(KrisixError::CapacityExceeded);
-    }
-    for i in 0..pending_invalidations_len {
-        let agent = AgentId(r.u64()?);
-        let channel = match r.u8()? {
-            0 => None,
-            1 => Some(ChannelId(r.u8()?)),
-            _ => return Err(KrisixError::Wire(WireError::InvalidFlags)),
-        };
-        dst.pending_invalidations[i] = AgentInvalidation { agent, channel };
-    }
-
-    let pending_ext_mandatory_len =
-        usize::try_from(r.u32()?).map_err(|_| KrisixError::Wire(WireError::Overflow))?;
-    if pending_ext_mandatory_len > dst.pending_ext_mandatory.len() {
-        return Err(KrisixError::CapacityExceeded);
-    }
-    for i in 0..pending_ext_mandatory_len {
-        dst.pending_ext_mandatory[i] = ExtensionMandatoryItem {
-            agent: AgentId(r.u64()?),
-            tag: r.u32()?,
-        };
-    }
-
-    let pending_external_proposals_len =
-        usize::try_from(r.u32()?).map_err(|_| KrisixError::Wire(WireError::Overflow))?;
-    if pending_external_proposals_len > dst.pending_external_proposals.len() {
-        return Err(KrisixError::CapacityExceeded);
-    }
-    for i in 0..pending_external_proposals_len {
-        dst.pending_external_proposals[i] = r.proposal()?;
-    }
-
-    let committed_events_len =
-        usize::try_from(r.u32()?).map_err(|_| KrisixError::Wire(WireError::Overflow))?;
-    if committed_events_len > dst.committed_events.len() {
-        return Err(KrisixError::CapacityExceeded);
-    }
-    for i in 0..committed_events_len {
-        dst.committed_events[i] = match r.u8()? {
-            0 => {
-                let slot = r.intent_slot()?;
-                let delivery = match r.u8()? {
-                    0 => EffectDelivery::Continuous,
-                    1 => EffectDelivery::DeduplicatedEdge {
-                        effect_id: EffectId(r.u64()?),
-                    },
-                    2 => EffectDelivery::DeferredUntilSettlement,
-                    _ => return Err(KrisixError::Wire(WireError::InvalidFlags)),
-                };
-                IntentEvent::Enter(slot, delivery)
-            }
-            1 => {
-                let key = r.feedback_key()?;
-                let reason = match r.u8()? {
-                    0 => ExitReason::Success,
-                    1 => ExitReason::Failure,
-                    2 => ExitReason::Preempted,
-                    3 => ExitReason::Invalidated,
-                    _ => return Err(KrisixError::Wire(WireError::InvalidFlags)),
-                };
-                IntentEvent::Exit(key, reason)
-            }
-            _ => return Err(KrisixError::Wire(WireError::InvalidFlags)),
-        };
-    }
-
+    read_arrays(&mut r, dst, None, ALL_ARRAYS)?;
     r.ensure_eof()?;
 
     dst.brain_hash = brain_hash;
@@ -1446,19 +1627,8 @@ pub fn decode_snapshot_payload_into(
     dst.next_activation_id = next_activation_id;
     dst.next_execution_id = next_execution_id;
     dst.next_lease_id = next_lease_id;
-    dst.num_channels = num_channels;
-    dst.transient_stride = transient_stride;
-    dst.persistent_stride = persistent_stride;
-    dst.cooldown_stride = cooldown_stride;
-    dst.waiting_age_stride = waiting_age_stride;
+    layout.bind(dst);
     dst.agent_count = agent_count;
-    dst.lease_count = lease_count;
-    dst.pending_feedback_len = pending_feedback_len;
-    dst.pending_events_len = pending_events_len;
-    dst.pending_invalidations_len = pending_invalidations_len;
-    dst.pending_ext_mandatory_len = pending_ext_mandatory_len;
-    dst.pending_external_proposals_len = pending_external_proposals_len;
-    dst.committed_events_len = committed_events_len;
     dst.capture_gen = dst.capture_gen.wrapping_add(1).max(1);
     dst.valid = true;
     Ok(())
@@ -1522,4 +1692,287 @@ pub fn encode_core_checkpoint_owned(snap: &KrisixSnapshot<'_>) -> Result<Vec<u8>
     let written = w.finish()?.len();
     buf.truncate(written);
     Ok(buf)
+}
+
+// =========================================================================
+// KRISIXDL v1 — Core incremental checkpoints
+// =========================================================================
+
+fn validate_delta_snapshot(s: &KrisixSnapshot<'_>) -> Result<(), WireError> {
+    if !s.valid || s.agent_count > AgentLayout::of(s).capacity(s) {
+        return Err(WireError::InvalidFlags);
+    }
+    if !s.agents[..s.agent_count].is_sorted_by(|a, b| a.id < b.id) {
+        return Err(WireError::Unsorted);
+    }
+    Ok(())
+}
+
+// Backfill the count so each sparse list needs only one linear walk.
+fn write_counted(
+    w: &mut ByteWriter<'_>,
+    emit: impl FnOnce(&mut ByteWriter<'_>) -> Result<usize, WireError>,
+) -> Result<(), WireError> {
+    let start = w.pos;
+    w.u32(0)?;
+    let count = u32::try_from(emit(w)?).map_err(|_| WireError::Overflow)?;
+    if let Some(dst) = w.dst.as_deref_mut() {
+        dst[start..start + 4].copy_from_slice(&count.to_le_bytes());
+    }
+    Ok(())
+}
+
+fn write_core_delta(
+    base: &KrisixSnapshot<'_>,
+    target: &KrisixSnapshot<'_>,
+    w: &mut ByteWriter<'_>,
+) -> Result<(), WireError> {
+    validate_delta_snapshot(base)?;
+    validate_delta_snapshot(target)?;
+    let old = &base.agents[..base.agent_count];
+    let new = &target.agents[..target.agent_count];
+    if base.brain_hash != target.brain_hash || AgentLayout::of(base) != AgentLayout::of(target) {
+        return Err(WireError::InvalidFlags);
+    }
+    w.write_bytes(&base.brain_hash)?;
+    w.write_bytes(&base.canonical_digest)?;
+    w.write_bytes(&target.canonical_digest)?;
+    w.u8(target.num_channels)?;
+    w.count(target.cooldown_stride)?;
+    w.count(target.transient_stride)?;
+    w.count(target.persistent_stride)?;
+    w.count(target.waiting_age_stride)?;
+    w.u64(target.min_next_tick.0)?;
+    w.u64(target.next_activation_id)?;
+    w.u64(target.next_execution_id)?;
+    w.u64(target.next_lease_id)?;
+    write_limits(target, w)?;
+    let flags = changed_arrays(base, target);
+    w.u8(flags)?;
+
+    write_counted(w, |w| {
+        let mut j = 0;
+        let mut removed = 0;
+        for a in old {
+            while j < new.len() && new[j].id < a.id {
+                j += 1;
+            }
+            if j == new.len() || new[j].id != a.id {
+                w.u64(a.id.0)?;
+                removed += 1;
+            }
+        }
+        Ok(removed)
+    })?;
+    write_counted(w, |w| {
+        let mut i = 0;
+        let mut upserted = 0;
+        for (j, a) in new.iter().enumerate() {
+            while i < old.len() && old[i].id < a.id {
+                i += 1;
+            }
+            let record = agent_record(target, j);
+            if i == old.len() || old[i].id != a.id || agent_record(base, i) != record {
+                write_agent(record, w)?;
+                upserted += 1;
+            }
+        }
+        Ok(upserted)
+    })?;
+    write_arrays(target, flags, w)
+}
+
+/// Exact byte length of the Core delta payload, with the same checks as [encode_core_delta].
+pub fn core_delta_len(
+    base: &KrisixSnapshot<'_>,
+    target: &KrisixSnapshot<'_>,
+) -> Result<usize, WireError> {
+    let mut w = ByteWriter::sizing();
+    write_core_delta(base, target, &mut w)?;
+    Ok(w.pos)
+}
+
+/// Encode a sparse `KRISIXDL v1` Core payload into caller storage.
+pub fn encode_core_delta(
+    base: &KrisixSnapshot<'_>,
+    target: &KrisixSnapshot<'_>,
+    out: &mut [u8],
+) -> Result<usize, WireError> {
+    let mut w = ByteWriter::writing(out);
+    write_core_delta(base, target, &mut w)?;
+    Ok(w.pos)
+}
+
+fn copy_agent(src: AgentRecord<'_>, dst: &mut KrisixSnapshot<'_>, i: usize) {
+    dst.agents[i] = src.header;
+    let channels = &mut dst.channels[row(i, usize::from(dst.num_channels))];
+    channels.copy_from_slice(src.channels);
+    for exec in channels.iter_mut().flatten() {
+        exec.lease_slot = NO_LEASE_SLOT;
+    }
+    dst.transient_slots[row(i, dst.transient_stride)].copy_from_slice(src.transient);
+    dst.persistent_slots[row(i, dst.persistent_stride)].copy_from_slice(src.persistent);
+    dst.cooldowns[row(i, dst.cooldown_stride)].copy_from_slice(src.cooldowns);
+    dst.waiting_ages[row(i, dst.waiting_age_stride)].copy_from_slice(src.waiting_ages);
+}
+
+fn merge_agents(
+    base: &KrisixSnapshot<'_>,
+    r: &mut ByteReader<'_>,
+    dst: &mut KrisixSnapshot<'_>,
+) -> Result<(), KrisixError> {
+    let layout = AgentLayout::of(base);
+    let old = &base.agents[..base.agent_count];
+    let count = r.count()?;
+    if count > old.len() {
+        return Err(WireError::InvalidFlags.into());
+    }
+    let bytes = r.bytes(count.checked_mul(8).ok_or(WireError::Overflow)?)?;
+    let mut removed = bytes
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|b| AgentId(u64::from_le_bytes(*b)))
+        .peekable();
+    let upserts = r.count()?;
+    let capacity = layout.capacity(dst);
+    if upserts.max(old.len() - count) > capacity {
+        return Err(KrisixError::CapacityExceeded);
+    }
+    let mut i = 0;
+    let mut n = 0;
+    let mut previous = None;
+    // A final pass without an upsert drains the remaining base rows, including u64::MAX.
+    for j in 0..=upserts {
+        let next = if j < upserts {
+            Some(AgentId(r.u64()?))
+        } else {
+            None
+        };
+        while i < old.len() && next.is_none_or(|id| old[i].id < id) {
+            if removed.next_if_eq(&old[i].id).is_none() {
+                if n >= capacity {
+                    return Err(KrisixError::CapacityExceeded);
+                }
+                copy_agent(agent_record(base, i), dst, n);
+                n += 1;
+            }
+            i += 1;
+        }
+        let Some(id) = next else { break };
+        if previous.is_some_and(|prev| id <= prev) {
+            return Err(WireError::Unsorted.into());
+        }
+        previous = Some(id);
+        if n >= capacity {
+            return Err(KrisixError::CapacityExceeded);
+        }
+        read_agent(r, id, dst, n, layout)?;
+        if i < old.len() && old[i].id == id {
+            if agent_record(base, i) == agent_record(dst, n) {
+                return Err(WireError::InvalidFlags.into());
+            }
+            i += 1;
+        }
+        n += 1;
+    }
+    // Only untouched base rows consume removals, in strict ID order. Any leftover
+    // implies a duplicate, out-of-order, absent or simultaneously upserted ID.
+    if removed.next().is_some() {
+        return Err(WireError::InvalidFlags.into());
+    }
+    dst.agent_count = n;
+    Ok(())
+}
+
+fn read_core_delta(
+    base: &KrisixSnapshot<'_>,
+    r: &mut ByteReader<'_>,
+    dst: &mut KrisixSnapshot<'_>,
+) -> Result<(), KrisixError> {
+    validate_delta_snapshot(base)?;
+    let brain_hash = r.take::<32>()?;
+    let base_digest = r.take::<32>()?;
+    let target_digest = r.take::<32>()?;
+    let layout = AgentLayout {
+        channels: r.u8()?,
+        cooldowns: r.count()?,
+        transient: r.count()?,
+        persistent: r.count()?,
+        waiting_ages: r.count()?,
+    };
+    if brain_hash != base.brain_hash
+        || base_digest != base.canonical_digest
+        || layout != AgentLayout::of(base)
+        || !layout.matches_slot(dst)
+    {
+        return Err(WireError::InvalidFlags.into());
+    }
+    dst.min_next_tick = Tick(r.u64()?);
+    dst.next_activation_id = r.u64()?;
+    dst.next_execution_id = r.u64()?;
+    dst.next_lease_id = r.u64()?;
+    (dst.max_leases, dst.mandatory) = read_limits(r)?;
+    let flags = r.u8()?;
+    if flags & !ALL_ARRAYS != 0 {
+        return Err(WireError::InvalidFlags.into());
+    }
+    layout.bind(dst);
+    merge_agents(base, r, dst)?;
+    read_arrays(r, dst, Some(base), flags)?;
+    r.ensure_eof()?;
+    dst.brain_hash = brain_hash;
+    dst.canonical_digest = target_digest;
+    dst.capture_gen = dst.capture_gen.wrapping_add(1).max(1);
+    dst.valid = true;
+    Ok(())
+}
+
+/// Merge a Core delta into a preallocated slot. Any failure invalidates `dst`.
+/// [crate::pipeline::Kernel::prepare_restore] verifies the reconstructed target digest.
+pub fn apply_core_delta_into(
+    base: &KrisixSnapshot<'_>,
+    payload: &[u8],
+    dst: &mut KrisixSnapshot<'_>,
+) -> Result<(), WireError> {
+    dst.valid = false;
+    read_core_delta(base, &mut ByteReader::new(payload), dst).map_err(|error| match error {
+        KrisixError::Wire(e) => e,
+        KrisixError::CapacityExceeded => WireError::OutOfBounds,
+        _ => WireError::InvalidFlags,
+    })
+}
+
+/// Encode one required Core section directly into a `KRISIXDL v1` envelope.
+pub fn encode_core_delta_envelope(
+    base: &KrisixSnapshot<'_>,
+    target: &KrisixSnapshot<'_>,
+    out: &mut [u8],
+) -> Result<usize, WireError> {
+    let mut writer = SectionWriter::new(out, KRISIXDL_MAGIC, 1)?;
+    writer.push_with(
+        SectionKind::CORE,
+        CORE_SCHEMA_VERSION,
+        SectionFlags::REQUIRED,
+        |buf| encode_core_delta(base, target, buf),
+    )?;
+    Ok(writer.finish()?.len())
+}
+
+/// Validate a `KRISIXDL v1` envelope and apply its required Core delta into `dst`.
+pub fn apply_core_delta_envelope_into(
+    base: &KrisixSnapshot<'_>,
+    envelope: &[u8],
+    limits: &WireLimits,
+    dst: &mut KrisixSnapshot<'_>,
+) -> Result<(), WireError> {
+    dst.valid = false;
+    let view = EnvelopeView::parse_with_limits(envelope, limits)?;
+    if view.header().magic != KRISIXDL_MAGIC {
+        return Err(WireError::InvalidMagic);
+    }
+    let payload = view
+        .section(SectionKind::CORE)
+        .ok_or(WireError::UnknownRequired(SectionKind::CORE))?;
+    apply_core_delta_into(base, payload, dst)
 }
