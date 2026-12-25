@@ -1,8 +1,9 @@
-//! Deterministic mutation fuzz runner executing all 3 Krisix fuzz harnesses offline (`D11`, ADR-0010 L4).
+//! Deterministic mutation fuzz runner executing all 5 Krisix fuzz harnesses offline (`D11`, ADR-0010 L4).
 #![forbid(unsafe_code)]
 
 use krisix_fuzz::{
-    fuzz_stateful_lifecycle, fuzz_wire_krisixbn, fuzz_wire_krisixcp, generate_seed_corpus,
+    fuzz_checkpoint_diff, fuzz_stateful_lifecycle, fuzz_wire_krisixbn, fuzz_wire_krisixcp,
+    fuzz_wire_krisixdl, generate_seed_corpus,
 };
 
 struct Rng(u64);
@@ -74,7 +75,8 @@ fn main() {
         .and_then(|s| s.parse().ok())
         .unwrap_or(2_000);
 
-    let (bn_seeds, cp_seeds) = generate_seed_corpus();
+    let corpus = generate_seed_corpus();
+    let (bn_seeds, cp_seeds, dl_seeds) = (corpus.bn, corpus.cp, corpus.dl);
     let mut rng = Rng(0xF022_1234_5678_9ABC);
 
     for s in &bn_seeds {
@@ -83,6 +85,10 @@ fn main() {
     for s in &cp_seeds {
         fuzz_wire_krisixcp(s);
     }
+    for s in &dl_seeds {
+        fuzz_wire_krisixdl(s);
+    }
+    fuzz_checkpoint_diff(&cp_seeds[0], &cp_seeds[0]);
 
     for i in 0..iters {
         let bn = rng.mutate(&bn_seeds[i % bn_seeds.len()]);
@@ -90,6 +96,12 @@ fn main() {
 
         let cp = rng.mutate(&cp_seeds[i % cp_seeds.len()]);
         fuzz_wire_krisixcp(&cp);
+
+        let dl = rng.mutate(&dl_seeds[i % dl_seeds.len()]);
+        fuzz_wire_krisixdl(&dl);
+
+        let cp_b = rng.mutate(&cp_seeds[(i + 1) % cp_seeds.len()]);
+        fuzz_checkpoint_diff(&cp, &cp_b);
 
         let cmd_len = ((rng.next() % 90) + 12) as usize;
         let mut ops = Vec::with_capacity(cmd_len);
@@ -99,6 +111,6 @@ fn main() {
         fuzz_stateful_lifecycle(&ops);
     }
     println!(
-        "KRISIX FUZZ SMOKE PASSED: {iters} mutations x 3 harnesses (KRISIXBN v1, KRISIXCP v1, stateful lifecycle) — 0 panics, 0 invariant violations."
+        "KRISIX FUZZ SMOKE PASSED: {iters} mutations x 5 harnesses (KRISIXBN v1, KRISIXCP v1 + HTN_PLANNER_SET, KRISIXDL v1, checkpoint diff, stateful lifecycle) — 0 panics, 0 invariant violations."
     );
 }

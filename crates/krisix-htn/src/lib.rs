@@ -313,5 +313,8 @@ pub mod prelude {
     };
 }
 
+#[cfg(test)]
+mod no_std_tests;
+
 #[cfg(all(test, feature = "alloc"))]
 mod tests;

@@ -538,6 +538,248 @@ fn d2_worker_parity_1_through_16_and_reversed_batch_order() {
 }
 
 #[test]
+fn real_multithreaded_worker_range_with_traces_stage_digests_and_worker_error_atomicity() {
+    use krisix::{
+        pipeline::StageDigestBuffer,
+        snapshot::{StageDigestEntry, StageId},
+        world::{TraceEvent, TraceSink},
+    };
+    let _guard = DeterministicFpGuard::enter();
+    let built = build_rich_m1_brain();
+    let n = 64usize;
+
+    struct VecTrace(Vec<TraceEvent>);
+    impl TraceSink for VecTrace {
+        fn is_enabled(&self) -> bool {
+            true
+        }
+        fn record(&mut self, event: TraceEvent) {
+            self.0.push(event);
+        }
+    }
+
+    let mut rng = SplitMix64::new(0x0002_CAFE_9999);
+    let slots = [
+        TargetKey::Slot(SlotId(1)),
+        TargetKey::Slot(SlotId(2)),
+        TargetKey::Slot(SlotId(3)),
+        TargetKey::Slot(SlotId(4)),
+    ];
+    let worlds: Vec<MapWorld> = (0..6)
+        .map(|_| {
+            let mut w = MapWorld::default();
+            for i in 0..n {
+                let id = AgentId(i as u64 + 1);
+                w.set_input(id, TargetKey::None, InputKey(0), rng.next_score());
+                w.set_candidates(id, ActionId(1), &slots);
+                w.set_candidates(id, ActionId(2), &slots);
+                for &sl in &slots {
+                    w.set_input(id, sl, InputKey(1), rng.next_score());
+                    w.set_input(id, sl, InputKey(2), rng.next_score());
+                }
+            }
+            w
+        })
+        .collect();
+
+    let run = |workers: usize,
+               reverse: bool|
+     -> ([u8; 32], Vec<IntentEvent>, Vec<TraceEvent>, Vec<[u8; 32]>) {
+        let mut kernel =
+            Kernel::new_owned(&built.brain, KernelConfig::for_brain(&built.brain, n, 32)).unwrap();
+        for i in 0..n {
+            kernel
+                .spawn_agent(AgentId(i as u64 + 1), PhaseSlot(i as u32))
+                .unwrap();
+        }
+        let mut trace = VecTrace(Vec::new());
+        let mut all_events = Vec::new();
+        let mut all_stage_digests = Vec::new();
+        for (t, world) in worlds.iter().enumerate() {
+            let mut entries = [StageDigestEntry {
+                step_index: 0,
+                stage_id: StageId::FreezeValidate,
+                digest: [0; 32],
+            }; 16];
+            let mut db = StageDigestBuffer::new(&mut entries);
+            let plan = kernel
+                .plan_tick(world, Tick(t as u64), n as u32, &mut trace, Some(&mut db))
+                .unwrap();
+
+            // Explicitly exercise `TickPlan::worker_range` including `workers > work_count`!
+            assert_eq!(plan.worker_range(0, 0), plan.work_count..plan.work_count);
+            assert_eq!(
+                plan.worker_range(workers, workers),
+                plan.work_count..plan.work_count
+            );
+            let mut outputs: Vec<BatchOutput<'static>> = (0..workers)
+                .map(|_| BatchOutput::new_owned(n * 2, n * 4, true))
+                .collect();
+
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let kernel_ref = &kernel;
+                std::thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(workers);
+                    for (w_idx, out) in outputs.iter_mut().enumerate() {
+                        let range = plan.worker_range(w_idx, workers);
+                        handles.push(scope.spawn(move || {
+                            let _g = DeterministicFpGuard::enter();
+                            kernel_ref
+                                .run_batch(
+                                    &plan,
+                                    range,
+                                    world,
+                                    SimdMode::Auto,
+                                    ScoringMode::Pruned,
+                                    out,
+                                )
+                                .unwrap();
+                        }));
+                    }
+                    for h in handles {
+                        h.join().unwrap();
+                    }
+                });
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                for (w_idx, out) in outputs.iter_mut().enumerate() {
+                    let range = plan.worker_range(w_idx, workers);
+                    kernel
+                        .run_batch(
+                            &plan,
+                            range,
+                            world,
+                            SimdMode::Auto,
+                            ScoringMode::Pruned,
+                            out,
+                        )
+                        .unwrap();
+                }
+            }
+
+            if reverse {
+                outputs.reverse();
+            }
+            let prep = kernel.prepare_commit(&plan, &outputs).unwrap();
+            let _ = kernel.publish_commit(prep, &outputs, &mut trace, Some(&mut db));
+            assert_eq!(db.as_slice().len(), StageDigestBuffer::STAGES_PER_TICK);
+            assert!(!db.is_truncated());
+            all_stage_digests.extend(db.as_slice().iter().map(|e| e.digest));
+            all_events.extend_from_slice(kernel.committed_events());
+        }
+        (
+            kernel.canonical_digest(),
+            all_events,
+            trace.0,
+            all_stage_digests,
+        )
+    };
+
+    let base = run(1, false);
+    assert!(!base.2.is_empty(), "expected non-empty trace stream");
+    // Includes `workers = 96 > work_count (64)` so 32 workers receive empty ranges!
+    for workers in [2, 4, 8, 96] {
+        for reverse in [false, true] {
+            let got = run(workers, reverse);
+            assert_eq!(
+                got.0, base.0,
+                "digest mismatch workers={workers} rev={reverse}"
+            );
+            assert_eq!(
+                got.1, base.1,
+                "events mismatch workers={workers} rev={reverse}"
+            );
+            assert_eq!(
+                got.2, base.2,
+                "traces mismatch workers={workers} rev={reverse}"
+            );
+            assert_eq!(
+                got.3, base.3,
+                "stage digests mismatch workers={workers} rev={reverse}"
+            );
+        }
+    }
+
+    // Single-worker error atomicity: one worker fails with CapacityExceeded (tiny proposal buffer),
+    // leaving its BatchOutput incomplete -> prepare_commit MUST reject cleanly with ZERO live mutation,
+    // and retrying with a properly sized buffer commits cleanly!
+    let mut k =
+        Kernel::new_owned(&built.brain, KernelConfig::for_brain(&built.brain, n, 32)).unwrap();
+    for i in 0..n {
+        k.spawn_agent(AgentId(i as u64 + 1), PhaseSlot(i as u32))
+            .unwrap();
+    }
+    let before_digest = k.canonical_digest();
+    let mut trace = NoopTrace;
+    let plan = k
+        .plan_tick(&worlds[0], Tick(0), n as u32, &mut trace, None)
+        .unwrap();
+    let mut good_or_bad: [BatchOutput<'static>; 4] = [
+        BatchOutput::new_owned(n * 2, n * 2, true),
+        BatchOutput::new_owned(0, 0, true), // Forces CapacityExceeded in worker 1!
+        BatchOutput::new_owned(n * 2, n * 2, true),
+        BatchOutput::new_owned(n * 2, n * 2, true),
+    ];
+    let mut errs = [Ok(()), Ok(()), Ok(()), Ok(())];
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let k_ref = &k;
+        let w0 = &worlds[0];
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(4);
+            for (idx, (out, slot)) in good_or_bad.iter_mut().zip(errs.iter_mut()).enumerate() {
+                let range = plan.worker_range(idx, 4);
+                handles.push(scope.spawn(move || {
+                    let _g = DeterministicFpGuard::enter();
+                    *slot =
+                        k_ref.run_batch(&plan, range, w0, SimdMode::Auto, ScoringMode::Pruned, out);
+                }));
+            }
+            for h in handles {
+                h.join().unwrap();
+            }
+        });
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        for (idx, (out, slot)) in good_or_bad.iter_mut().zip(errs.iter_mut()).enumerate() {
+            let range = plan.worker_range(idx, 4);
+            *slot = k.run_batch(
+                &plan,
+                range,
+                &worlds[0],
+                SimdMode::Auto,
+                ScoringMode::Pruned,
+                out,
+            );
+        }
+    }
+    assert_eq!(errs[0], Ok(()));
+    assert_eq!(errs[1], Err(KrisixError::CapacityExceeded));
+    assert_eq!(errs[2], Ok(()));
+    assert_eq!(errs[3], Ok(()));
+    assert!(k.prepare_commit(&plan, &good_or_bad).is_err());
+    assert_eq!(k.canonical_digest(), before_digest);
+
+    // Fix ONLY the failed worker's buffer and re-run that range -> commit succeeds!
+    good_or_bad[1] = BatchOutput::new_owned(n * 2, n * 2, true);
+    k.run_batch(
+        &plan,
+        plan.worker_range(1, 4),
+        &worlds[0],
+        SimdMode::Auto,
+        ScoringMode::Pruned,
+        &mut good_or_bad[1],
+    )
+    .unwrap();
+    let prep = k.prepare_commit(&plan, &good_or_bad).unwrap();
+    let _ = k.publish_commit(prep, &good_or_bad, &mut trace, None);
+    assert_ne!(k.canonical_digest(), before_digest);
+}
+
+#[test]
 fn d3_rollback_chaos_16_slot_ring_nested_1_to_8_frame_rewinds() {
     let _guard = DeterministicFpGuard::enter();
     let built = build_rich_m1_brain();

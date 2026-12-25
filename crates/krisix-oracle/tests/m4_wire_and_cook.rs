@@ -1317,6 +1317,7 @@ fn m4_audit_regressions_locked() {
         SectionKind::SPATIAL_EQS,
         SectionKind::HTN_DOMAIN,
         SectionKind::HTN_PLANNER,
+        SectionKind::HTN_PLANNER_SET,
     ] {
         let mut buf = [0u8; 64];
         let mut sw = SectionWriter::new(&mut buf, KRISIXBN_MAGIC, 1).unwrap();

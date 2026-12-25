@@ -266,5 +266,8 @@ fn hash_target_key(tk: TargetKey, h: &mut CanonicalHasher) {
     h.update_target_key(tk);
 }
 
+#[cfg(test)]
+mod no_std_tests;
+
 #[cfg(all(test, feature = "alloc"))]
 mod tests;

@@ -112,6 +112,19 @@ jobs:
           cargo check --locked -p krisix-cook --features spatial
           cargo check --locked -p krisix-cook --all-features
 
+      - name: Run standalone no_std library tests
+        run: |
+          cargo test --locked -p krisix --no-default-features --lib
+          cargo test --locked -p krisix-spatial --no-default-features --lib
+          cargo test --locked -p krisix-htn --no-default-features --lib
+
+      - name: Test isolated cooker features
+        run: |
+          cargo test --locked -p krisix-cook
+          cargo test --locked -p krisix-cook --features spatial
+          cargo test --locked -p krisix-cook --features htn
+          cargo test --locked -p krisix-cook --features serde
+
   test:
     name: Test & Parity (${{ matrix.os }})
     strategy:
@@ -334,7 +347,7 @@ jobs:
       - name: L5 synthetic playtester gate (4 controls + 4 mutants)
         run: cargo run --manifest-path bench/Cargo.toml --release --bin playtester
 
-      - name: B1-B12 quick qualification suite
+      - name: B1-B12 quick smoke
         run: cargo run --manifest-path bench/Cargo.toml --release --bin krisix_bench -- --quick
 
       - name: Zero-alloc churn soak (2,000 ticks)
@@ -346,10 +359,17 @@ jobs:
       - name: Deterministic wire and lifecycle fuzz smoke
         run: cargo run --manifest-path fuzz/Cargo.toml --release -- --iters 1000
 
-      - name: Sandbox ECS integration & native parity test
+      - name: Sandbox native parity and krisix_diff CLI tests
+        working-directory: sandbox
         run: |
-          cargo test --manifest-path sandbox/Cargo.toml --release
-          cargo run --manifest-path sandbox/Cargo.toml --release --bin ecs_integration
+          cargo generate-lockfile
+          cargo test --locked --release
+          status=0
+          cargo run --locked --release --bin krisix_diff || status=$?
+          test "$status" -eq 2
+
+      - name: Sandbox ECS integration
+        run: cargo run --locked --manifest-path sandbox/Cargo.toml --release --bin ecs_integration
 
   miri:
     name: Miri Small-Model Contract Check

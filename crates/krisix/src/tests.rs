@@ -155,3 +155,4 @@ fn requirements_reject_reserved_indices_and_unrepresentable_merged_count() {
 mod runtime;
 
 mod delta;
+mod no_std;

@@ -4,14 +4,17 @@
 //! Pass `--quick` for fast CI smoke runs or omit it for full 10k/50k/256x256x4 qualification scale.
 #![forbid(unsafe_code)]
 
-use std::{hint::black_box, time::Instant};
+use std::time::Instant;
 
 use krisix::{
     brain::{ActionDeliveryPolicy, Aggregation, InputSource, ResponseCurve},
     error::KrisixError,
     iaus::ScoringMode,
     identity::{ActionId, AgentId, CellKey, ChannelId, InputKey, PhaseSlot, SlotId, TargetKey},
-    intent::{ResourceMask, UnhandledCompletionPolicy},
+    intent::{
+        ActionFeedback, ExitReason, IntentEvent, ResourceMask, TaskStatus,
+        UnhandledCompletionPolicy,
+    },
     pipeline::{BatchOutput, Kernel, KernelConfig},
     scheduler::{AgentEvent, ExtensionMandatoryItem, MandatoryLimits},
     score::{NormalizedScore, UtilityValue},
@@ -25,12 +28,12 @@ use krisix_cook::{
     htn_builder::{HtnDomainBuilder, PrimitiveDraft},
 };
 use krisix_htn::{
-    EffectType, FactValue, PlannerLimits,
-    domain::{FactCondition, FactEffect, FactEffectOp, TaskId},
+    EffectType, FactValue, PlanOutcome, PlannerLimits,
+    domain::{FactCondition, FactEffect, FactEffectOp},
     planner::{HtnPlanner, StepCommitOutcome},
 };
 use krisix_spatial::{
-    FieldLayoutSkew, UpdatePolicy,
+    EqsStatus, FieldLayoutSkew, UpdatePolicy,
     eqs::{EqsPool, EqsRequest, EqsRestartPolicy},
     graph::{GraphConfig, TacticalGraphField},
     grid::{ChunkedGridField, FloorPortal, GridConfig},
@@ -125,41 +128,9 @@ fn bench_b1_b2(quick: bool) {
     let mut b_exh = BatchOutput::new_owned(agents * 2 + 16, agents * 2 + 16, false);
     let mut trace = NoopTrace;
 
-    // Correctness check first: Pruned == Exhaustive bit-exact on tick 0!
-    let w0 = BenchWorld { tick: 0 };
-    let _ = k_pruned
-        .tick_all(
-            &w0,
-            Tick(0),
-            agents as u32,
-            SimdMode::Auto,
-            ScoringMode::Pruned,
-            &mut b_pruned,
-            &mut trace,
-            None,
-        )
-        .unwrap();
-    let _ = k_exh
-        .tick_all(
-            &w0,
-            Tick(0),
-            agents as u32,
-            SimdMode::Auto,
-            ScoringMode::Exhaustive,
-            &mut b_exh,
-            &mut trace,
-            None,
-        )
-        .unwrap();
-    assert_eq!(
-        k_pruned.canonical_digest(),
-        k_exh.canonical_digest(),
-        "B1 Pruned != Exhaustive!"
-    );
-
     let mut nanos = Vec::with_capacity(ticks);
     let mut total_events = 0usize;
-    for t in 1..=(ticks as u64) {
+    for t in 0..=(ticks as u64) {
         let w = BenchWorld { tick: t };
         let t0 = Instant::now();
         let rep = k_pruned
@@ -174,8 +145,38 @@ fn bench_b1_b2(quick: bool) {
                 None,
             )
             .unwrap();
-        nanos.push(t0.elapsed().as_nanos() as u64);
-        total_events += rep.event_count;
+        if t != 0 {
+            nanos.push(t0.elapsed().as_nanos() as u64);
+            total_events += rep.event_count;
+        }
+        k_exh
+            .tick_all(
+                &w,
+                Tick(t),
+                agents as u32,
+                SimdMode::Auto,
+                ScoringMode::Exhaustive,
+                &mut b_exh,
+                &mut trace,
+                None,
+            )
+            .unwrap();
+        assert_eq!(k_pruned.committed_slots().len(), agents * 2);
+        assert_eq!(
+            k_pruned.committed_slots(),
+            k_exh.committed_slots(),
+            "B1/B2 winners at tick {t}"
+        );
+        assert_eq!(
+            k_pruned.committed_events(),
+            k_exh.committed_events(),
+            "B1/B2 edges at tick {t}"
+        );
+        assert_eq!(
+            k_pruned.canonical_digest(),
+            k_exh.canonical_digest(),
+            "B1/B2 state at tick {t}"
+        );
     }
     let st = SampleStats::from_nanos(&nanos);
     println!(
@@ -237,6 +238,12 @@ fn bench_b3_b4(quick: bool) {
                 .unwrap();
             nanos.push(t0.elapsed().as_nanos() as u64);
             assert_eq!(rep.optional_count as usize, active);
+            assert_eq!(k.committed_slots().len(), active * 2);
+            assert!(
+                k.committed_slots()
+                    .iter()
+                    .all(|slot| slot.key.agent.0 <= active as u64)
+            );
         }
         println!(
             "  sleepers={sleepers:>6} active={active} | {}",
@@ -281,12 +288,12 @@ fn bench_b5_mandatory_burst(quick: bool) {
     }
     let mut batch = BatchOutput::new_owned(512, 512, false);
     let mut trace = NoopTrace;
-    // Tick 0 admits 32 executions (due deadlines + expiring leases at tick 2).
+    // Tick 0 admits 64 executions (due deadlines + expiring leases at tick 2).
     let _ = k
         .tick_all(
             &BenchWorld { tick: 0 },
             Tick(0),
-            32,
+            64,
             SimdMode::Auto,
             ScoringMode::Pruned,
             &mut batch,
@@ -294,7 +301,15 @@ fn bench_b5_mandatory_burst(quick: bool) {
             None,
         )
         .unwrap();
-    // Push exact capacity of events + extension mandatory items!
+    assert_eq!(k.live_leases(), 64);
+    for i in 0..32 {
+        let key = k.committed_slots()[i].key;
+        k.push_feedback(ActionFeedback {
+            key,
+            status: TaskStatus::Success,
+        })
+        .unwrap();
+    }
     for i in 1..=32u64 {
         k.push_event(AgentEvent {
             agent: AgentId(i),
@@ -307,7 +322,7 @@ fn bench_b5_mandatory_burst(quick: bool) {
         })
         .unwrap();
     }
-    // One item above capacity MUST fail closed with MandatoryOverload!
+    let at_capacity = k.canonical_digest();
     assert_eq!(
         k.push_event(AgentEvent {
             agent: AgentId(999),
@@ -315,7 +330,11 @@ fn bench_b5_mandatory_burst(quick: bool) {
         }),
         Err(KrisixError::MandatoryOverload)
     );
-    // Optional = 0 burst admits ALL mandatory classes cleanly!
+    assert_eq!(
+        k.canonical_digest(),
+        at_capacity,
+        "B5 overload mutated pending work"
+    );
     let t0 = Instant::now();
     let rep = k
         .tick_all(
@@ -331,7 +350,15 @@ fn bench_b5_mandatory_burst(quick: bool) {
         .unwrap();
     let elapsed_us = t0.elapsed().as_nanos() as f64 / 1_000.0;
     assert_eq!(rep.optional_count, 0);
-    assert!(rep.mandatory_count >= 64);
+    assert_eq!(rep.mandatory_count, 32 + 32 + 64 + 64 + 32);
+    assert_eq!(rep.stale_feedback_count, 0);
+    assert_eq!(
+        k.committed_events()
+            .iter()
+            .filter(|ev| matches!(ev, IntentEvent::Exit(_, ExitReason::Success)))
+            .count(),
+        32
+    );
     println!(
         "[B5] agents={agents} Optional=0 mandatory_admitted={} atomic_overload=OK time={elapsed_us:.2}us",
         rep.mandatory_count
@@ -340,7 +367,22 @@ fn bench_b5_mandatory_burst(quick: bool) {
 
 fn bench_b6_b7(quick: bool) {
     // B6: 32-agent squad simultaneous channel preemption + exclusive masks
-    let mut b6 = BrainBuilder::new(2, 1);
+    struct SquadWorld(u64);
+    impl WorldView for SquadWorld {
+        fn read_input(
+            &self,
+            _: AgentId,
+            _: TargetKey,
+            input: InputKey,
+        ) -> Result<NormalizedScore, KrisixError> {
+            Ok(if input == InputKey(1) && self.0 % 4 != 1 {
+                NormalizedScore::ZERO
+            } else {
+                NormalizedScore::ONE
+            })
+        }
+    }
+    let mut b6 = BrainBuilder::new(4, 1);
     let r6 = b6.add_scope("squad", None, UnhandledCompletionPolicy::Stay);
     let a_low = b6.add_action(
         "patrol",
@@ -359,6 +401,7 @@ fn bench_b6_b7(quick: bool) {
         "reload",
         ActionDraft::new(ChannelId(1))
             .priority(20)
+            .max_duration(TickDelta(1))
             .resources(ResourceMask(0b10))
             .consideration(
                 InputSource::Agent(InputKey(1)),
@@ -370,19 +413,34 @@ fn bench_b6_b7(quick: bool) {
     );
     b6.scope_action(r6, a_low);
     b6.scope_action(r6, a_high);
+    for channel in [2, 3] {
+        let parallel = b6.add_action(
+            &format!("support_{channel}"),
+            ActionDraft::new(ChannelId(channel)).resources(ResourceMask(1 << channel)),
+        );
+        b6.scope_action(r6, parallel);
+    }
     let built6 = b6.build().unwrap();
-    let mut k6 = Kernel::new_owned(&built6.brain, KernelConfig::uniform(32, 32)).unwrap();
+    let mut k6 = Kernel::new_owned(
+        &built6.brain,
+        KernelConfig::for_brain(&built6.brain, 32, 32),
+    )
+    .unwrap();
     for i in 1..=32u64 {
         k6.spawn_agent(AgentId(i), PhaseSlot(i as u32)).unwrap();
     }
     let mut batch6 = BatchOutput::new_owned(128, 128, false);
     let mut trace = NoopTrace;
     let mut nanos6 = Vec::new();
+    let mut preemptions = 0;
     for t in 0..20u64 {
+        let prior = std::array::from_fn::<_, 32, _>(|i| {
+            k6.active_execution(AgentId(i as u64 + 1), ChannelId(0))
+        });
         let t0 = Instant::now();
         let _ = k6
             .tick_all(
-                &BenchWorld { tick: t },
+                &SquadWorld(t),
                 Tick(t),
                 32,
                 SimdMode::Auto,
@@ -393,18 +451,43 @@ fn bench_b6_b7(quick: bool) {
             )
             .unwrap();
         nanos6.push(t0.elapsed().as_nanos() as u64);
-        // Verify zero ResourceMask overlap across channels on every agent!
-        for i in 1..=32u64 {
-            if let (Some(e0), Some(e1)) = (
-                k6.active_execution(AgentId(i), ChannelId(0)),
-                k6.active_execution(AgentId(i), ChannelId(1)),
-            ) {
-                assert_eq!(e0.resources.0 & e1.resources.0, 0);
+        for (i, patrol) in prior.into_iter().enumerate() {
+            let agent = AgentId(i as u64 + 1);
+            let mut used = ResourceMask::NONE;
+            let mut active = 0;
+            for channel in 0..built6.brain.num_channels() {
+                if let Some(exec) = k6.active_execution(agent, ChannelId(channel)) {
+                    assert!(
+                        !used.intersects(exec.resources),
+                        "B6 mask conflict {agent:?} at {t}"
+                    );
+                    used |= exec.resources;
+                    active += 1;
+                }
+            }
+            assert_eq!(active, 3);
+            if t % 4 == 1 {
+                let old = patrol.unwrap();
+                let new = k6.active_execution(agent, ChannelId(1)).unwrap();
+                assert_eq!((old.action, new.action), (a_low.0, a_high.0));
+                assert!(new.priority > old.priority && old.resources.intersects(new.resources));
+                let events = k6.committed_events();
+                let exit =
+                    IntentEvent::Exit(old.feedback_key(agent, ChannelId(0)), ExitReason::Preempted);
+                let pos = events.iter().position(|ev| *ev == exit).unwrap();
+                let key = new.feedback_key(agent, ChannelId(1));
+                assert!(
+                    events[pos + 1..]
+                        .iter()
+                        .any(|ev| matches!(ev, IntentEvent::Enter(slot, _) if slot.key == key))
+                );
+                preemptions += 1;
             }
         }
     }
+    assert!(preemptions > 0);
     println!(
-        "[B6] 32-agent channel preemption mask_exclusive=OK | {}",
+        "[B6] 32-agent preemptions={preemptions} mask_exclusive=OK | {}",
         SampleStats::from_nanos(&nanos6).fmt_us()
     );
 
@@ -453,17 +536,48 @@ fn bench_b6_b7(quick: bool) {
             )
             .unwrap();
         nanos7.push(t0.elapsed().as_nanos() as u64);
-        assert!(k7.live_leases() <= 16, "B7 quota capacity exceeded!");
+        assert_eq!(k7.live_leases(), 16);
+        assert_eq!(rep.quotas_granted + rep.quotas_renewed, 16);
+        assert!(rep.quotas_denied > 0);
         granted += u64::from(rep.quotas_granted);
         renewed += u64::from(rep.quotas_renewed);
     }
+    assert!(granted > 16 && renewed > 0);
     println!(
         "[B7] workers={workers} cap=16 granted={granted} renewed={renewed} | {}",
         SampleStats::from_nanos(&nanos7).fmt_us()
     );
 }
 
-fn bench_b8_b9_b10(quick: bool) {
+fn ring_graph(n_nodes: usize) -> TacticalGraphField<'static> {
+    let nodes: Vec<TargetKey> = (0..n_nodes as u32)
+        .map(|i| TargetKey::Slot(SlotId(i + 1)))
+        .collect();
+    let mut ro = Vec::with_capacity(n_nodes + 1);
+    let mut ci = Vec::with_capacity(n_nodes);
+    let mut ew = Vec::with_capacity(n_nodes);
+    ro.push(0);
+    for i in 0..n_nodes {
+        ci.push(((i + 1) % n_nodes) as u32);
+        ew.push(NormalizedScore::try_new(0.5).unwrap());
+        ro.push((i + 1) as u32);
+    }
+    TacticalGraphField::new_owned(
+        GraphConfig {
+            layers: 1,
+            update_policy: UpdatePolicy::DirtyEvent,
+            diffusion: 0.4,
+            decay: 0.05,
+        },
+        &nodes,
+        &ro,
+        &ci,
+        &ew,
+    )
+    .unwrap()
+}
+
+fn bench_b8_b9(quick: bool) {
     // B8 & B9: 256x256x4 open + masked/portal grid + CSR graph (64x64x4 in quick mode)
     let (cs, chunks) = if quick { (16u16, 4u16) } else { (32u16, 8u16) };
     let cfg = GridConfig {
@@ -497,12 +611,6 @@ fn bench_b8_b9_b10(quick: bool) {
         .splat_stamp(0, center, 6, UtilityValue::try_new(10.0).unwrap())
         .unwrap();
 
-    let _ = g_scalar
-        .step_slice(Tick(0), u32::MAX, SimdMode::Scalar4)
-        .unwrap();
-    let ps = g_scalar.prepare_commit(Tick(1)).unwrap();
-    g_scalar.publish_commit(ps);
-
     let mut nanos8 = Vec::new();
     for s in 0..8u64 {
         let tick = s * 2;
@@ -513,17 +621,22 @@ fn bench_b8_b9_b10(quick: bool) {
         let p = g_open.prepare_commit(Tick(tick + 1)).unwrap();
         g_open.publish_commit(p);
         nanos8.push(t0.elapsed().as_nanos() as u64);
-        assert!(
-            worked > 0,
-            "B8 must execute a full diffusion sweep on every sample"
+        assert_eq!(
+            worked as usize,
+            cfg.total_cells_per_layer().unwrap() * usize::from(cfg.layers)
         );
-        if s == 0 {
-            assert_eq!(
-                g_open.canonical_digest(),
-                g_scalar.canonical_digest(),
-                "B8 SIMD != Scalar4!"
-            );
-        }
+        assert_eq!(
+            g_scalar
+                .step_slice(Tick(tick), u32::MAX, SimdMode::Scalar4)
+                .unwrap(),
+            worked
+        );
+        g_scalar.commit(Tick(tick + 1)).unwrap();
+        assert_eq!(
+            g_open.canonical_digest(),
+            g_scalar.canonical_digest(),
+            "B8 sweep {s}"
+        );
     }
     println!(
         "[B8] {}x{}x4 open grid Auto==Scalar4=OK | {}",
@@ -542,65 +655,68 @@ fn bench_b8_b9_b10(quick: bool) {
         local_y: 3,
     };
     g_mask.set_wall(wall_cell, true).unwrap();
+    let from = g_mask.local_to_cell(0, 0, 0).unwrap();
+    let to = g_mask.local_to_cell(1, 0, 0).unwrap();
     g_mask
         .add_portal(FloorPortal {
-            from: CellKey {
-                chunk_x: 0,
-                chunk_y: 0,
-                floor: 0,
-                local_x: 0,
-                local_y: 0,
-            },
-            to: CellKey {
-                chunk_x: 0,
-                chunk_y: 0,
-                floor: 1,
-                local_x: 0,
-                local_y: 0,
-            },
+            from,
+            to,
             weight: NormalizedScore::try_new(0.8).unwrap(),
         })
         .unwrap();
     g_mask
         .fill_open_layer(0, UtilityValue::try_new(3.5).unwrap())
         .unwrap();
-    let _ = g_mask
+    // Isolate the portal transfer on layer 1 while layer 0 stays uniform.
+    g_mask
+        .set_cell(1, from, UtilityValue::try_new(10.0).unwrap())
+        .unwrap();
+    let worked = g_mask
         .step_slice(Tick(0), u32::MAX, SimdMode::Auto)
         .unwrap();
-    let pm = g_mask.prepare_commit(Tick(0)).unwrap();
+    assert!(worked > 0);
+    let pm = g_mask.prepare_commit(Tick(1)).unwrap();
     g_mask.publish_commit(pm);
     assert_eq!(
         g_mask.sample(0, wall_cell).unwrap().value,
         UtilityValue::ZERO
     );
 
-    // B10: 64 concurrent EQS queries x 256 candidates, 2,048 candidates/tick -> 8 ticks static work!
-    let n_nodes = 256usize;
-    let nodes: Vec<TargetKey> = (0..n_nodes as u32)
-        .map(|i| TargetKey::Slot(SlotId(i + 1)))
-        .collect();
-    let mut ro = Vec::with_capacity(n_nodes + 1);
-    let mut ci = Vec::with_capacity(n_nodes);
-    let mut ew = Vec::with_capacity(n_nodes);
-    ro.push(0);
-    for i in 0..n_nodes {
-        ci.push(((i + 1) % n_nodes) as u32);
-        ew.push(NormalizedScore::try_new(0.5).unwrap());
-        ro.push((i + 1) as u32);
+    assert_eq!(g_mask.sample(1, to).unwrap().value.get(), 0.95);
+    let seam = g_mask.local_to_cell(0, 1, usize::from(cs)).unwrap();
+    let uniform = 3.5 * 0.95f32;
+    for x in [usize::from(cs) - 1, usize::from(cs)] {
+        let cell = g_mask.local_to_cell(0, 1, x).unwrap();
+        assert_eq!(g_mask.sample(0, cell).unwrap().value.get(), uniform);
     }
-    let graph = TacticalGraphField::new_owned(
-        GraphConfig {
-            layers: 1,
-            update_policy: UpdatePolicy::DirtyEvent,
-            diffusion: 0.4,
-            decay: 0.05,
-        },
-        &nodes,
-        &ro,
-        &ci,
-        &ew,
-    )
-    .unwrap();
+    g_mask.shift_origin(1, 0).unwrap();
+    assert_eq!(g_mask.sample(0, seam).unwrap().value.get(), uniform);
+    assert!(g_mask.sample(0, wall_cell).is_none());
+
+    // One directed ring sweep has only two nonzero outputs.
+    let n_nodes = 256usize;
+    let mut graph = ring_graph(n_nodes);
+    graph
+        .set_node_value(0, 0, UtilityValue::try_new(10.0).unwrap())
+        .unwrap();
+    assert_eq!(graph.step_slice(Tick(0), u32::MAX).unwrap(), n_nodes as u32);
+    graph.commit(Tick(1)).unwrap();
+    for node in 0..n_nodes {
+        let value = match node {
+            0 => 6.0,
+            255 => 4.0,
+            _ => 0.0,
+        };
+        assert_eq!(
+            graph.sample_node(0, node).unwrap().value.get(),
+            value * 0.95f32
+        );
+    }
+    bench_b10(graph);
+}
+
+fn bench_b10(mut graph: TacticalGraphField<'_>) {
+    // 64 concurrent EQS queries x 256 candidates at 2,048 candidates/tick.
     let mut eqs = EqsPool::new_owned(64, 4).unwrap();
     let mut qids = Vec::with_capacity(64);
     for q in 0..64u64 {
@@ -625,7 +741,7 @@ fn bench_b8_b9_b10(quick: bool) {
     let mut nanos10 = Vec::new();
     for t in 0..8u64 {
         let t0 = Instant::now();
-        let (scored, _) = eqs
+        let (scored, expired) = eqs
             .step_queries(
                 Tick(t),
                 2_048,
@@ -643,19 +759,115 @@ fn bench_b8_b9_b10(quick: bool) {
             )
             .unwrap();
         nanos10.push(t0.elapsed().as_nanos() as u64);
-        assert_eq!(scored, 2_048);
+        assert_eq!((scored, expired), (2_048, 0));
     }
-    // Strict F+1 visibility check: completed on tick 7 -> NOT visible on tick 7, visible on tick 8!
-    assert!(eqs.ready_results(qids[0], Tick(7)).is_none());
-    assert!(eqs.ready_results(qids[0], Tick(8)).is_some());
+    for &id in &qids {
+        assert!(eqs.ready_results(id, Tick(7)).is_none());
+        let top = eqs.ready_results(id, Tick(8)).unwrap();
+        assert_eq!(top.len(), 4);
+        assert_eq!(
+            eqs.revalidate_best(id, Tick(8), graph.source_stamp(), |target| target
+                != top[0].target),
+            Some(top[1])
+        );
+    }
+    // Even a completed ranking must fail live revalidation on a new revision.
+    graph.set_node_blocked(0, true).unwrap();
+    for id in qids {
+        assert!(
+            eqs.revalidate_best(id, Tick(8), graph.source_stamp(), |_| true)
+                .is_none()
+        );
+        assert!(eqs.release(id));
+    }
+    let request = |agent, restart_policy, timeout| EqsRequest {
+        agent: AgentId(agent),
+        top_k: 4,
+        restart_policy,
+        timeout: TickDelta(timeout),
+    };
+    let stamp = graph.source_stamp();
+    let fail = eqs
+        .submit(
+            request(1, EqsRestartPolicy::FailOnChange, 8),
+            stamp,
+            Tick(8),
+        )
+        .unwrap();
+    let restart = eqs
+        .submit(
+            request(2, EqsRestartPolicy::RestartOnChange { max_restarts: 1 }, 8),
+            stamp,
+            Tick(8),
+        )
+        .unwrap();
+    let timeout = eqs
+        .submit(
+            request(3, EqsRestartPolicy::FailOnChange, 1),
+            stamp,
+            Tick(8),
+        )
+        .unwrap();
+    let score = |_, _| Some(UtilityValue::try_new(1.0).unwrap());
+    assert_eq!(
+        eqs.step_queries(Tick(8), 96, &graph, score, &mut wakes)
+            .unwrap(),
+        (96, 0)
+    );
+    for id in [fail, restart, timeout] {
+        let state = eqs.query_state(id).unwrap();
+        assert_eq!((state.cursor, state.top_k_len), (32, 4));
+    }
+    graph.set_node_blocked(1, true).unwrap();
+    assert_ne!(stamp, graph.source_stamp());
+    assert_eq!(
+        eqs.step_queries(Tick(9), 0, &graph, score, &mut wakes)
+            .unwrap(),
+        (0, 1)
+    );
+    assert_eq!(wakes[0].agent, AgentId(3));
+    let state = eqs.query_state(restart).unwrap();
+    assert_eq!(state.status, EqsStatus::InProgress);
+    assert_eq!(state.source_stamp(), graph.source_stamp());
+    assert_eq!(
+        (
+            state.cursor,
+            state.top_k_len,
+            state.restarts_used,
+            state.deadline
+        ),
+        (0, 0, 1, Tick(16))
+    );
+    for id in [fail, timeout] {
+        assert_eq!(eqs.status_at(id, Tick(9)), Some(EqsStatus::Stale));
+    }
+    assert_eq!(
+        eqs.step_queries(Tick(10), 16, &graph, score, &mut wakes)
+            .unwrap(),
+        (16, 0)
+    );
+    graph.set_node_blocked(2, true).unwrap();
+    assert_eq!(
+        eqs.step_queries(Tick(11), 256, &graph, score, &mut wakes)
+            .unwrap(),
+        (0, 0)
+    );
+    for id in [fail, restart, timeout] {
+        assert_eq!(eqs.query_state(id).unwrap().status, EqsStatus::Stale);
+        assert!(eqs.ready_results(id, Tick(12)).is_none());
+        assert!(
+            eqs.revalidate_best(id, Tick(12), graph.source_stamp(), |_| true)
+                .is_none()
+        );
+    }
     println!(
-        "[B9/B10] wall_zero=OK 64x256_EQS F+1_visibility=OK | {}",
+        "[B9/B10] wall_zero=OK 64x256_EQS F+1_visibility=OK restart_cap=OK fail_on_change=OK timeout=OK | {}",
         SampleStats::from_nanos(&nanos10).fmt_us()
     );
 }
 
 fn bench_b11_b12(quick: bool) {
-    // B11: 32 HTN planners x 64 expansions/tick with failing branches & deep chains
+    // B11: 32 HTN planners x 64 expansions/tick with repeated backtracking across slices
     let mut hb = HtnDomainBuilder::new();
     let f_depth = hb.add_int_fact("depth", 0);
     let f_gate = hb.add_bool_fact("gate", false);
@@ -676,38 +888,68 @@ fn bench_b11_b12(quick: bool) {
             effect_type: EffectType::PlanAndExecute,
         }),
     );
-    hb.add_method(root, [], [branch, branch, step]).unwrap();
+    hb.add_method(root, [], [branch; 24]).unwrap();
     hb.add_method(branch, [], [dead]).unwrap(); // always fails -> forces backtracking!
     hb.add_method(branch, [], [step]).unwrap();
     let h_built = hb.build().unwrap();
     let h_dom = h_built.bind().unwrap();
     let h_lim = PlannerLimits {
         max_depth: 8,
-        max_frames: 16,
+        max_frames: 32,
         max_facts: 8,
-        max_expansions: 64,
-        max_plan_steps: 16,
+        max_expansions: 128,
+        max_plan_steps: 32,
         max_undo_entries: 32,
     };
     let mut planners: Vec<HtnPlanner<'_, 'static>> = (1..=32u64)
         .map(|i| HtnPlanner::new_owned(&h_dom, h_lim, AgentId(i)).unwrap())
         .collect();
     let mut nanos11 = Vec::new();
+    let mut ready_count = 0;
+    let mut resumptions = 0;
     for t in 0..10u64 {
         let t0 = Instant::now();
         for p in &mut planners {
-            p.begin_plan(TaskId(0), Tick(t), TickDelta(5), false)
-                .unwrap();
-            let _ = black_box(p.step_plan(Tick(t), 64));
-            let c = p
-                .prepare_commit(Tick(t + 1), StepCommitOutcome::None)
-                .unwrap();
-            p.publish_commit(c);
+            if !p.is_search_active() {
+                p.cancel_plan();
+                p.begin_plan(root.0, Tick(t), TickDelta(5), false).unwrap();
+            }
+            let before = p.expansions_used();
+            let (outcome, wake) = p.step_plan(Tick(t), 64);
+            assert!(wake.is_none());
+            assert!(p.expansions_used() > before);
+            p.commit(Tick(t), StepCommitOutcome::None).unwrap();
+            assert!(p.current_step().is_none(), "B11 published on F");
+            match outcome {
+                PlanOutcome::BudgetExhausted => {
+                    assert!(p.is_search_active());
+                    assert_eq!(p.expansions_used() - before, 64);
+                    resumptions += 1;
+                }
+                PlanOutcome::Ready => {
+                    assert!(p.has_staged_plan());
+                    p.commit(Tick(t + 1), StepCommitOutcome::None).unwrap();
+                    assert!(!p.has_staged_plan());
+                    assert_eq!(p.active_plan().len(), 24);
+                    assert!(p.active_plan().iter().all(|s| s.task == step.0));
+                    assert_eq!(p.current_step().unwrap().task, step.0);
+                    ready_count += 1;
+                }
+                other => panic!("unexpected B11 outcome {other:?} for {:?}", p.agent()),
+            }
         }
         nanos11.push(t0.elapsed().as_nanos() as u64);
     }
+    assert!(ready_count > 0);
+    assert_eq!(ready_count, planners.len() * 5);
+    assert_eq!(resumptions, ready_count);
+    assert!(
+        planners
+            .iter()
+            .all(|p| p.current_step().is_some() && !p.is_search_active())
+    );
     println!(
-        "[B11] 32 HTN planners x 64 exp/tick | {}",
+        "[B11] 32 HTN planners x 64 exp/tick ready_count={ready_count} resumptions={resumptions} F+1=OK | {}",
         SampleStats::from_nanos(&nanos11).fmt_us()
     );
 
@@ -718,60 +960,190 @@ fn bench_b11_b12(quick: bool) {
     for i in 1..=(agents as u64) {
         k.spawn_agent(AgentId(i), PhaseSlot(i as u32)).unwrap();
     }
-    let mut ring: Vec<_> = (0..16).map(|_| k.alloc_snapshot().unwrap()).collect();
-    let mut batch = BatchOutput::new_owned(agents * 2 + 16, agents * 2 + 16, false);
-    let mut trace = NoopTrace;
-
-    // Run 10 initial ticks filling history ring.
-    for t in 0..10u64 {
-        let _ = k
+    let grid = ChunkedGridField::new_owned(GridConfig {
+        chunk_size: 8,
+        chunks_x: 2,
+        chunks_y: 2,
+        floors: 1,
+        layers: 1,
+        origin_chunk_x: 0,
+        origin_chunk_y: 0,
+        update_policy: UpdatePolicy::EveryTick,
+        diffusion: 0.5,
+        decay: 0.05,
+        layout_skew: FieldLayoutSkew(0),
+        max_portals: 0,
+        // Live double buffer and room for all ten retained versions.
+        tile_pool_pages: 8 * 11,
+    })
+    .unwrap();
+    let mut colony = Colony {
+        core: k,
+        grid,
+        graph: ring_graph(16),
+        eqs: EqsPool::new_owned(10, 2).unwrap(),
+        htn: HtnPlanner::new_owned(&h_dom, h_lim, AgentId(1)).unwrap(),
+    };
+    let mut batch = colony.core.alloc_batch_output(false);
+    let mut ring: Vec<_> = (0..10)
+        .map(|_| ColonySnapshot {
+            core: colony.core.alloc_snapshot().unwrap(),
+            grid: colony.grid.alloc_snapshot().unwrap(),
+            graph: colony.graph.alloc_snapshot(),
+            eqs: colony.eqs.alloc_snapshot(),
+            htn: colony.htn.alloc_snapshot(),
+        })
+        .collect();
+    let advance = |c: &mut Colony<'_>, t: u64, batch: &mut BatchOutput<'_>| {
+        let tick = Tick(t);
+        c.grid.commit(tick).unwrap();
+        let cell = c.grid.local_to_cell(0, 0, t as usize).unwrap();
+        c.grid
+            .splat_stamp(0, cell, 1, UtilityValue::try_new(t as f32 + 1.0).unwrap())
+            .unwrap();
+        c.graph
+            .set_node_value(0, t as usize, c.grid.sample(0, cell).unwrap().value)
+            .unwrap();
+        assert!(c.grid.step_slice(tick, u32::MAX, SimdMode::Auto).unwrap() > 0);
+        c.eqs
+            .submit(
+                EqsRequest {
+                    agent: AgentId(t + 1),
+                    top_k: 2,
+                    restart_policy: EqsRestartPolicy::RestartOnChange { max_restarts: 1 },
+                    timeout: TickDelta(16),
+                },
+                c.graph.source_stamp(),
+                tick,
+            )
+            .unwrap();
+        let (scored, wakes) = c
+            .eqs
+            .step_queries(
+                tick,
+                8,
+                &c.graph,
+                |_, target| c.graph.sample_target(0, target).map(|sample| sample.value),
+                &mut [ExtensionMandatoryItem::default(); 10],
+            )
+            .unwrap();
+        assert_eq!((scored, wakes), (8, 0));
+        c.htn.commit(tick, StepCommitOutcome::None).unwrap();
+        c.htn
+            .set_fact(f_depth.0, FactValue::Integer(c.eqs.active_count() as i32))
+            .unwrap();
+        c.htn.begin_plan(root.0, tick, TickDelta(5), false).unwrap();
+        assert_eq!(c.htn.step_plan(tick, 128).0, PlanOutcome::Ready);
+        c.core
             .tick_all(
                 &BenchWorld { tick: t },
-                Tick(t),
+                tick,
                 agents as u32,
                 SimdMode::Auto,
                 ScoringMode::Pruned,
-                &mut batch,
-                &mut trace,
+                batch,
+                &mut NoopTrace,
                 None,
             )
             .unwrap();
-        k.capture(&mut ring[(t as usize) % 16]).unwrap();
+    };
+    let mut capture_nanos = Vec::with_capacity(ring.len());
+    let mut history = [[[0; 32]; 5]; 10];
+    for (t, slot) in ring.iter_mut().enumerate() {
+        advance(&mut colony, t as u64, &mut batch);
+        let start = Instant::now();
+        colony.capture(slot);
+        capture_nanos.push(start.elapsed().as_nanos() as u64);
+        history[t] = colony.digests();
     }
-    let expected_end = k.canonical_digest();
+    let anchor = history[1];
+    let expected_end = history[9];
+    assert!(
+        anchor.iter().zip(expected_end).all(|(a, end)| *a != end),
+        "B12 inactive subsystem"
+    );
     let burst_reps = if quick { 5 } else { 15 };
     let mut burst_nanos = Vec::with_capacity(burst_reps);
+    let mut restore_nanos = Vec::with_capacity(burst_reps);
     for _ in 0..burst_reps {
-        let t0 = Instant::now();
-        // 1 restore (8 frames back -> tick 1) + 8 replays (ticks 2..=9) + 8 captures!
-        let pr = k.prepare_restore(&ring[1]).unwrap();
-        k.publish_restore(pr);
-        for t in 2..10u64 {
-            let _ = k
-                .tick_all(
-                    &BenchWorld { tick: t },
-                    Tick(t),
-                    agents as u32,
-                    SimdMode::Auto,
-                    ScoringMode::Pruned,
-                    &mut batch,
-                    &mut trace,
-                    None,
-                )
-                .unwrap();
-            k.capture(&mut ring[(t as usize) % 16]).unwrap();
+        let start = Instant::now();
+        colony.restore(&ring[1]);
+        let restore = start.elapsed();
+        for (t, slot) in ring.iter_mut().enumerate().skip(2) {
+            advance(&mut colony, t as u64, &mut batch);
+            colony.capture(slot);
         }
-        burst_nanos.push(t0.elapsed().as_nanos() as u64);
+        burst_nanos.push(start.elapsed().as_nanos() as u64);
+        restore_nanos.push(restore.as_nanos() as u64);
         assert_eq!(
-            k.canonical_digest(),
+            colony.digests(),
             expected_end,
-            "B12 8-frame rollback burst diverged!"
+            "B12 Core/Grid/Graph/EQS/HTN replay diverged"
         );
     }
+    // Validate every captured frame outside the burst timer.
+    for (t, slot) in ring.iter().enumerate().skip(1) {
+        colony.restore(slot);
+        assert_eq!(colony.digests(), history[t], "B12 restored frame {t}");
+    }
+    for slot in &mut ring {
+        colony.grid.try_recycle(&mut slot.grid).unwrap();
+    }
     println!(
-        "[B12/D5] agents={agents} 8-frame rollback burst (1 restore + 8 ticks + 8 captures) bit-exact=OK | {}",
+        "[B12/D5] agents={agents} Core+Grid+Graph+EQS+HTN 8-frame rollback burst (1 restore + 8 ticks + 8 captures) bit-exact=OK capture_p99={:.2}us restore_p99={:.2}us | {}",
+        SampleStats::from_nanos(&capture_nanos).p99_ns as f64 / 1000.0,
+        SampleStats::from_nanos(&restore_nanos).p99_ns as f64 / 1000.0,
         SampleStats::from_nanos(&burst_nanos).fmt_us()
     );
+}
+
+struct Colony<'a> {
+    core: Kernel<'a, 'static>,
+    grid: ChunkedGridField<'static>,
+    graph: TacticalGraphField<'static>,
+    eqs: EqsPool<'static>,
+    htn: HtnPlanner<'a, 'static>,
+}
+
+struct ColonySnapshot {
+    core: krisix::snapshot::KrisixSnapshot<'static>,
+    grid: krisix_spatial::grid::GridSnapshot<'static>,
+    graph: krisix_spatial::graph::GraphSnapshot<'static>,
+    eqs: krisix_spatial::eqs::EqsSnapshot<'static>,
+    htn: krisix_htn::planner::HtnSnapshot<'static>,
+}
+
+impl Colony<'_> {
+    fn capture(&mut self, slot: &mut ColonySnapshot) {
+        self.core.capture(&mut slot.core).unwrap();
+        self.grid.capture(&mut slot.grid).unwrap();
+        self.graph.capture(&mut slot.graph).unwrap();
+        self.eqs.capture(&mut slot.eqs).unwrap();
+        self.htn.capture(&mut slot.htn).unwrap();
+    }
+
+    fn restore(&mut self, slot: &ColonySnapshot) {
+        let core = self.core.prepare_restore(&slot.core).unwrap();
+        let grid = self.grid.prepare_restore(&slot.grid).unwrap();
+        let graph = self.graph.prepare_restore(&slot.graph).unwrap();
+        let eqs = self.eqs.prepare_restore(&slot.eqs).unwrap();
+        let htn = self.htn.prepare_restore(&slot.htn).unwrap();
+        self.core.publish_restore(core);
+        self.grid.publish_restore(grid);
+        self.graph.publish_restore(graph);
+        self.eqs.publish_restore(eqs);
+        self.htn.publish_restore(htn);
+    }
+
+    fn digests(&self) -> [[u8; 32]; 5] {
+        [
+            self.core.canonical_digest(),
+            self.grid.canonical_digest(),
+            self.graph.canonical_digest(),
+            self.eqs.canonical_digest(),
+            self.htn.canonical_digest(),
+        ]
+    }
 }
 
 fn main() {
@@ -786,7 +1158,13 @@ fn main() {
     bench_b3_b4(quick);
     bench_b5_mandatory_burst(quick);
     bench_b6_b7(quick);
-    bench_b8_b9_b10(quick);
+    bench_b8_b9(quick);
     bench_b11_b12(quick);
-    println!("ALL B1-B12 QUALIFICATION GATES PASSED.");
+    if quick {
+        println!(
+            "B1-B12 QUICK SMOKE PASSED (reduced scale — run without --quick for full qualification gate)"
+        );
+    } else {
+        println!("ALL B1-B12 QUALIFICATION GATES PASSED");
+    }
 }

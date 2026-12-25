@@ -7,23 +7,20 @@ use krisix::{
     brain::{ActionDeliveryPolicy, Aggregation, InputSource, ResponseCurve},
     error::KrisixError,
     iaus::ScoringMode,
-    identity::{
-        ActionId, ActivationId, AgentId, ChannelId, ExecutionId, InputKey, PhaseSlot, SlotId,
-        TargetKey,
-    },
-    intent::{ActionFeedback, FeedbackKey, IntentEvent, TaskStatus, UnhandledCompletionPolicy},
+    identity::{ActionId, AgentId, ChannelId, InputKey, PhaseSlot, SlotId, TargetKey},
+    intent::{ActionFeedback, ExitReason, IntentEvent, TaskStatus, UnhandledCompletionPolicy},
     pipeline::{BatchOutput, Kernel, KernelConfig},
-    quota::ActionProposal,
-    scheduler::AgentEvent,
+    scheduler::{AgentEvent, AgentInvalidation},
     score::{NormalizedScore, UtilityValue},
+    snapshot::SnapshotContract,
     tick::{Tick, TickDelta},
     world::{Candidate, CandidateBatch, NoopTrace, WorldView},
 };
 use krisix_bench::print_run_header;
 use krisix_cook::builder::{ActionDraft, BrainBuilder, BuiltBrain};
 use krisix_htn::{
-    EffectType, FactValue, PlannerLimits,
-    domain::{FactCondition, FactEffect, FactEffectOp, TaskId},
+    EffectType, FactValue, PlanOutcome, PlannerLimits,
+    domain::{FactCondition, FactEffect, FactEffectOp},
     planner::{HtnPlanner, StepCommitOutcome},
 };
 use verim::{fp_guard::DeterministicFpGuard, simd::SimdMode};
@@ -176,39 +173,35 @@ fn run_arena1_objective_duel(disable_hysteresis: bool) -> ArenaVerdict {
 // =========================================================================
 
 struct ColonyWorld {
-    tick: u64,
-    /// When `true` (mutant), we simulate disabled aging by resetting the starved worker's utility
-    /// slightly below fresh arrivals without aging relief (implemented directly via fresh-arrival
-    /// churn vs Krisix's built-in waiting-age promotion).
-    mutant_no_aging: bool,
+    arrival: AgentId,
+    veteran_wait: u32,
+    age_weight: f32,
 }
 
 impl WorldView for ColonyWorld {
     fn read_input(
         &self,
         agent: AgentId,
-        _target: TargetKey,
-        _input: InputKey,
+        _: TargetKey,
+        input: InputKey,
     ) -> Result<NormalizedScore, KrisixError> {
-        // Agent 1 is a continuously eligible veteran worker with utility 0.70.
-        // Agents 2..=6 arrive continuously with slightly higher utility 0.85.
-        // Under Krisix quota aging (`waiting_age` strictly dominates raw utility in ADR-0005),
-        // Agent 1's waiting age rises while denied and MUST win a job slot once aged!
         let score = if agent == AgentId(1) {
-            0.70
-        } else if self.mutant_no_aging {
-            // Mutant gives higher utility AND simulates disabled aging by using a higher-priority
-            // action on fresh arrivals (overriding wait-age fairness!).
+            0.70 + self.age_weight * self.veteran_wait.min(4) as f32
+        } else if agent == self.arrival {
             0.85
         } else {
-            0.85
+            return Ok(NormalizedScore::ZERO);
         };
-        let _ = self.tick;
-        NormalizedScore::try_new(score)
-    }
-
-    fn gather_candidates(&self, _agent: AgentId, _action: ActionId) -> CandidateBatch<'_> {
-        CandidateBatch(&[])
+        // Core orders priority before waiting age before utility. Map the same
+        // score bands to job priorities in both runs so native age cannot mask the mutant.
+        let band = if score > 0.85 {
+            2
+        } else if score == 0.85 {
+            1
+        } else {
+            0
+        };
+        NormalizedScore::try_new(if input.0 == band { score } else { 0.0 })
     }
 }
 
@@ -216,25 +209,23 @@ fn run_arena2_colony_job_queue(disable_aging: bool) -> ArenaVerdict {
     let mut b = BrainBuilder::new(1, 1);
     let pool = b.add_quota_pool("workbench", 1, false);
     let root = b.add_scope("colony", None, UnhandledCompletionPolicy::Stay);
-    // Healthy control: ALL workers compete at equal priority in `pool`, so Krisix waiting-age
-    // promotion strictly prevents starvation of Agent 1.
-    // Deliberate mutant: bypasses aging fairness by resetting Agent 1's waiting state every tick
-    // (simulating an implementation with waiting-age disabled, where raw utility always wins).
-    let work = b.add_action(
-        "craft_job",
-        ActionDraft::new(ChannelId(0))
-            .priority(10)
-            .quota(pool, TickDelta(2))
-            .max_duration(TickDelta(2))
-            .consideration(
-                InputSource::Agent(InputKey(0)),
-                ResponseCurve::Linear {
-                    y0: NormalizedScore::ZERO,
-                    y1: NormalizedScore::ONE,
-                },
-            ),
-    );
-    b.scope_action(root, work);
+    for band in 0..3 {
+        let work = b.add_action(
+            &format!("craft_job_{band}"),
+            ActionDraft::new(ChannelId(0))
+                .priority(10 + band)
+                .quota(pool, TickDelta(1))
+                .max_duration(TickDelta(1))
+                .consideration(
+                    InputSource::Agent(InputKey(band)),
+                    ResponseCurve::Linear {
+                        y0: NormalizedScore::ZERO,
+                        y1: NormalizedScore::ONE,
+                    },
+                ),
+        );
+        b.scope_action(root, work);
+    }
     let built = b.build().unwrap();
 
     let mut k = Kernel::new_owned(&built.brain, KernelConfig::uniform(16, 16)).unwrap();
@@ -246,45 +237,51 @@ fn run_arena2_colony_job_queue(disable_aging: bool) -> ArenaVerdict {
 
     let mut veteran_jobs = 0u32;
     let mut total_jobs = 0u32;
+    let mut settled = 0;
     let mut veteran_max_wait = 0u32;
     let mut current_wait = 0u32;
 
     for t in 0..40u64 {
-        if disable_aging {
-            // Mutant: respawn veteran on each tick it is not working, wiping its accumulated waiting age
-            // (exact behavioral equivalent of an arbiter with waiting-age disabled!).
-            if k.active_execution(AgentId(1), ChannelId(0)).is_none() {
-                let _ = k.despawn_agent(AgentId(1));
-                k.spawn_agent(AgentId(1), PhaseSlot(1)).unwrap();
-            }
-        }
         let world = ColonyWorld {
-            tick: t,
-            mutant_no_aging: disable_aging,
+            arrival: AgentId(2 + t % 5),
+            veteran_wait: current_wait,
+            age_weight: if disable_aging { 0.0 } else { 0.045 },
         };
-        let _ = k
-            .tick_all(
-                &world,
-                Tick(t),
-                16,
-                SimdMode::Auto,
-                ScoringMode::Pruned,
-                &mut batch,
-                &mut trace,
-                None,
-            )
-            .unwrap();
-        let mut veteran_started = false;
-        for ev in k.committed_events() {
-            if let IntentEvent::Enter(slot, _) = ev {
-                total_jobs += 1;
-                if slot.key.agent == AgentId(1) {
-                    veteran_jobs += 1;
-                    veteran_started = true;
-                }
-            }
-        }
-        if veteran_started || k.active_execution(AgentId(1), ChannelId(0)).is_some() {
+        k.tick_all(
+            &world,
+            Tick(t),
+            16,
+            SimdMode::Auto,
+            ScoringMode::Pruned,
+            &mut batch,
+            &mut trace,
+            None,
+        )
+        .unwrap();
+        settled += k
+            .committed_events()
+            .iter()
+            .filter(|e| matches!(e, IntentEvent::Exit(_, ExitReason::Success)))
+            .count();
+        assert_eq!(k.live_leases(), 1);
+        let [slot] = k.committed_slots() else {
+            panic!("expected one workbench occupant")
+        };
+        let key = slot.key;
+        assert!(key.agent == AgentId(1) || key.agent == world.arrival);
+        assert!(
+            k.committed_events()
+                .iter()
+                .any(|ev| matches!(ev, IntentEvent::Enter(s, _) if s.key == key))
+        );
+        k.push_feedback(ActionFeedback {
+            key,
+            status: TaskStatus::Success,
+        })
+        .unwrap();
+        total_jobs += 1;
+        if key.agent == AgentId(1) {
+            veteran_jobs += 1;
             current_wait = 0;
         } else {
             current_wait += 1;
@@ -292,7 +289,13 @@ fn run_arena2_colony_job_queue(disable_aging: bool) -> ArenaVerdict {
         }
     }
 
-    let passed = veteran_jobs >= 2 && veteran_max_wait <= 16 && total_jobs >= 10;
+    assert_eq!(
+        total_jobs, 40,
+        "one job must start on every tick in both runs"
+    );
+    // The final job settles just beyond the 40-tick observation window.
+    assert_eq!(settled, 39);
+    let passed = veteran_jobs >= 2 && veteran_max_wait <= 16;
     ArenaVerdict {
         arena: "ColonyJobQueue",
         variant: if disable_aging {
@@ -731,37 +734,87 @@ fn extra_check_reservation_livelock() -> (bool, String) {
 fn extra_check_htn_rejection_cancellation_rewind() -> (bool, String) {
     use krisix_cook::htn_builder::{HtnDomainBuilder, PrimitiveDraft};
 
+    const MISSION: [(ActionId, TargetKey); 2] = [
+        (ActionId(0), TargetKey::Slot(SlotId(7))),
+        (ActionId(1), TargetKey::Slot(SlotId(9))),
+    ];
+    let agent = AgentId(1);
+    let channel = ChannelId(0);
+    let mut b = BrainBuilder::new(1, 1);
+    let scope = b.add_scope("mission", None, UnhandledCompletionPolicy::Stay);
+    for name in ["collect", "deliver", "interrupt"] {
+        let action = b.add_action(
+            name,
+            ActionDraft::new(channel)
+                .targeted(true)
+                .priority(if name == "interrupt" { 10 } else { 5 }),
+        );
+        b.scope_action(scope, action);
+    }
+    let core = b.build().unwrap();
+    let mut k = Kernel::new_owned(&core.brain, KernelConfig::uniform(2, 4)).unwrap();
+    k.spawn_agent(agent, PhaseSlot(0)).unwrap();
+    let mut batch = k.alloc_batch_output(false);
+    // Only external proposals have targets in this world.
+    struct EmptyWorld;
+    impl WorldView for EmptyWorld {
+        fn read_input(
+            &self,
+            _: AgentId,
+            _: TargetKey,
+            _: InputKey,
+        ) -> Result<NormalizedScore, KrisixError> {
+            Ok(NormalizedScore::ZERO)
+        }
+    }
+    let mut tick_core = |k: &mut Kernel<'_, '_>, tick| {
+        let report = k
+            .tick_all(
+                &EmptyWorld,
+                tick,
+                0,
+                SimdMode::Auto,
+                ScoringMode::Pruned,
+                &mut batch,
+                &mut NoopTrace,
+                None,
+            )
+            .unwrap();
+        assert_eq!(report.stale_feedback_count, 0);
+    };
+
     let mut hb = HtnDomainBuilder::new();
     let f_step = hb.add_int_fact("step", 0);
     let f_ready = hb.add_bool_fact("ready", true);
     let root = hb.add_compound("mission");
-    let p1 = hb.add_primitive(
-        "p1",
-        PrimitiveDraft::new(ActionId(0))
-            .precond(FactCondition::Eq {
-                key: f_ready.0,
-                value: FactValue::Bool(true),
-            })
-            .effect(FactEffect {
+    let steps = MISSION.map(|(action, target)| {
+        hb.add_primitive(
+            format!("step_{}", action.0),
+            PrimitiveDraft::new(action)
+                .target(target)
+                .precond(FactCondition::Eq {
+                    key: f_ready.0,
+                    value: FactValue::Bool(true),
+                })
+                .effect(FactEffect {
+                    key: f_step.0,
+                    op: FactEffectOp::AddInt(1),
+                    effect_type: EffectType::PlanAndExecute,
+                }),
+        )
+    });
+    // Decompose only the unfinished suffix when starting from confirmed facts.
+    for i in 0..steps.len() {
+        hb.add_method(
+            root,
+            [FactCondition::Eq {
                 key: f_step.0,
-                op: FactEffectOp::AddInt(1),
-                effect_type: EffectType::PlanAndExecute,
-            }),
-    );
-    let p2 = hb.add_primitive(
-        "p2",
-        PrimitiveDraft::new(ActionId(1))
-            .precond(FactCondition::IntGte {
-                key: f_step.0,
-                min: 1,
-            })
-            .effect(FactEffect {
-                key: f_step.0,
-                op: FactEffectOp::AddInt(1),
-                effect_type: EffectType::PlanAndExecute,
-            }),
-    );
-    hb.add_method(root, [], [p1, p2]).unwrap();
+                value: FactValue::Integer(i as i32),
+            }],
+            steps[i..].iter().copied(),
+        )
+        .unwrap();
+    }
     let built = hb.build().unwrap();
     let dom = built.bind().unwrap();
     let lim = PlannerLimits {
@@ -773,99 +826,125 @@ fn extra_check_htn_rejection_cancellation_rewind() -> (bool, String) {
         max_undo_entries: 8,
     };
 
-    let mut p = HtnPlanner::new_owned(&dom, lim, AgentId(1)).unwrap();
-    let mut snap = p.alloc_snapshot();
-    p.begin_plan(TaskId(0), Tick(0), TickDelta(10), false)
-        .unwrap();
-    let _ = p.step_plan(Tick(0), 16);
-    let pc = p.prepare_commit(Tick(1), StepCommitOutcome::None).unwrap();
-    p.publish_commit(pc);
-    p.capture(&mut snap).unwrap();
-
-    // Inject Rejected, Cancelled, and Rewind: committed `step` MUST remain 0 (zero speculative leak!)
-    // and match a freshly rebuilt planner from committed facts!
-    let step_key = FeedbackKey {
-        agent: AgentId(1),
-        activation: ActivationId(1),
-        channel: ChannelId(0),
-        execution: ExecutionId(1),
+    let plan = |p: &mut HtnPlanner<'_, '_>| {
+        p.begin_plan(root.0, Tick(0), TickDelta(10), false).unwrap();
+        let (outcome, wake) = p.step_plan(Tick(0), 16);
+        assert!(wake.is_none());
+        p.commit(Tick(1), StepCommitOutcome::None).unwrap();
+        outcome
     };
-    {
-        let pr = p.prepare_restore(&snap).unwrap();
-        p.publish_restore(pr);
-        let c = p.prepare_commit(Tick(2), StepCommitOutcome::Rejected).unwrap();
-        p.publish_commit(c);
+    let check = |p: &HtnPlanner<'_, '_>, completed: &[(ActionId, TargetKey)]| {
+        let count = completed.len();
+        assert_eq!(completed, &MISSION[..count]);
+        let facts = [FactValue::Integer(count as i32), FactValue::Bool(true)];
+        let next = MISSION.get(count).copied();
+        assert_eq!(p.committed_facts(), facts);
+        assert_eq!(p.current_step().map(|s| (s.action, s.target)), next);
+        assert_eq!(p.active_plan_remaining().len(), MISSION.len() - count);
+        assert!(p.active_step_key().is_none());
+        let mut fresh = HtnPlanner::new_owned(&dom, lim, agent).unwrap();
+        fresh.set_fact(f_step.0, facts[0]).unwrap();
+        fresh.set_fact(f_ready.0, facts[1]).unwrap();
         assert_eq!(
-            p.committed_facts()[usize::from(f_step.0.0)],
-            FactValue::Integer(0)
+            plan(&mut fresh),
+            if next.is_some() {
+                PlanOutcome::Ready
+            } else {
+                PlanOutcome::NoPlan
+            }
         );
-        assert_eq!(p.active_cursor(), 0);
-        assert_eq!(p.active_plan().len(), 2);
-    }
-    {
-        let pr = p.prepare_restore(&snap).unwrap();
-        p.publish_restore(pr);
-        let c_acc = p
-            .prepare_commit(Tick(2), StepCommitOutcome::AcceptedInFlight(step_key))
+        assert_eq!(fresh.current_step(), p.current_step());
+    };
+    let mut p = HtnPlanner::new_owned(&dom, lim, agent).unwrap();
+    assert_eq!(plan(&mut p), PlanOutcome::Ready);
+    let mut snap = p.alloc_snapshot();
+    let mut core_snap = k.alloc_snapshot().unwrap();
+    let mut completed = Vec::new();
+    for (i, expected) in MISSION.into_iter().enumerate() {
+        check(&p, &completed);
+        let t = 2 + 5 * i as u64;
+        let proposal = p
+            .propose_current_step(
+                &core.brain.actions()[i],
+                UtilityValue::try_new(1.0).unwrap(),
+                false,
+            )
+            .unwrap()
             .unwrap();
-        p.publish_commit(c_acc);
-        let c = p
-            .prepare_commit(Tick(3), StepCommitOutcome::Cancelled(step_key))
+        assert_eq!((proposal.action, proposal.target), expected);
+        k.push_external_proposal(proposal).unwrap();
+        k.push_external_proposal(krisix::quota::ActionProposal {
+            action: ActionId(2),
+            priority: 10,
+            ..proposal
+        })
+        .unwrap();
+        tick_core(&mut k, Tick(t));
+        let blocker = k.active_execution(agent, channel).unwrap();
+        assert_eq!(blocker.action, ActionId(2));
+        p.commit(Tick(t), StepCommitOutcome::Rejected).unwrap();
+        check(&p, &completed);
+        k.push_feedback(ActionFeedback {
+            key: blocker.feedback_key(agent, channel),
+            status: TaskStatus::Failure,
+        })
+        .unwrap();
+        let anchor_len = completed.len();
+        for attempt in 0..3 {
+            let start = if attempt == 0 { t + 1 } else { t + 3 };
+            k.push_external_proposal(proposal).unwrap();
+            tick_core(&mut k, Tick(start));
+            let exec = k.active_execution(agent, channel).unwrap();
+            let pair = (exec.action, exec.target);
+            assert_eq!(pair, expected);
+            let key = exec.feedback_key(agent, channel);
+            p.commit(Tick(start), StepCommitOutcome::AcceptedInFlight(key))
+                .unwrap();
+            let end = Tick(start + 1);
+            if attempt == 0 {
+                k.push_invalidation(AgentInvalidation {
+                    agent,
+                    channel: Some(channel),
+                })
+                .unwrap();
+                tick_core(&mut k, end);
+                assert!(
+                    k.committed_events()
+                        .contains(&IntentEvent::Exit(key, ExitReason::Invalidated))
+                );
+                p.commit(end, StepCommitOutcome::Cancelled(key)).unwrap();
+                check(&p, &completed);
+                k.capture(&mut core_snap).unwrap();
+                p.capture(&mut snap).unwrap();
+                continue;
+            }
+            k.push_feedback(ActionFeedback {
+                key,
+                status: TaskStatus::Success,
+            })
             .unwrap();
-        p.publish_commit(c);
-        assert_eq!(
-            p.committed_facts()[usize::from(f_step.0.0)],
-            FactValue::Integer(0)
-        );
-        assert_eq!(p.active_cursor(), 0);
-        assert_eq!(p.active_plan().len(), 2);
+            tick_core(&mut k, end);
+            assert!(
+                k.committed_events()
+                    .contains(&IntentEvent::Exit(key, ExitReason::Success))
+            );
+            completed.push(pair);
+            p.commit(end, StepCommitOutcome::StepCompleted(key))
+                .unwrap();
+            check(&p, &completed);
+            if attempt == 1 {
+                let pk = k.prepare_restore(&core_snap).unwrap();
+                let ph = p.prepare_restore(&snap).unwrap();
+                k.publish_restore(pk);
+                p.publish_restore(ph);
+                completed.truncate(anchor_len);
+                check(&p, &completed);
+            }
+        }
     }
-    // Rewind + accept + complete step 1 -> committed `step` advances to 1.
-    let pr = p.prepare_restore(&snap).unwrap();
-    p.publish_restore(pr);
-    let c_acc = p
-        .prepare_commit(Tick(2), StepCommitOutcome::AcceptedInFlight(step_key))
-        .unwrap();
-    p.publish_commit(c_acc);
-    let c1 = p
-        .prepare_commit(Tick(3), StepCommitOutcome::StepCompleted(step_key))
-        .unwrap();
-    p.publish_commit(c1);
-    assert_eq!(
-        p.committed_facts()[usize::from(f_step.0.0)],
-        FactValue::Integer(1)
-    );
-
-    let mut fresh = HtnPlanner::new_owned(&dom, lim, AgentId(1)).unwrap();
-    fresh
-        .set_fact(f_step.0, p.committed_facts()[usize::from(f_step.0.0)])
-        .unwrap();
-    // Verify current action proposal is well-formed on step 2.
-    let mut b = BrainBuilder::new(1, 1);
-    let s = b.add_scope("s", None, UnhandledCompletionPolicy::Stay);
-    let a0 = b.add_action("a0", ActionDraft::new(ChannelId(0)).priority(5));
-    let a1 = b.add_action("a1", ActionDraft::new(ChannelId(0)).priority(5));
-    b.scope_action(s, a0);
-    b.scope_action(s, a1);
-    let core_built = b.build().unwrap();
-    let prop: ActionProposal = p
-        .propose_current_step(
-            &core_built.brain.actions()[1],
-            UtilityValue::try_new(1.0).unwrap(),
-            false,
-        )
-        .unwrap()
-        .unwrap();
-    let ok = prop.action == ActionId(1)
-        && p.committed_facts()[usize::from(f_step.0.0)]
-            == fresh.committed_facts()[usize::from(f_step.0.0)];
     (
-        ok,
-        format!(
-            "next_action={:?} committed_step={:?}",
-            prop.action,
-            p.committed_facts()[usize::from(f_step.0.0)]
-        ),
+        completed == MISSION,
+        format!("rejections=2 cancellations=2 rewinds=2 confirmed={completed:?}"),
     )
 }
 

@@ -34,7 +34,7 @@ Krisix is a **decision microkernel**, not an engine or ECS framework:
 Cross-ISA bit-exact parity (`Scalar4`, `Sse2`, `Avx2`, `Neon`, `Wasm128`) depends on two rules:
 
 1. **Scope `DeterministicFpGuard` on every participating thread.**
-   Every thread that invokes `Kernel::{plan_tick, run_batch, prepare_commit, publish_commit, tick_all, capture, restore}`, `ChunkedGridField::{step_slice, commit, capture, restore}`, or `TacticalGraphField::step_slice` must hold an active `verim::fp_guard::DeterministicFpGuard`:
+   Every thread that invokes `Kernel::{plan_tick, run_batch, prepare_commit, publish_commit, tick_all, capture_snapshot, restore_snapshot}`, `ChunkedGridField::{step_slice, commit, capture, restore}`, or `TacticalGraphField::step_slice` must hold an active `verim::fp_guard::DeterministicFpGuard`:
 
    ```rust
    use verim::fp_guard::DeterministicFpGuard;
@@ -103,7 +103,7 @@ let decoded = decode_bundle(
 
 ### Key Asset Practices
 
-- **Cross-asset HTN validation**: `cook_bundle` verifies that every HTN primitive `ActionId` exists in `BuiltBrain`, that targeted actions supply a valid `TargetKey` or `FactKind::Target` slot, and that untargeted actions do not pass stray targets.
+- **Cross-asset HTN validation**: `cook_bundle` and `decode_bundle` verify that every HTN primitive `ActionId` exists in `BuiltBrain`, that targeted actions supply a valid `TargetKey` or `FactKind::Target` slot, and that untargeted actions do not pass stray targets. For a slot-keyed quota pool, the dynamic target fact must default to `TargetKey::Slot(_)` or the unset sentinel `TargetKey::None`. The same rule applies to all `Set` effects on that fact. Supply a slot before planning because `propose_current_step` rejects an unset target.
 - **Asset decoding** requires `alloc` for `krisix::wire_codec::decode_brain_*_owned` and `krisix_cook::decode_bundle(bytes, limits, options)`. For Core-only assets use `decode_brain_envelope_owned` without the cooker. For the example above enable `alloc`, `spatial` and `htn` on `krisix-cook`. `DecodeOptions` supplies local layout and pool capacity, both excluded from digests.
 - **Allocation-free checkpoint loading** works in `#![no_std]` with caller-provided storage. `EnvelopeView::parse_with_limits` supports required Core schema 1. Use `EnvelopeView::parse_with_support` to admit the exact extension kinds and versions your host can decode. See section 8 for payload decoders.
 - **Debug symbol hydration**: Keep `DEBUG_SYMBOLS` in dev/staging builds and hydrate `TraceEvent`, `IntentSlot`, and `IntentEvent` records with `DebugSymbolTable::{hydrate_trace, hydrate_intent_slot, hydrate_intent_event}` for readable logs, overlays, and desync diffs.
@@ -162,13 +162,13 @@ cfg.tile_pool_pages = cfg.min_tile_pool_pages()? * (rollback_ring_slots + 1);
    ```
 
 2. **Apply ordered mutations and freeze observations.** Apply the tick's user actions before autonomous stamps. Sample `grid.sample(layer, cell)`, `graph.sample_node(layer, index)` or `graph.sample_target(layer, target)` into the read-only world and update planner facts via `planner.set_fact`. Queue feedback, events and invalidations.
-3. **Advance EQS and HTN.** Run `eqs.step_queries(tick, candidate_budget, &graph, score_candidate, &mut wakes)?` and `planner.step_plan(tick, expansion_budget)`. Forward the returned wake prefix and optional planner wake to `kernel.push_extension_mandatory` before planning. EQS enforces F+1 through its read APIs. Revalidate visible results against the source revision with `propose_reservation_from_eqs` and enqueue eligible proposals via `kernel.push_external_proposal`.
+3. **Advance EQS and HTN.** Run `eqs.step_queries(tick, candidate_budget, &graph, score_candidate, &mut wakes)?` and `planner.step_plan(tick, expansion_budget)`. Forward the returned wake prefix and optional planner wake to `kernel.push_extension_mandatory` before planning. EQS enforces F+1 through its read APIs. Check `eqs.status_at_stamp(query_id, tick, graph.source_stamp())` for `Some(EqsStatus::Ready)`. Pass the same live stamp (source ID and revision) to `propose_reservation_from_eqs` and enqueue eligible proposals via `kernel.push_external_proposal`.
 4. **Track the exact HTN step submitted this tick.** Record it only after Core accepts the proposal into its queue.
 
    ```rust
    let mut proposed_step = None;
    if let Some(step) = planner.current_step()
-       && !planner.is_step_in_flight()
+       && !planner.is_active_step_in_flight()
        && let Some(proposal) = planner.propose_current_step(
            &brain.actions()[usize::from(step.action.0)], UtilityValue::ONE, false,
        )?
@@ -178,20 +178,28 @@ cfg.tile_pool_pages = cfg.min_tile_pool_pages()? * (rollback_ring_slots + 1);
    }
    ```
 
-5. **Evaluate Core and prepare the joint decision.** Call `kernel.plan_tick` once, then run `kernel.run_batch` for each worker range. Before publishing, query the submitted action's channel and compare both action and target. A missing verdict for a submitted step means `Rejected`. Use `None` when no step was proposed and no in-flight step settled. Pass `StepCompleted` or `Cancelled` for corresponding host feedback.
+5. **Evaluate Core and prepare the joint decision.** Call `kernel.plan_tick` once, then run `kernel.run_batch` for each worker range. Before publishing, query the submitted action's channel and compare both action and target. A missing verdict for a submitted step means `Rejected`. Use `None` when no step was proposed and no in-flight step settled. Here `settlement: Option<ActionFeedback>` contains only feedback admitted for `planner.active_step_key()` after the checks in section 6. Use that same key for cancellation on preemption.
 
    ```rust
    let prepared_k = kernel.prepare_commit(&plan, &batches)?;
    let outcome = if let Some(step) = proposed_step {
        let action = &brain.actions()[usize::from(step.action.0)];
        match kernel.prepared_verdict(&prepared_k, planner.agent(), action.channel)? {
-           Some(v) if v.accepted && v.action == step.action && v.target == step.target => {
-               StepCommitOutcome::AcceptedInFlight
+           Some(verdict) if verdict.accepted
+               && verdict.action == step.action && verdict.target == step.target => {
+               let key = verdict.feedback_key.ok_or("accepted winner missing key")?;
+               StepCommitOutcome::AcceptedInFlight(key)
            }
            _ => StepCommitOutcome::Rejected,
        }
    } else {
-       StepCommitOutcome::None
+       match settlement {
+           Some(ActionFeedback { key, status: TaskStatus::Success }) =>
+               StepCommitOutcome::StepCompleted(key),
+           Some(ActionFeedback { key, status: TaskStatus::Failure }) =>
+               StepCommitOutcome::Cancelled(key),
+           _ => StepCommitOutcome::None,
+       }
    };
    let prepared_h = planner.prepare_commit(tick, outcome)?;
    let report = kernel.publish_commit(prepared_k, &batches, &mut trace, digests.as_mut());
@@ -224,26 +232,23 @@ let graph_restore = graph.prepare_restore(&slot.graph)?;
 let pe = eqs.prepare_restore(&slot.eqs)?;
 let ph = planner.prepare_restore(&slot.htn)?;
 
-// 2. Publish all together (infallible):
-kernel.publish_restore(&slot.core, pk);
-grid.publish_restore(&slot.grid, pg);
-graph.publish_restore(&slot.graph, graph_restore);
-eqs.publish_restore(&slot.eqs, pe);
-planner.publish_restore(&slot.htn, ph);
-
-// 3. Increment host-owned rollback branch epoch (excluded from simulation digests):
-host_branch_epoch = host_branch_epoch.wrapping_add(1);
+// 2. Exclude callback delivery until the joint restore is complete.
+// Advancing the host-only epoch invalidates abandoned registrations immediately.
+host_branch_epoch = host_branch_epoch.checked_add(1).ok_or("epoch exhausted")?;
+kernel.publish_restore(pk);
+grid.publish_restore(pg);
+graph.publish_restore(graph_restore);
+eqs.publish_restore(pe);
+planner.publish_restore(ph);
 ```
 
-### Surviving vs. Abandoned Callbacks
+### Retiring callbacks at rollback
 
-Because Krisix excludes `host_branch_epoch` from simulation state and digests, the host reconciles asynchronous gameplay callbacks after a rewind using two simple rules:
+**D9 counter reuse.** Rewinding from tick 15 to tick 10 restores the activation and execution counters. A task launched at tick 12 on the abandoned branch and a new execution during replay can share the same `(activation_id, execution_id)` and even the entire `FeedbackKey`. Rebinding a late callback by key alone would let the old task settle the new execution.
 
-1. Tag every launched gameplay coroutine / timer / animation callback with `(FeedbackKey, host_branch_epoch)`.
-2. When a callback finishes or after a restore:
-   - Check `kernel.active_execution(key.agent, key.channel)`:
-     - If it still exists with the **same** `(activation_id, execution_id)` identity, **rebind** the surviving callback to the new `host_branch_epoch` and deliver its `ActionFeedback` once when it completes.
-     - If it no longer exists (or was replaced by a different `ExecutionId`), **retire/drop** the abandoned callback without pushing stale feedback.
+1. Register each async task in a host table under a monotonic `registration_id`. Store `(host_branch_epoch, FeedbackKey)` and give the callback its original handle. Keep the ID counter and epoch outside snapshots and simulation digests.
+2. Once all preparations succeed, advance the epoch inside the joint restore barrier. This immediately retires every in-flight registration on the abandoned branch. Keep bindings unchanged on failure. Only registration history at the restore point can establish which tasks survived. Update those bindings inside the barrier and issue fresh handles for new work during replay. See [ADR-0006](adr/0006-rollback-feedback-and-effect-delivery.md).
+3. At delivery, require an unretired handle registered in the current epoch. Read its stored `key` and require a live `kernel.active_execution(key.agent, key.channel)` with `execution.feedback_key(key.agent, key.channel) == key`. Drop the callback if either check fails. Only then call `kernel.push_feedback` and close the registration once terminal feedback is queued.
 
 ### Handling All Three `EffectDelivery` Policies
 
@@ -384,7 +389,8 @@ let bytes = writer.finish()?;
 apply_core_delta_into(&base_core, core_payload, &mut dst)?;
 let pk = kernel.prepare_restore(&dst)?;
 let pg = prepare_grid_delta_restore(&receiver_grid, grid_payload)?;
-kernel.publish_restore(&dst, pk);
+// For a live rewind, retire abandoned registrations under the section 6 barrier.
+kernel.publish_restore(pk);
 publish_grid_delta_restore(&mut receiver_grid, pg);
 ```
 
@@ -409,9 +415,12 @@ Compare two full `KRISIXCP v1` snapshots at the same tick. Materialize any delta
 ```rust
 use krisix_cook::diff::{DiffOptions, diff_checkpoints};
 
-let options = DiffOptions::new().with_grid_bundle(bundle_bytes, &limits)?;
-let report = diff_checkpoints(left_cp, right_cp, &limits, symbols.as_ref(), options)?;
-println!("{}", report.format_report());
+let mut options = DiffOptions::new().with_symbols_brain_hash(decoded.brain.hash());
+if let Some(cfg) = &decoded.spatial_grid {
+    options = options.with_grid_config(cfg)?;
+}
+let report = diff_checkpoints(left_cp, right_cp, &limits, decoded.symbols.as_ref(), options)?;
+print!("{report}");
 ```
 
 ```sh
@@ -436,8 +445,8 @@ cargo run --manifest-path sandbox/Cargo.toml --bin krisix_diff -- left.krisixcp 
 - [ ] All ECS/network inputs (`spawn_agent`, `push_event`, `push_feedback`, `gather_candidates`) are fed in canonical deterministic order (sorted by `AgentId` / `TargetKey`).
 - [ ] `MandatoryLimits` satisfies the ADR-0004 five-class simultaneous bound including sleepers.
 - [ ] `GridConfig::tile_pool_pages` includes headroom above `min_tile_pool_pages()`, and the rollback ring calls `grid.try_recycle` before overwriting old slots.
-- [ ] Publish F+1 spatial results before front edits. Check `kernel.prepared_verdict` for submitted HTN steps before joint Core/HTN publication. Revalidate EQS results against the source revision.
-- [ ] Rollback recovery calls `prepare_restore` on **all** participants before `publish_restore`, bumps `host_branch_epoch`, and reconciles surviving vs. abandoned callbacks.
+- [ ] Publish F+1 spatial results before front edits. Check `kernel.prepared_verdict` for submitted HTN steps before joint Core/HTN publication. Revalidate EQS results against the live source stamp.
+- [ ] Rollback recovery calls `prepare_restore` on **all** participants before `publish_restore`, bumps `host_branch_epoch`, and retires abandoned registrations before replay.
 - [ ] `DeduplicatedEdge` effects are deduplicated by `EffectId`, and `DeferredUntilSettlement` effects wait for `tick <= settled_tick`.
 - [ ] Shipping assets strip `DEBUG_SYMBOLS` (`with_symbols(false)`), while dev/CI retains them for trace hydration.
 - [ ] Your CI runs `cargo nextest` + cross-ISA digest checks for every target platform you ship.

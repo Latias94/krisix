@@ -1,0 +1,260 @@
+//! Pure `#![no_std]` (zero `alloc`) end-to-end Grid, Graph, EQS, and KRISIXDL tests.
+
+use crate::{
+    EqsStatus, FieldLayoutSkew, UpdatePolicy,
+    eqs::{
+        EqsBuffers, EqsPool, EqsQuerySlot, EqsRequest, EqsRequirements, EqsRestartPolicy,
+        EqsResult, EqsSnapshot, EqsSnapshotBuffers,
+    },
+    graph::{GraphBuffers, GraphConfig, GraphSnapshot, GraphSnapshotBuffers, TacticalGraphField},
+    grid::{
+        ChunkedGridField, FloorPortal, GridBuffers, GridConfig, GridSnapshot, GridSnapshotBuffers,
+    },
+    wire_section::{
+        decode_eqs_checkpoint_into, decode_graph_checkpoint_into, encode_eqs_checkpoint,
+        encode_graph_checkpoint, encode_grid_delta, grid_delta_len, prepare_grid_delta_restore,
+        publish_grid_delta_restore,
+    },
+};
+use krisix::{
+    identity::{AgentId, CellKey, SlotId, TargetKey},
+    scheduler::ExtensionMandatoryItem,
+    score::{NormalizedScore, UtilityValue},
+    tick::{Tick, TickDelta},
+};
+use verim::{fp_guard::DeterministicFpGuard, simd::SimdMode};
+
+#[test]
+fn pure_no_std_grid_graph_eqs_and_grid_delta_roundtrip() {
+    let _guard = DeterministicFpGuard::enter();
+
+    // 1. ChunkedGridField on stack slices + Tile-CoW snapshot + KRISIXDL Grid delta.
+    let gcfg = GridConfig {
+        chunk_size: 2,
+        chunks_x: 2,
+        chunks_y: 1,
+        floors: 1,
+        layers: 1,
+        origin_chunk_x: 0,
+        origin_chunk_y: 0,
+        update_policy: UpdatePolicy::EveryTick,
+        diffusion: 0.5,
+        decay: 0.05,
+        layout_skew: FieldLayoutSkew(0),
+        max_portals: 2,
+        tile_pool_pages: 10,
+    };
+    let req = gcfg.requirements().unwrap();
+    let mut page_data = [0.0_f32; 40];
+    let mut page_refs = [0u32; 10];
+    let mut front_pages = [0u32; 2];
+    let mut back_pages = [0u32; 2];
+    let mut open_mask = [0u8; 8];
+    let mut portals = [FloorPortal::default(); 2];
+    let mut rc = [0.0_f32; 16];
+    let mut rn = [0.0_f32; 16];
+    let mut rs = [0.0_f32; 16];
+    let mut rw = [0.0_f32; 16];
+    let mut re = [0.0_f32; 16];
+    let mut ro = [0.0_f32; 16];
+    let mut rout = [0.0_f32; 16];
+    let mut ckeys = [TargetKey::None; 8];
+    assert!(page_data.len() >= req.page_data && rc.len() >= req.row_scratch);
+
+    let mut grid = ChunkedGridField::from_buffers(
+        gcfg,
+        GridBuffers {
+            page_data: &mut page_data,
+            page_refs: &mut page_refs,
+            front_pages: &mut front_pages,
+            back_pages: &mut back_pages,
+            open_mask: &mut open_mask,
+            portals: &mut portals,
+            row_center: &mut rc,
+            row_north: &mut rn,
+            row_south: &mut rs,
+            row_west: &mut rw,
+            row_east: &mut re,
+            row_open: &mut ro,
+            row_out: &mut rout,
+            candidate_keys: &mut ckeys,
+        },
+    )
+    .unwrap();
+
+    let mut s_fp = [0u32; 2];
+    let mut s_bp = [0u32; 2];
+    let mut s_om = [0u8; 8];
+    let mut s_pt = [FloorPortal::default(); 2];
+    let mut g_base = GridSnapshot::from_buffers(
+        gcfg,
+        GridSnapshotBuffers {
+            front_pages: &mut s_fp,
+            back_pages: &mut s_bp,
+            open_mask: &mut s_om,
+            portals: &mut s_pt,
+        },
+    )
+    .unwrap();
+    grid.capture_with_digest(&mut g_base).unwrap();
+
+    let c0 = CellKey {
+        chunk_x: 0,
+        chunk_y: 0,
+        floor: 0,
+        local_x: 0,
+        local_y: 0,
+    };
+    grid.set_cell(0, c0, UtilityValue::try_new(8.0).unwrap())
+        .unwrap();
+    grid.step_slice(Tick(0), 16, SimdMode::Scalar4).unwrap();
+    let pg = grid.prepare_commit(Tick(1)).unwrap();
+    grid.publish_commit(pg);
+    let target_grid_digest = grid.canonical_digest();
+
+    let mut delta_buf = [0u8; 512];
+    let dlen = grid_delta_len(&g_base, &grid).unwrap();
+    let written = encode_grid_delta(&g_base, &grid, &mut delta_buf[..dlen]).unwrap();
+    assert_eq!(written, dlen);
+
+    // Restore back to base, then apply KRISIXDL delta directly into live grid!
+    let p_restore = grid.prepare_restore(&g_base).unwrap();
+    grid.publish_restore(p_restore);
+    assert_eq!(Some(grid.canonical_digest()), g_base.canonical_digest());
+    let p_delta = prepare_grid_delta_restore(&grid, &delta_buf[..written]).unwrap();
+    publish_grid_delta_restore(&mut grid, p_delta);
+    assert_eq!(grid.canonical_digest(), target_grid_digest);
+    grid.recycle(&mut g_base);
+
+    // 2. TacticalGraphField on stack slices + wire checkpoint roundtrip.
+    let grcfg = GraphConfig {
+        layers: 1,
+        update_policy: UpdatePolicy::EveryTick,
+        diffusion: 0.4,
+        decay: 0.05,
+    };
+    let nodes = [TargetKey::Slot(SlotId(1)), TargetKey::Slot(SlotId(2))];
+    let roff = [0u32, 1, 2];
+    let cidx = [1u32, 0];
+    let ew = [NormalizedScore::ONE, NormalizedScore::ONE];
+    let mut gn = [TargetKey::None; 2];
+    let mut gno = [0u32; 2];
+    let mut gro = [0u32; 3];
+    let mut gci = [0u32; 2];
+    let mut gew = [NormalizedScore::ZERO; 2];
+    let mut gon = [0u8; 2];
+    let mut gfv = [0.0_f32; 2];
+    let mut gbv = [0.0_f32; 2];
+    let mut graph = TacticalGraphField::from_buffers(
+        grcfg,
+        &nodes,
+        &roff,
+        &cidx,
+        &ew,
+        GraphBuffers {
+            nodes: &mut gn,
+            node_order: &mut gno,
+            row_offsets: &mut gro,
+            col_indices: &mut gci,
+            edge_weights: &mut gew,
+            open_nodes: &mut gon,
+            front_values: &mut gfv,
+            back_values: &mut gbv,
+        },
+    )
+    .unwrap();
+    graph
+        .set_node_value(0, 0, UtilityValue::try_new(6.0).unwrap())
+        .unwrap();
+    graph.step_slice(Tick(0), 4).unwrap();
+    let gp = graph.prepare_commit(Tick(1)).unwrap();
+    graph.publish_commit(gp);
+    let mut sfv = [0.0_f32; 2];
+    let mut sbv = [0.0_f32; 2];
+    let mut son = [0u8; 2];
+    let mut gr_snap = GraphSnapshot::from_buffers(
+        grcfg,
+        2,
+        GraphSnapshotBuffers {
+            front_values: &mut sfv,
+            back_values: &mut sbv,
+            open_nodes: &mut son,
+        },
+    )
+    .unwrap();
+    graph.capture(&mut gr_snap).unwrap();
+    let mut gr_wire = [0u8; 512];
+    let gr_n = encode_graph_checkpoint(&gr_snap, &mut gr_wire).unwrap();
+    decode_graph_checkpoint_into(&gr_wire[..gr_n], &mut gr_snap).unwrap();
+    let gr_rp = graph.prepare_restore(&gr_snap).unwrap();
+    graph.publish_restore(gr_rp);
+
+    // 3. EqsPool on stack slices + SourceStamp + wire checkpoint roundtrip.
+    let ereq = EqsRequirements::compute(2, 2).unwrap();
+    assert_eq!(ereq.slots, 2);
+    let mut eslots = [EqsQuerySlot::default(); 2];
+    let mut eres = [EqsResult::default(); 4];
+    let mut eord = [0u32; 2];
+    let mut eqs = EqsPool::from_buffers(
+        2,
+        2,
+        EqsBuffers {
+            slots: &mut eslots,
+            results: &mut eres,
+            active_order: &mut eord,
+        },
+    )
+    .unwrap();
+    let qid = eqs
+        .submit(
+            EqsRequest {
+                agent: AgentId(1),
+                top_k: 2,
+                restart_policy: EqsRestartPolicy::FailOnChange,
+                timeout: TickDelta(5),
+            },
+            graph.source_stamp(),
+            Tick(0),
+        )
+        .unwrap();
+    let mut wakes = [ExtensionMandatoryItem {
+        agent: AgentId(0),
+        tag: 0,
+    }; 2];
+    eqs.step_queries(
+        Tick(0),
+        4,
+        &graph,
+        |_, t| graph.sample_target(0, t).map(|s| s.value),
+        &mut wakes,
+    )
+    .unwrap();
+    assert_eq!(
+        eqs.status_at_stamp(qid, Tick(1), graph.source_stamp()),
+        Some(EqsStatus::Ready)
+    );
+    eqs.step_queries(Tick(1), 0, &graph, |_, _| None, &mut wakes)
+        .unwrap();
+    assert!(
+        eqs.ready_results_for_stamp(qid, graph.source_stamp())
+            .is_some()
+    );
+
+    let mut ses = [EqsQuerySlot::default(); 2];
+    let mut ser = [EqsResult::default(); 4];
+    let mut eqs_snap = EqsSnapshot::from_buffers(
+        2,
+        2,
+        EqsSnapshotBuffers {
+            slots: &mut ses,
+            results: &mut ser,
+        },
+    )
+    .unwrap();
+    eqs.capture(&mut eqs_snap).unwrap();
+    let mut eq_wire = [0u8; 512];
+    let eq_n = encode_eqs_checkpoint(&eqs_snap, &mut eq_wire).unwrap();
+    decode_eqs_checkpoint_into(&eq_wire[..eq_n], &mut eqs_snap).unwrap();
+    let eq_rp = eqs.prepare_restore(&eqs_snap).unwrap();
+    eqs.publish_restore(eq_rp);
+}
