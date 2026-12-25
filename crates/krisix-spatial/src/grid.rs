@@ -19,6 +19,25 @@ use crate::{
 
 /// Sentinel page index for unallocated tiles.
 const NO_PAGE: u32 = u32::MAX;
+const FREE_PAGE_BIT: u32 = 1 << 31;
+const NO_FREE_PAGE: u32 = u32::MAX;
+const MAX_REFS: u32 = FREE_PAGE_BIT - 1;
+
+// All live tile handles are distinct, including across the two buffers. CoW
+// replaces one handle at a time with an exclusive page from the free stack.
+fn init_pages(refs: &mut [u32], front: &mut [u32], back: &mut [u32]) -> (u32, usize) {
+    let live = front.len() + back.len();
+    for (i, page) in front.iter_mut().chain(back).enumerate() {
+        *page = i as u32;
+    }
+    refs[..live].fill(1);
+    let mut head = NO_FREE_PAGE;
+    for i in (live..refs.len()).rev() {
+        refs[i] = FREE_PAGE_BIT | head;
+        head = i as u32;
+    }
+    (head, refs.len() - live)
+}
 
 /// Flush true IEEE-754 binary32 subnormals and `-0.0` to `+0.0` (matching `krisix::score`).
 #[inline(always)]
@@ -72,6 +91,14 @@ impl Default for FloorPortal {
     }
 }
 
+// A budget-bounded part of one destination group, within a single layer.
+struct PortalGroup<'a> {
+    layer: usize,
+    entries: &'a [FloorPortal],
+    complete: bool,
+    prior_net: f64,
+}
+
 /// Configuration for a [ChunkedGridField].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GridConfig {
@@ -99,7 +126,8 @@ pub struct GridConfig {
     pub layout_skew: FieldLayoutSkew,
     /// Maximum registered 2.5D portals.
     pub max_portals: usize,
-    /// Total physical Tile-CoW pages reserved (must be `>= 2 * total_tiles` plus snapshot headroom).
+    /// Physical Tile-CoW pages, including snapshot headroom. Storage requires
+    /// at least two pages per tile and fewer than 2^31 pages in total.
     pub tile_pool_pages: usize,
 }
 
@@ -125,7 +153,7 @@ pub struct GridRequirements {
 pub struct GridBuffers<'s> {
     /// Physical Tile-CoW page storage.
     pub page_data: &'s mut [f32],
-    /// Per-page reference counts.
+    /// Live reference counts and intrusive free-page links.
     pub page_refs: &'s mut [u32],
     /// Live readable front tile table.
     pub front_pages: &'s mut [u32],
@@ -252,6 +280,11 @@ impl GridConfig {
     /// Compute exact buffer lengths for `#![no_std]` construction.
     pub fn requirements(&self) -> Result<GridRequirements, SpatialError> {
         self.validate()?;
+        // The all-ones link is reserved for the tail. Check physical page
+        // indices here so config-only readers can still use a sizing sentinel.
+        if self.tile_pool_pages >= FREE_PAGE_BIT as usize {
+            return Err(SpatialError::CapacityExceeded);
+        }
         let tile_stride = self.tile_stride_f32()?;
         let total_tiles = self.total_tiles()?;
         let cells_per_layer = self.total_cells_per_layer()?;
@@ -307,6 +340,21 @@ impl GridConfig {
         (self.chunks_x as usize) * (self.chunks_y as usize)
     }
 
+    // Global row-major prefixes intersect each tile in a local row-major prefix.
+    // A slice can stop partway through several horizontally adjacent tiles.
+    pub(crate) fn tile_prefix(&self, ti: usize, count: usize) -> usize {
+        let cs = usize::from(self.chunk_size);
+        let cols = usize::from(self.chunks_x);
+        let first = (ti / cols * self.width() + ti % cols) * cs;
+        let remaining = count.saturating_sub(first);
+        let rows = remaining / self.width();
+        if rows >= cs {
+            self.tile_cells()
+        } else {
+            rows * cs + (remaining % self.width()).min(cs)
+        }
+    }
+
     /// Total tiles across all layers and floors.
     pub fn total_tiles(&self) -> Result<usize, SpatialError> {
         (self.layers as usize)
@@ -329,6 +377,7 @@ impl GridConfig {
 /// Captures only the small tile-page handle table (`O(num_tiles)`) and retains refcounted
 /// pages until recycled — zero pixel copying for unchanged cold tiles.
 #[derive(Debug)]
+#[must_use = "recycle GridSnapshot via ChunkedGridField::recycle before dropping to avoid leaking tile pool pages"]
 pub struct GridSnapshot<'s> {
     pub(crate) valid: bool,
     pub(crate) owner_pool_id: Option<u64>,
@@ -339,6 +388,8 @@ pub struct GridSnapshot<'s> {
     pub(crate) dirty: bool,
     pub(crate) slice_in_progress: bool,
     pub(crate) slice_cursor: usize,
+    pub(crate) portal_cursor: usize,
+    pub(crate) portal_net: f64,
     pub(crate) staged_completed_tick: u64,
     pub(crate) has_staged_commit: bool,
     pub(crate) portal_count: usize,
@@ -357,6 +408,8 @@ pub(crate) struct GridMetadata {
     pub dirty: bool,
     pub slice_in_progress: bool,
     pub slice_cursor: usize,
+    pub portal_cursor: usize,
+    pub portal_net: f64,
     pub has_staged_commit: bool,
     pub staged_completed_tick: u64,
 }
@@ -372,7 +425,50 @@ impl GridMetadata {
         }
     }
 
-    pub(crate) fn hasher(self, config_hash: &[u8; 32], mask: &[u8]) -> CanonicalHasher {
+    pub(crate) fn in_portal_pass(self, total: usize) -> bool {
+        self.slice_in_progress && self.slice_cursor == total
+    }
+
+    // A nonzero sum can only straddle two transfers into the same destination.
+    pub(crate) fn validate_progress(
+        self,
+        cfg: &GridConfig,
+        count: usize,
+        same_destination: impl FnOnce(usize) -> bool,
+    ) -> Result<(), SpatialError> {
+        let total = cfg.total_tiles()? * cfg.tile_cells();
+        if self.slice_in_progress != (self.slice_cursor != 0)
+            || self.slice_cursor > total
+            || (self.slice_in_progress && self.has_staged_commit)
+            || (!self.has_staged_commit && self.staged_completed_tick != u64::MAX)
+        {
+            return Err(SpatialError::InvalidField);
+        }
+        if self.in_portal_pass(total) {
+            if self.portal_cursor >= count * usize::from(cfg.layers) {
+                return Err(SpatialError::InvalidField);
+            }
+            let index = self.portal_cursor % count;
+            if self.portal_net.to_bits() != 0
+                && (index == 0
+                    || !same_destination(index)
+                    || !self.portal_net.is_normal()
+                    || self.portal_net.abs() > f64::from(f32::MAX) * index as f64)
+            {
+                return Err(SpatialError::InvalidField);
+            }
+        } else if self.portal_cursor != 0 || self.portal_net.to_bits() != 0 {
+            return Err(SpatialError::InvalidField);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn hasher(
+        self,
+        config_hash: &[u8; 32],
+        mask: &[u8],
+        total: usize,
+    ) -> CanonicalHasher {
         let mut h = CanonicalHasher::new(b"spatial.grid.v1");
         h.update(config_hash);
         h.update(&self.revision.0.to_le_bytes());
@@ -385,6 +481,10 @@ impl GridMetadata {
         ]);
         if self.slice_in_progress {
             h.update(&(self.slice_cursor as u64).to_le_bytes());
+            if self.in_portal_pass(total) {
+                h.update(&(self.portal_cursor as u64).to_le_bytes());
+                h.update(&self.portal_net.to_le_bytes());
+            }
         }
         if self.has_staged_commit {
             h.update(&self.staged_completed_tick.to_le_bytes());
@@ -404,6 +504,7 @@ impl FloorPortal {
 
 impl<'s> GridSnapshot<'s> {
     /// Construct a `#![no_std]` reusable Tile-CoW snapshot slot from caller-owned slices.
+    #[must_use = "recycle GridSnapshot via ChunkedGridField::recycle before dropping to avoid leaking tile pool pages"]
     pub fn from_buffers(
         config: GridConfig,
         buffers: GridSnapshotBuffers<'s>,
@@ -434,6 +535,8 @@ impl<'s> GridSnapshot<'s> {
             dirty: false,
             slice_in_progress: false,
             slice_cursor: 0,
+            portal_cursor: 0,
+            portal_net: 0.0,
             staged_completed_tick: u64::MAX,
             has_staged_commit: false,
             portal_count: 0,
@@ -452,6 +555,8 @@ impl<'s> GridSnapshot<'s> {
             dirty: self.dirty,
             slice_in_progress: self.slice_in_progress,
             slice_cursor: self.slice_cursor,
+            portal_cursor: self.portal_cursor,
+            portal_net: self.portal_net,
             has_staged_commit: self.has_staged_commit,
             staged_completed_tick: self.staged_completed_tick,
         }
@@ -476,6 +581,7 @@ impl<'s> GridSnapshot<'s> {
 #[cfg(feature = "alloc")]
 impl GridSnapshot<'static> {
     /// Preallocate a reusable Tile-CoW snapshot slot for `config`.
+    #[must_use = "recycle GridSnapshot via ChunkedGridField::recycle before dropping to avoid leaking tile pool pages"]
     pub fn new_owned(config: GridConfig) -> Result<Self, SpatialError> {
         let req = config.requirements()?;
         Ok(Self {
@@ -488,6 +594,8 @@ impl GridSnapshot<'static> {
             dirty: false,
             slice_in_progress: false,
             slice_cursor: 0,
+            portal_cursor: 0,
+            portal_net: 0.0,
             staged_completed_tick: u64::MAX,
             has_staged_commit: false,
             portal_count: 0,
@@ -540,6 +648,8 @@ pub struct ChunkedGridField<'s> {
     dirty: bool,
     slice_in_progress: bool,
     slice_cursor: usize,
+    portal_cursor: usize,
+    portal_net: f64,
     staged_completed_tick: u64,
     has_staged_commit: bool,
     portal_count: usize,
@@ -548,12 +658,13 @@ pub struct ChunkedGridField<'s> {
     pool_id: u64,
     pool_epoch: u64,
     commit_epoch: u64,
-    alloc_hint: usize,
+    free_head: u32,
+    free_count: usize,
     cow_copy_count: u64,
 
     /// Preallocated physical page storage (`tile_pool_pages * tile_stride`).
     page_data: MutBuf<'s, f32>,
-    /// Reference counts per physical page (`0` = free, `1` = exclusive, `> 1` = CoW shared).
+    /// Live reference counts or high-bit-tagged free stack links.
     page_refs: MutBuf<'s, u32>,
     /// Live readable tile handles (`total_tiles`).
     front_pages: MutBuf<'s, u32>,
@@ -590,12 +701,7 @@ impl ChunkedGridField<'static> {
         let mut front_pages = MutBuf::owned_filled(total_tiles, NO_PAGE);
         let mut back_pages = MutBuf::owned_filled(total_tiles, NO_PAGE);
 
-        for t in 0..total_tiles {
-            front_pages[t] = t as u32;
-            page_refs[t] = 1;
-            back_pages[t] = (total_tiles + t) as u32;
-            page_refs[total_tiles + t] = 1;
-        }
+        let (free_head, free_count) = init_pages(&mut page_refs, &mut front_pages, &mut back_pages);
 
         let config_hash = compute_grid_config_hash(&config);
         let mut field = Self {
@@ -610,13 +716,16 @@ impl ChunkedGridField<'static> {
             dirty: false,
             slice_in_progress: false,
             slice_cursor: 0,
+            portal_cursor: 0,
+            portal_net: 0.0,
             staged_completed_tick: u64::MAX,
             has_staged_commit: false,
             portal_count: 0,
             pool_id: crate::next_instance_id(),
             pool_epoch: 1,
             commit_epoch: 1,
-            alloc_hint: 0,
+            free_head,
+            free_count,
             cow_copy_count: 0,
             page_data: MutBuf::owned_filled(req.page_data, 0.0_f32),
             page_refs,
@@ -639,6 +748,7 @@ impl ChunkedGridField<'static> {
     }
 
     /// Allocate a matching reusable Tile-CoW snapshot slot.
+    #[must_use = "recycle GridSnapshot via ChunkedGridField::recycle before dropping to avoid leaking tile pool pages"]
     pub fn alloc_snapshot(&self) -> Result<GridSnapshot<'static>, SpatialError> {
         GridSnapshot::new_owned(self.config)
     }
@@ -676,17 +786,9 @@ impl<'s> ChunkedGridField<'s> {
         let page_data = &mut buffers.page_data[..req.page_data];
         page_data.fill(0.0_f32);
         let page_refs = &mut buffers.page_refs[..req.page_refs];
-        page_refs.fill(0u32);
         let front_pages = &mut buffers.front_pages[..total_tiles];
-        front_pages.fill(NO_PAGE);
         let back_pages = &mut buffers.back_pages[..total_tiles];
-        back_pages.fill(NO_PAGE);
-        for t in 0..total_tiles {
-            front_pages[t] = t as u32;
-            page_refs[t] = 1;
-            back_pages[t] = (total_tiles + t) as u32;
-            page_refs[total_tiles + t] = 1;
-        }
+        let (free_head, free_count) = init_pages(page_refs, front_pages, back_pages);
         let open_mask = &mut buffers.open_mask[..req.cells_per_layer];
         open_mask.fill(1u8);
         let portals = &mut buffers.portals[..req.portals];
@@ -721,13 +823,16 @@ impl<'s> ChunkedGridField<'s> {
             dirty: false,
             slice_in_progress: false,
             slice_cursor: 0,
+            portal_cursor: 0,
+            portal_net: 0.0,
             staged_completed_tick: u64::MAX,
             has_staged_commit: false,
             portal_count: 0,
             pool_id: crate::next_instance_id(),
             pool_epoch: 1,
             commit_epoch: 1,
-            alloc_hint: 0,
+            free_head,
+            free_count,
             cow_copy_count: 0,
             page_data: MutBuf::borrowed(page_data),
             page_refs: MutBuf::borrowed(page_refs),
@@ -797,6 +902,27 @@ impl<'s> ChunkedGridField<'s> {
     /// Number of Copy-on-Write page copies performed so far (diagnostic metric outside digests).
     pub const fn cow_copy_count(&self) -> u64 {
         self.cow_copy_count
+    }
+
+    /// Physical page capacity, including both live buffers and snapshot headroom.
+    pub const fn total_pages(&self) -> usize {
+        self.config.tile_pool_pages
+    }
+
+    /// Pages immediately available for copy-on-write.
+    pub const fn free_pages(&self) -> usize {
+        self.free_count
+    }
+
+    /// Distinct pages referenced by live buffers or snapshots.
+    pub const fn allocated_pages(&self) -> usize {
+        self.total_pages() - self.free_pages()
+    }
+
+    /// Pages retained exclusively by snapshots. Each live front and back tile
+    /// has its own page, so capturing a snapshot alone does not increase this count.
+    pub const fn retained_snapshot_pages(&self) -> usize {
+        self.allocated_pages() - 2 * self.total_tiles
     }
 
     /// Mark the field dirty for [UpdatePolicy::DirtyEvent].
@@ -886,7 +1012,7 @@ impl<'s> ChunkedGridField<'s> {
         let needed_cow = (0..self.total_tiles)
             .filter(|&t| self.page_refs[self.back_pages[t] as usize] > 1)
             .count();
-        if needed_cow > self.count_free_pages() {
+        if needed_cow > self.free_pages() {
             return Err(SpatialError::CapacityExceeded);
         }
 
@@ -989,7 +1115,7 @@ impl<'s> ChunkedGridField<'s> {
                     needed += 1;
                 }
             }
-            if needed > self.count_free_pages() {
+            if needed > self.free_pages() {
                 return Err(SpatialError::CapacityExceeded);
             }
             for layer in 0..layers {
@@ -1114,7 +1240,7 @@ impl<'s> ChunkedGridField<'s> {
                 }
             }
         }
-        if needed > self.count_free_pages() {
+        if needed > self.free_pages() {
             return Err(SpatialError::CapacityExceeded);
         }
 
@@ -1197,7 +1323,7 @@ impl<'s> ChunkedGridField<'s> {
                 }
             }
         }
-        if needed > self.count_free_pages() {
+        if needed > self.free_pages() {
             return Err(SpatialError::CapacityExceeded);
         }
 
@@ -1258,7 +1384,13 @@ impl<'s> ChunkedGridField<'s> {
         }
     }
 
-    /// Advance diffusion work by at most `max_cells` cells (deterministic work units, ADR-0009).
+    /// Number of completed (layer, portal) transfers in the current pass.
+    pub const fn portal_cursor(&self) -> usize {
+        self.portal_cursor
+    }
+
+    /// Advance at most `max_cells` work units. Each cell and each subsequent
+    /// (layer, portal) transfer, including a blocked transfer, costs one unit.
     ///
     /// Uses the zero-flux Neumann wall-masked `verim::simd::Simd` stencil. Results are written
     /// only into the staged back buffer and become readable at `F+1` via `prepare_commit` /
@@ -1283,19 +1415,15 @@ impl<'s> ChunkedGridField<'s> {
         let cells_per_floor = width * height;
         let total_work = layers * floors * cells_per_floor;
 
-        let start_cursor = if self.slice_in_progress {
-            self.slice_cursor
-        } else {
-            0
-        };
-        let remaining = total_work.saturating_sub(start_cursor);
-        let take = remaining.min(max_cells as usize);
+        let start_cursor = self.slice_cursor;
+        let take = (total_work - start_cursor).min(max_cells as usize);
         let end_cursor = start_cursor + take;
-        let completes_pass = end_cursor >= total_work;
+        let portal_work = layers * self.portal_count;
+        let transfers = (portal_work - self.portal_cursor).min(max_cells as usize - take);
+        let portal_end = self.portal_cursor + transfers;
 
-        // Pre-check exact distinct shared back tiles touched by this slice + final portal pass.
-        let needed_cow = self.count_slice_cow_pages(start_cursor, end_cursor, completes_pass);
-        if needed_cow > self.count_free_pages() {
+        let needed_cow = self.count_slice_cow_pages(start_cursor, end_cursor, portal_end);
+        if needed_cow > self.free_pages() {
             return Err(SpatialError::CapacityExceeded);
         }
 
@@ -1505,17 +1633,22 @@ impl<'s> ChunkedGridField<'s> {
         }
 
         self.slice_cursor = end_cursor;
-        if completes_pass {
-            self.apply_portals_to_back(diffusion, retain)?;
+        if transfers != 0 {
+            self.apply_portals_to_back(portal_end, diffusion, retain)?;
+            // Even a blocked transfer or a partial sum invalidates wire tokens.
+            self.pool_epoch = self.pool_epoch.wrapping_add(1);
+        }
+        if end_cursor == total_work && portal_end == portal_work {
             self.slice_in_progress = false;
             self.slice_cursor = 0;
+            self.portal_cursor = 0;
             self.has_staged_commit = true;
             // Strict F+1 visibility boundary (`tick.0 > staged_completed_tick`, safe even at u64::MAX).
             self.staged_completed_tick = tick.0;
             self.commit_epoch = self.commit_epoch.wrapping_add(1);
         }
 
-        Ok(take as u32)
+        Ok((take + transfers) as u32)
     }
 
     /// Validate phase of joint commit (ADR-0007). Publishes staged updates once `tick > completed_tick`.
@@ -1594,7 +1727,7 @@ impl<'s> ChunkedGridField<'s> {
         for t in 0..self.total_tiles {
             let fp = self.front_pages[t] as usize;
             let bp = self.back_pages[t] as usize;
-            if self.page_refs[fp] >= u32::MAX - 1 || self.page_refs[bp] >= u32::MAX - 1 {
+            if self.page_refs[fp] >= MAX_REFS || self.page_refs[bp] >= MAX_REFS {
                 return Err(SpatialError::CapacityExceeded);
             }
         }
@@ -1619,6 +1752,8 @@ impl<'s> ChunkedGridField<'s> {
         slot.dirty = self.dirty;
         slot.slice_in_progress = self.slice_in_progress;
         slot.slice_cursor = self.slice_cursor;
+        slot.portal_cursor = self.portal_cursor;
+        slot.portal_net = self.portal_net;
         slot.staged_completed_tick = self.staged_completed_tick;
         slot.has_staged_commit = self.has_staged_commit;
         slot.portal_count = self.portal_count;
@@ -1640,10 +1775,6 @@ impl<'s> ChunkedGridField<'s> {
         &self,
         slot: &'a GridSnapshot<'snap>,
     ) -> Result<PreparedGridRestore<'a, 'snap>, SpatialError> {
-        let total_work = usize::from(self.config.layers)
-            * usize::from(self.config.floors)
-            * self.config.width()
-            * self.config.height();
         if !slot.valid
             || slot.owner_pool_id != Some(self.pool_id)
             || slot.config_hash != self.config_hash
@@ -1652,7 +1783,6 @@ impl<'s> ChunkedGridField<'s> {
             || slot.open_mask.len() < self.open_mask.len()
             || slot.portal_count > self.config.max_portals
             || slot.portals.len() < slot.portal_count
-            || slot.slice_cursor > total_work
             || slot
                 .origin_chunk_x
                 .checked_add(i32::from(self.config.chunks_x - 1))
@@ -1664,6 +1794,10 @@ impl<'s> ChunkedGridField<'s> {
         {
             return Err(SpatialError::InvalidField);
         }
+        slot.metadata()
+            .validate_progress(&self.config, slot.portal_count, |i| {
+                slot.portals[i - 1].to == slot.portals[i].to
+            })?;
         for t in 0..self.total_tiles {
             let fp = slot.front_pages[t] as usize;
             let bp = slot.back_pages[t] as usize;
@@ -1671,8 +1805,8 @@ impl<'s> ChunkedGridField<'s> {
                 || bp >= self.page_refs.len()
                 || self.page_refs[fp] == 0
                 || self.page_refs[bp] == 0
-                || self.page_refs[fp] >= u32::MAX - 1
-                || self.page_refs[bp] >= u32::MAX - 1
+                || self.page_refs[fp] >= MAX_REFS
+                || self.page_refs[bp] >= MAX_REFS
             {
                 return Err(SpatialError::InvalidField);
             }
@@ -1697,12 +1831,12 @@ impl<'s> ChunkedGridField<'s> {
             let old_bp = self.back_pages[t];
             if new_fp != old_fp {
                 self.page_refs[new_fp as usize] += 1;
-                self.page_refs[old_fp as usize] -= 1;
+                self.release_page(old_fp);
                 self.front_pages[t] = new_fp;
             }
             if new_bp != old_bp {
                 self.page_refs[new_bp as usize] += 1;
-                self.page_refs[old_bp as usize] -= 1;
+                self.release_page(old_bp);
                 self.back_pages[t] = new_bp;
             }
         }
@@ -1716,6 +1850,8 @@ impl<'s> ChunkedGridField<'s> {
         self.dirty = slot.dirty;
         self.slice_in_progress = slot.slice_in_progress;
         self.slice_cursor = slot.slice_cursor;
+        self.portal_cursor = slot.portal_cursor;
+        self.portal_net = slot.portal_net;
         self.staged_completed_tick = slot.staged_completed_tick;
         self.has_staged_commit = slot.has_staged_commit;
         self.commit_epoch = self.commit_epoch.wrapping_add(1);
@@ -1735,18 +1871,13 @@ impl<'s> ChunkedGridField<'s> {
             return Err(SpatialError::InvalidField);
         }
         for t in 0..self.total_tiles {
-            let fp = slot.front_pages[t] as usize;
-            let bp = slot.back_pages[t] as usize;
-            if fp < self.page_refs.len() && self.page_refs[fp] > 0 {
-                self.page_refs[fp] -= 1;
-            }
-            if bp < self.page_refs.len() && self.page_refs[bp] > 0 {
-                self.page_refs[bp] -= 1;
-            }
+            self.release_page(slot.front_pages[t]);
+            self.release_page(slot.back_pages[t]);
             slot.front_pages[t] = NO_PAGE;
             slot.back_pages[t] = NO_PAGE;
         }
         slot.valid = false;
+        slot.canonical_digest = None;
         slot.owner_pool_id = None;
         self.pool_epoch = self.pool_epoch.wrapping_add(1);
         Ok(())
@@ -1793,8 +1924,9 @@ impl<'s> ChunkedGridField<'s> {
         mask: &[u8],
         portals: &[FloorPortal],
     ) -> [u8; 32] {
-        let mut h = meta.hasher(&self.config_hash, mask);
-        let back_count = meta.back_count(self.total_tiles * self.config.tile_cells());
+        let total = self.total_tiles * self.config.tile_cells();
+        let mut h = meta.hasher(&self.config_hash, mask, total);
+        let back_count = meta.back_count(total);
         let cs = usize::from(self.config.chunk_size);
         let cols = usize::from(self.config.chunks_x);
         let mut linear = 0;
@@ -1846,6 +1978,8 @@ impl<'s> ChunkedGridField<'s> {
             dirty: self.dirty,
             slice_in_progress: self.slice_in_progress,
             slice_cursor: self.slice_cursor,
+            portal_cursor: self.portal_cursor,
+            portal_net: self.portal_net,
             has_staged_commit: self.has_staged_commit,
             staged_completed_tick: self.staged_completed_tick,
         }
@@ -1913,11 +2047,11 @@ impl<'s> ChunkedGridField<'s> {
             .iter()
             .filter(|&&page| self.page_refs[page as usize] > 1)
             .count();
-        front + self.count_slice_cow_pages(0, back_count, false)
+        front + self.count_cell_cow_pages(0, back_count)
     }
 
     pub(crate) fn has_free_cow_pages(&self, needed: usize) -> bool {
-        needed <= self.count_free_pages()
+        needed <= self.free_pages()
     }
 
     /// Infallibly replace logical state during wire restore (caller MUST pre-validate CoW pages!).
@@ -1937,6 +2071,8 @@ impl<'s> ChunkedGridField<'s> {
         self.dirty = meta.dirty;
         self.slice_in_progress = meta.slice_in_progress;
         self.slice_cursor = meta.slice_cursor;
+        self.portal_cursor = meta.portal_cursor;
+        self.portal_net = meta.portal_net;
         self.has_staged_commit = meta.has_staged_commit;
         self.staged_completed_tick = meta.staged_completed_tick;
         self.commit_epoch = self.commit_epoch.wrapping_add(1);
@@ -1974,6 +2110,8 @@ impl<'s> ChunkedGridField<'s> {
     fn on_front_mutated(&mut self, next_revision: FieldRevision) {
         self.slice_in_progress = false;
         self.slice_cursor = 0;
+        self.portal_cursor = 0;
+        self.portal_net = 0.0;
         self.has_staged_commit = false;
         self.staged_completed_tick = u64::MAX;
         self.dirty = true;
@@ -1982,73 +2120,82 @@ impl<'s> ChunkedGridField<'s> {
         self.pool_epoch = self.pool_epoch.wrapping_add(1);
     }
 
-    #[inline]
-    fn count_free_pages(&self) -> usize {
-        self.page_refs.iter().filter(|&&r| r == 0).count()
+    // Flatten (layer, floor, chunk_y) into bands. Within each band, a
+    // row-major interval touches a single span, two wrapped spans, or all tiles.
+    fn count_cell_cow_pages(&self, mut start: usize, end: usize) -> usize {
+        let cs = usize::from(self.config.chunk_size);
+        let cols = usize::from(self.config.chunks_x);
+        let width = self.config.width();
+        let band = width * cs;
+        let mut needed = 0;
+        while start < end {
+            let base = start / band * cols;
+            let stop = end.min(start - start % band + band);
+            let first = start % width / cs;
+            let last = (stop - 1) % width / cs;
+            let rows = (stop - 1) / width - start / width;
+            let shared = |range: core::ops::Range<usize>| {
+                range
+                    .filter(|&col| self.wire_tile_shared(base + col, true))
+                    .count()
+            };
+            needed += match rows {
+                0 => shared(first..last + 1),
+                1 if first > last => shared(first..cols) + shared(0..last + 1),
+                _ => shared(0..cols),
+            };
+            start = stop;
+        }
+        needed
     }
 
-    /// Exact count of distinct shared back tiles touched by `start_cursor..end_cursor` plus
-    /// (when `completes_pass`) any open portal destinations.
-    fn count_slice_cow_pages(
-        &self,
-        start_cursor: usize,
-        end_cursor: usize,
-        completes_pass: bool,
-    ) -> usize {
-        let floors = usize::from(self.config.floors);
-        let width = self.config.width();
-        let height = self.config.height();
-        let cells_per_floor = width * height;
-        let cs = usize::from(self.config.chunk_size);
-        let cx_n = usize::from(self.config.chunks_x);
-        let tpf = self.config.tiles_per_floor();
-        let mut needed = 0usize;
+    fn portal_group(&self, cursor: usize, limit: usize) -> PortalGroup<'_> {
+        let first = cursor % self.portal_count;
+        let to = self.portals[first].to;
+        let stop = self.portal_count.min(first + (limit - cursor));
+        let mut end = first + 1;
+        while end < stop && self.portals[end].to == to {
+            end += 1;
+        }
+        PortalGroup {
+            layer: cursor / self.portal_count,
+            entries: &self.portals[first..end],
+            complete: end == self.portal_count || self.portals[end].to != to,
+            prior_net: if cursor == self.portal_cursor {
+                self.portal_net
+            } else {
+                0.0
+            },
+        }
+    }
 
-        for tile in 0..self.total_tiles {
-            if self.page_refs[self.back_pages[tile] as usize] <= 1 {
+    fn count_slice_cow_pages(&self, start: usize, end: usize, portal_end: usize) -> usize {
+        let mut needed = self.count_cell_cow_pages(start, end);
+        if start == 0 && end == self.total_tiles * self.config.tile_cells() {
+            // A single-shot diffusion already accounts for every destination.
+            return needed;
+        }
+        let mut cursor = self.portal_cursor;
+        let mut previous = None;
+        // Portals are sorted by destination CellKey, with all chunk coordinates
+        // before local coordinates. Each destination tile is therefore contiguous.
+        while cursor < portal_end {
+            let group = self.portal_group(cursor, portal_end);
+            cursor += group.entries.len();
+            let to = group.entries[0].to;
+            let (f, y, x) = self.cell_to_local(to).expect("validated portal");
+            if !group.complete || self.open_mask[self.mask_index(f, y, x)] == 0 {
                 continue;
             }
-            let layer = tile / (floors * tpf);
-            let rem_l = tile % (floors * tpf);
-            let floor = rem_l / tpf;
-            let rem_f = rem_l % tpf;
-            let ty = rem_f / cx_n;
-            let tx = rem_f % cx_n;
-
-            let floor_base = (layer * floors + floor) * cells_per_floor;
-            let mut touched = false;
-            if start_cursor < end_cursor {
-                let first_gy = ty * cs;
-                let last_gy = first_gy + cs - 1;
-                let tile_min_c = floor_base + first_gy * width + tx * cs;
-                let tile_max_c = floor_base + last_gy * width + (tx * cs + cs - 1);
-                if end_cursor > tile_min_c && start_cursor <= tile_max_c {
-                    for ly in 0..cs {
-                        let row_start = floor_base + (first_gy + ly) * width + tx * cs;
-                        let row_end = row_start + cs;
-                        if start_cursor < row_end && end_cursor > row_start {
-                            touched = true;
-                            break;
-                        }
-                    }
-                }
+            let (tile, _) = self.tile_and_local(group.layer, f, y, x);
+            if previous == Some(tile)
+                || !self.wire_tile_shared(tile, true)
+                || self.config.tile_prefix(tile, start) != self.config.tile_prefix(tile, end)
+            {
+                continue;
             }
-            if !touched && completes_pass && self.portal_count > 0 {
-                for p in &self.portals[..self.portal_count] {
-                    if let (Some((ff, fy, fx)), Some((tf, ty_c, tx_c))) =
-                        (self.cell_to_local(p.from), self.cell_to_local(p.to))
-                        && tf == floor
-                        && ty_c / cs == ty
-                        && tx_c / cs == tx
-                        && self.open_mask[self.mask_index(ff, fy, fx)] != 0
-                        && self.open_mask[self.mask_index(tf, ty_c, tx_c)] != 0
-                    {
-                        touched = true;
-                        break;
-                    }
-                }
-            }
-            if touched {
+            if group.prior_net != 0.0 || group.entries.iter().any(|p| self.is_open(p.from)) {
+                previous = Some(tile);
                 needed += 1;
             }
         }
@@ -2089,18 +2236,32 @@ impl<'s> ChunkedGridField<'s> {
         self.page_data[page * self.tile_stride + local]
     }
 
-    fn alloc_free_page(&mut self) -> Result<u32, SpatialError> {
-        let n = self.page_refs.len();
-        let start = self.alloc_hint % n;
-        for step in 0..n {
-            let i = (start + step) % n;
-            if self.page_refs[i] == 0 {
-                self.page_refs[i] = 1;
-                self.alloc_hint = (i + 1) % n;
-                return Ok(i as u32);
-            }
+    fn alloc_page(&mut self) -> Result<u32, SpatialError> {
+        let page = self.free_head;
+        if page == NO_FREE_PAGE {
+            return Err(SpatialError::CapacityExceeded);
         }
-        Err(SpatialError::CapacityExceeded)
+        let link = self.page_refs[page as usize];
+        debug_assert_ne!(link & FREE_PAGE_BIT, 0);
+        self.free_head = if link == NO_FREE_PAGE {
+            NO_FREE_PAGE
+        } else {
+            link & !FREE_PAGE_BIT
+        };
+        self.free_count -= 1;
+        self.page_refs[page as usize] = 1;
+        Ok(page)
+    }
+
+    fn release_page(&mut self, page: u32) {
+        let refs = &mut self.page_refs[page as usize];
+        debug_assert!((1..=MAX_REFS).contains(refs));
+        *refs -= 1;
+        if *refs == 0 {
+            *refs = FREE_PAGE_BIT | self.free_head;
+            self.free_head = page;
+            self.free_count += 1;
+        }
     }
 
     fn ensure_unique_front_page(&mut self, tile: usize) -> Result<u32, SpatialError> {
@@ -2108,14 +2269,14 @@ impl<'s> ChunkedGridField<'s> {
         if self.page_refs[page as usize] <= 1 {
             return Ok(page);
         }
-        let fresh = self.alloc_free_page()?;
+        let fresh = self.alloc_page()?;
         let src_off = (page as usize) * self.tile_stride;
         let dst_off = (fresh as usize) * self.tile_stride;
         let len = self.config.tile_cells();
         for k in 0..len {
             self.page_data[dst_off + k] = self.page_data[src_off + k];
         }
-        self.page_refs[page as usize] -= 1;
+        self.release_page(page);
         self.front_pages[tile] = fresh;
         self.cow_copy_count += 1;
         Ok(fresh)
@@ -2126,14 +2287,14 @@ impl<'s> ChunkedGridField<'s> {
         if self.page_refs[page as usize] <= 1 {
             return Ok(page);
         }
-        let fresh = self.alloc_free_page()?;
+        let fresh = self.alloc_page()?;
         let src_off = (page as usize) * self.tile_stride;
         let dst_off = (fresh as usize) * self.tile_stride;
         let len = self.config.tile_cells();
         for k in 0..len {
             self.page_data[dst_off + k] = self.page_data[src_off + k];
         }
-        self.page_refs[page as usize] -= 1;
+        self.release_page(page);
         self.back_pages[tile] = fresh;
         self.cow_copy_count += 1;
         Ok(fresh)
@@ -2168,34 +2329,26 @@ impl<'s> ChunkedGridField<'s> {
         Ok(())
     }
 
-    fn apply_portals_to_back(&mut self, diffusion: f32, retain: f32) -> Result<(), SpatialError> {
-        if self.portal_count == 0 {
-            return Ok(());
-        }
-        let layers = usize::from(self.config.layers);
-        for layer in 0..layers {
-            let mut start = 0;
-            while start < self.portal_count {
-                let to = self.portals[start].to;
-                let first = start;
-                while start < self.portal_count && self.portals[start].to == to {
-                    start += 1;
-                }
-                let Some((tf, ty, tx)) = self.cell_to_local(to) else {
-                    continue;
-                };
-                if self.open_mask[self.mask_index(tf, ty, tx)] == 0 {
-                    continue;
-                }
+    fn apply_portals_to_back(
+        &mut self,
+        limit: usize,
+        diffusion: f32,
+        retain: f32,
+    ) -> Result<(), SpatialError> {
+        while self.portal_cursor < limit {
+            let group = self.portal_group(self.portal_cursor, limit);
+            let next = self.portal_cursor + group.entries.len();
+            let layer = group.layer;
+            let (tf, ty, tx) = self
+                .cell_to_local(group.entries[0].to)
+                .expect("validated portal");
+            let mut net = group.prior_net;
+            let mut touched = false;
+            if self.open_mask[self.mask_index(tf, ty, tx)] != 0 {
+                touched = net != 0.0;
                 let dst_v = self.read_front_cell(layer, tf, ty, tx);
-                // Widen the sum so opposing binary32 fluxes can cancel even after
-                // an intermediate total larger than f32::MAX.
-                let mut net = 0.0_f64;
-                let mut touched = false;
-                for portal in &self.portals[first..start] {
-                    let Some((ff, fy, fx)) = self.cell_to_local(portal.from) else {
-                        continue;
-                    };
+                for portal in group.entries {
+                    let (ff, fy, fx) = self.cell_to_local(portal.from).expect("validated portal");
                     if self.open_mask[self.mask_index(ff, fy, fx)] == 0 {
                         continue;
                     }
@@ -2204,12 +2357,19 @@ impl<'s> ChunkedGridField<'s> {
                     net += f64::from(delta * retain);
                     touched = true;
                 }
+            }
+            // Preserve the widened sum across slices. Opposing fluxes must cancel
+            // before the single addition to the diffused base and f32 saturation.
+            if group.complete {
                 if touched {
                     let base = self.read_back_cell(layer, tf, ty, tx);
                     let updated = canon_nonneg_f32((f64::from(base) + net) as f32);
                     self.write_back_cell(layer, tf, ty, tx, updated)?;
                 }
+                net = 0.0;
             }
+            self.portal_net = net;
+            self.portal_cursor = next;
         }
         Ok(())
     }

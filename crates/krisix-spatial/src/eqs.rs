@@ -56,6 +56,84 @@ impl EqsResult {
     }
 }
 
+// Hashes only select buckets and probe sequences, never equality.
+fn finalist_hash(target: TargetKey) -> u64 {
+    let mut x = match target {
+        TargetKey::None => 0,
+        TargetKey::Entity(id) => id,
+        TargetKey::Slot(id) => u64::from(id.0) ^ (1 << 63),
+        TargetKey::Cell(c) => {
+            let chunk = (u64::from(c.chunk_x as u32) << 32) | u64::from(c.chunk_y as u32);
+            let local =
+                (u64::from(c.floor) << 32) | (u64::from(c.local_x) << 16) | u64::from(c.local_y);
+            chunk.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ local
+        }
+    };
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+/// Shared by wire decoding and immutable snapshot preparation. Each slot holds a
+/// finalist index (K <= u16::MAX), keeping the stack table small even for cell keys.
+pub(crate) fn validate_finalists(items: &[EqsResult]) -> Result<(), SpatialError> {
+    if items.iter().any(|r| r.score == UtilityValue::ZERO)
+        || items
+            .windows(2)
+            .any(|w| w[0].cmp_best_first(&w[1]) != Ordering::Less)
+    {
+        return Err(SpatialError::InvalidField);
+    }
+    // A single score run is already strictly ordered by target.
+    if items.len() < 2 || items[0].score == items[items.len() - 1].score {
+        return Ok(());
+    }
+    // Keep small queries on a 1 KiB table. The 8 KiB variant bounds the
+    // largest u16 ranking to 32 primary bucket scans and at most 21 spills.
+    if items.len() <= 4096 {
+        unique_targets::<512>(items)
+    } else {
+        unique_targets::<4096>(items)
+    }
+}
+
+fn unique_targets<const SLOTS: usize>(items: &[EqsResult]) -> Result<(), SpatialError> {
+    let limit = SLOTS * 3 / 4;
+    let buckets = items.len().div_ceil(limit).next_power_of_two();
+    for bucket in 0..buckets {
+        let mut start = 0;
+        while start < items.len() {
+            let mut table = [u16::MAX; SLOTS];
+            let mut used = 0;
+            let mut spill = items.len();
+            for (i, item) in items.iter().enumerate().skip(start) {
+                let hash = finalist_hash(item.target);
+                if hash as usize & (buckets - 1) != bucket {
+                    continue;
+                }
+                let mut pos = (hash >> 8) as usize & (SLOTS - 1);
+                let step = ((hash >> 32) as usize | 1) & (SLOTS - 1);
+                while table[pos] != u16::MAX {
+                    if items[usize::from(table[pos])].target == item.target {
+                        return Err(SpatialError::InvalidField);
+                    }
+                    pos = (pos + step) & (SLOTS - 1);
+                }
+                if used < limit {
+                    table[pos] = i as u16;
+                    used += 1;
+                } else {
+                    // Probe the entire suffix against this batch, then handle any
+                    // overflow in a fresh pass, even for identical hash values.
+                    spill = spill.min(i);
+                }
+            }
+            start = spill;
+        }
+    }
+    Ok(())
+}
+
 /// Submission parameters for starting a new sliced query in [EqsPool].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EqsRequest {
@@ -753,20 +831,7 @@ impl<'s> EqsPool<'s> {
             s.validate(self.max_top_k)?;
             let base = i * self.max_top_k;
             let klen = usize::from(s.top_k_len);
-            for k in 0..klen {
-                let r = slot.results[base + k];
-                if r.score == UtilityValue::ZERO {
-                    return Err(SpatialError::InvalidField);
-                }
-                if k > 0 && slot.results[base + k - 1].cmp_best_first(&r) != Ordering::Less {
-                    return Err(SpatialError::InvalidField);
-                }
-                for prev in 0..k {
-                    if slot.results[base + prev].target == r.target {
-                        return Err(SpatialError::InvalidField);
-                    }
-                }
-            }
+            validate_finalists(&slot.results[base..base + klen])?;
         }
         let mut h = eqs_hasher(
             slot.max_queries,

@@ -96,7 +96,13 @@ fn pure_no_std_grid_graph_eqs_and_grid_delta_roundtrip() {
         },
     )
     .unwrap();
+    let initial_free = grid.free_pages();
+    assert_eq!(
+        (grid.total_pages(), grid.allocated_pages(), initial_free),
+        (10, 4, 6)
+    );
     grid.capture_with_digest(&mut g_base).unwrap();
+    assert_eq!(grid.retained_snapshot_pages(), 0);
 
     let c0 = CellKey {
         chunk_x: 0,
@@ -107,7 +113,10 @@ fn pure_no_std_grid_graph_eqs_and_grid_delta_roundtrip() {
     };
     grid.set_cell(0, c0, UtilityValue::try_new(8.0).unwrap())
         .unwrap();
-    grid.step_slice(Tick(0), 16, SimdMode::Scalar4).unwrap();
+    assert_eq!(grid.retained_snapshot_pages(), 1);
+    assert_eq!(grid.step_slice(Tick(0), 16, SimdMode::Scalar4), Ok(8));
+    assert_eq!(grid.retained_snapshot_pages(), 3);
+    assert_eq!(grid.allocated_pages(), 7);
     let pg = grid.prepare_commit(Tick(1)).unwrap();
     grid.publish_commit(pg);
     let target_grid_digest = grid.canonical_digest();
@@ -120,11 +129,26 @@ fn pure_no_std_grid_graph_eqs_and_grid_delta_roundtrip() {
     // Restore back to base, then apply KRISIXDL delta directly into live grid!
     let p_restore = grid.prepare_restore(&g_base).unwrap();
     grid.publish_restore(p_restore);
+    assert_eq!(grid.retained_snapshot_pages(), 0);
+    assert_eq!(grid.free_pages(), initial_free);
     assert_eq!(Some(grid.canonical_digest()), g_base.canonical_digest());
     let p_delta = prepare_grid_delta_restore(&grid, &delta_buf[..written]).unwrap();
     publish_grid_delta_restore(&mut grid, p_delta);
     assert_eq!(grid.canonical_digest(), target_grid_digest);
+    assert_eq!(grid.retained_snapshot_pages(), 1);
     grid.recycle(&mut g_base);
+    assert_eq!(g_base.canonical_digest(), None);
+    assert_eq!(grid.free_pages(), initial_free);
+    assert_eq!(grid.retained_snapshot_pages(), 0);
+    grid.capture_with_digest(&mut g_base).unwrap();
+    grid.set_cell(0, c0, UtilityValue::ONE).unwrap();
+    assert_eq!(grid.free_pages(), initial_free - 1);
+    grid.try_recycle(&mut g_base).unwrap();
+    assert_eq!(g_base.canonical_digest(), None);
+    assert!(!g_base.is_valid());
+    grid.try_recycle(&mut g_base).unwrap();
+    assert_eq!(grid.free_pages(), initial_free);
+    assert_eq!(grid.retained_snapshot_pages(), 0);
 
     // 2. TacticalGraphField on stack slices + wire checkpoint roundtrip.
     let grcfg = GraphConfig {
@@ -257,4 +281,89 @@ fn pure_no_std_grid_graph_eqs_and_grid_delta_roundtrip() {
     decode_eqs_checkpoint_into(&eq_wire[..eq_n], &mut eqs_snap).unwrap();
     let eq_rp = eqs.prepare_restore(&eqs_snap).unwrap();
     eqs.publish_restore(eq_rp);
+}
+
+#[test]
+fn large_eqs_restore_rejects_duplicate_targets_across_score_runs() {
+    use crate::{CandidateSource, FieldRevision, FieldSourceId, SourceStamp, SpatialError};
+    const K: usize = 600;
+    struct Entities([TargetKey; K]);
+    impl CandidateSource for Entities {
+        fn candidates(&self) -> (SourceStamp, &[TargetKey]) {
+            (
+                SourceStamp {
+                    source_id: FieldSourceId(1),
+                    revision: FieldRevision(1),
+                },
+                &self.0,
+            )
+        }
+    }
+    let source = Entities(core::array::from_fn(|i| TargetKey::Entity(i as u64)));
+    let mut slots = [EqsQuerySlot::default()];
+    let mut results = [EqsResult::default(); K];
+    let mut order = [0];
+    let mut pool = EqsPool::from_buffers(
+        1,
+        K,
+        EqsBuffers {
+            slots: &mut slots,
+            results: &mut results,
+            active_order: &mut order,
+        },
+    )
+    .unwrap();
+    pool.submit(
+        EqsRequest {
+            agent: AgentId(1),
+            top_k: K as u16,
+            timeout: TickDelta(5),
+            restart_policy: EqsRestartPolicy::FailOnChange,
+        },
+        source.candidates().0,
+        Tick(0),
+    )
+    .unwrap();
+    pool.step_queries(
+        Tick(0),
+        K as u32,
+        &source,
+        |_, key| {
+            let TargetKey::Entity(i) = key else {
+                unreachable!()
+            };
+            UtilityValue::try_new((K - i as usize) as f32).ok()
+        },
+        &mut [],
+    )
+    .unwrap();
+    let mut saved = [EqsQuerySlot::default()];
+    let mut finalists = [EqsResult::default(); K];
+    let mut snap = EqsSnapshot::from_buffers(
+        1,
+        K,
+        EqsSnapshotBuffers {
+            slots: &mut saved,
+            results: &mut finalists,
+        },
+    )
+    .unwrap();
+    pool.capture(&mut snap).unwrap();
+    assert_eq!(snap.slots[0].top_k_len, K as u16);
+    pool.prepare_restore(&snap).unwrap();
+    let mut bytes = [0; 8192];
+    let n = encode_eqs_checkpoint(&snap, &mut bytes).unwrap();
+    decode_eqs_checkpoint_into(&bytes[..n], &mut snap).unwrap();
+    snap.results[K - 1].target = snap.results[0].target;
+    assert!(matches!(
+        pool.prepare_restore(&snap),
+        Err(SpatialError::InvalidField)
+    ));
+    // The decoder checks the keys independently of the stale digest. Strictly
+    // decreasing scores mean the duplicate still satisfies ranking order.
+    let n = encode_eqs_checkpoint(&snap, &mut bytes).unwrap();
+    assert_eq!(
+        decode_eqs_checkpoint_into(&bytes[..n], &mut snap),
+        Err(SpatialError::InvalidField)
+    );
 }

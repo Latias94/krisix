@@ -1050,3 +1050,266 @@ fn grid_delta_token_expires_on_metadata_change() {
     field.mark_dirty();
     publish_grid_delta_restore(&mut field, token);
 }
+
+fn portal_grid(spare: usize) -> ChunkedGridField<'static> {
+    let mut field = ChunkedGridField::new_owned(GridConfig {
+        chunk_size: 4,
+        chunks_x: 2,
+        floors: 2,
+        layers: 2,
+        max_portals: 3,
+        tile_pool_pages: 16 + spare,
+        ..config()
+    })
+    .unwrap();
+    let to = field.local_to_cell(1, 1, 1).unwrap();
+    let a = field.local_to_cell(0, 0, 5).unwrap();
+    let b = field.local_to_cell(0, 0, 6).unwrap();
+    for layer in 0..2 {
+        field.set_cell(layer, to, value(4.0)).unwrap();
+        field
+            .set_cell(layer, b, value(8.0 + f32::from(layer)))
+            .unwrap();
+    }
+    for (from, to) in [(to, a), (b, to), (a, to)] {
+        field
+            .add_portal(FloorPortal {
+                from,
+                to,
+                weight: NormalizedScore::ONE,
+            })
+            .unwrap();
+    }
+    field
+}
+
+#[test]
+fn grid_single_unit_portal_resume_snapshot_checkpoint_and_delta() {
+    let _guard = DeterministicFpGuard::enter();
+    let tick = Tick(9);
+    let mut full = portal_grid(0);
+    assert_eq!(full.step_slice(tick, u32::MAX, SimdMode::Auto), Ok(134));
+    let mut sliced = portal_grid(16);
+    let mut base = sliced.alloc_snapshot().unwrap();
+    sliced.capture(&mut base).unwrap();
+    for _ in 0..128 {
+        assert_eq!(sliced.step_slice(tick, 1, SimdMode::Auto), Ok(1));
+        assert_eq!(sliced.portal_cursor(), 0);
+        assert!(!sliced.has_staged_commit());
+    }
+    let before = sliced.canonical_digest();
+    assert_eq!(sliced.step_slice(tick, 1, SimdMode::Auto), Ok(1));
+    assert_eq!(sliced.portal_cursor(), 1);
+    assert_eq!(sliced.metadata().portal_net, -1.0);
+    let middle = sliced.canonical_digest();
+    assert_ne!(before, middle);
+    let mut snap = sliced.alloc_snapshot().unwrap();
+    sliced.capture_with_digest(&mut snap).unwrap();
+    let delta = delta_bytes(&base, &sliced);
+    let mut peer = portal_grid(8);
+    let mut pinned = peer.alloc_snapshot().unwrap();
+    peer.capture(&mut pinned).unwrap();
+    apply_delta(&mut peer, &delta, &sliced);
+    assert_eq!(peer.free_pages(), 0);
+    assert_eq!(peer.retained_snapshot_pages(), 8);
+    peer.recycle(&mut pinned);
+    assert_eq!(peer.free_pages(), 8);
+    let mut bytes = vec![0; grid_checkpoint_len(&sliced).unwrap()];
+    encode_grid_checkpoint(&sliced, &mut bytes).unwrap();
+    let mut wire = ChunkedGridField::new_owned(GridConfig {
+        layout_skew: FieldLayoutSkew(13),
+        ..sliced.config()
+    })
+    .unwrap();
+    wire.capture(&mut pinned).unwrap();
+    let token = prepare_grid_wire_restore(&wire, &bytes).unwrap();
+    publish_grid_wire_restore(&mut wire, token);
+    assert_eq!(wire.free_pages(), 0);
+    assert_eq!(wire.retained_snapshot_pages(), 16);
+    wire.try_recycle(&mut pinned).unwrap();
+    assert_eq!(wire.free_pages(), 16);
+    assert_eq!(wire.canonical_digest(), middle);
+
+    sliced.step_slice(tick, 5, SimdMode::Auto).unwrap();
+    assert_eq!(sliced.canonical_digest(), full.canonical_digest());
+    sliced.restore(&snap).unwrap();
+    assert_eq!(sliced.canonical_digest(), middle);
+    sliced.recycle(&mut snap);
+    sliced.recycle(&mut base);
+    for cursor in 1..=5 {
+        for field in [&mut sliced, &mut wire, &mut peer] {
+            assert!(field.is_slice_in_progress());
+            assert_eq!(field.portal_cursor(), cursor);
+            assert_eq!(field.step_slice(tick, 1, SimdMode::Auto), Ok(1));
+        }
+        assert_eq!(wire.canonical_digest(), sliced.canonical_digest());
+        assert_eq!(peer.canonical_digest(), sliced.canonical_digest());
+    }
+    let staged = full.canonical_digest();
+    full.commit(Tick(10)).unwrap();
+    let to = full.local_to_cell(1, 1, 1).unwrap();
+    // Clamping the first negative transfer early would give 1.0 here.
+    assert_eq!(full.sample(0, to).unwrap().value, UtilityValue::ZERO);
+    for field in [&mut sliced, &mut wire, &mut peer] {
+        assert!(field.has_staged_commit());
+        assert_eq!(field.portal_cursor(), 0);
+        assert_eq!(field.canonical_digest(), staged);
+        field.commit(Tick(10)).unwrap();
+        assert_eq!(field.canonical_digest(), full.canonical_digest());
+    }
+}
+
+#[test]
+fn portal_cow_preflight_only_counts_completed_destinations_in_budget() {
+    let _guard = DeterministicFpGuard::enter();
+    let mut field = portal_grid(1);
+    let mut snap = field.alloc_snapshot().unwrap();
+    assert_eq!(field.step_slice(Tick(0), 129, SimdMode::Auto), Ok(129));
+    field.capture_with_digest(&mut snap).unwrap();
+    assert_eq!(
+        field.step_slice(Tick(0), 2, SimdMode::Auto),
+        Err(SpatialError::CapacityExceeded)
+    );
+    assert_eq!(Some(field.canonical_digest()), snap.canonical_digest());
+    assert_eq!(field.portal_cursor(), 1);
+    assert_eq!(field.free_pages(), 1);
+    assert_eq!(field.step_slice(Tick(0), 1, SimdMode::Auto), Ok(1));
+    assert_eq!(field.free_pages(), 0);
+    assert_eq!(
+        field.step_slice(Tick(0), 1, SimdMode::Auto),
+        Err(SpatialError::CapacityExceeded)
+    );
+    field.recycle(&mut snap);
+    assert_eq!(field.step_slice(Tick(0), 4, SimdMode::Auto), Ok(4));
+    assert!(field.has_staged_commit());
+}
+
+#[test]
+fn grid_delta_rejects_redundant_front_and_partial_back_on_full_pool() {
+    let mut field = ChunkedGridField::new_owned(GridConfig {
+        chunk_size: 4,
+        ..config()
+    })
+    .unwrap();
+    field.fill_open_layer(0, UtilityValue::ONE).unwrap();
+    field.step_slice(Tick(0), 3, SimdMode::Auto).unwrap();
+    let mut snap = field.alloc_snapshot().unwrap();
+    field.capture_with_digest(&mut snap).unwrap();
+    assert_eq!(field.free_pages(), 0);
+    let clean = delta_bytes(&snap, &field);
+    assert_eq!(clean.len(), DELTA_FRONT + 8);
+    prepare_grid_delta_restore(&field, &clean).unwrap();
+    for (offset, len) in [(DELTA_FRONT, 16), (DELTA_FRONT + 4, 3)] {
+        let mut bad = clean.clone();
+        bad[offset..offset + 4].copy_from_slice(&1_u32.to_le_bytes());
+        let mut tile = [0; TILE_BYTES];
+        tile[4..4 + 4 * len]
+            .as_chunks_mut::<4>()
+            .0
+            .fill(1.0_f32.to_le_bytes());
+        bad.splice(offset + 4..offset + 4, tile);
+        assert!(matches!(
+            prepare_grid_delta_restore(&field, &bad),
+            Err(SpatialError::InvalidField)
+        ));
+        assert_eq!(Some(field.canonical_digest()), snap.canonical_digest());
+    }
+    field.recycle(&mut snap);
+}
+
+#[test]
+fn eqs_maximum_top_k_checks_full_keys_and_the_last_index() {
+    let mut items: alloc::vec::Vec<_> = (0..u16::MAX)
+        .map(|i| EqsResult {
+            target: TargetKey::Entity(u64::from(i)),
+            score: value(f32::from(u16::MAX - i)),
+        })
+        .collect();
+    // These have the same hash as Entity(0), but are different targets.
+    items[1].target = TargetKey::None;
+    items[2].target = TargetKey::Cell(krisix::identity::CellKey {
+        chunk_x: 0,
+        chunk_y: 0,
+        floor: 0,
+        local_x: 0,
+        local_y: 0,
+    });
+    crate::eqs::validate_finalists(&items).unwrap();
+    items.last_mut().unwrap().target = TargetKey::Entity(0);
+    assert_eq!(
+        crate::eqs::validate_finalists(&items),
+        Err(SpatialError::InvalidField)
+    );
+}
+
+#[test]
+fn grid_cow_reserves_exact_wrapped_rows_and_portal_overlap() {
+    let _guard = DeterministicFpGuard::enter();
+    let mut field = ChunkedGridField::new_owned(GridConfig {
+        chunk_size: 2,
+        chunks_x: 5,
+        max_portals: 3,
+        tile_pool_pages: 12,
+        ..config()
+    })
+    .unwrap();
+    // The wrapped slice touches tiles 4 and 0. The final slice writes tile 4
+    // via both the stencil and a portal, plus two destinations in tile 0.
+    for x in [0, 1, 8] {
+        field
+            .add_portal(FloorPortal {
+                from: field.local_to_cell(0, 0, 9).unwrap(),
+                to: field.local_to_cell(0, 1, x).unwrap(),
+                weight: NormalizedScore::ONE,
+            })
+            .unwrap();
+    }
+    let mut snap = field.alloc_snapshot().unwrap();
+    assert_eq!(field.step_slice(Tick(0), 9, SimdMode::Auto), Ok(9));
+    field.capture(&mut snap).unwrap();
+    assert_eq!(field.step_slice(Tick(0), 2, SimdMode::Auto), Ok(2));
+    assert_eq!(field.retained_snapshot_pages(), 2);
+    field.recycle(&mut snap);
+    assert_eq!(field.step_slice(Tick(0), 8, SimdMode::Auto), Ok(8));
+    field.capture(&mut snap).unwrap();
+    assert_eq!(field.step_slice(Tick(0), 4, SimdMode::Auto), Ok(4));
+    assert!(field.has_staged_commit());
+    assert_eq!(field.retained_snapshot_pages(), 2);
+    field.restore(&snap).unwrap();
+    assert_eq!(field.free_pages(), 2);
+    field.recycle(&mut snap);
+}
+
+#[test]
+fn grid_rejects_impossible_portal_progress_even_with_matching_digests() {
+    let mut field = portal_grid(8);
+    let mut base = field.alloc_snapshot().unwrap();
+    field.capture(&mut base).unwrap();
+    field.step_slice(Tick(1), 129, SimdMode::Auto).unwrap();
+    let mut meta = field.metadata();
+    let receiver = portal_grid(0);
+    for (cursor, net) in [
+        (6, 0.0),
+        (0, 1.0),
+        (2, 1.0),
+        (1, -0.0),
+        (1, f64::NAN),
+        (1, f64::INFINITY),
+    ] {
+        meta.portal_cursor = cursor;
+        meta.portal_net = net;
+        field.install_wire_metadata(meta, None, 3);
+        let mut bytes = vec![0; grid_checkpoint_len(&field).unwrap()];
+        encode_grid_checkpoint(&field, &mut bytes).unwrap();
+        assert!(matches!(
+            prepare_grid_wire_restore(&receiver, &bytes),
+            Err(SpatialError::InvalidField)
+        ));
+        let delta = delta_bytes(&base, &field);
+        assert!(matches!(
+            prepare_grid_delta_restore(&receiver, &delta),
+            Err(SpatialError::InvalidField)
+        ));
+    }
+    field.recycle(&mut base);
+}
