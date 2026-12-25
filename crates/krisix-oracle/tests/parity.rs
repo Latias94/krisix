@@ -530,6 +530,8 @@ fn m4_portable_wire_v1_roundtrip_is_bit_exact_across_simd_modes_and_isa() {
     }
 }
 
+#[path = "support/integrated_world.rs"]
+mod integrated_world;
 #[path = "parity/relay.rs"]
 mod relay;
 #[path = "support/wire.rs"]
@@ -541,11 +543,12 @@ fn physical_cross_isa_relay_packet() {
     let emit = std::env::var_os("KRISIX_RELAY_EMIT");
     let verify = std::env::var_os("KRISIX_RELAY_VERIFY");
     assert!(emit.is_none() || verify.is_none(), "choose one relay mode");
+    let modes = &[SimdMode::Scalar4, SimdMode::Wide4, SimdMode::Auto];
     if let Some(dir) = verify {
-        relay::Packet::read(dir.as_ref()).verify(&[SimdMode::Scalar4, SimdMode::Auto]);
+        relay::Packet::read(dir.as_ref()).verify(modes);
     } else {
         let packet = relay::Packet::produce();
-        packet.verify(&[SimdMode::Scalar4, SimdMode::Wide4, SimdMode::Auto]);
+        packet.verify(modes);
         if let Some(dir) = emit {
             packet.write(dir.as_ref());
         }

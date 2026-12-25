@@ -1,5 +1,6 @@
 //! Combined-arms cross-extension chaos, Factorio "Heavy Mode", Photon Quantum Tile-CoW
 //! dirty-tracking completeness oracle, and Unreal/Fluid-HTN/BT.CPP joint-barrier torture tests.
+#![forbid(unsafe_code)]
 
 use krisix::{
     prelude::*,

@@ -226,9 +226,8 @@ jobs:
             cargo test --locked --target wasm32-wasip1 --lib \
             -p krisix -p krisix-spatial -p krisix-htn -p krisix-cook --all-features
           RUSTFLAGS="-C target-feature=+simd128" cargo test --locked --target wasm32-wasip1 -p krisix-oracle --no-run \
-            --test contracts --test m2_spatial --test m3_htn --test m4_wire_and_cook \
-            --test orthogonal_torture --test parity --test real_world_issues --test torture
-          for suite in contracts m2_spatial m3_htn m4_wire_and_cook orthogonal_torture parity real_world_issues torture; do
+            --test core_and_contracts --test extensions_and_wire --test parity --test torture_suite
+          for suite in core_and_contracts extensions_and_wire parity torture_suite; do
             WASM_BIN=$(find target/wasm32-wasip1/debug -name "${suite}-*.wasm" -type f -print0 | xargs -0 ls -t | head -n 1)
             test -n "$WASM_BIN"
             echo "=== wasmtime 32-bit +simd128: $suite ==="
@@ -402,4 +401,4 @@ jobs:
           cargo miri test --locked -p krisix-cook --lib --all-features
 
       - name: Run small contract tests under Miri
-        run: cargo miri test --locked -p krisix-oracle --test contracts
+        run: cargo miri test --locked -p krisix-oracle --test core_and_contracts -- "contracts::"

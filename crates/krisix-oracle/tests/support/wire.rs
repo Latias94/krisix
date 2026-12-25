@@ -1,4 +1,6 @@
 //! Shared authoring fixtures and required-section codecs for the wire and parity suites.
+#![forbid(unsafe_code)]
+
 use krisix::{
     brain::{
         ActionDeliveryPolicy, Aggregation, CompareOp, InputSource, ResponseCurve, SlotValue,

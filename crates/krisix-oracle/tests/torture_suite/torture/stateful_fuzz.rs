@@ -9,6 +9,7 @@
 //! - Post-freeze async input preservation across `plan_tick -> publish_commit`.
 //! - Full teardown zero-leak (`despawn_agent` for all live agents -> 0 live agents, 0 leases).
 //! - Rollback replay bit-exactness and cross-SIMD / multi-worker parity.
+#![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
 
