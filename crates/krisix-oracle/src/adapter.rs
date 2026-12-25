@@ -7,21 +7,23 @@ use std::collections::BTreeMap;
 
 use krisix::{
     brain::{
-        Aggregation, CompareOp, CompiledBrain, CompletionMatch, InputSource, ResponseCurve,
-        SlotValue, SlotWriteOp, TransitionTrigger, UnavailableProbePolicy,
+        ActionDeliveryPolicy, Aggregation, CompareOp, CompiledBrain, CompletionMatch, InputSource,
+        ResponseCurve, SlotValue, SlotWriteOp, TransitionTrigger, UnavailableProbePolicy,
     },
     error::KrisixError,
-    identity::{ActionId, AgentId, CellKey, ChannelId, InputKey, SlotId, TargetKey},
-    intent::UnhandledCompletionPolicy,
+    identity::{ActionId, AgentId, CellKey, ChannelId, InputKey, ScopeId, SlotId, TargetKey},
+    intent::{EffectDelivery, EffectId, ExitReason, IntentEvent, UnhandledCompletionPolicy},
     pipeline::Kernel,
     score::NormalizedScore,
+    tick::Tick,
     world::{Candidate, CandidateBatch, ProbeResult, SpatialProbe, WorldView},
 };
 
 use crate::m1_ref::{
     RefAction, RefAgg, RefBrain, RefCmpOp, RefCommittedState, RefConsideration, RefCurve,
-    RefInputSource, RefLease, RefPool, RefScope, RefSlotVal, RefSlotWrite, RefSlotWriteOp,
-    RefTarget, RefTransition, RefTrigger, RefUnhandledPolicy, RefWorld,
+    RefDeliveryPolicy, RefEffectDelivery, RefExitReason, RefInputSource, RefIntentEvent, RefLease,
+    RefPool, RefScope, RefSlotVal, RefSlotWrite, RefSlotWriteOp, RefTarget, RefTransition,
+    RefTrigger, RefUnhandledPolicy, RefWorld,
 };
 
 /// Simple deterministic SplitMix64 generator for seeded model checking.
@@ -252,6 +254,13 @@ pub fn to_ref_brain(brain: &CompiledBrain<'_>) -> RefBrain {
                 max_duration: a.max_duration_ticks.map(|d| d.0),
                 quota_pool: a.quota_pool.map(|p| p.0),
                 quota_lease_ticks: a.quota_lease_ticks.0,
+                delivery: match a.delivery {
+                    ActionDeliveryPolicy::Continuous => RefDeliveryPolicy::Continuous,
+                    ActionDeliveryPolicy::DeduplicatedEdge => RefDeliveryPolicy::DeduplicatedEdge,
+                    ActionDeliveryPolicy::DeferredUntilSettlement => {
+                        RefDeliveryPolicy::DeferredUntilSettlement
+                    }
+                },
             }
         })
         .collect();
@@ -455,6 +464,132 @@ pub fn extract_kernel_state(
         agents,
         leases,
         stale_feedback,
+        committed_events: Vec::new(),
+    }
+}
+
+/// Convert a `RefTarget` back into a production [TargetKey] for `EffectId` verification.
+pub fn from_ref_target(t: RefTarget) -> TargetKey {
+    match t {
+        RefTarget::None => TargetKey::None,
+        RefTarget::Entity(id) => TargetKey::Entity(id),
+        RefTarget::Cell(chunk_x, chunk_y, floor, local_x, local_y) => TargetKey::Cell(CellKey {
+            chunk_x,
+            chunk_y,
+            floor,
+            local_x,
+            local_y,
+        }),
+        RefTarget::Slot(id) => TargetKey::Slot(SlotId(id)),
+    }
+}
+
+/// Assert that production [Kernel::committed_events] matches independent [RefIntentEvent]s
+/// including exact event order, exit reasons, and `EffectDelivery` (`EffectId` included).
+pub fn assert_committed_events_match(
+    kernel: &Kernel<'_, '_>,
+    expected: &[RefIntentEvent],
+    context: &str,
+) {
+    let actual = kernel.committed_events();
+    assert_eq!(
+        actual.len(),
+        expected.len(),
+        "{context}: committed_events length mismatch (actual={actual:?}, expected={expected:?})"
+    );
+    for (idx, (act, exp)) in actual.iter().zip(expected.iter()).enumerate() {
+        match (*act, *exp) {
+            (
+                IntentEvent::Exit(key, reason),
+                RefIntentEvent::Exit {
+                    agent,
+                    activation,
+                    channel,
+                    execution,
+                    reason: exp_reason,
+                },
+            ) => {
+                assert_eq!(
+                    (
+                        key.agent.0,
+                        key.activation.0,
+                        key.channel.0,
+                        key.execution.0
+                    ),
+                    (agent, activation, channel, execution),
+                    "{context}: event[{idx}] exit key mismatch"
+                );
+                let act_ref_reason = match reason {
+                    ExitReason::Success => RefExitReason::Success,
+                    ExitReason::Failure => RefExitReason::Failure,
+                    ExitReason::Preempted => RefExitReason::Preempted,
+                    ExitReason::Invalidated => RefExitReason::Invalidated,
+                };
+                assert_eq!(
+                    act_ref_reason, exp_reason,
+                    "{context}: event[{idx}] exit reason mismatch"
+                );
+            }
+            (
+                IntentEvent::Enter(slot, delivery),
+                RefIntentEvent::Enter {
+                    agent,
+                    activation,
+                    channel,
+                    execution,
+                    action,
+                    target,
+                    resources,
+                    delivery: exp_delivery,
+                },
+            ) => {
+                assert_eq!(
+                    (
+                        slot.key.agent.0,
+                        slot.key.activation.0,
+                        slot.key.channel.0,
+                        slot.key.execution.0,
+                        slot.action.0,
+                        to_ref_target(slot.target),
+                        slot.resources.0,
+                    ),
+                    (
+                        agent, activation, channel, execution, action, target, resources
+                    ),
+                    "{context}: event[{idx}] enter slot mismatch"
+                );
+                match (delivery, exp_delivery) {
+                    (EffectDelivery::Continuous, RefEffectDelivery::Continuous)
+                    | (
+                        EffectDelivery::DeferredUntilSettlement,
+                        RefEffectDelivery::DeferredUntilSettlement,
+                    ) => {}
+                    (
+                        EffectDelivery::DeduplicatedEdge { effect_id },
+                        RefEffectDelivery::DeduplicatedEdge {
+                            origin_tick,
+                            scope,
+                            edge_ordinal,
+                        },
+                    ) => {
+                        let expected_id = EffectId::from_edge(
+                            Tick(origin_tick),
+                            AgentId(agent),
+                            ScopeId(scope),
+                            ActionId(action),
+                            from_ref_target(target),
+                            edge_ordinal,
+                        );
+                        assert_eq!(
+                            effect_id, expected_id,
+                            "{context}: event[{idx}] DeduplicatedEdge EffectId mismatch"
+                        );
+                    }
+                    (a, e) => panic!("{context}: event[{idx}] delivery mismatch: {a:?} != {e:?}"),
+                }
+            }
+            (a, e) => panic!("{context}: event[{idx}] kind mismatch: {a:?} != {e:?}"),
+        }
     }
 }
 
@@ -501,4 +636,5 @@ pub fn assert_matches_reference(
             "{context}: lease {lid} owner mismatch"
         );
     }
+    assert_committed_events_match(kernel, &expected.committed_events, context);
 }

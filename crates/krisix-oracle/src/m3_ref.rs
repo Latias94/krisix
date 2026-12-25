@@ -278,3 +278,149 @@ pub fn ref_plan_exhaustive(
         incumbent_mtr,
     )
 }
+
+/// Independent effect timing classification for HTN execution verification.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RefEffectType {
+    /// Applied during planning shadow search only; never mutates committed facts.
+    PlanOnly,
+    /// Applied during planning shadow search AND on committed step completion.
+    PlanAndExecute,
+}
+
+/// Independent primitive effect paired with its execution timing class.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RefExecEffect {
+    /// Underlying fact mutation.
+    pub eff: RefEff,
+    /// Whether this mutation commits on step completion.
+    pub effect_type: RefEffectType,
+}
+
+/// Independent execution specification for one primitive HTN step.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RefExecSpec {
+    /// Executing conditions that must remain true while the step is active.
+    pub exec_conds: Vec<RefCond>,
+    /// Typed effects (`PlanOnly` + `PlanAndExecute`).
+    pub effects: Vec<RefExecEffect>,
+}
+
+/// Independent settlement outcome for one tick of HTN step execution.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RefStepSettlement {
+    /// No settlement edge this tick; preserve current in-flight flag.
+    None,
+    /// Core accepted or renewed the active step in flight.
+    AcceptedInFlight,
+    /// Core completed the active step.
+    StepCompleted,
+    /// Core rejected the proposal before execution started.
+    Rejected,
+    /// Core cancelled or preempted the in-flight execution.
+    Cancelled,
+}
+
+/// Independent active-plan execution state for differential verification of `exec_conds`
+/// and `PlanOnly` vs `PlanAndExecute` effects.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RefExecState {
+    /// Committed world facts.
+    pub facts: Vec<RefFact>,
+    /// Active plan steps (`exec_spec` per step).
+    pub steps: Vec<RefExecSpec>,
+    /// Current step cursor (`0..=steps.len()`).
+    pub cursor: usize,
+    /// Whether the active plan ends at a `PausePlan` boundary.
+    pub is_paused: bool,
+    /// Whether an active plan is currently installed.
+    pub has_active_plan: bool,
+    /// Whether the current step is currently in flight in Core.
+    pub in_flight: bool,
+    /// Sticky invalidation waiting for Core to settle the in-flight step.
+    pub invalidated_awaiting_settlement: bool,
+}
+
+impl RefExecState {
+    /// Evaluate `exec_conds` of the current active step against committed `facts`.
+    pub fn executing_conditions_hold(&self) -> bool {
+        if !self.has_active_plan {
+            return true;
+        }
+        let Some(step) = self.steps.get(self.cursor) else {
+            return true;
+        };
+        step.exec_conds.iter().all(|c| c.holds(&self.facts))
+    }
+
+    /// Apply one tick of HTN settlement and `exec_conds` monitoring independently of `krisix-htn`.
+    ///
+    /// Returns `true` if invalidation triggered on this tick.
+    pub fn step_commit(&mut self, settlement: RefStepSettlement) -> Result<bool, &'static str> {
+        let pre_invalidate = self.has_active_plan
+            && !matches!(settlement, RefStepSettlement::StepCompleted)
+            && !self.executing_conditions_hold();
+
+        match settlement {
+            RefStepSettlement::None => {}
+            RefStepSettlement::AcceptedInFlight => {
+                if !self.has_active_plan || self.cursor >= self.steps.len() {
+                    return Err("InvalidSettlement");
+                }
+                self.in_flight = true;
+            }
+            RefStepSettlement::Rejected => {
+                if self.in_flight {
+                    return Err("InvalidSettlement");
+                }
+            }
+            RefStepSettlement::Cancelled => {
+                if !self.in_flight || !self.has_active_plan || self.cursor >= self.steps.len() {
+                    return Err("InvalidSettlement");
+                }
+                self.in_flight = false;
+            }
+            RefStepSettlement::StepCompleted => {
+                if !self.in_flight || !self.has_active_plan || self.cursor >= self.steps.len() {
+                    return Err("InvalidSettlement");
+                }
+                self.in_flight = false;
+                let effects = self.steps[self.cursor].effects.clone();
+                for eff in effects {
+                    if eff.effect_type == RefEffectType::PlanAndExecute {
+                        eff.eff.apply(&mut self.facts);
+                    }
+                }
+                self.cursor += 1;
+                if self.cursor >= self.steps.len() && !self.is_paused {
+                    self.clear_active_plan();
+                }
+            }
+        }
+
+        let mut invalidated_now = false;
+        if self.has_active_plan
+            && (self.invalidated_awaiting_settlement
+                || pre_invalidate
+                || (matches!(settlement, RefStepSettlement::StepCompleted)
+                    && !self.executing_conditions_hold()))
+        {
+            invalidated_now = true;
+            if self.in_flight {
+                self.invalidated_awaiting_settlement = true;
+            } else {
+                self.clear_active_plan();
+            }
+        }
+        Ok(invalidated_now)
+    }
+
+    fn clear_active_plan(&mut self) {
+        self.has_active_plan = false;
+        self.steps.clear();
+        self.cursor = 0;
+        self.is_paused = false;
+        self.in_flight = false;
+        self.invalidated_awaiting_settlement = false;
+    }
+}

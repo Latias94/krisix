@@ -183,3 +183,97 @@ pub fn wire_with_support(
         sections,
     ))
 }
+
+/// Independent error type for pure `BTreeMap`-based `KRISIXDL` reference delta application.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefDeltaError {
+    /// Input IDs or coordinates were not strictly ascending.
+    UnsortedOrDuplicate,
+    /// Attempted to remove a key absent from the base state.
+    MissingKey,
+    /// Upserted entry is byte-for-byte identical to the existing base entry.
+    RedundantEntry,
+    /// Same key appeared in both removal and upsert lists.
+    ConflictingKey,
+}
+
+/// Independent `BTreeMap`-semantics reference model for Core `KRISIXDL` agent map updates.
+///
+/// Enforces strictly sorted unique `removed` and `upserted` IDs, rejects missing removals,
+/// conflicting remove+upsert keys, and redundant no-op updates.
+pub fn ref_apply_core_delta_map<V: Clone + PartialEq>(
+    base: &std::collections::BTreeMap<u64, V>,
+    removed: &[u64],
+    upserted: &[(u64, V)],
+) -> Result<std::collections::BTreeMap<u64, V>, RefDeltaError> {
+    for pair in removed.windows(2) {
+        if pair[0] >= pair[1] {
+            return Err(RefDeltaError::UnsortedOrDuplicate);
+        }
+    }
+    for pair in upserted.windows(2) {
+        if pair[0].0 >= pair[1].0 {
+            return Err(RefDeltaError::UnsortedOrDuplicate);
+        }
+    }
+    let mut out = base.clone();
+    let mut removed_set = std::collections::BTreeSet::new();
+    for &id in removed {
+        if out.remove(&id).is_none() {
+            return Err(RefDeltaError::MissingKey);
+        }
+        removed_set.insert(id);
+    }
+    for (id, value) in upserted {
+        if removed_set.contains(id) {
+            return Err(RefDeltaError::ConflictingKey);
+        }
+        if base.get(id) == Some(value) {
+            return Err(RefDeltaError::RedundantEntry);
+        }
+        out.insert(*id, value.clone());
+    }
+    Ok(out)
+}
+
+/// Logical spatial tile coordinate `(chunk_x, chunk_y, floor)`.
+pub type RefTileCoord = (i32, i32, u16);
+
+/// Independent `BTreeMap`-semantics reference model for Spatial Grid `KRISIXDL` tile deltas.
+///
+/// Enforces strictly sorted `(chunk_x, chunk_y, floor)` keys, rejects removing an absent tile,
+/// rejects conflicting remove+upsert coords, and rejects redundant unchanged tile payloads.
+pub fn ref_apply_grid_delta_tiles<V: Clone + PartialEq>(
+    base: &std::collections::BTreeMap<RefTileCoord, V>,
+    removed: &[RefTileCoord],
+    upserted: &[(RefTileCoord, V)],
+) -> Result<std::collections::BTreeMap<RefTileCoord, V>, RefDeltaError> {
+    for pair in removed.windows(2) {
+        if pair[0] >= pair[1] {
+            return Err(RefDeltaError::UnsortedOrDuplicate);
+        }
+    }
+    for pair in upserted.windows(2) {
+        if pair[0].0 >= pair[1].0 {
+            return Err(RefDeltaError::UnsortedOrDuplicate);
+        }
+    }
+    let mut out = base.clone();
+    let mut removed_set = std::collections::BTreeSet::new();
+    for &coord in removed {
+        if out.remove(&coord).is_none() {
+            return Err(RefDeltaError::MissingKey);
+        }
+        removed_set.insert(coord);
+    }
+    for (coord, payload) in upserted {
+        if removed_set.contains(coord) {
+            return Err(RefDeltaError::ConflictingKey);
+        }
+        if base.get(coord) == Some(payload) {
+            return Err(RefDeltaError::RedundantEntry);
+        }
+        out.insert(*coord, payload.clone());
+    }
+    Ok(out)
+}

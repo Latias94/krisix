@@ -9,6 +9,7 @@ use krisix_oracle::reference;
 use verim::fp_guard::DeterministicFpGuard;
 
 mod decisions;
+mod doc_recipes;
 mod hostile_matrix;
 mod m1_contracts;
 
