@@ -1,5 +1,7 @@
-//! Differential checks over structured wire mutations.
+//! Differential checks over structured wire mutations and M1 torture qualification.
 #![forbid(unsafe_code)]
+
+mod m1_torture;
 
 use krisix::wire::*;
 use krisix_cook::CookedBrain;

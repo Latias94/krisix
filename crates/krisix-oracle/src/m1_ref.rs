@@ -1,0 +1,1531 @@
+//! Independent pure-`std` scalar reference interpreter for the M1 decision kernel.
+//!
+//! Shares ZERO decision, scoring, scheduling, or arbitration code with `krisix` or `verim`.
+
+use core::cmp::{Ordering, Reverse};
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::reference;
+
+/// Independent target representation matching declaration tie-break order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RefTarget {
+    /// Untargeted.
+    None,
+    /// World entity ID.
+    Entity(u64),
+    /// Logical grid cell `(chunk_x, chunk_y, floor, local_x, local_y)`.
+    Cell(i32, i32, u16, u16, u16),
+    /// Reservable slot ID.
+    Slot(u32),
+}
+
+/// Independent slot value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefSlotVal {
+    /// Boolean flag.
+    Bool(bool),
+    /// Signed integer.
+    Int(i32),
+    /// Canonical score bit pattern.
+    Score(u32),
+    /// Target key.
+    Target(RefTarget),
+}
+
+/// Independent slot write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RefSlotWrite {
+    /// Persistent (`true`) or transient (`false`).
+    pub persistent: bool,
+    /// Slot index.
+    pub index: u16,
+    /// Set value or saturating int delta.
+    pub op: RefSlotWriteOp,
+}
+
+/// Independent slot mutation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefSlotWriteOp {
+    /// Constant assignment.
+    Set(RefSlotVal),
+    /// Saturating integer add.
+    AddInt(i32),
+}
+
+/// Independent input source.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RefInputSource {
+    /// Agent-only input key.
+    Agent(u16),
+    /// Target-paired input key.
+    TargetPaired(u16),
+    /// Spatial probe with optional fallback score (`None` rejects candidate).
+    SpatialProbe {
+        /// Probe kind.
+        kind: u16,
+        /// Optional fallback score when unavailable.
+        fallback: Option<f32>,
+    },
+}
+
+/// Independent curve specification.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RefCurve {
+    /// Linear interpolation with exact endpoints.
+    Linear {
+        /// Output at `t == 0`.
+        y0: f32,
+        /// Output at `t == 1`.
+        y1: f32,
+    },
+    /// Threshold step.
+    Step {
+        /// Split threshold.
+        threshold: f32,
+        /// Output for `t < threshold`.
+        below: f32,
+        /// Output for `t >= threshold`.
+        above: f32,
+    },
+    /// Cubic smoothstep.
+    Smoothstep {
+        /// Output at `t == 0`.
+        y0: f32,
+        /// Output at `t == 1`.
+        y1: f32,
+    },
+    /// Positive integer monomial `t^exponent`.
+    Polynomial {
+        /// Exponent `>= 1`.
+        exponent: u8,
+        /// Output at `t == 0`.
+        y0: f32,
+        /// Output at `t == 1`.
+        y1: f32,
+    },
+    /// Rational sigmoid `g(u) = ((1 + k) * u) / (1 + k * |u|)`.
+    RationalSigmoid {
+        /// Steepness `k >= 0`.
+        k: f32,
+        /// Output at `t == 0`.
+        y0: f32,
+        /// Output at `t == 1`.
+        y1: f32,
+    },
+    /// Piecewise-linear lookup table.
+    BakedLut(Vec<f32>),
+}
+
+/// Independent consideration definition.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RefConsideration {
+    /// Input source.
+    pub source: RefInputSource,
+    /// Domain lower clamp.
+    pub domain_min: f32,
+    /// Domain upper clamp.
+    pub domain_max: f32,
+    /// Response curve.
+    pub curve: RefCurve,
+}
+
+/// Independent aggregation rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefAgg {
+    /// Raw product.
+    Product,
+    /// Dave Mark's make-up compensated product.
+    CompensatedProduct,
+    /// Minimum score.
+    Minimum,
+}
+
+/// Independent action definition.
+#[derive(Debug, Clone)]
+pub struct RefAction {
+    /// Action identifier.
+    pub id: u16,
+    /// Target channel.
+    pub channel: u8,
+    /// Priority.
+    pub priority: u16,
+    /// Per-agent atomic resource mask.
+    pub resources: u32,
+    /// Whether targets are gathered from the world.
+    pub targeted: bool,
+    /// Aggregator.
+    pub aggregation: RefAgg,
+    /// Weight.
+    pub weight: f32,
+    /// Hysteresis multiplier (`>= 1.0`).
+    pub hysteresis_mul: f32,
+    /// Hysteresis additive bonus (`>= 0.0`).
+    pub hysteresis_add: f32,
+    /// Considerations in fixed authored order.
+    pub considerations: Vec<RefConsideration>,
+    /// Minimum commit duration.
+    pub min_commit: u32,
+    /// Cooldown duration after exit.
+    pub cooldown: u32,
+    /// Optional absolute execution deadline.
+    pub max_duration: Option<u32>,
+    /// Optional quota pool ID.
+    pub quota_pool: Option<u16>,
+    /// Quota lease duration.
+    pub quota_lease_ticks: u32,
+}
+
+/// Independent completion policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefUnhandledPolicy {
+    /// Stay in current scope.
+    Stay,
+    /// Transition to failure target or parent.
+    FailScope,
+    /// Fail the tick atomically.
+    Fault,
+}
+
+/// Independent comparison operator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefCmpOp {
+    /// `<`
+    Lt,
+    /// `<=`
+    Le,
+    /// `>`
+    Gt,
+    /// `>=`
+    Ge,
+}
+
+/// Independent transition trigger.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RefTrigger {
+    /// Match completion on channel (0 = Success, 1 = Failure, 2 = Any).
+    OnCompletion {
+        /// Channel ID.
+        channel: u8,
+        /// Optional action filter.
+        action: Option<u16>,
+        /// Required match kind (`0=Success, 1=Failure, 2=Any`).
+        match_kind: u8,
+    },
+    /// Match host event code.
+    OnEvent(u32),
+    /// Match agent-only input threshold.
+    OnInputThreshold {
+        /// Input key.
+        input: u16,
+        /// Operator.
+        op: RefCmpOp,
+        /// Threshold.
+        threshold: f32,
+    },
+    /// Match slot value.
+    OnSlotEquals {
+        /// Persistent or transient.
+        persistent: bool,
+        /// Slot index.
+        index: u16,
+        /// Expected value.
+        expected: RefSlotVal,
+    },
+    /// Unconditional.
+    Always,
+}
+
+/// Independent transition definition.
+#[derive(Debug, Clone)]
+pub struct RefTransition {
+    /// Source scope.
+    pub from: u16,
+    /// Destination scope.
+    pub to: u16,
+    /// Priority tier.
+    pub tier: u8,
+    /// Fine priority.
+    pub priority: u16,
+    /// Authored order.
+    pub declaration_order: u16,
+    /// Trigger condition.
+    pub trigger: RefTrigger,
+    /// Slot writes executed on transition.
+    pub writes: Vec<RefSlotWrite>,
+}
+
+/// Independent scope definition.
+#[derive(Debug, Clone)]
+pub struct RefScope {
+    /// Scope ID.
+    pub id: u16,
+    /// Optional parent scope.
+    pub parent: Option<u16>,
+    /// Depth from root.
+    pub depth: u16,
+    /// Eligible action IDs.
+    pub actions: Vec<u16>,
+    /// Outgoing transitions.
+    pub transitions: Vec<RefTransition>,
+    /// Unhandled completion policy.
+    pub unhandled: RefUnhandledPolicy,
+    /// Optional failure destination.
+    pub failure_target: Option<u16>,
+}
+
+/// Independent quota pool definition.
+#[derive(Debug, Clone, Copy)]
+pub struct RefPool {
+    /// Pool ID.
+    pub id: u16,
+    /// Maximum simultaneous holders.
+    pub capacity: u32,
+    /// Keyed per target `RefTarget::Slot(id)` when `true`.
+    pub keyed_by_target_slot: bool,
+}
+
+/// Independent compiled brain model.
+#[derive(Debug, Clone)]
+pub struct RefBrain {
+    /// Number of fixed channels.
+    pub num_channels: u8,
+    /// Initial scope.
+    pub root_scope: u16,
+    /// Default cadence period.
+    pub default_cadence: u32,
+    /// Scopes.
+    pub scopes: Vec<RefScope>,
+    /// Actions.
+    pub actions: Vec<RefAction>,
+    /// Transient initial values.
+    pub transient_inits: Vec<RefSlotVal>,
+    /// Persistent initial values.
+    pub persistent_inits: Vec<RefSlotVal>,
+    /// Global quota pools.
+    pub pools: Vec<RefPool>,
+}
+
+/// Independent frozen world observations for one tick.
+#[derive(Debug, Default, Clone)]
+pub struct RefWorld {
+    /// `(agent, target, input_key) -> f32` score in `[0, 1]`.
+    pub inputs: BTreeMap<(u64, RefTarget, u16), f32>,
+    /// `(agent, action) -> Vec<RefTarget>`.
+    pub candidates: BTreeMap<(u64, u16), Vec<RefTarget>>,
+    /// `(agent, target, probe_kind) -> Option<f32>`.
+    pub probes: BTreeMap<(u64, RefTarget, u16), f32>,
+}
+
+/// Canonical subnormal-flushing clamp onto `[0, 1]`.
+pub fn ref_clamp01(x: f32) -> f32 {
+    if x <= 0.0 {
+        0.0
+    } else if x >= 1.0 {
+        1.0
+    } else {
+        reference::score(x).unwrap_or(0.0)
+    }
+}
+
+/// Canonical saturating nonnegative utility.
+pub fn ref_saturate_utility(x: f32) -> f32 {
+    if x.is_nan() || x <= 0.0 {
+        0.0
+    } else if x >= f32::MAX || x.is_infinite() {
+        f32::MAX
+    } else {
+        reference::utility(x).unwrap_or(0.0)
+    }
+}
+
+/// Independently evaluate one consideration curve on a canonical input in `[0, 1]`.
+pub fn ref_eval_consideration(x: f32, cons: &RefConsideration) -> f32 {
+    let x = reference::score(x).expect("valid input score");
+    let t = if cons.domain_min == 0.0 && cons.domain_max == 1.0 {
+        x
+    } else if x <= cons.domain_min {
+        0.0
+    } else if x >= cons.domain_max {
+        1.0
+    } else {
+        ref_clamp01((x - cons.domain_min) / (cons.domain_max - cons.domain_min))
+    };
+
+    match &cons.curve {
+        RefCurve::Linear { y0, y1 } => {
+            if t == 0.0 {
+                *y0
+            } else if t == 1.0 {
+                *y1
+            } else {
+                ref_clamp01(*y0 + (*y1 - *y0) * t)
+            }
+        }
+        RefCurve::Step {
+            threshold,
+            below,
+            above,
+        } => {
+            if t < *threshold {
+                *below
+            } else {
+                *above
+            }
+        }
+        RefCurve::Smoothstep { y0, y1 } => {
+            let s = if t == 0.0 {
+                0.0
+            } else if t == 1.0 {
+                1.0
+            } else {
+                ref_clamp01((t * t) * (3.0 - (2.0 * t)))
+            };
+            if s == 0.0 {
+                *y0
+            } else if s == 1.0 {
+                *y1
+            } else {
+                ref_clamp01(*y0 + (*y1 - *y0) * s)
+            }
+        }
+        RefCurve::Polynomial { exponent, y0, y1 } => {
+            let s = if t == 0.0 {
+                0.0
+            } else if t == 1.0 {
+                1.0
+            } else {
+                let mut acc = t;
+                for _ in 1..*exponent {
+                    acc = reference::utility(acc * t).unwrap_or(0.0);
+                }
+                ref_clamp01(acc)
+            };
+            if s == 0.0 {
+                *y0
+            } else if s == 1.0 {
+                *y1
+            } else {
+                ref_clamp01(*y0 + (*y1 - *y0) * s)
+            }
+        }
+        RefCurve::RationalSigmoid { k, y0, y1 } => {
+            let s = if t == 0.0 {
+                0.0
+            } else if t == 1.0 {
+                1.0
+            } else {
+                let u = (2.0 * t) - 1.0;
+                let g = ((1.0 + *k) * u) / (1.0 + (*k * u.abs()));
+                ref_clamp01(0.5 * (g + 1.0))
+            };
+            if s == 0.0 {
+                *y0
+            } else if s == 1.0 {
+                *y1
+            } else {
+                ref_clamp01(*y0 + (*y1 - *y0) * s)
+            }
+        }
+        RefCurve::BakedLut(lut) => {
+            if t <= 0.0 {
+                lut[0]
+            } else if t >= 1.0 {
+                lut[lut.len() - 1]
+            } else {
+                let max_seg = (lut.len() - 1) as f32;
+                let scaled = t * max_seg;
+                let idx = (scaled.floor() as usize).min(lut.len() - 2);
+                let frac = scaled - (idx as f32);
+                if frac <= 0.0 {
+                    lut[idx]
+                } else if frac >= 1.0 {
+                    lut[idx + 1]
+                } else {
+                    ref_clamp01(lut[idx] + (lut[idx + 1] - lut[idx]) * frac)
+                }
+            }
+        }
+    }
+}
+
+/// Independently score one `(action, target)` pair against `world`.
+/// Returns `None` if a spatial probe rejected the candidate or final utility is `0.0`.
+pub fn ref_score_pair(
+    action: &RefAction,
+    agent: u64,
+    target: RefTarget,
+    is_incumbent: bool,
+    world: &RefWorld,
+) -> Option<f32> {
+    let mut acc = 1.0_f32;
+    for c in &action.considerations {
+        let raw = match c.source {
+            RefInputSource::Agent(k) => *world.inputs.get(&(agent, RefTarget::None, k))?,
+            RefInputSource::TargetPaired(k) => *world.inputs.get(&(agent, target, k))?,
+            RefInputSource::SpatialProbe { kind, fallback } => {
+                match world.probes.get(&(agent, target, kind)).copied() {
+                    Some(v) => v,
+                    None => fallback?,
+                }
+            }
+        };
+        let y = ref_eval_consideration(raw, c);
+        acc = match action.aggregation {
+            RefAgg::Product | RefAgg::CompensatedProduct => {
+                reference::utility(acc * y).unwrap_or(0.0)
+            }
+            RefAgg::Minimum => {
+                if acc < y {
+                    acc
+                } else {
+                    y
+                }
+            }
+        };
+    }
+
+    let score = match action.aggregation {
+        RefAgg::Product | RefAgg::Minimum => acc,
+        RefAgg::CompensatedProduct => {
+            if action.considerations.len() <= 1 {
+                acc
+            } else {
+                let mod_factor = 1.0 - (1.0 / (action.considerations.len() as f32));
+                let make_up = (1.0 - acc) * mod_factor;
+                ref_clamp01(acc + (make_up * acc))
+            }
+        }
+    };
+
+    let base = ref_saturate_utility(score * action.weight);
+    if base == 0.0 {
+        return None;
+    }
+    if !is_incumbent {
+        return Some(base);
+    }
+    let scaled = if action.hysteresis_mul == 1.0 {
+        base
+    } else {
+        ref_saturate_utility(base * action.hysteresis_mul)
+    };
+    let final_u = if action.hysteresis_add == 0.0 {
+        scaled
+    } else {
+        ref_saturate_utility(scaled + action.hysteresis_add)
+    };
+    if final_u == 0.0 { None } else { Some(final_u) }
+}
+
+/// Active channel execution in the independent reference model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RefExec {
+    /// Execution ID.
+    pub execution_id: u64,
+    /// Activation ID.
+    pub activation_id: u64,
+    /// Action ID.
+    pub action: u16,
+    /// Paired target.
+    pub target: RefTarget,
+    /// Resource mask.
+    pub resources: u32,
+    /// Action priority.
+    pub priority: u16,
+    /// Commit until tick.
+    pub commit_until: u64,
+    /// Optional deadline.
+    pub deadline: Option<u64>,
+    /// Associated lease ID (`0` = none).
+    pub lease_id: u64,
+}
+
+/// Active quota lease in the independent reference model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RefLease {
+    /// Lease ID.
+    pub lease_id: u64,
+    /// `(pool_id, optional_slot_id)`.
+    pub key: (u16, Option<u32>),
+    /// Owner `(agent, activation, channel, execution)`.
+    pub owner: (u64, u64, u8, u64),
+    /// Expiration tick.
+    pub expires_at: u64,
+}
+
+/// Per-agent state in the independent reference model.
+#[derive(Debug, Clone)]
+pub struct RefAgent {
+    /// Stable ID.
+    pub id: u64,
+    /// Stable phase slot.
+    pub phase_slot: u32,
+    /// Positive cadence period.
+    pub cadence_period: u32,
+    /// Active scope.
+    pub scope: u16,
+    /// Current activation ID.
+    pub activation_id: u64,
+    /// Last optional evaluation tick (`u64::MAX` = never).
+    pub last_optional_tick: u64,
+    /// Exact sleep flag.
+    pub sleeping: bool,
+    /// Generation-stamped transient slots `(stamp, val)`.
+    pub transient: Vec<(u64, RefSlotVal)>,
+    /// Persistent slots.
+    pub persistent: Vec<RefSlotVal>,
+    /// Per-channel executions.
+    pub channels: Vec<Option<RefExec>>,
+    /// Per-action cooldown until tick.
+    pub cooldowns: Vec<u64>,
+    /// Per-pool waiting ages.
+    pub waiting_ages: Vec<u32>,
+}
+
+/// Reference feedback submission (`status`: `0=Running, 1=Success, 2=Failure`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RefFeedback {
+    /// Agent ID.
+    pub agent: u64,
+    /// Activation ID.
+    pub activation: u64,
+    /// Channel ID.
+    pub channel: u8,
+    /// Execution ID.
+    pub execution: u64,
+    /// Task status (`0=Running, 1=Success, 2=Failure`).
+    pub status: u8,
+}
+
+/// Comparable per-agent snapshot in the independent reference model.
+pub type RefAgentSnapshot = (u16, u64, bool, Vec<Option<(u16, RefTarget, u64)>>);
+
+/// Reference committed channel snapshot for differential verification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefCommittedState {
+    /// `agent_id -> (scope, activation_id, sleeping, Vec<Option<(action, target, execution_id)>>)`.
+    pub agents: BTreeMap<u64, RefAgentSnapshot>,
+    /// Active leases keyed by `lease_id`.
+    pub leases: BTreeMap<u64, RefLease>,
+    /// Stale feedback rejected in the last step.
+    pub stale_feedback: u32,
+}
+
+/// Independent pure-`std` reference interpreter mirroring the complete M1 specification.
+#[derive(Debug, Clone)]
+pub struct RefKernel {
+    /// Bound brain specification.
+    pub brain: RefBrain,
+    /// Live agents keyed strictly by `AgentId`.
+    pub agents: BTreeMap<u64, RefAgent>,
+    /// Live leases keyed by `lease_id`.
+    pub leases: BTreeMap<u64, RefLease>,
+    /// Global monotonic activation counter.
+    pub next_activation_id: u64,
+    /// Global monotonic execution counter.
+    pub next_execution_id: u64,
+    /// Global monotonic lease counter.
+    pub next_lease_id: u64,
+    /// Queued host feedback.
+    pub pending_feedback: Vec<RefFeedback>,
+    /// Queued host events `(agent, code)`.
+    pub pending_events: Vec<(u64, u32)>,
+    /// Queued host invalidations `(agent, Option<channel>)`.
+    pub pending_invalidations: Vec<(u64, Option<u8>)>,
+    /// Queued extension mandatory items `(agent, tag)`.
+    pub pending_ext: Vec<(u64, u32)>,
+}
+
+impl RefKernel {
+    /// Construct a fresh reference interpreter for `brain`.
+    pub fn new(brain: RefBrain) -> Self {
+        Self {
+            brain,
+            agents: BTreeMap::new(),
+            leases: BTreeMap::new(),
+            next_activation_id: 1,
+            next_execution_id: 1,
+            next_lease_id: 1,
+            pending_feedback: Vec::new(),
+            pending_events: Vec::new(),
+            pending_invalidations: Vec::new(),
+            pending_ext: Vec::new(),
+        }
+    }
+
+    /// Spawn a live agent.
+    pub fn spawn(&mut self, id: u64, phase_slot: u32, cadence_period: u32) {
+        let act = self.next_activation_id;
+        self.next_activation_id += 1;
+        let transient = self
+            .brain
+            .transient_inits
+            .iter()
+            .map(|&v| (0u64, v))
+            .collect();
+        self.agents.insert(
+            id,
+            RefAgent {
+                id,
+                phase_slot,
+                cadence_period,
+                scope: self.brain.root_scope,
+                activation_id: act,
+                last_optional_tick: u64::MAX,
+                sleeping: false,
+                transient,
+                persistent: self.brain.persistent_inits.clone(),
+                channels: vec![None; usize::from(self.brain.num_channels)],
+                cooldowns: vec![0; self.brain.actions.len()],
+                waiting_ages: vec![0; self.brain.pools.len()],
+            },
+        );
+    }
+
+    /// Despawn a live agent and release its leases.
+    pub fn despawn(&mut self, id: u64) {
+        if let Some(a) = self.agents.remove(&id) {
+            for exec in a.channels.into_iter().flatten() {
+                if exec.lease_id != 0 {
+                    self.leases.remove(&exec.lease_id);
+                }
+            }
+        }
+    }
+
+    /// Set sleeping flag.
+    pub fn set_sleep(&mut self, id: u64, sleeping: bool) {
+        if let Some(a) = self.agents.get_mut(&id) {
+            a.sleeping = sleeping;
+        }
+    }
+
+    fn read_transient(&self, agent: &RefAgent, idx: u16) -> RefSlotVal {
+        let (stamp, val) = agent.transient[usize::from(idx)];
+        if stamp == agent.activation_id {
+            val
+        } else {
+            self.brain.transient_inits[usize::from(idx)]
+        }
+    }
+
+    fn select_transition(
+        &self,
+        agent: &RefAgent,
+        completion: Option<(u8, u16, u8)>,
+        event_code: Option<u32>,
+        world: &RefWorld,
+        filter_mode: u8,
+    ) -> Option<RefTransition> {
+        let mut best: Option<(RefTransition, u16)> = None;
+        let mut cur = Some(agent.scope);
+        while let Some(sid) = cur {
+            let scope = &self.brain.scopes[usize::from(sid)];
+            for tr in &scope.transitions {
+                let eligible = match filter_mode {
+                    0 => matches!(tr.trigger, RefTrigger::OnCompletion { .. }),
+                    1 => matches!(tr.trigger, RefTrigger::OnEvent(_) | RefTrigger::Always),
+                    _ => matches!(
+                        tr.trigger,
+                        RefTrigger::OnInputThreshold { .. }
+                            | RefTrigger::OnSlotEquals { .. }
+                            | RefTrigger::Always
+                    ),
+                };
+                if !eligible {
+                    continue;
+                }
+                let matched = match tr.trigger {
+                    RefTrigger::OnCompletion {
+                        channel,
+                        action,
+                        match_kind,
+                    } => completion.is_some_and(|(c, a, s)| {
+                        c == channel
+                            && action.is_none_or(|ea| ea == a)
+                            && matches!((match_kind, s), (0, 1) | (1, 2) | (2, 1 | 2))
+                    }),
+                    RefTrigger::OnEvent(code) => event_code == Some(code),
+                    RefTrigger::OnInputThreshold {
+                        input,
+                        op,
+                        threshold,
+                    } => {
+                        let v = world
+                            .inputs
+                            .get(&(agent.id, RefTarget::None, input))
+                            .copied()
+                            .and_then(reference::score)
+                            .unwrap_or(0.0);
+                        match op {
+                            RefCmpOp::Lt => v < threshold,
+                            RefCmpOp::Le => v <= threshold,
+                            RefCmpOp::Gt => v > threshold,
+                            RefCmpOp::Ge => v >= threshold,
+                        }
+                    }
+                    RefTrigger::OnSlotEquals {
+                        persistent,
+                        index,
+                        expected,
+                    } => {
+                        let actual = if persistent {
+                            agent.persistent[usize::from(index)]
+                        } else {
+                            self.read_transient(agent, index)
+                        };
+                        actual == expected
+                    }
+                    RefTrigger::Always => true,
+                };
+                if !matched {
+                    continue;
+                }
+                let replace = match &best {
+                    None => true,
+                    Some((prev, prev_d)) => {
+                        let key_new = (
+                            tr.tier,
+                            tr.priority,
+                            scope.depth,
+                            Reverse(tr.declaration_order),
+                            Reverse(tr.from),
+                            Reverse(tr.to),
+                        );
+                        let key_old = (
+                            prev.tier,
+                            prev.priority,
+                            *prev_d,
+                            Reverse(prev.declaration_order),
+                            Reverse(prev.from),
+                            Reverse(prev.to),
+                        );
+                        key_new > key_old
+                    }
+                };
+                if replace {
+                    best = Some((tr.clone(), scope.depth));
+                }
+            }
+            cur = scope.parent;
+        }
+        best.map(|(t, _)| t)
+    }
+
+    /// Execute one complete M1 reference tick atomically (returns `Err("UnhandledCompletion")`
+    /// leaving `self` unchanged if a scope with `Fault` hits an unmatched completion).
+    pub fn step_tick(
+        &mut self,
+        world: &RefWorld,
+        tick: u64,
+        optional_budget: u32,
+    ) -> Result<RefCommittedState, &'static str> {
+        let mut next = self.clone();
+        let mut stale_feedback = 0u32;
+        let mut mandatory_agents: BTreeSet<u64> = BTreeSet::new();
+        let mut exited_channels: BTreeMap<(u64, u8), ()> = BTreeMap::new();
+        let mut pending_writes: BTreeMap<u64, Vec<RefSlotWrite>> = BTreeMap::new();
+
+        // Helper closure to exit a channel cleanly.
+        let exit_channel =
+            |k: &mut RefKernel, exited: &mut BTreeMap<(u64, u8), ()>, agent_id: u64, ch: u8| {
+                if exited.contains_key(&(agent_id, ch)) {
+                    return;
+                }
+                if let Some(a) = k.agents.get_mut(&agent_id)
+                    && let Some(exec) = a.channels[usize::from(ch)].take()
+                {
+                    if exec.lease_id != 0 {
+                        k.leases.remove(&exec.lease_id);
+                    }
+                    let cd = k.brain.actions[usize::from(exec.action)].cooldown;
+                    if cd > 0 {
+                        a.cooldowns[usize::from(exec.action)] = tick.saturating_add(u64::from(cd));
+                    }
+                    exited.insert((agent_id, ch), ());
+                }
+            };
+
+        let enter_scope =
+            |k: &mut RefKernel, exited: &mut BTreeMap<(u64, u8), ()>, agent_id: u64, to: u16| {
+                let new_act = k.next_activation_id;
+                k.next_activation_id += 1;
+                let num_ch = k.brain.num_channels;
+                for c in 0..num_ch {
+                    exit_channel(k, exited, agent_id, c);
+                }
+                let a = k.agents.get_mut(&agent_id).unwrap();
+                a.scope = to;
+                a.activation_id = new_act;
+            };
+
+        let apply_writes = |k: &mut RefKernel, agent_id: u64, writes: &[RefSlotWrite]| {
+            let a = k.agents.get_mut(&agent_id).unwrap();
+            let act = a.activation_id;
+            for w in writes {
+                let idx = usize::from(w.index);
+                if w.persistent {
+                    match w.op {
+                        RefSlotWriteOp::Set(v) => a.persistent[idx] = v,
+                        RefSlotWriteOp::AddInt(d) => {
+                            if let RefSlotVal::Int(c) = a.persistent[idx] {
+                                a.persistent[idx] = RefSlotVal::Int(c.saturating_add(d));
+                            }
+                        }
+                    }
+                } else {
+                    let cur = if a.transient[idx].0 == act {
+                        a.transient[idx].1
+                    } else {
+                        k.brain.transient_inits[idx]
+                    };
+                    let nv = match w.op {
+                        RefSlotWriteOp::Set(v) => v,
+                        RefSlotWriteOp::AddInt(d) => match cur {
+                            RefSlotVal::Int(c) => RefSlotVal::Int(c.saturating_add(d)),
+                            other => other,
+                        },
+                    };
+                    a.transient[idx] = (act, nv);
+                }
+            }
+        };
+
+        // Stage 0: Feedback sorted canonically by (agent, channel, status, activation, execution).
+        let mut feedbacks = next.pending_feedback.clone();
+        feedbacks.sort_by(|a, b| {
+            a.agent
+                .cmp(&b.agent)
+                .then_with(|| a.channel.cmp(&b.channel))
+                .then_with(|| a.status.cmp(&b.status))
+                .then_with(|| a.activation.cmp(&b.activation))
+                .then_with(|| a.execution.cmp(&b.execution))
+        });
+        for fb in &feedbacks {
+            if fb.channel >= next.brain.num_channels {
+                stale_feedback += 1;
+                continue;
+            }
+            let valid = next.agents.get(&fb.agent).and_then(|a| {
+                let exec = a.channels[usize::from(fb.channel)]?;
+                if !exited_channels.contains_key(&(fb.agent, fb.channel))
+                    && a.activation_id == fb.activation
+                    && exec.activation_id == fb.activation
+                    && exec.execution_id == fb.execution
+                {
+                    Some(exec.action)
+                } else {
+                    None
+                }
+            });
+            let Some(action_id) = valid else {
+                stale_feedback += 1;
+                continue;
+            };
+            if fb.status == 1 || fb.status == 2 {
+                exit_channel(&mut next, &mut exited_channels, fb.agent, fb.channel);
+                mandatory_agents.insert(fb.agent);
+                let agent_snap = next.agents[&fb.agent].clone();
+                if let Some(tr) = next.select_transition(
+                    &agent_snap,
+                    Some((fb.channel, action_id, fb.status)),
+                    None,
+                    world,
+                    0,
+                ) {
+                    enter_scope(&mut next, &mut exited_channels, fb.agent, tr.to);
+                    apply_writes(&mut next, fb.agent, &tr.writes);
+                } else {
+                    let scope_def = &next.brain.scopes[usize::from(agent_snap.scope)];
+                    match scope_def.unhandled {
+                        RefUnhandledPolicy::Stay => {}
+                        RefUnhandledPolicy::FailScope => {
+                            let tgt = scope_def.failure_target.or(scope_def.parent).unwrap();
+                            enter_scope(&mut next, &mut exited_channels, fb.agent, tgt);
+                        }
+                        RefUnhandledPolicy::Fault => return Err("UnhandledCompletion"),
+                    }
+                }
+            }
+        }
+        let _ = &mut pending_writes;
+
+        // Stage 1A: Expiring leases.
+        let expired_leases: Vec<RefLease> = next
+            .leases
+            .values()
+            .copied()
+            .filter(|l| l.expires_at <= tick)
+            .collect();
+        for l in expired_leases {
+            next.leases.remove(&l.lease_id);
+            let (aid, _, ch, exec_id) = l.owner;
+            if next
+                .agents
+                .get(&aid)
+                .and_then(|a| a.channels[usize::from(ch)])
+                .is_some_and(|e| e.execution_id == exec_id)
+            {
+                exit_channel(&mut next, &mut exited_channels, aid, ch);
+                mandatory_agents.insert(aid);
+            }
+        }
+
+        // Stage 1B: Due execution deadlines.
+        let mut due_execs = Vec::new();
+        for a in next.agents.values() {
+            for (c, exec_opt) in a.channels.iter().enumerate() {
+                if let Some(exec) = exec_opt
+                    && exec.deadline.is_some_and(|d| d <= tick)
+                {
+                    due_execs.push((a.id, c as u8));
+                }
+            }
+        }
+        for (aid, ch) in due_execs {
+            exit_channel(&mut next, &mut exited_channels, aid, ch);
+            mandatory_agents.insert(aid);
+        }
+
+        // Stage 1C: Host invalidations (canonical order).
+        let mut invs = next.pending_invalidations.clone();
+        invs.sort();
+        for (aid, ch_opt) in invs {
+            if !next.agents.contains_key(&aid) {
+                continue;
+            }
+            mandatory_agents.insert(aid);
+            match ch_opt {
+                Some(c) if c < next.brain.num_channels => {
+                    exit_channel(&mut next, &mut exited_channels, aid, c);
+                }
+                None => {
+                    for c in 0..next.brain.num_channels {
+                        exit_channel(&mut next, &mut exited_channels, aid, c);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Stage 1D: Host events (canonical order, OnEvent + Always only).
+        let mut events = next.pending_events.clone();
+        events.sort();
+        for (aid, code) in events {
+            if !next.agents.contains_key(&aid) {
+                continue;
+            }
+            mandatory_agents.insert(aid);
+            let mut ev_code = Some(code);
+            let mut conditional_taken = false;
+            for _ in 0..next.brain.scopes.len().min(16) {
+                let a_snap = next.agents[&aid].clone();
+                let Some(tr) = next.select_transition(&a_snap, None, ev_code, world, 1) else {
+                    break;
+                };
+                let is_always = matches!(tr.trigger, RefTrigger::Always);
+                if !is_always && conditional_taken {
+                    break;
+                }
+                enter_scope(&mut next, &mut exited_channels, aid, tr.to);
+                apply_writes(&mut next, aid, &tr.writes);
+                ev_code = None;
+                if !is_always {
+                    conditional_taken = true;
+                }
+            }
+        }
+
+        // Stage 1E: Extension mandatory wakes.
+        for &(aid, _) in &next.pending_ext {
+            if next.agents.contains_key(&aid) {
+                mandatory_agents.insert(aid);
+            }
+        }
+
+        // Stage 1F: Optional selection (fair longest-wait DESC, AgentId ASC).
+        let mut opt_cands: Vec<(u64, u64)> = Vec::new();
+        if optional_budget > 0 {
+            for a in next.agents.values() {
+                if a.sleeping || mandatory_agents.contains(&a.id) {
+                    continue;
+                }
+                let period = u64::from(a.cadence_period);
+                if period > 1 && (tick % period) != (u64::from(a.phase_slot) % period) {
+                    continue;
+                }
+                let wait = if a.last_optional_tick == u64::MAX {
+                    u64::MAX
+                } else {
+                    tick.saturating_sub(a.last_optional_tick)
+                };
+                opt_cands.push((wait, a.id));
+            }
+            opt_cands.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            opt_cands.truncate(optional_budget as usize);
+        }
+        let optional_set: BTreeSet<u64> = opt_cands.iter().map(|&(_, id)| id).collect();
+
+        // Combine work_list in canonical AgentId ASC order.
+        let work_agents: Vec<u64> = next
+            .agents
+            .keys()
+            .copied()
+            .filter(|id| mandatory_agents.contains(id) || optional_set.contains(id))
+            .collect();
+
+        // Non-completion transitions (ConditionAndAlways) for work_list in canonical AgentId ASC order.
+        for &aid in &work_agents {
+            let mut conditional_taken = false;
+            for _ in 0..next.brain.scopes.len().min(16) {
+                let a_snap = next.agents[&aid].clone();
+                let Some(tr) = next.select_transition(&a_snap, None, None, world, 2) else {
+                    break;
+                };
+                let is_always = matches!(tr.trigger, RefTrigger::Always);
+                if !is_always && conditional_taken {
+                    break;
+                }
+                enter_scope(&mut next, &mut exited_channels, aid, tr.to);
+                apply_writes(&mut next, aid, &tr.writes);
+                if !is_always {
+                    conditional_taken = true;
+                }
+            }
+        }
+
+        // Apply wakeups and last_optional_tick.
+        for &aid in &mandatory_agents {
+            if let Some(a) = next.agents.get_mut(&aid) {
+                a.sleeping = false;
+            }
+        }
+        for &aid in &optional_set {
+            if let Some(a) = next.agents.get_mut(&aid) {
+                a.last_optional_tick = tick;
+            }
+        }
+
+        // Stage 2: Exhaustive scalar IAUS proposals per work agent per channel.
+        #[derive(Clone, Copy)]
+        struct Prop {
+            agent: u64,
+            channel: u8,
+            action: u16,
+            target: RefTarget,
+            priority: u16,
+            resources: u32,
+            utility: f32,
+            is_incumbent: bool,
+            quota_pool: Option<u16>,
+            quota_lease_ticks: u32,
+        }
+        let mut proposals: Vec<Prop> = Vec::new();
+        for &aid in &work_agents {
+            let a = &next.agents[&aid];
+            let scope_def = &next.brain.scopes[usize::from(a.scope)];
+            for c in 0..next.brain.num_channels {
+                let retained = a.channels[usize::from(c)];
+                let inc = retained.map(|e| (e.action, e.target));
+                let commit_lock = retained.and_then(|e| {
+                    if tick < e.commit_until {
+                        Some((e.action, e.target, e.priority))
+                    } else {
+                        None
+                    }
+                });
+                let mut best: Option<Prop> = None;
+                for &act_id in &scope_def.actions {
+                    let act = &next.brain.actions[usize::from(act_id)];
+                    if act.channel != c || tick < a.cooldowns[usize::from(act_id)] {
+                        continue;
+                    }
+                    let targets: Vec<RefTarget> = if !act.targeted {
+                        vec![RefTarget::None]
+                    } else {
+                        world
+                            .candidates
+                            .get(&(aid, act_id))
+                            .cloned()
+                            .unwrap_or_default()
+                    };
+                    for target in targets {
+                        if let Some((la, lt, lp)) = commit_lock
+                            && act.priority <= lp
+                            && (act_id != la || target != lt)
+                        {
+                            continue;
+                        }
+                        let is_inc = inc == Some((act_id, target));
+                        let Some(u) = ref_score_pair(act, aid, target, is_inc, world) else {
+                            continue;
+                        };
+                        let cand = Prop {
+                            agent: aid,
+                            channel: c,
+                            action: act_id,
+                            target,
+                            priority: act.priority,
+                            resources: act.resources,
+                            utility: u,
+                            is_incumbent: is_inc,
+                            quota_pool: act.quota_pool,
+                            quota_lease_ticks: act.quota_lease_ticks,
+                        };
+                        let better = match best {
+                            None => true,
+                            Some(prev) => {
+                                let cmp = cand
+                                    .utility
+                                    .to_bits()
+                                    .cmp(&prev.utility.to_bits())
+                                    .then_with(|| cand.priority.cmp(&prev.priority))
+                                    .then_with(|| cand.is_incumbent.cmp(&prev.is_incumbent))
+                                    .then_with(|| prev.action.cmp(&cand.action))
+                                    .then_with(|| prev.target.cmp(&cand.target));
+                                cmp == Ordering::Greater
+                            }
+                        };
+                        if better {
+                            best = Some(cand);
+                        }
+                    }
+                }
+                if let Some(p) = best {
+                    proposals.push(p);
+                }
+            }
+        }
+
+        // Stage 3: Per-agent channel & ResourceMask arbitration.
+        #[derive(Clone, Copy)]
+        struct Winner {
+            prop: Prop,
+            preempted_mask: u32,
+            is_renewal: bool,
+            renew_lease_id: Option<u64>,
+            quota_key: Option<(u16, Option<u32>)>,
+            accepted: bool,
+            assigned_lease_id: u64,
+            assigned_expires: u64,
+        }
+        let mut winners: Vec<Winner> = Vec::new();
+        let mut by_agent: BTreeMap<u64, Vec<Prop>> = BTreeMap::new();
+        for p in proposals {
+            by_agent.entry(p.agent).or_default().push(p);
+        }
+        for (aid, mut props) in by_agent {
+            props.sort_by(|a, b| {
+                b.priority
+                    .cmp(&a.priority)
+                    .then_with(|| b.utility.to_bits().cmp(&a.utility.to_bits()))
+                    .then_with(|| b.is_incumbent.cmp(&a.is_incumbent))
+                    .then_with(|| a.channel.cmp(&b.channel))
+                    .then_with(|| a.action.cmp(&b.action))
+                    .then_with(|| a.target.cmp(&b.target))
+            });
+            let a = &next.agents[&aid];
+            let mut decided_mask = 0u32;
+            let mut used_res = 0u32;
+            let mut preempted_so_far = 0u32;
+
+            for p in props {
+                let cbit = 1u32 << p.channel;
+                if (decided_mask & cbit) != 0 {
+                    continue;
+                }
+                let retained = a.channels[usize::from(p.channel)];
+                if let Some(exec) = retained {
+                    if exec.action == p.action && exec.target == p.target {
+                        if (preempted_so_far & cbit) != 0 || (used_res & p.resources) != 0 {
+                            continue;
+                        }
+                        decided_mask |= cbit;
+                        used_res |= p.resources;
+                        let renew_id = if p.quota_pool.is_some()
+                            && exec.lease_id != 0
+                            && next.leases.contains_key(&exec.lease_id)
+                        {
+                            Some(exec.lease_id)
+                        } else {
+                            None
+                        };
+                        let qk = p.quota_pool.and_then(|pid| {
+                            let pdef = next.brain.pools[usize::from(pid)];
+                            if pdef.keyed_by_target_slot {
+                                match p.target {
+                                    RefTarget::Slot(sid) => Some((pid, Some(sid))),
+                                    _ => None,
+                                }
+                            } else {
+                                Some((pid, None))
+                            }
+                        });
+                        winners.push(Winner {
+                            prop: p,
+                            preempted_mask: 0,
+                            is_renewal: true,
+                            renew_lease_id: renew_id,
+                            quota_key: qk,
+                            accepted: p.quota_pool.is_none(),
+                            assigned_lease_id: renew_id.unwrap_or(0),
+                            assigned_expires: 0,
+                        });
+                        continue;
+                    }
+                    if tick < exec.commit_until && p.priority <= exec.priority {
+                        continue;
+                    }
+                }
+                if (used_res & p.resources) != 0 {
+                    continue;
+                }
+                let mut pm = if retained.is_some() { cbit } else { 0 };
+                let mut blocked = false;
+                for oc in 0..next.brain.num_channels {
+                    if oc == p.channel || (preempted_so_far & (1u32 << oc)) != 0 {
+                        continue;
+                    }
+                    if let Some(other) = a.channels[usize::from(oc)]
+                        && (other.resources & p.resources) != 0
+                    {
+                        if p.priority > other.priority {
+                            pm |= 1u32 << oc;
+                        } else {
+                            blocked = true;
+                            break;
+                        }
+                    }
+                }
+                if blocked {
+                    continue;
+                }
+                let qk = if let Some(pid) = p.quota_pool {
+                    let pdef = next.brain.pools[usize::from(pid)];
+                    if pdef.keyed_by_target_slot {
+                        match p.target {
+                            RefTarget::Slot(sid) => Some((pid, Some(sid))),
+                            _ => continue,
+                        }
+                    } else {
+                        Some((pid, None))
+                    }
+                } else {
+                    None
+                };
+                decided_mask |= cbit;
+                used_res |= p.resources;
+                if qk.is_none() {
+                    preempted_so_far |= pm;
+                }
+                winners.push(Winner {
+                    prop: p,
+                    preempted_mask: pm,
+                    is_renewal: false,
+                    renew_lease_id: None,
+                    quota_key: qk,
+                    accepted: qk.is_none(),
+                    assigned_lease_id: 0,
+                    assigned_expires: 0,
+                });
+            }
+        }
+
+        // Stage 4: Global QuotaPool arbitration.
+        // Release leases belonging to finalized non-quota preemptions first.
+        for w in &winners {
+            if w.accepted && w.preempted_mask != 0 {
+                let a = &next.agents[&w.prop.agent];
+                for c in 0..next.brain.num_channels {
+                    if (w.preempted_mask & (1u32 << c)) != 0
+                        && let Some(exec) = a.channels[usize::from(c)]
+                        && exec.lease_id != 0
+                    {
+                        next.leases.remove(&exec.lease_id);
+                    }
+                }
+            }
+        }
+
+        // Count surviving active leases per key.
+        let mut used_map: BTreeMap<(u16, Option<u32>), u32> = BTreeMap::new();
+        for l in next.leases.values() {
+            *used_map.entry(l.key).or_default() += 1;
+        }
+
+        // Renewals consume 0 extra tokens.
+        for w in &mut winners {
+            if let Some(lid) = w.renew_lease_id {
+                w.accepted = true;
+                w.assigned_lease_id = lid;
+                w.assigned_expires = tick + u64::from(w.prop.quota_lease_ticks);
+            }
+        }
+
+        // Sort new quota requests in ADR-0005 order.
+        let mut req_indices: Vec<usize> = winners
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| w.quota_key.is_some() && w.renew_lease_id.is_none())
+            .map(|(i, _)| i)
+            .collect();
+        req_indices.sort_by(|&ia, &ib| {
+            let a = winners[ia].prop;
+            let b = winners[ib].prop;
+            let age_a = next.agents[&a.agent].waiting_ages[usize::from(a.quota_pool.unwrap())];
+            let age_b = next.agents[&b.agent].waiting_ages[usize::from(b.quota_pool.unwrap())];
+            b.priority
+                .cmp(&a.priority)
+                .then_with(|| age_b.cmp(&age_a))
+                .then_with(|| b.utility.to_bits().cmp(&a.utility.to_bits()))
+                .then_with(|| a.agent.cmp(&b.agent))
+                .then_with(|| a.channel.cmp(&b.channel))
+                .then_with(|| a.action.cmp(&b.action))
+                .then_with(|| a.target.cmp(&b.target))
+        });
+
+        for idx in req_indices {
+            let key = winners[idx].quota_key.unwrap();
+            let pm = winners[idx].preempted_mask;
+            let aid = winners[idx].prop.agent;
+            let mut self_freed_ids = Vec::new();
+            let mut self_freed_same = 0u32;
+            if pm != 0 {
+                let a = &next.agents[&aid];
+                for c in 0..next.brain.num_channels {
+                    if (pm & (1u32 << c)) != 0
+                        && let Some(exec) = a.channels[usize::from(c)]
+                        && exec.lease_id != 0
+                        && let Some(lease) = next.leases.get(&exec.lease_id)
+                    {
+                        self_freed_ids.push((exec.lease_id, lease.key));
+                        if lease.key == key {
+                            self_freed_same += 1;
+                        }
+                    }
+                }
+            }
+            let cap = next.brain.pools[usize::from(key.0)].capacity;
+            let used = used_map
+                .get(&key)
+                .copied()
+                .unwrap_or(0)
+                .saturating_sub(self_freed_same);
+            if used < cap {
+                for (fid, fkey) in self_freed_ids {
+                    next.leases.remove(&fid);
+                    if let Some(cnt) = used_map.get_mut(&fkey) {
+                        *cnt = cnt.saturating_sub(1);
+                    }
+                }
+                let lid = next.next_lease_id;
+                next.next_lease_id += 1;
+                *used_map.entry(key).or_default() += 1;
+                winners[idx].accepted = true;
+                winners[idx].assigned_lease_id = lid;
+                winners[idx].assigned_expires =
+                    tick + u64::from(winners[idx].prop.quota_lease_ticks);
+            } else {
+                winners[idx].accepted = false;
+            }
+        }
+
+        // Stage 5: Commit in canonical `(AgentId ASC, ChannelId ASC)` order.
+        winners.sort_by(|a, b| {
+            a.prop
+                .agent
+                .cmp(&b.prop.agent)
+                .then_with(|| a.prop.channel.cmp(&b.prop.channel))
+        });
+        for w in winners {
+            if !w.accepted {
+                if let Some(pid) = w.prop.quota_pool {
+                    let a = next.agents.get_mut(&w.prop.agent).unwrap();
+                    a.waiting_ages[usize::from(pid)] =
+                        a.waiting_ages[usize::from(pid)].saturating_add(1);
+                }
+                continue;
+            }
+            if let Some(pid) = w.prop.quota_pool {
+                next.agents.get_mut(&w.prop.agent).unwrap().waiting_ages[usize::from(pid)] = 0;
+            }
+            if w.is_renewal {
+                if w.assigned_lease_id != 0
+                    && let Some(l) = next.leases.get_mut(&w.assigned_lease_id)
+                {
+                    l.expires_at = w.assigned_expires;
+                }
+                continue;
+            }
+            // Preempt old channels.
+            for c in 0..next.brain.num_channels {
+                if (w.preempted_mask & (1u32 << c)) != 0 {
+                    let a = next.agents.get_mut(&w.prop.agent).unwrap();
+                    if let Some(old) = a.channels[usize::from(c)].take() {
+                        if old.lease_id != 0 {
+                            next.leases.remove(&old.lease_id);
+                        }
+                        let cd = next.brain.actions[usize::from(old.action)].cooldown;
+                        if cd > 0 {
+                            a.cooldowns[usize::from(old.action)] =
+                                tick.saturating_add(u64::from(cd));
+                        }
+                    }
+                }
+            }
+            let exec_id = next.next_execution_id;
+            next.next_execution_id += 1;
+            let act_def = &next.brain.actions[usize::from(w.prop.action)];
+            let a = next.agents.get_mut(&w.prop.agent).unwrap();
+            let exec = RefExec {
+                execution_id: exec_id,
+                activation_id: a.activation_id,
+                action: w.prop.action,
+                target: w.prop.target,
+                resources: w.prop.resources,
+                priority: w.prop.priority,
+                commit_until: tick + u64::from(act_def.min_commit),
+                deadline: act_def.max_duration.map(|d| tick + u64::from(d)),
+                lease_id: w.assigned_lease_id,
+            };
+            a.channels[usize::from(w.prop.channel)] = Some(exec);
+            if w.assigned_lease_id != 0 {
+                let key = w.quota_key.unwrap();
+                next.leases.insert(
+                    w.assigned_lease_id,
+                    RefLease {
+                        lease_id: w.assigned_lease_id,
+                        key,
+                        owner: (w.prop.agent, a.activation_id, w.prop.channel, exec_id),
+                        expires_at: w.assigned_expires,
+                    },
+                );
+            }
+        }
+
+        next.pending_feedback.clear();
+        next.pending_events.clear();
+        next.pending_invalidations.clear();
+        next.pending_ext.clear();
+
+        *self = next;
+        let agents = self
+            .agents
+            .iter()
+            .map(|(&id, a)| {
+                let ch = a
+                    .channels
+                    .iter()
+                    .map(|e| e.map(|x| (x.action, x.target, x.execution_id)))
+                    .collect();
+                (id, (a.scope, a.activation_id, a.sleeping, ch))
+            })
+            .collect();
+        Ok(RefCommittedState {
+            agents,
+            leases: self.leases.clone(),
+            stale_feedback,
+        })
+    }
+}

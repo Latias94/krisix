@@ -2,6 +2,11 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "alloc")]
+extern crate alloc;
+
+mod buf;
+
 pub mod brain;
 pub mod error;
 pub mod iaus;

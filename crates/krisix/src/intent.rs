@@ -7,7 +7,7 @@ use crate::{
 };
 
 /// Replay-stable identity for an effect edge.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct EffectId(pub u64);
 
 impl EffectId {
@@ -72,7 +72,7 @@ pub enum EffectDelivery {
 }
 
 /// Simulation identity of a callback destination.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FeedbackKey {
     /// Host identity.
     pub agent: AgentId,

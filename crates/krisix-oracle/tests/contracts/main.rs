@@ -9,6 +9,7 @@ use krisix_oracle::reference;
 use verim::fp_guard::DeterministicFpGuard;
 
 mod decisions;
+mod m1_contracts;
 
 #[test]
 fn score_domain_and_canonical_bits() {

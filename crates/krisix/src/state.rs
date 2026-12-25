@@ -1,1 +1,477 @@
-//! Single active scope and generation-stamped slots for M1.
+//! Single active `StateScope`, generation-stamped slots, channel state, and stable ID indexing.
+
+use core::cmp::Ordering;
+
+use crate::{
+    brain::{
+        CompareOp, CompiledBrain, CompletionMatch, SlotValue, SlotWrite, SlotWriteOp,
+        TransitionDef, TransitionTrigger,
+    },
+    error::KrisixError,
+    identity::{
+        ActionId, ActivationId, AgentId, AgentIdx, ChannelId, ExecutionId, PhaseSlot, ScopeId,
+        TargetKey,
+    },
+    intent::{FeedbackKey, IntentSlot, ResourceMask, TaskStatus},
+    tick::Tick,
+    world::WorldView,
+};
+
+/// Sentinel value indicating no associated lease slot.
+pub(crate) const NO_LEASE_SLOT: u32 = u32::MAX;
+
+/// Generation-stamped transient slot entry.
+///
+/// Stale stamps (not matching the agent's current [ActivationId]) transparently
+/// read as the slot's declared initial value without zeroing memory on scope entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TransientSlotEntry {
+    /// Scope activation generation when this slot was last written.
+    pub stamp: ActivationId,
+    /// Stored value for `stamp`.
+    pub value: SlotValue,
+}
+
+impl Default for TransientSlotEntry {
+    fn default() -> Self {
+        Self {
+            stamp: ActivationId(0),
+            value: SlotValue::Bool(false),
+        }
+    }
+}
+
+/// Live execution occupying one orthogonal action channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ActiveExecution {
+    /// Simulation-unique generation of this execution.
+    pub execution_id: ExecutionId,
+    /// Scope activation generation that owns this execution.
+    pub activation_id: ActivationId,
+    /// Executing action.
+    pub action: ActionId,
+    /// Paired target.
+    pub target: TargetKey,
+    /// Indivisible local resources granted to this execution.
+    pub resources: ResourceMask,
+    /// Action priority copied from the bound brain for fast arbitration.
+    pub priority: u16,
+    /// Tick when this execution entered.
+    pub started_tick: Tick,
+    /// Earliest tick at which equal-or-lower priority optional preemption is allowed.
+    pub commit_until: Tick,
+    /// Optional absolute execution timeout tick.
+    pub deadline: Option<Tick>,
+    /// Internal lease table index (`NO_LEASE_SLOT` if none).
+    pub(crate) lease_slot: u32,
+    /// Authoritative lease identifier (`0` if none).
+    pub lease_id: u64,
+    /// Current task progress.
+    pub status: TaskStatus,
+}
+
+impl ActiveExecution {
+    /// Build the exact [FeedbackKey] identifying this execution.
+    #[inline]
+    pub const fn feedback_key(&self, agent: AgentId, channel: ChannelId) -> FeedbackKey {
+        FeedbackKey {
+            agent,
+            activation: self.activation_id,
+            channel,
+            execution: self.execution_id,
+        }
+    }
+
+    /// Build the pure-data [IntentSlot] exposed at Stage 6.
+    #[inline]
+    pub const fn intent_slot(&self, agent: AgentId, channel: ChannelId) -> IntentSlot {
+        IntentSlot {
+            key: self.feedback_key(agent, channel),
+            action: self.action,
+            target: self.target,
+            resources: self.resources,
+        }
+    }
+}
+
+/// Dense per-agent header stored in the kernel's active agent table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AgentHeader {
+    /// Stable external identity.
+    pub id: AgentId,
+    /// Stable cadence slot preserved across dense `swap_remove`.
+    pub phase_slot: PhaseSlot,
+    /// Positive optional cadence period (`>= 1`).
+    pub cadence_period: u32,
+    /// Currently active `StateScope`.
+    pub active_scope: ScopeId,
+    /// Generation of the current scope activation.
+    pub activation_id: ActivationId,
+    /// Last tick on which this agent was selected for optional evaluation (`u64::MAX` = never).
+    pub last_optional_tick: u64,
+    /// Whether the agent is currently sleeping (mirrored in `SleepBitset`).
+    pub sleeping: bool,
+}
+
+impl Default for AgentHeader {
+    fn default() -> Self {
+        Self {
+            id: AgentId(0),
+            phase_slot: PhaseSlot(0),
+            cadence_period: 1,
+            active_scope: ScopeId(0),
+            activation_id: ActivationId(0),
+            last_optional_tick: u64::MAX,
+            sleeping: false,
+        }
+    }
+}
+
+/// Entry in the sorted `AgentId -> AgentIdx` lookup table (zero `HashMap`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct IdMapEntry {
+    /// Stable agent identity.
+    pub id: AgentId,
+    /// Current dense index (`0..live_agents`).
+    pub idx: AgentIdx,
+}
+
+/// Deterministic `AgentId -> AgentIdx` index backed by a caller-sized sorted slice.
+pub(crate) fn id_map_find(map: &[IdMapEntry], id: AgentId) -> Option<AgentIdx> {
+    map.binary_search_by_key(&id, |e| e.id)
+        .ok()
+        .map(|pos| map[pos].idx)
+}
+
+/// Insert `(id, idx)` maintaining strictly increasing `AgentId` order.
+pub(crate) fn id_map_insert(
+    map: &mut [IdMapEntry],
+    len: usize,
+    id: AgentId,
+    idx: AgentIdx,
+) -> Result<usize, KrisixError> {
+    let active = &map[..len];
+    match active.binary_search_by_key(&id, |e| e.id) {
+        Ok(_) => Err(KrisixError::InvalidInput),
+        Err(pos) => {
+            if len >= map.len() {
+                return Err(KrisixError::CapacityExceeded);
+            }
+            map.copy_within(pos..len, pos + 1);
+            map[pos] = IdMapEntry { id, idx };
+            Ok(len + 1)
+        }
+    }
+}
+
+/// Remove `id` from the sorted index table and update `moved_id` (if any) to `new_idx`.
+pub(crate) fn id_map_remove_and_rebind(
+    map: &mut [IdMapEntry],
+    len: usize,
+    removed_id: AgentId,
+    moved_id: Option<(AgentId, AgentIdx)>,
+) -> Option<usize> {
+    let pos = map[..len]
+        .binary_search_by_key(&removed_id, |e| e.id)
+        .ok()?;
+    map.copy_within(pos + 1..len, pos);
+    let new_len = len - 1;
+    if let Some((mid, new_idx)) = moved_id
+        && let Ok(mpos) = map[..new_len].binary_search_by_key(&mid, |e| e.id)
+    {
+        map[mpos].idx = new_idx;
+    }
+    Some(new_len)
+}
+
+/// Bitset word count needed for `max_agents`.
+#[inline]
+pub const fn sleep_bitset_words(max_agents: usize) -> usize {
+    max_agents.div_ceil(64)
+}
+
+/// Query exact sleep bit for dense index `idx`.
+#[inline(always)]
+pub(crate) fn bitset_get(words: &[u64], idx: usize) -> bool {
+    (words[idx / 64] & (1u64 << (idx % 64))) != 0
+}
+
+/// Set or clear exact sleep bit for dense index `idx`.
+#[inline(always)]
+pub(crate) fn bitset_set(words: &mut [u64], idx: usize, sleeping: bool) {
+    let mask = 1u64 << (idx % 64);
+    if sleeping {
+        words[idx / 64] |= mask;
+    } else {
+        words[idx / 64] &= !mask;
+    }
+}
+
+/// Read a generation-stamped transient slot, returning the brain's initial value if stale.
+#[inline]
+pub fn read_transient_slot(
+    brain: &CompiledBrain<'_>,
+    activation: ActivationId,
+    agent_transient: &[TransientSlotEntry],
+    slot_index: u16,
+) -> Option<SlotValue> {
+    let idx = usize::from(slot_index);
+    let entry = agent_transient.get(idx)?;
+    let def = brain.transient_slots().get(idx)?;
+    if entry.stamp == activation {
+        Some(entry.value)
+    } else {
+        Some(def.initial)
+    }
+}
+
+/// Apply one [SlotWrite] to an agent's transient or persistent slice.
+pub(crate) fn apply_slot_write(
+    brain: &CompiledBrain<'_>,
+    activation: ActivationId,
+    agent_transient: &mut [TransientSlotEntry],
+    agent_persistent: &mut [SlotValue],
+    write: SlotWrite,
+) -> Result<(), KrisixError> {
+    let idx = usize::from(write.slot_index);
+    if write.persistent {
+        let slot = agent_persistent
+            .get_mut(idx)
+            .ok_or(KrisixError::InvalidBrain)?;
+        match write.op {
+            SlotWriteOp::Set(val) => *slot = val,
+            SlotWriteOp::AddInt(delta) => {
+                if let SlotValue::Int(cur) = *slot {
+                    *slot = SlotValue::Int(cur.saturating_add(delta));
+                } else {
+                    return Err(KrisixError::InvalidBrain);
+                }
+            }
+        }
+    } else {
+        let current = read_transient_slot(brain, activation, agent_transient, write.slot_index)
+            .ok_or(KrisixError::InvalidBrain)?;
+        let next = match write.op {
+            SlotWriteOp::Set(val) => val,
+            SlotWriteOp::AddInt(delta) => {
+                if let SlotValue::Int(cur) = current {
+                    SlotValue::Int(cur.saturating_add(delta))
+                } else {
+                    return Err(KrisixError::InvalidBrain);
+                }
+            }
+        };
+        agent_transient[idx] = TransientSlotEntry {
+            stamp: activation,
+            value: next,
+        };
+    }
+    Ok(())
+}
+
+/// Compare two candidate transitions in strict deterministic priority order:
+/// `Tier DESC -> Priority DESC -> SourceDepth DESC -> DeclarationOrder ASC`.
+///
+/// Returns `Ordering::Greater` when `a` beats `b`.
+#[inline]
+pub fn cmp_transition(
+    a: &TransitionDef,
+    a_depth: u16,
+    b: &TransitionDef,
+    b_depth: u16,
+) -> Ordering {
+    a.tier
+        .cmp(&b.tier)
+        .then_with(|| a.priority.cmp(&b.priority))
+        .then_with(|| a_depth.cmp(&b_depth))
+        .then_with(|| b.declaration_order.cmp(&a.declaration_order))
+        .then_with(|| b.from.cmp(&a.from))
+        .then_with(|| b.to.cmp(&a.to))
+}
+
+/// Filter mode controlling which triggers `select_best_transition` considers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TransitionFilter {
+    /// Only `OnCompletion`.
+    CompletionOnly,
+    /// Only `OnEvent(code)` and `Always`.
+    EventAndAlways,
+    /// Non-completion non-event transitions (`OnInputThreshold`, `OnSlotEquals`, `Always`).
+    ConditionAndAlways,
+}
+
+/// Context used when matching transitions for a single agent.
+#[derive(Clone, Copy)]
+pub(crate) struct TransitionContext<'a> {
+    pub agent: AgentId,
+    pub activation: ActivationId,
+    pub completion: Option<(ChannelId, ActionId, TaskStatus)>,
+    pub event_code: Option<u32>,
+    pub transient: &'a [TransientSlotEntry],
+    pub persistent: &'a [SlotValue],
+    /// Staged `(transition_index, transition_activation_id)` pairs already applied in Stage 1.
+    pub staged_transitions: &'a [(u32, ActivationId)],
+    pub world: &'a dyn WorldView,
+}
+
+/// Evaluate effective slot value overlaying staged Stage 1 transition writes onto committed slots.
+pub(crate) fn read_effective_slot(
+    brain: &CompiledBrain<'_>,
+    ctx: &TransitionContext<'_>,
+    persistent: bool,
+    slot_index: u16,
+) -> Result<SlotValue, KrisixError> {
+    let idx = usize::from(slot_index);
+    let mut val = if persistent {
+        ctx.persistent
+            .get(idx)
+            .copied()
+            .ok_or(KrisixError::InvalidBrain)?
+    } else {
+        read_transient_slot(brain, ctx.activation, ctx.transient, slot_index)
+            .ok_or(KrisixError::InvalidBrain)?
+    };
+    for &(tr_idx, tr_act) in ctx.staged_transitions {
+        if !persistent && tr_act != ctx.activation {
+            continue;
+        }
+        let Some(tr) = brain.transitions().get(tr_idx as usize) else {
+            continue;
+        };
+        let Some(writes) = tr.slot_writes.slice(brain.slot_writes()) else {
+            continue;
+        };
+        for &w in writes {
+            if w.persistent == persistent && w.slot_index == slot_index {
+                match w.op {
+                    SlotWriteOp::Set(v) => val = v,
+                    SlotWriteOp::AddInt(delta) => {
+                        if let SlotValue::Int(cur) = val {
+                            val = SlotValue::Int(cur.saturating_add(delta));
+                        } else {
+                            return Err(KrisixError::InvalidBrain);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(val)
+}
+
+/// Evaluate whether a single transition trigger is satisfied.
+pub(crate) fn trigger_matches(
+    brain: &CompiledBrain<'_>,
+    trigger: TransitionTrigger,
+    ctx: &TransitionContext<'_>,
+) -> Result<bool, KrisixError> {
+    match trigger {
+        TransitionTrigger::OnCompletion {
+            channel,
+            action,
+            status,
+        } => {
+            let Some((c, a, s)) = ctx.completion else {
+                return Ok(false);
+            };
+            if c != channel {
+                return Ok(false);
+            }
+            if let Some(expected_action) = action
+                && expected_action != a
+            {
+                return Ok(false);
+            }
+            Ok(matches!(
+                (status, s),
+                (CompletionMatch::Success, TaskStatus::Success)
+                    | (CompletionMatch::Failure, TaskStatus::Failure)
+                    | (
+                        CompletionMatch::AnyTerminal,
+                        TaskStatus::Success | TaskStatus::Failure
+                    )
+            ))
+        }
+        TransitionTrigger::OnEvent(code) => Ok(ctx.event_code == Some(code)),
+        TransitionTrigger::OnInputThreshold {
+            input,
+            op,
+            threshold,
+        } => {
+            let val = ctx.world.read_input(ctx.agent, TargetKey::None, input)?;
+            Ok(match op {
+                CompareOp::Lt => val < threshold,
+                CompareOp::Le => val <= threshold,
+                CompareOp::Gt => val > threshold,
+                CompareOp::Ge => val >= threshold,
+            })
+        }
+        TransitionTrigger::OnSlotEquals {
+            persistent,
+            slot_index,
+            expected,
+        } => {
+            let actual = read_effective_slot(brain, ctx, persistent, slot_index)?;
+            Ok(actual == expected)
+        }
+        TransitionTrigger::Always => Ok(true),
+    }
+}
+
+/// Select the highest-priority matching transition across the active scope and its ancestors.
+pub(crate) fn select_best_transition(
+    brain: &CompiledBrain<'_>,
+    active_scope: ScopeId,
+    ctx: &TransitionContext<'_>,
+    filter: TransitionFilter,
+) -> Result<Option<TransitionDef>, KrisixError> {
+    let mut best: Option<(TransitionDef, u16)> = None;
+    let mut cursor = Some(active_scope);
+
+    while let Some(scope_id) = cursor {
+        let scope = &brain.scopes()[usize::from(scope_id.0)];
+        let transitions = scope
+            .transitions
+            .slice(brain.transitions())
+            .ok_or(KrisixError::InvalidBrain)?;
+        for &tr in transitions {
+            let eligible = match filter {
+                TransitionFilter::CompletionOnly => {
+                    matches!(tr.trigger, TransitionTrigger::OnCompletion { .. })
+                }
+                TransitionFilter::EventAndAlways => {
+                    matches!(
+                        tr.trigger,
+                        TransitionTrigger::OnEvent(_) | TransitionTrigger::Always
+                    )
+                }
+                TransitionFilter::ConditionAndAlways => {
+                    matches!(
+                        tr.trigger,
+                        TransitionTrigger::OnInputThreshold { .. }
+                            | TransitionTrigger::OnSlotEquals { .. }
+                            | TransitionTrigger::Always
+                    )
+                }
+            };
+            if !eligible {
+                continue;
+            }
+            if !trigger_matches(brain, tr.trigger, ctx)? {
+                continue;
+            }
+            let replace = match best {
+                None => true,
+                Some((prev, prev_depth)) => {
+                    cmp_transition(&tr, scope.depth, &prev, prev_depth) == Ordering::Greater
+                }
+            };
+            if replace {
+                best = Some((tr, scope.depth));
+            }
+        }
+        cursor = scope.parent;
+    }
+
+    Ok(best.map(|(tr, _)| tr))
+}

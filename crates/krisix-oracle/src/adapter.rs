@@ -1,0 +1,483 @@
+//! Test adapter translating production `krisix` state and `WorldView` into `m1_ref` types.
+//!
+//! Kept strictly separate from `reference.rs` and `m1_ref.rs` so the independent
+//! scalar specifications never import `krisix` or `verim`.
+
+use std::collections::BTreeMap;
+
+use krisix::{
+    brain::{
+        Aggregation, CompareOp, CompiledBrain, CompletionMatch, InputSource, ResponseCurve,
+        SlotValue, SlotWriteOp, TransitionTrigger, UnavailableProbePolicy,
+    },
+    error::KrisixError,
+    identity::{ActionId, AgentId, CellKey, ChannelId, InputKey, SlotId, TargetKey},
+    intent::UnhandledCompletionPolicy,
+    pipeline::Kernel,
+    score::NormalizedScore,
+    world::{Candidate, CandidateBatch, ProbeResult, SpatialProbe, WorldView},
+};
+
+use crate::m1_ref::{
+    RefAction, RefAgg, RefBrain, RefCmpOp, RefCommittedState, RefConsideration, RefCurve,
+    RefInputSource, RefLease, RefPool, RefScope, RefSlotVal, RefSlotWrite, RefSlotWriteOp,
+    RefTarget, RefTransition, RefTrigger, RefUnhandledPolicy, RefWorld,
+};
+
+/// Simple deterministic SplitMix64 generator for seeded model checking.
+#[derive(Debug, Clone)]
+pub struct SplitMix64(u64);
+
+impl SplitMix64 {
+    /// Seed a new generator.
+    pub const fn new(seed: u64) -> Self {
+        Self(seed)
+    }
+
+    /// Generate the next `u64`.
+    pub fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    /// Generate a canonical unit score in `[0.0, 1.0]` quantized to 1/1024 steps.
+    pub fn next_score(&mut self) -> f32 {
+        ((self.next_u64() % 1025) as f32) / 1024.0
+    }
+
+    /// Generate a uniform `usize` in `0..bound`.
+    pub fn next_usize(&mut self, bound: usize) -> usize {
+        (self.next_u64() as usize) % bound
+    }
+}
+
+/// Map-backed frozen `WorldView` usable with both `Kernel` and `RefKernel`.
+#[derive(Debug, Default, Clone)]
+pub struct MapWorld {
+    /// Frozen normalized inputs `(agent, target, input) -> NormalizedScore`.
+    pub inputs: BTreeMap<(AgentId, TargetKey, InputKey), NormalizedScore>,
+    /// Frozen candidate lists `(agent, action) -> Vec<Candidate>`.
+    pub candidates: BTreeMap<(AgentId, ActionId), Vec<Candidate>>,
+    /// Frozen spatial probes `(agent, target, probe_kind) -> NormalizedScore`.
+    pub probes: BTreeMap<(AgentId, TargetKey, u16), NormalizedScore>,
+}
+
+impl MapWorld {
+    /// Insert one frozen input score.
+    pub fn set_input(&mut self, agent: AgentId, target: TargetKey, input: InputKey, value: f32) {
+        self.inputs.insert(
+            (agent, target, input),
+            NormalizedScore::try_new(value).unwrap(),
+        );
+    }
+
+    /// Set candidate targets for `(agent, action)`.
+    pub fn set_candidates(&mut self, agent: AgentId, action: ActionId, targets: &[TargetKey]) {
+        self.candidates.insert(
+            (agent, action),
+            targets.iter().map(|&target| Candidate { target }).collect(),
+        );
+    }
+
+    /// Insert one spatial probe sample.
+    pub fn set_probe(&mut self, agent: AgentId, target: TargetKey, kind: u16, value: f32) {
+        self.probes.insert(
+            (agent, target, kind),
+            NormalizedScore::try_new(value).unwrap(),
+        );
+    }
+
+    /// Project this frozen world into the independent `RefWorld`.
+    pub fn to_ref_world(&self) -> RefWorld {
+        let mut rw = RefWorld::default();
+        for (&(a, t, k), &s) in &self.inputs {
+            rw.inputs.insert((a.0, to_ref_target(t), k.0), s.get());
+        }
+        for (&(a, act), list) in &self.candidates {
+            rw.candidates.insert(
+                (a.0, act.0),
+                list.iter().map(|c| to_ref_target(c.target)).collect(),
+            );
+        }
+        for (&(a, t, kind), &s) in &self.probes {
+            rw.probes.insert((a.0, to_ref_target(t), kind), s.get());
+        }
+        rw
+    }
+}
+
+impl WorldView for MapWorld {
+    fn read_input(
+        &self,
+        agent: AgentId,
+        target: TargetKey,
+        input: InputKey,
+    ) -> Result<NormalizedScore, KrisixError> {
+        self.inputs
+            .get(&(agent, target, input))
+            .copied()
+            .ok_or(KrisixError::InvalidInput)
+    }
+
+    fn gather_candidates(&self, agent: AgentId, action: ActionId) -> CandidateBatch<'_> {
+        match self.candidates.get(&(agent, action)) {
+            Some(list) => CandidateBatch(list.as_slice()),
+            None => CandidateBatch::default(),
+        }
+    }
+
+    fn spatial_probe(&self, probe: SpatialProbe) -> ProbeResult {
+        match self
+            .probes
+            .get(&(probe.agent, probe.target, probe.kind.0))
+            .copied()
+        {
+            Some(s) => ProbeResult::Sample(s),
+            None => ProbeResult::Unavailable,
+        }
+    }
+}
+
+/// Convert `TargetKey` to `RefTarget`.
+pub fn to_ref_target(t: TargetKey) -> RefTarget {
+    match t {
+        TargetKey::None => RefTarget::None,
+        TargetKey::Entity(id) => RefTarget::Entity(id),
+        TargetKey::Cell(CellKey {
+            chunk_x,
+            chunk_y,
+            floor,
+            local_x,
+            local_y,
+        }) => RefTarget::Cell(chunk_x, chunk_y, floor, local_x, local_y),
+        TargetKey::Slot(SlotId(id)) => RefTarget::Slot(id),
+    }
+}
+
+/// Convert `SlotValue` to `RefSlotVal`.
+pub fn to_ref_slot_val(v: SlotValue) -> RefSlotVal {
+    match v {
+        SlotValue::Bool(b) => RefSlotVal::Bool(b),
+        SlotValue::Int(i) => RefSlotVal::Int(i),
+        SlotValue::Score(s) => RefSlotVal::Score(s.to_bits()),
+        SlotValue::Target(t) => RefSlotVal::Target(to_ref_target(t)),
+    }
+}
+
+/// Translate a bound [CompiledBrain] into the independent [RefBrain] specification.
+pub fn to_ref_brain(brain: &CompiledBrain<'_>) -> RefBrain {
+    let lut = brain.lut_table();
+    let actions = brain
+        .actions()
+        .iter()
+        .map(|a| {
+            let cons = a
+                .considerations
+                .slice(brain.considerations())
+                .unwrap()
+                .iter()
+                .map(|c| RefConsideration {
+                    source: match c.source {
+                        InputSource::Agent(k) => RefInputSource::Agent(k.0),
+                        InputSource::TargetPaired(k) => RefInputSource::TargetPaired(k.0),
+                        InputSource::SpatialProbe {
+                            kind,
+                            on_unavailable,
+                        } => RefInputSource::SpatialProbe {
+                            kind: kind.0,
+                            fallback: match on_unavailable {
+                                UnavailableProbePolicy::RejectCandidate => None,
+                                UnavailableProbePolicy::Fallback(s) => Some(s.get()),
+                            },
+                        },
+                    },
+                    domain_min: c.domain_min.get(),
+                    domain_max: c.domain_max.get(),
+                    curve: match c.curve {
+                        ResponseCurve::Linear { y0, y1 } => RefCurve::Linear {
+                            y0: y0.get(),
+                            y1: y1.get(),
+                        },
+                        ResponseCurve::Step {
+                            threshold,
+                            below,
+                            above,
+                        } => RefCurve::Step {
+                            threshold: threshold.get(),
+                            below: below.get(),
+                            above: above.get(),
+                        },
+                        ResponseCurve::Smoothstep { y0, y1 } => RefCurve::Smoothstep {
+                            y0: y0.get(),
+                            y1: y1.get(),
+                        },
+                        ResponseCurve::Polynomial { exponent, y0, y1 } => RefCurve::Polynomial {
+                            exponent,
+                            y0: y0.get(),
+                            y1: y1.get(),
+                        },
+                        ResponseCurve::RationalSigmoid { k, y0, y1 } => RefCurve::RationalSigmoid {
+                            k,
+                            y0: y0.get(),
+                            y1: y1.get(),
+                        },
+                        ResponseCurve::BakedLut { offset, len } => {
+                            let base = offset as usize;
+                            let end = base + usize::from(len);
+                            RefCurve::BakedLut(lut[base..end].iter().map(|s| s.get()).collect())
+                        }
+                    },
+                })
+                .collect();
+            RefAction {
+                id: a.id.0,
+                channel: a.channel.0,
+                priority: a.priority,
+                resources: a.resources.0,
+                targeted: a.targeted,
+                aggregation: match a.aggregation {
+                    Aggregation::Product => RefAgg::Product,
+                    Aggregation::CompensatedProduct => RefAgg::CompensatedProduct,
+                    Aggregation::Minimum => RefAgg::Minimum,
+                },
+                weight: a.weight.get(),
+                hysteresis_mul: a.hysteresis_multiplier.get(),
+                hysteresis_add: a.hysteresis_additive.get(),
+                considerations: cons,
+                min_commit: a.min_commit_ticks.0,
+                cooldown: a.cooldown_ticks.0,
+                max_duration: a.max_duration_ticks.map(|d| d.0),
+                quota_pool: a.quota_pool.map(|p| p.0),
+                quota_lease_ticks: a.quota_lease_ticks.0,
+            }
+        })
+        .collect();
+
+    let scopes = brain
+        .scopes()
+        .iter()
+        .map(|s| {
+            let acts = s
+                .actions
+                .slice(brain.scope_actions())
+                .unwrap()
+                .iter()
+                .map(|a| a.0)
+                .collect();
+            let trs = s
+                .transitions
+                .slice(brain.transitions())
+                .unwrap()
+                .iter()
+                .map(|tr| {
+                    let writes = tr
+                        .slot_writes
+                        .slice(brain.slot_writes())
+                        .unwrap()
+                        .iter()
+                        .map(|w| RefSlotWrite {
+                            persistent: w.persistent,
+                            index: w.slot_index,
+                            op: match w.op {
+                                SlotWriteOp::Set(v) => RefSlotWriteOp::Set(to_ref_slot_val(v)),
+                                SlotWriteOp::AddInt(d) => RefSlotWriteOp::AddInt(d),
+                            },
+                        })
+                        .collect();
+                    RefTransition {
+                        from: tr.from.0,
+                        to: tr.to.0,
+                        tier: tr.tier,
+                        priority: tr.priority,
+                        declaration_order: tr.declaration_order,
+                        trigger: match tr.trigger {
+                            TransitionTrigger::OnCompletion {
+                                channel,
+                                action,
+                                status,
+                            } => RefTrigger::OnCompletion {
+                                channel: channel.0,
+                                action: action.map(|a| a.0),
+                                match_kind: match status {
+                                    CompletionMatch::Success => 0,
+                                    CompletionMatch::Failure => 1,
+                                    CompletionMatch::AnyTerminal => 2,
+                                },
+                            },
+                            TransitionTrigger::OnEvent(c) => RefTrigger::OnEvent(c),
+                            TransitionTrigger::OnInputThreshold {
+                                input,
+                                op,
+                                threshold,
+                            } => RefTrigger::OnInputThreshold {
+                                input: input.0,
+                                op: match op {
+                                    CompareOp::Lt => RefCmpOp::Lt,
+                                    CompareOp::Le => RefCmpOp::Le,
+                                    CompareOp::Gt => RefCmpOp::Gt,
+                                    CompareOp::Ge => RefCmpOp::Ge,
+                                },
+                                threshold: threshold.get(),
+                            },
+                            TransitionTrigger::OnSlotEquals {
+                                persistent,
+                                slot_index,
+                                expected,
+                            } => RefTrigger::OnSlotEquals {
+                                persistent,
+                                index: slot_index,
+                                expected: to_ref_slot_val(expected),
+                            },
+                            TransitionTrigger::Always => RefTrigger::Always,
+                        },
+                        writes,
+                    }
+                })
+                .collect();
+            RefScope {
+                id: s.id.0,
+                parent: s.parent.map(|p| p.0),
+                depth: s.depth,
+                actions: acts,
+                transitions: trs,
+                unhandled: match s.unhandled_completion {
+                    UnhandledCompletionPolicy::Stay => RefUnhandledPolicy::Stay,
+                    UnhandledCompletionPolicy::FailScope => RefUnhandledPolicy::FailScope,
+                    UnhandledCompletionPolicy::Fault => RefUnhandledPolicy::Fault,
+                },
+                failure_target: s.failure_target.map(|f| f.0),
+            }
+        })
+        .collect();
+
+    RefBrain {
+        num_channels: brain.num_channels(),
+        root_scope: brain.root_scope().0,
+        default_cadence: brain.default_cadence_period(),
+        scopes,
+        actions,
+        transient_inits: brain
+            .transient_slots()
+            .iter()
+            .map(|d| to_ref_slot_val(d.initial))
+            .collect(),
+        persistent_inits: brain
+            .persistent_slots()
+            .iter()
+            .map(|d| to_ref_slot_val(d.initial))
+            .collect(),
+        pools: brain
+            .quota_pools()
+            .iter()
+            .map(|p| RefPool {
+                id: p.id.0,
+                capacity: p.capacity,
+                keyed_by_target_slot: p.keyed_by_target_slot,
+            })
+            .collect(),
+    }
+}
+
+/// Extract comparable committed state from a live production [Kernel].
+pub fn extract_kernel_state(
+    kernel: &Kernel<'_, '_>,
+    agent_ids: &[AgentId],
+    stale_feedback: u32,
+) -> RefCommittedState {
+    let mut agents = BTreeMap::new();
+    let num_ch = kernel.brain().num_channels();
+    for &id in agent_ids {
+        let Some((scope, act)) = kernel.agent_scope(id) else {
+            continue;
+        };
+        let sleeping = kernel.is_agent_sleeping(id).unwrap();
+        let mut ch = Vec::with_capacity(usize::from(num_ch));
+        for c in 0..num_ch {
+            let slot = kernel
+                .active_execution(id, ChannelId(c))
+                .map(|e| (e.action.0, to_ref_target(e.target), e.execution_id.0));
+            ch.push(slot);
+        }
+        agents.insert(id.0, (scope.0, act.0, sleeping, ch));
+    }
+
+    // Compare execution-level lease ownership from committed active executions.
+    let mut leases = BTreeMap::new();
+    for &id in agent_ids {
+        for c in 0..num_ch {
+            if let Some(exec) = kernel.active_execution(id, ChannelId(c))
+                && exec.lease_id != 0
+            {
+                let act_def = &kernel.brain().actions()[usize::from(exec.action.0)];
+                let pool_id = act_def.quota_pool.unwrap();
+                let pool_def = &kernel.brain().quota_pools()[usize::from(pool_id.0)];
+                let slot_opt = if pool_def.keyed_by_target_slot {
+                    match exec.target {
+                        TargetKey::Slot(SlotId(s)) => Some(s),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                leases.insert(
+                    exec.lease_id,
+                    RefLease {
+                        lease_id: exec.lease_id,
+                        key: (pool_id.0, slot_opt),
+                        owner: (id.0, exec.activation_id.0, c, exec.execution_id.0),
+                        expires_at: 0, // expiry verified via tick progression & lease count
+                    },
+                );
+            }
+        }
+    }
+    RefCommittedState {
+        agents,
+        leases,
+        stale_feedback,
+    }
+}
+
+/// Assert that production [Kernel] state matches independent [RefCommittedState] on every agent
+/// and every active lease (comparing lease IDs, keys, and owners).
+pub fn assert_matches_reference(
+    kernel: &Kernel<'_, '_>,
+    agent_ids: &[AgentId],
+    stale_feedback: u32,
+    expected: &RefCommittedState,
+    context: &str,
+) {
+    let actual = extract_kernel_state(kernel, agent_ids, stale_feedback);
+    assert_eq!(
+        actual.agents, expected.agents,
+        "{context}: agent state mismatch"
+    );
+    assert_eq!(
+        actual.stale_feedback, expected.stale_feedback,
+        "{context}: stale feedback count mismatch"
+    );
+    assert_eq!(
+        kernel.live_leases(),
+        expected.leases.len(),
+        "{context}: live lease count mismatch"
+    );
+    assert_eq!(
+        actual.leases.len(),
+        expected.leases.len(),
+        "{context}: active execution lease link count mismatch"
+    );
+    for (lid, exp_l) in &expected.leases {
+        let act_l = actual
+            .leases
+            .get(lid)
+            .unwrap_or_else(|| panic!("{context}: missing lease {lid}"));
+        assert_eq!(act_l.key, exp_l.key, "{context}: lease {lid} key mismatch");
+        assert_eq!(
+            act_l.owner, exp_l.owner,
+            "{context}: lease {lid} owner mismatch"
+        );
+    }
+}

@@ -1,11 +1,21 @@
-//! Host-managed snapshots and canonical digest framing.
+//! Host-managed snapshots, atomic restore tokens, and canonical digest framing.
 
-use crate::error::KrisixError;
+use crate::{
+    brain::{CompiledBrain, SlotValue},
+    buf::MutBuf,
+    error::KrisixError,
+    intent::{ActionFeedback, IntentEvent},
+    quota::{ActionProposal, LeaseRecord},
+    scheduler::{AgentEvent, AgentInvalidation, ExtensionMandatoryItem, MandatoryLimits},
+    state::{ActiveExecution, AgentHeader, TransientSlotEntry},
+    tick::Tick,
+};
 
 /// Reusable storage for one history slot. The host owns the ring.
 pub trait SnapshotContract {
     /// Preallocated snapshot including extension state.
     type Snapshot;
+
     /// Capture into a recycled slot.
     fn capture(&self, slot: &mut Self::Snapshot) -> Result<(), KrisixError>;
 
@@ -17,7 +27,7 @@ pub trait SnapshotContract {
 }
 
 /// Stable stage codes shared by tracing and replay digests (ADR-0003).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
 pub enum StageId {
     /// Freeze observations and validate feedback.
@@ -94,6 +104,348 @@ impl CanonicalHasher {
     /// Return the digest without consuming the hasher.
     pub fn finalize(&self) -> [u8; 32] {
         *self.0.finalize().as_bytes()
+    }
+}
+
+/// Exact slice capacities required to construct a borrowed [KrisixSnapshot].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SnapshotRequirements {
+    /// Maximum live agents.
+    pub max_agents: usize,
+    /// `max_agents * num_channels`.
+    pub channel_slots: usize,
+    /// `max_agents * transient_slots.len()`.
+    pub transient_slots: usize,
+    /// `max_agents * persistent_slots.len()`.
+    pub persistent_slots: usize,
+    /// `max_agents * actions.len()`.
+    pub cooldown_slots: usize,
+    /// `max_agents * quota_pools.len()`.
+    pub waiting_age_slots: usize,
+    /// Maximum simultaneous live global quota leases.
+    pub max_leases: usize,
+    /// Maximum pending feedback entries.
+    pub max_feedback: usize,
+    /// Maximum pending events + invalidations.
+    pub max_events_and_invalidations: usize,
+    /// Maximum pending extension mandatory items.
+    pub max_extension_mandatory: usize,
+    /// Maximum pending external proposals (e.g., from extensions).
+    pub max_external_proposals: usize,
+    /// Maximum committed events retained from the last tick.
+    pub max_committed_events: usize,
+}
+
+impl SnapshotRequirements {
+    /// Compute checked storage requirements from brain dimensions and kernel limits.
+    pub fn compute(
+        brain: &CompiledBrain<'_>,
+        max_agents: usize,
+        max_leases: usize,
+        mandatory: MandatoryLimits,
+        max_external_proposals: usize,
+        max_committed_events: usize,
+    ) -> Result<Self, KrisixError> {
+        let ch = usize::from(brain.num_channels());
+        let tr = brain.transient_slots().len();
+        let pe = brain.persistent_slots().len();
+        let ac = brain.actions().len();
+        let qp = brain.quota_pools().len();
+        Ok(Self {
+            max_agents,
+            channel_slots: max_agents
+                .checked_mul(ch)
+                .ok_or(KrisixError::CapacityExceeded)?,
+            transient_slots: max_agents
+                .checked_mul(tr)
+                .ok_or(KrisixError::CapacityExceeded)?,
+            persistent_slots: max_agents
+                .checked_mul(pe)
+                .ok_or(KrisixError::CapacityExceeded)?,
+            cooldown_slots: max_agents
+                .checked_mul(ac)
+                .ok_or(KrisixError::CapacityExceeded)?,
+            waiting_age_slots: max_agents
+                .checked_mul(qp)
+                .ok_or(KrisixError::CapacityExceeded)?,
+            max_leases,
+            max_feedback: mandatory.max_feedback as usize,
+            max_events_and_invalidations: mandatory.max_events_and_invalidations as usize,
+            max_extension_mandatory: mandatory.max_extension_mandatory as usize,
+            max_external_proposals,
+            max_committed_events,
+        })
+    }
+}
+
+/// Caller-supplied borrowed buffers for a `#![no_std]` zero-allocation [KrisixSnapshot].
+#[derive(Debug)]
+pub struct SnapshotBuffers<'s> {
+    /// Agent header storage (`>= max_agents`).
+    pub agents: &'s mut [AgentHeader],
+    /// Channel execution storage (`>= max_agents * num_channels`).
+    pub channels: &'s mut [Option<ActiveExecution>],
+    /// Transient slot storage (`>= max_agents * transient_slots`).
+    pub transient_slots: &'s mut [TransientSlotEntry],
+    /// Persistent slot storage (`>= max_agents * persistent_slots`).
+    pub persistent_slots: &'s mut [SlotValue],
+    /// Action cooldown storage (`>= max_agents * actions`).
+    pub cooldowns: &'s mut [Tick],
+    /// Quota waiting-age storage (`>= max_agents * quota_pools`).
+    pub waiting_ages: &'s mut [u32],
+    /// Live global quota lease storage (`>= max_leases`).
+    pub leases: &'s mut [LeaseRecord],
+    /// Pending feedback queue (`>= max_feedback`).
+    pub pending_feedback: &'s mut [ActionFeedback],
+    /// Pending host events (`>= max_events_and_invalidations`).
+    pub pending_events: &'s mut [AgentEvent],
+    /// Pending host invalidations (`>= max_events_and_invalidations`).
+    pub pending_invalidations: &'s mut [AgentInvalidation],
+    /// Pending extension mandatory items (`>= max_extension_mandatory`).
+    pub pending_ext_mandatory: &'s mut [ExtensionMandatoryItem],
+    /// Pending external proposals (`>= max_external_proposals`).
+    pub pending_external_proposals: &'s mut [ActionProposal],
+    /// Committed intent events from the captured tick (`>= max_committed_events`).
+    pub committed_events: &'s mut [IntentEvent],
+}
+
+/// Preallocated reusable snapshot slot holding complete authoritative M1 core state.
+///
+/// Agents are captured in canonical `AgentId ASC` order independent of dense storage order.
+#[derive(Debug)]
+pub struct KrisixSnapshot<'s> {
+    pub(crate) valid: bool,
+    pub(crate) brain_hash: [u8; 32],
+    pub(crate) min_next_tick: Tick,
+    pub(crate) next_activation_id: u64,
+    pub(crate) next_execution_id: u64,
+    pub(crate) next_lease_id: u64,
+    pub(crate) num_channels: u8,
+    pub(crate) transient_stride: usize,
+    pub(crate) persistent_stride: usize,
+    pub(crate) cooldown_stride: usize,
+    pub(crate) waiting_age_stride: usize,
+    pub(crate) agent_count: usize,
+    pub(crate) lease_count: usize,
+    pub(crate) pending_feedback_len: usize,
+    pub(crate) pending_events_len: usize,
+    pub(crate) pending_invalidations_len: usize,
+    pub(crate) pending_ext_mandatory_len: usize,
+    pub(crate) pending_external_proposals_len: usize,
+    pub(crate) committed_events_len: usize,
+    pub(crate) canonical_digest: [u8; 32],
+    pub(crate) agents: MutBuf<'s, AgentHeader>,
+    pub(crate) channels: MutBuf<'s, Option<ActiveExecution>>,
+    pub(crate) transient_slots: MutBuf<'s, TransientSlotEntry>,
+    pub(crate) persistent_slots: MutBuf<'s, SlotValue>,
+    pub(crate) cooldowns: MutBuf<'s, Tick>,
+    pub(crate) waiting_ages: MutBuf<'s, u32>,
+    pub(crate) leases: MutBuf<'s, LeaseRecord>,
+    pub(crate) pending_feedback: MutBuf<'s, ActionFeedback>,
+    pub(crate) pending_events: MutBuf<'s, AgentEvent>,
+    pub(crate) pending_invalidations: MutBuf<'s, AgentInvalidation>,
+    pub(crate) pending_ext_mandatory: MutBuf<'s, ExtensionMandatoryItem>,
+    pub(crate) pending_external_proposals: MutBuf<'s, ActionProposal>,
+    pub(crate) committed_events: MutBuf<'s, IntentEvent>,
+}
+
+impl<'s> KrisixSnapshot<'s> {
+    /// Construct a snapshot slot over caller-provided `#![no_std]` buffers,
+    /// slicing each buffer to the exact capacity declared in `req`.
+    pub fn from_buffers(
+        req: SnapshotRequirements,
+        buffers: SnapshotBuffers<'s>,
+    ) -> Result<Self, KrisixError> {
+        if buffers.agents.len() < req.max_agents
+            || buffers.channels.len() < req.channel_slots
+            || buffers.transient_slots.len() < req.transient_slots
+            || buffers.persistent_slots.len() < req.persistent_slots
+            || buffers.cooldowns.len() < req.cooldown_slots
+            || buffers.waiting_ages.len() < req.waiting_age_slots
+            || buffers.leases.len() < req.max_leases
+            || buffers.pending_feedback.len() < req.max_feedback
+            || buffers.pending_events.len() < req.max_events_and_invalidations
+            || buffers.pending_invalidations.len() < req.max_events_and_invalidations
+            || buffers.pending_ext_mandatory.len() < req.max_extension_mandatory
+            || buffers.pending_external_proposals.len() < req.max_external_proposals
+            || buffers.committed_events.len() < req.max_committed_events
+        {
+            return Err(KrisixError::CapacityExceeded);
+        }
+        Ok(Self {
+            valid: false,
+            brain_hash: [0; 32],
+            min_next_tick: Tick(0),
+            next_activation_id: 1,
+            next_execution_id: 1,
+            next_lease_id: 1,
+            num_channels: 0,
+            transient_stride: 0,
+            persistent_stride: 0,
+            cooldown_stride: 0,
+            waiting_age_stride: 0,
+            agent_count: 0,
+            lease_count: 0,
+            pending_feedback_len: 0,
+            pending_events_len: 0,
+            pending_invalidations_len: 0,
+            pending_ext_mandatory_len: 0,
+            pending_external_proposals_len: 0,
+            committed_events_len: 0,
+            canonical_digest: [0; 32],
+            agents: MutBuf::borrowed(&mut buffers.agents[..req.max_agents]),
+            channels: MutBuf::borrowed(&mut buffers.channels[..req.channel_slots]),
+            transient_slots: MutBuf::borrowed(&mut buffers.transient_slots[..req.transient_slots]),
+            persistent_slots: MutBuf::borrowed(
+                &mut buffers.persistent_slots[..req.persistent_slots],
+            ),
+            cooldowns: MutBuf::borrowed(&mut buffers.cooldowns[..req.cooldown_slots]),
+            waiting_ages: MutBuf::borrowed(&mut buffers.waiting_ages[..req.waiting_age_slots]),
+            leases: MutBuf::borrowed(&mut buffers.leases[..req.max_leases]),
+            pending_feedback: MutBuf::borrowed(&mut buffers.pending_feedback[..req.max_feedback]),
+            pending_events: MutBuf::borrowed(
+                &mut buffers.pending_events[..req.max_events_and_invalidations],
+            ),
+            pending_invalidations: MutBuf::borrowed(
+                &mut buffers.pending_invalidations[..req.max_events_and_invalidations],
+            ),
+            pending_ext_mandatory: MutBuf::borrowed(
+                &mut buffers.pending_ext_mandatory[..req.max_extension_mandatory],
+            ),
+            pending_external_proposals: MutBuf::borrowed(
+                &mut buffers.pending_external_proposals[..req.max_external_proposals],
+            ),
+            committed_events: MutBuf::borrowed(
+                &mut buffers.committed_events[..req.max_committed_events],
+            ),
+        })
+    }
+
+    /// Return whether this slot currently holds a captured snapshot.
+    pub const fn is_valid(&self) -> bool {
+        self.valid
+    }
+
+    /// Return the next expected simulation tick recorded in this snapshot.
+    pub const fn min_next_tick(&self) -> Tick {
+        self.min_next_tick
+    }
+
+    /// Return the bound brain hash recorded in this snapshot.
+    pub const fn brain_hash(&self) -> [u8; 32] {
+        self.brain_hash
+    }
+
+    /// Return the canonical BLAKE3 digest captured with this snapshot.
+    pub const fn canonical_digest(&self) -> [u8; 32] {
+        self.canonical_digest
+    }
+
+    /// Mark this snapshot slot empty and ready for reuse.
+    pub fn mark_recycled(&mut self) {
+        self.valid = false;
+        self.agent_count = 0;
+        self.lease_count = 0;
+        self.pending_feedback_len = 0;
+        self.pending_events_len = 0;
+        self.pending_invalidations_len = 0;
+        self.pending_ext_mandatory_len = 0;
+        self.pending_external_proposals_len = 0;
+        self.committed_events_len = 0;
+    }
+
+    /// Deliberately corrupt the stored brain hash (useful for atomic restore failure testing).
+    pub fn set_brain_hash_for_test(&mut self, hash: [u8; 32]) {
+        self.brain_hash = hash;
+    }
+}
+
+#[cfg(feature = "alloc")]
+impl KrisixSnapshot<'static> {
+    /// Preallocate one fixed-capacity owned snapshot slot using `alloc`.
+    pub fn new_owned(req: SnapshotRequirements) -> Self {
+        let default_fb = ActionFeedback {
+            key: crate::intent::FeedbackKey {
+                agent: crate::identity::AgentId(0),
+                activation: crate::identity::ActivationId(0),
+                channel: crate::identity::ChannelId(0),
+                execution: crate::identity::ExecutionId(0),
+            },
+            status: crate::intent::TaskStatus::Running,
+        };
+        let default_ev = IntentEvent::Exit(default_fb.key, crate::intent::ExitReason::Invalidated);
+        Self {
+            valid: false,
+            brain_hash: [0; 32],
+            min_next_tick: Tick(0),
+            next_activation_id: 1,
+            next_execution_id: 1,
+            next_lease_id: 1,
+            num_channels: 0,
+            transient_stride: 0,
+            persistent_stride: 0,
+            cooldown_stride: 0,
+            waiting_age_stride: 0,
+            agent_count: 0,
+            lease_count: 0,
+            pending_feedback_len: 0,
+            pending_events_len: 0,
+            pending_invalidations_len: 0,
+            pending_ext_mandatory_len: 0,
+            pending_external_proposals_len: 0,
+            committed_events_len: 0,
+            canonical_digest: [0; 32],
+            agents: MutBuf::owned_filled(req.max_agents, AgentHeader::default()),
+            channels: MutBuf::owned_filled(req.channel_slots, None),
+            transient_slots: MutBuf::owned_filled(
+                req.transient_slots,
+                TransientSlotEntry::default(),
+            ),
+            persistent_slots: MutBuf::owned_filled(req.persistent_slots, SlotValue::Bool(false)),
+            cooldowns: MutBuf::owned_filled(req.cooldown_slots, Tick(0)),
+            waiting_ages: MutBuf::owned_filled(req.waiting_age_slots, 0),
+            leases: MutBuf::owned_filled(req.max_leases, LeaseRecord::default()),
+            pending_feedback: MutBuf::owned_filled(req.max_feedback, default_fb),
+            pending_events: MutBuf::owned_filled(
+                req.max_events_and_invalidations,
+                AgentEvent::default(),
+            ),
+            pending_invalidations: MutBuf::owned_filled(
+                req.max_events_and_invalidations,
+                AgentInvalidation::default(),
+            ),
+            pending_ext_mandatory: MutBuf::owned_filled(
+                req.max_extension_mandatory,
+                ExtensionMandatoryItem::default(),
+            ),
+            pending_external_proposals: MutBuf::owned_filled(
+                req.max_external_proposals,
+                ActionProposal::default(),
+            ),
+            committed_events: MutBuf::owned_filled(req.max_committed_events, default_ev),
+        }
+    }
+}
+
+/// Token proving a snapshot passed full validation and can be infallibly published (ADR-0007).
+#[derive(Debug)]
+pub struct PreparedRestore {
+    pub(crate) brain_hash: [u8; 32],
+    pub(crate) min_next_tick: Tick,
+    pub(crate) agent_count: usize,
+    pub(crate) lease_count: usize,
+    pub(crate) canonical_digest: [u8; 32],
+}
+
+impl PreparedRestore {
+    /// Target minimum next tick validated by this restore token.
+    pub const fn min_next_tick(&self) -> Tick {
+        self.min_next_tick
+    }
+
+    /// Canonical digest recorded inside the validated snapshot.
+    pub const fn canonical_digest(&self) -> [u8; 32] {
+        self.canonical_digest
     }
 }
 

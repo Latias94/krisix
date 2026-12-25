@@ -4,6 +4,7 @@
 
 #[cfg(feature = "alloc")]
 extern crate alloc;
+
 use krisix::wire::WireError;
 
 /// Asset validation and output errors.
@@ -27,6 +28,7 @@ pub enum CookError {
 #[cfg(feature = "alloc")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CookedBrain(pub alloc::vec::Vec<u8>);
+
 pub mod builder;
 pub mod lower;
 pub mod symbols;

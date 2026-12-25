@@ -1,18 +1,20 @@
-//! Independent scalar references and qualification tests for Krisix.
+//! Independent oracles, failure classes and sequence reduction for Krisix.
 #![forbid(unsafe_code)]
 
+pub mod adapter;
 pub mod ddmin;
 pub mod failure;
+pub mod m1_ref;
 pub mod reference;
 
-/// Wrap the independent decoder for differential checks of cooked assets.
-/// Keep production types in the adapter so the scalar model stays standalone.
-pub fn inspect_cooked(
-    brain: &krisix_cook::CookedBrain,
-) -> Result<(reference::RefHeader, Vec<reference::RefEntry<'_>>), reference::RefWireError> {
-    let decoded = reference::wire(&brain.0)?;
-    if decoded.0.magic != krisix::wire::KRISIXBN_MAGIC {
-        return Err(reference::RefWireError::InvalidMagic);
+use krisix_cook::CookedBrain;
+use reference::{RefEntry, RefHeader, RefWireError};
+
+/// Validate a cooked brain asset with the independent wire oracle.
+pub fn inspect_cooked(asset: &CookedBrain) -> Result<(RefHeader, Vec<RefEntry<'_>>), RefWireError> {
+    let decoded = reference::wire(&asset.0)?;
+    if decoded.0.magic != *b"KRISIXBN" {
+        return Err(RefWireError::InvalidMagic);
     }
     Ok(decoded)
 }
