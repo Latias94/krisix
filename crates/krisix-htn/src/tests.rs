@@ -1,13 +1,40 @@
 use alloc::vec;
 use krisix::{
     brain::{ActionDef, ActionDeliveryPolicy, Aggregation, IndexRange},
-    identity::{ActionId, AgentId, ChannelId, TargetKey},
-    intent::ResourceMask,
+    identity::{ActionId, ActivationId, AgentId, ChannelId, ExecutionId, TargetKey},
+    intent::{FeedbackKey, ResourceMask},
     score::UtilityValue,
     tick::{Tick, TickDelta},
 };
 
-use crate::{domain::FactDef, prelude::*, wire_section::*};
+use crate::{
+    domain::FactDef,
+    planner::StepCommitOutcome::{AcceptedInFlight, Cancelled, Rejected, StepCompleted},
+    prelude::*,
+    wire_section::*,
+};
+
+const KEY: FeedbackKey = FeedbackKey {
+    agent: AgentId(7),
+    activation: ActivationId(11),
+    channel: ChannelId(3),
+    execution: ExecutionId(23),
+};
+
+const INVALID_KEYS: [FeedbackKey; 3] = [
+    FeedbackKey {
+        agent: AgentId(8),
+        ..KEY
+    },
+    FeedbackKey {
+        activation: ActivationId(0),
+        ..KEY
+    },
+    FeedbackKey {
+        execution: ExecutionId(0),
+        ..KEY
+    },
+];
 
 const FACTS: &[FactDef] = &[FactDef {
     kind: FactKind::Bool,
@@ -134,10 +161,105 @@ fn cancelling_pause_resume_leaves_restorable_scratch() {
 }
 
 #[test]
+fn duplicate_completion_cannot_execute_the_successor() {
+    let d = domain(&[TaskId(3), TaskId(1)]);
+    let mut p = published(&d);
+    p.commit(Tick(2), AcceptedInFlight(KEY)).unwrap();
+    p.commit(Tick(3), StepCompleted(KEY)).unwrap();
+    assert_eq!(p.active_step_key(), None);
+    assert_eq!(p.current_step().unwrap().task, TaskId(1));
+    let next = FeedbackKey {
+        execution: ExecutionId(24),
+        ..KEY
+    };
+    let reject_duplicate = |p: &mut HtnPlanner<'_, '_>, tick| {
+        let before = p.canonical_digest();
+        assert_eq!(
+            p.commit(Tick(tick), StepCompleted(KEY)),
+            Err(HtnError::InvalidSettlement)
+        );
+        assert_eq!(p.canonical_digest(), before);
+        assert_eq!(p.active_cursor(), 1);
+        assert_eq!(p.fact(FactKey(0)), Some(FactValue::Bool(true)));
+    };
+    reject_duplicate(&mut p, 4);
+    p.commit(Tick(4), AcceptedInFlight(next)).unwrap();
+    reject_duplicate(&mut p, 5);
+    p.commit(Tick(5), StepCompleted(next)).unwrap();
+    assert_eq!(p.fact(FactKey(0)), Some(FactValue::Bool(false)));
+}
+
+#[test]
+fn settlement_requires_the_exact_in_flight_execution() {
+    let d = domain(&[TaskId(1)]);
+    let mut p = published(&d);
+    let idle = p.canonical_digest();
+    for outcome in INVALID_KEYS
+        .map(AcceptedInFlight)
+        .into_iter()
+        .chain([StepCompleted(KEY), Cancelled(KEY)])
+    {
+        assert_eq!(p.commit(Tick(2), outcome), Err(HtnError::InvalidSettlement));
+        assert_eq!(p.canonical_digest(), idle);
+    }
+    p.commit(Tick(2), AcceptedInFlight(KEY)).unwrap();
+    let running = p.canonical_digest();
+    assert_ne!(idle, running);
+    p.commit(Tick(3), AcceptedInFlight(KEY)).unwrap();
+    assert_eq!(p.active_step_key(), Some(KEY));
+    assert_eq!(p.canonical_digest(), running);
+    for other in [
+        FeedbackKey {
+            agent: AgentId(8),
+            ..KEY
+        },
+        FeedbackKey {
+            activation: ActivationId(12),
+            ..KEY
+        },
+        FeedbackKey {
+            channel: ChannelId(4),
+            ..KEY
+        },
+        FeedbackKey {
+            execution: ExecutionId(24),
+            ..KEY
+        },
+    ] {
+        for outcome in [
+            AcceptedInFlight(other),
+            StepCompleted(other),
+            Cancelled(other),
+        ] {
+            assert_eq!(p.commit(Tick(4), outcome), Err(HtnError::InvalidSettlement));
+            assert_eq!(p.canonical_digest(), running);
+        }
+    }
+    assert_eq!(
+        p.commit(Tick(4), Rejected),
+        Err(HtnError::InvalidSettlement)
+    );
+    assert_eq!(p.canonical_digest(), running);
+    p.commit(Tick(4), Cancelled(KEY)).unwrap();
+    assert_eq!(p.canonical_digest(), idle);
+    p.commit(Tick(5), Rejected).unwrap();
+    assert_eq!(p.last_outcome(), Some(PlanOutcome::Rejected));
+    assert_eq!(p.active_cursor(), 0);
+    assert_eq!(p.active_mtr(), &[0]);
+    assert_eq!(p.fact(FactKey(0)), Some(FactValue::Bool(true)));
+    p.cancel_plan();
+    assert_eq!(
+        p.commit(Tick(6), AcceptedInFlight(KEY)),
+        Err(HtnError::InvalidSettlement)
+    );
+}
+
+#[test]
 fn completion_checks_the_successor_against_committed_effects() {
     let d = domain(&[TaskId(1), TaskId(2)]);
     let mut p = published(&d);
-    p.commit(Tick(2), StepCommitOutcome::StepCompleted).unwrap();
+    p.commit(Tick(2), AcceptedInFlight(KEY)).unwrap();
+    p.commit(Tick(3), StepCompleted(KEY)).unwrap();
     assert_eq!(p.fact(FactKey(0)), Some(FactValue::Bool(false)));
     assert!(p.active_plan().is_empty());
     assert_eq!(p.last_outcome(), Some(PlanOutcome::Invalidated));
@@ -145,11 +267,10 @@ fn completion_checks_the_successor_against_committed_effects() {
 
 #[test]
 fn invalidation_survives_wire_restore_until_core_settlement() {
-    use StepCommitOutcome::{AcceptedInFlight, Cancelled, Rejected, StepCompleted};
     let d = domain(&[TaskId(1), TaskId(2)]);
     let action = ActionDef {
         id: ActionId(1),
-        channel: ChannelId(0),
+        channel: KEY.channel,
         priority: 0,
         resources: ResourceMask::NONE,
         targeted: false,
@@ -165,9 +286,9 @@ fn invalidation_survives_wire_restore_until_core_settlement() {
         quota_lease_ticks: TickDelta(0),
         delivery: ActionDeliveryPolicy::Continuous,
     };
-    for outcome in [StepCommitOutcome::None, AcceptedInFlight] {
+    for outcome in [StepCommitOutcome::None, AcceptedInFlight(KEY)] {
         let mut p = published(&d);
-        p.commit(Tick(2), AcceptedInFlight).unwrap();
+        p.commit(Tick(2), AcceptedInFlight(KEY)).unwrap();
         p.begin_plan(TaskId(3), Tick(2), TickDelta(10), false)
             .unwrap();
         assert_eq!(p.step_plan(Tick(2), 16).0, PlanOutcome::Ready);
@@ -180,25 +301,102 @@ fn invalidation_survives_wire_restore_until_core_settlement() {
         let mut bytes = vec![0; htn_checkpoint_len(&snap).unwrap()];
         encode_htn_checkpoint(&snap, &mut bytes).unwrap();
         decode_htn_checkpoint_into(&bytes, &mut snap).unwrap();
-        for settlement in [StepCompleted, Cancelled, Rejected] {
+        for settlement in [StepCompleted(KEY), Cancelled(KEY)] {
             p.cancel_plan();
             p.restore(&snap).unwrap();
             p.commit(Tick(4), StepCommitOutcome::None).unwrap();
-            assert!(p.has_staged_plan() && p.is_step_in_flight());
+            assert!(p.has_staged_plan() && p.is_active_step_in_flight());
             assert_eq!(p.current_step().unwrap().task, TaskId(1));
             assert!(
                 p.propose_current_step(&action, UtilityValue::ONE, true)
                     .unwrap()
                     .is_none()
             );
+            assert_eq!(p.active_step_key(), Some(KEY));
+            assert_eq!(
+                p.commit(Tick(5), Rejected),
+                Err(HtnError::InvalidSettlement)
+            );
             p.commit(Tick(5), settlement).unwrap();
-            assert!(!p.has_staged_plan() && !p.is_step_in_flight());
+            assert!(!p.has_staged_plan() && !p.is_active_step_in_flight());
             assert_eq!(p.current_step().unwrap().task, TaskId(3));
             assert_eq!(
                 p.fact(FactKey(0)),
-                Some(FactValue::Bool(settlement != StepCompleted))
+                Some(FactValue::Bool(settlement != StepCompleted(KEY)))
             );
         }
+    }
+}
+
+#[test]
+fn snapshot_requires_a_valid_execution_for_a_current_step() {
+    let d = domain(&[TaskId(1), TaskId(4), TaskId(3)]);
+    let mut p = published(&d);
+    let mut snap = p.alloc_snapshot();
+    p.capture(&mut snap).unwrap();
+    for key in INVALID_KEYS {
+        snap.active_step_key = Some(key);
+        assert_eq!(snap.validate_structure(), Err(HtnError::InvalidDomain));
+        assert!(p.prepare_restore(&snap).is_err());
+    }
+    snap.active_step_key = None;
+    snap.active_invalidated_awaiting_settlement = true;
+    assert_eq!(snap.validate_structure(), Err(HtnError::InvalidDomain));
+
+    p.commit(Tick(2), AcceptedInFlight(KEY)).unwrap();
+    p.commit(Tick(3), StepCompleted(KEY)).unwrap();
+    assert!(p.is_awaiting_pause_continuation());
+    p.capture(&mut snap).unwrap();
+    snap.active_step_key = Some(KEY);
+    assert_eq!(snap.validate_structure(), Err(HtnError::InvalidDomain));
+    p.cancel_plan();
+    p.capture(&mut snap).unwrap();
+    snap.active_step_key = Some(KEY);
+    assert_eq!(snap.validate_structure(), Err(HtnError::InvalidDomain));
+}
+
+#[test]
+fn planner_and_set_wire_bind_the_complete_execution_key() {
+    let d = domain(&[TaskId(1)]);
+    let mut p = published(&d);
+    let mut snap = p.alloc_snapshot();
+    let mut dst = p.alloc_snapshot();
+    // This fixture has a 98-byte header, one boolean fact and a 12-byte active plan prefix.
+    const TAG: usize = 98 + 2 + 12;
+    const ENTRY: usize = 4 + 32 + 4; // count, set digest, entry length
+    p.capture(&mut snap).unwrap();
+    let mut idle = vec![0; htn_checkpoint_len(&snap).unwrap()];
+    encode_htn_checkpoint(&snap, &mut idle).unwrap();
+    assert_eq!(idle[TAG], 0);
+
+    p.commit(Tick(2), AcceptedInFlight(KEY)).unwrap();
+    p.capture(&mut snap).unwrap();
+    let mut bytes = vec![0; htn_checkpoint_len(&snap).unwrap()];
+    let mut set = vec![0; htn_planner_set_len(&[&snap]).unwrap()];
+    assert_eq!(
+        encode_htn_checkpoint(&snap, &mut bytes),
+        Ok(idle.len() + 25)
+    );
+    encode_htn_planner_set(&[&snap], &mut set).unwrap();
+    assert_eq!(&set[ENTRY..], bytes);
+    let key = &bytes[TAG..TAG + 26];
+    assert_eq!(key[0], 1);
+    assert_eq!(key[1..9], KEY.agent.0.to_le_bytes());
+    assert_eq!(key[9..17], KEY.activation.0.to_le_bytes());
+    assert_eq!(key[17], KEY.channel.0);
+    assert_eq!(key[18..26], KEY.execution.0.to_le_bytes());
+
+    // Invalid tag, foreign agent, zero IDs, then valid fields with stale digests.
+    for (offset, value) in [(0, 2), (1, 8), (9, 0), (18, 0), (9, 12), (17, 4), (18, 24)] {
+        let mut bad = bytes.clone();
+        bad[TAG + offset] = value;
+        set[ENTRY..].copy_from_slice(&bad);
+        decode_htn_checkpoint_into(&bytes, &mut dst).unwrap();
+        assert_eq!(dst.active_step_key, Some(KEY));
+        assert!(decode_htn_checkpoint_into(&bad, &mut dst).is_err());
+        assert!(!dst.is_valid());
+        assert!(decode_htn_planner_set_into(&set, &mut [&mut dst]).is_err());
+        assert!(!dst.is_valid());
     }
 }
 
@@ -243,10 +441,7 @@ fn commit_tokens_cannot_cross_identical_planners() {
     let a = published(&d);
     let mut b = published(&d);
     assert_eq!(a.canonical_digest(), b.canonical_digest());
-    b.publish_commit(
-        a.prepare_commit(Tick(2), StepCommitOutcome::StepCompleted)
-            .unwrap(),
-    );
+    b.publish_commit(a.prepare_commit(Tick(2), AcceptedInFlight(KEY)).unwrap());
 }
 
 #[test]
@@ -258,7 +453,7 @@ fn restore_tokens_cannot_cross_identical_planners() {
     let mut snap = a.alloc_snapshot();
     a.capture(&mut snap).unwrap();
     let token = a.prepare_restore(&snap).unwrap();
-    b.publish_restore(&snap, token);
+    b.publish_restore(token);
 }
 
 #[test]
@@ -277,8 +472,12 @@ fn planner_set_restores_mixed_agents_and_next_ticks() {
     }
     assert_eq!(planners[0].current_step().unwrap().task, TaskId(3));
     assert!(planners[1].is_awaiting_pause_continuation());
+    let invalidated_key = FeedbackKey {
+        agent: planners[2].agent(),
+        ..KEY
+    };
     planners[2]
-        .commit(Tick(2), StepCommitOutcome::AcceptedInFlight)
+        .commit(Tick(2), AcceptedInFlight(invalidated_key))
         .unwrap();
     planners[2]
         .set_fact(FactKey(0), FactValue::Bool(false))
@@ -312,6 +511,7 @@ fn planner_set_restores_mixed_agents_and_next_ticks() {
     for (p, slot) in restored.iter_mut().zip(&slots) {
         p.restore(slot).unwrap();
     }
+    assert_eq!(restored[2].active_step_key(), Some(invalidated_key));
     let digests = |ps: &[HtnPlanner<'_, '_>; 4]| ps.each_ref().map(|p| p.canonical_digest());
     assert_eq!(digests(&planners), digests(&restored));
     for tick in 4..=6 {
@@ -323,12 +523,15 @@ fn planner_set_restores_mixed_agents_and_next_ticks() {
                 if p.is_search_active() {
                     p.step_plan(Tick(tick), 16);
                 }
-                let outcome = if p.is_step_in_flight() {
-                    StepCommitOutcome::Cancelled
-                } else if p.current_step().is_some() {
-                    StepCommitOutcome::StepCompleted
-                } else {
-                    StepCommitOutcome::None
+                let outcome = match p.active_step_key() {
+                    Some(key) if key == invalidated_key => Cancelled(key),
+                    Some(key) => StepCompleted(key),
+                    None if p.current_step().is_some() => AcceptedInFlight(FeedbackKey {
+                        agent: p.agent(),
+                        execution: ExecutionId(tick),
+                        ..KEY
+                    }),
+                    None => StepCommitOutcome::None,
                 };
                 p.commit(Tick(tick), outcome).unwrap();
             }

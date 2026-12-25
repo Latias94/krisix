@@ -13,6 +13,8 @@
 //!   enter `krisix::pipeline::Kernel::push_external_proposal`. After `Kernel::prepare_commit`,
 //!   inspect `Kernel::prepared_verdict` and pass the resulting [`planner::StepCommitOutcome`] to
 //!   `HtnPlanner::prepare_commit` before publishing both together.
+//! - **Execution identity**: Pass Core's [`FeedbackKey`](krisix::intent::FeedbackKey) on acceptance.
+//!   Only completion or cancellation with that same key can settle the in-flight step.
 //! - **Rejection isolation**: When Core rejects a proposed step (`StepCommitOutcome::Rejected`),
 //!   the active cursor does not advance and `PlanAndExecute` effects are never applied.
 //! - **Wire v1**: [`wire_section`] supports `HTN_DOMAIN`, `HTN_PLANNER` and `HTN_PLANNER_SET`.
@@ -83,6 +85,25 @@
 //! planner.commit(Tick(2), StepCommitOutcome::Rejected)?;
 //! assert_eq!(planner.fact(FactKey(0)), Some(FactValue::Bool(false)));
 //! assert_eq!(planner.last_outcome(), Some(PlanOutcome::Rejected));
+//!
+//! // A retry starts a specific execution. Restore it before processing its completion.
+//! use krisix::identity::{ActivationId, ChannelId, ExecutionId};
+//! use krisix::intent::FeedbackKey;
+//! let key = FeedbackKey {
+//!     agent: planner.agent(),
+//!     activation: ActivationId(1),
+//!     channel: ChannelId(0),
+//!     execution: ExecutionId(1),
+//! };
+//! planner.commit(Tick(3), StepCommitOutcome::AcceptedInFlight(key))?;
+//! let mut slot = planner.alloc_snapshot();
+//! planner.capture(&mut slot)?;
+//! planner.cancel_plan();
+//! let prepared = planner.prepare_restore(&slot)?;
+//! planner.publish_restore(prepared);
+//! assert_eq!(planner.active_step_key(), Some(key));
+//! planner.commit(Tick(4), StepCommitOutcome::StepCompleted(key))?;
+//! assert_eq!(planner.fact(FactKey(0)), Some(FactValue::Bool(true)));
 //! Ok(())
 //! # }
 //! # #[cfg(not(feature = "alloc"))]
@@ -237,6 +258,8 @@ pub enum HtnError {
     InvalidDomain,
     /// Fact type or key mismatch.
     InvalidFact,
+    /// The reported step outcome conflicts with the current step or its execution identity.
+    InvalidSettlement,
     /// Unusable planner limits.
     InvalidLimits,
     /// Insufficient destination slots for a planner set.
@@ -256,6 +279,7 @@ impl core::fmt::Display for HtnError {
         match self {
             Self::InvalidDomain => f.write_str("krisix-htn invalid domain or task binding"),
             Self::InvalidFact => f.write_str("krisix-htn fact key or type mismatch"),
+            Self::InvalidSettlement => f.write_str("krisix-htn invalid step settlement"),
             Self::InvalidLimits => f.write_str("krisix-htn invalid or exceeded planner limits"),
             Self::CapacityExceeded => f.write_str("krisix-htn insufficient snapshot capacity"),
             Self::Wire(e) => write!(f, "krisix-htn wire error: {e}"),
