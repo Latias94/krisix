@@ -24,8 +24,11 @@ use crate::{
 };
 use crate::{
     FactKey, FactValue, HtnError, PlanOutcome, PlannerLimits,
-    domain::{CompiledDomain, FactCondition, FactEffectOp, TaskDef, TaskId},
-    planner::{HtnSnapshot, PlanStep, SearchFrame, StackTask, UndoEntry},
+    domain::{CompiledDomain, FactCondition, FactEffectOp, TaskDef, TaskId, hash_fact_value},
+    planner::{
+        HtnSnapshot, PlanStep, SearchFrame, SearchPhase, StackTask, UndoEntry, hash_frame,
+        hash_plan_step, hash_step_key, planner_hasher,
+    },
 };
 
 /// Frozen HTN wire schema version for `HTN_DOMAIN`, `HTN_PLANNER` and `HTN_PLANNER_SET`.
@@ -130,6 +133,7 @@ impl<'a> ByteWriter<'a> {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
 struct ByteReader<'a> {
     src: &'a [u8],
     pos: usize,
@@ -139,19 +143,65 @@ impl<'a> ByteReader<'a> {
     fn new(src: &'a [u8]) -> Self {
         Self { src, pos: 0 }
     }
-    fn take<const N: usize>(&mut self) -> Result<[u8; N], HtnError> {
+    fn bytes(&mut self, len: usize) -> Result<&'a [u8], HtnError> {
         let end = self
             .pos
-            .checked_add(N)
+            .checked_add(len)
             .ok_or(HtnError::Wire(WireError::Overflow))?;
         let slice = self
             .src
             .get(self.pos..end)
             .ok_or(HtnError::Wire(WireError::OutOfBounds))?;
-        let mut out = [0u8; N];
-        out.copy_from_slice(slice);
         self.pos = end;
+        Ok(slice)
+    }
+    fn take<const N: usize>(&mut self) -> Result<[u8; N], HtnError> {
+        let mut out = [0u8; N];
+        out.copy_from_slice(self.bytes(N)?);
         Ok(out)
+    }
+    fn hashed_count(&mut self, h: &mut CanonicalHasher) -> Result<usize, HtnError> {
+        let n = self.u32()?;
+        h.update(&u64::from(n).to_le_bytes());
+        Ok(n as usize)
+    }
+    fn hashed_u16(&mut self, h: &mut CanonicalHasher) -> Result<u16, HtnError> {
+        let v = self.u16()?;
+        h.update(&v.to_le_bytes());
+        Ok(v)
+    }
+    fn hashed_fact_value(&mut self, h: &mut CanonicalHasher) -> Result<FactValue, HtnError> {
+        let v = self.fact_value()?;
+        hash_fact_value(v, h);
+        Ok(v)
+    }
+    fn hashed_plan_step(&mut self, h: &mut CanonicalHasher) -> Result<PlanStep, HtnError> {
+        let v = self.plan_step()?;
+        hash_plan_step(v, h);
+        Ok(v)
+    }
+    fn hashed_stack_task(&mut self, h: &mut CanonicalHasher) -> Result<StackTask, HtnError> {
+        let v = self.stack_task()?;
+        h.update(&v.task.0.to_le_bytes());
+        h.update(&v.depth.to_le_bytes());
+        Ok(v)
+    }
+    fn items<T>(
+        &mut self,
+        len: usize,
+        dst: Option<&mut [T]>,
+        mut read: impl FnMut(&mut Self) -> Result<T, HtnError>,
+    ) -> Result<(), HtnError> {
+        if let Some(dst) = dst {
+            for item in dst.get_mut(..len).ok_or(HtnError::InvalidLimits)? {
+                *item = read(self)?;
+            }
+        } else {
+            for _ in 0..len {
+                read(self)?;
+            }
+        }
+        Ok(())
     }
     fn ensure_eof(&self) -> Result<(), HtnError> {
         if self.pos == self.src.len() {
@@ -618,6 +668,7 @@ fn write_htn_checkpoint(snap: &HtnSnapshot<'_>, w: &mut ByteWriter<'_>) -> Resul
     w.bool(snap.search_active)?;
     w.u32(snap.search_expansions_used)?;
     if snap.search_active {
+        w.u8(snap.search_phase as u8)?;
         w.u16(snap.search_root.0)?;
         w.bool(snap.search_strict_mtr)?;
         w.bool(snap.search_is_pause_resume)?;
@@ -692,10 +743,18 @@ pub fn decode_htn_checkpoint_into(
     dst: &mut HtnSnapshot<'_>,
 ) -> Result<(), HtnError> {
     dst.valid = false;
+    read_checkpoint(payload, Some(dst))
+}
+
+fn checkpoint_header(r: &mut ByteReader<'_>) -> Result<([u8; 32], [u8; 32], AgentId), HtnError> {
+    Ok((r.take()?, r.take()?, AgentId(r.u64()?)))
+}
+
+// A set view has no domain or destination buffers yet. Walk the same fields in
+// both cases so a routing header is bound to its complete checkpoint digest.
+fn read_checkpoint(payload: &[u8], mut dst: Option<&mut HtnSnapshot<'_>>) -> Result<(), HtnError> {
     let mut r = ByteReader::new(payload);
-    let domain_hash = r.take::<32>()?;
-    let canonical_digest = r.take::<32>()?;
-    let agent = AgentId(r.u64()?);
+    let (domain_hash, canonical_digest, agent) = checkpoint_header(&mut r)?;
     let limits = PlannerLimits {
         max_depth: r.u16()?,
         max_frames: r.u32()?,
@@ -705,25 +764,28 @@ pub fn decode_htn_checkpoint_into(
         max_undo_entries: r.u32()?,
     };
     limits.validate()?;
-    if domain_hash != dst.domain_hash {
-        return Err(HtnError::InvalidDomain);
+    let mut h = planner_hasher(&domain_hash, agent, limits);
+    let fact_count = r.u32()? as usize;
+    if let Some(slot) = dst.as_deref_mut() {
+        if domain_hash != slot.domain_hash {
+            return Err(HtnError::InvalidDomain);
+        }
+        if limits != slot.limits {
+            return Err(HtnError::InvalidLimits);
+        }
+        if fact_count != slot.committed_facts.len() || fact_count != slot.shadow_facts.len() {
+            return Err(HtnError::InvalidFact);
+        }
     }
-    if limits != dst.limits {
-        return Err(HtnError::InvalidLimits);
-    }
-
-    let fact_count = usize::try_from(r.u32()?).map_err(|_| HtnError::Wire(WireError::Overflow))?;
-    if fact_count != dst.committed_facts.len() || fact_count != dst.shadow_facts.len() {
-        return Err(HtnError::InvalidFact);
-    }
-    for i in 0..fact_count {
-        let fv = r.fact_value()?;
-        dst.committed_facts[i] = fv;
-        dst.shadow_facts[i] = fv;
-    }
+    r.items(
+        fact_count,
+        dst.as_deref_mut().map(|d| &mut d.committed_facts[..]),
+        |r| r.hashed_fact_value(&mut h),
+    )?;
 
     // Active plan
     let has_active_plan = r.bool()?;
+    h.update(&[u8::from(has_active_plan)]);
     let mut active_root = TaskId(0);
     let mut active_plan_len = 0usize;
     let mut active_cursor = 0usize;
@@ -734,10 +796,9 @@ pub fn decode_htn_checkpoint_into(
     let mut active_pause_tail_len = 0usize;
     if has_active_plan {
         active_root = TaskId(r.u16()?);
-        active_plan_len =
-            usize::try_from(r.u32()?).map_err(|_| HtnError::Wire(WireError::Overflow))?;
-        active_cursor =
-            usize::try_from(r.u32()?).map_err(|_| HtnError::Wire(WireError::Overflow))?;
+        h.update(&active_root.0.to_le_bytes());
+        active_plan_len = r.hashed_count(&mut h)?;
+        active_cursor = r.hashed_count(&mut h)?;
         active_is_paused = r.bool()?;
         if r.bool()? {
             active_step_key = Some(FeedbackKey {
@@ -748,34 +809,33 @@ pub fn decode_htn_checkpoint_into(
             });
         }
         active_invalidated_awaiting_settlement = r.bool()?;
-        if active_plan_len > dst.active_plan.len() {
-            return Err(HtnError::InvalidLimits);
-        }
-        for i in 0..active_plan_len {
-            dst.active_plan[i] = r.plan_step()?;
-        }
-        active_mtr_len =
-            usize::try_from(r.u32()?).map_err(|_| HtnError::Wire(WireError::Overflow))?;
-        if active_mtr_len > dst.active_mtr.len() {
-            return Err(HtnError::InvalidLimits);
-        }
-        for i in 0..active_mtr_len {
-            dst.active_mtr[i] = r.u16()?;
-        }
+        h.update(&[u8::from(active_is_paused)]);
+        hash_step_key(active_step_key, &mut h);
+        h.update(&[u8::from(active_invalidated_awaiting_settlement)]);
+        r.items(
+            active_plan_len,
+            dst.as_deref_mut().map(|d| &mut d.active_plan[..]),
+            |r| r.hashed_plan_step(&mut h),
+        )?;
+        active_mtr_len = r.hashed_count(&mut h)?;
+        r.items(
+            active_mtr_len,
+            dst.as_deref_mut().map(|d| &mut d.active_mtr[..]),
+            |r| r.hashed_u16(&mut h),
+        )?;
         if active_is_paused {
-            active_pause_tail_len =
-                usize::try_from(r.u32()?).map_err(|_| HtnError::Wire(WireError::Overflow))?;
-            if active_pause_tail_len > dst.active_pause_tail.len() {
-                return Err(HtnError::InvalidLimits);
-            }
-            for i in 0..active_pause_tail_len {
-                dst.active_pause_tail[i] = r.stack_task()?;
-            }
+            active_pause_tail_len = r.hashed_count(&mut h)?;
+            r.items(
+                active_pause_tail_len,
+                dst.as_deref_mut().map(|d| &mut d.active_pause_tail[..]),
+                |r| r.hashed_stack_task(&mut h),
+            )?;
         }
     }
 
     // Staged plan
     let has_staged_plan = r.bool()?;
+    h.update(&[u8::from(has_staged_plan)]);
     let mut staged_root = TaskId(0);
     let mut staged_completed_tick = u64::MAX;
     let mut staged_plan_len = 0usize;
@@ -785,40 +845,43 @@ pub fn decode_htn_checkpoint_into(
     let mut staged_pause_tail_len = 0usize;
     if has_staged_plan {
         staged_root = TaskId(r.u16()?);
+        h.update(&staged_root.0.to_le_bytes());
         staged_completed_tick = r.u64()?;
-        staged_plan_len =
-            usize::try_from(r.u32()?).map_err(|_| HtnError::Wire(WireError::Overflow))?;
+        h.update(&staged_completed_tick.to_le_bytes());
+        staged_plan_len = r.hashed_count(&mut h)?;
         staged_preserves_active_mtr = r.bool()?;
         staged_is_paused = r.bool()?;
-        if staged_plan_len > dst.staged_plan.len() {
-            return Err(HtnError::InvalidLimits);
-        }
-        for i in 0..staged_plan_len {
-            dst.staged_plan[i] = r.plan_step()?;
-        }
-        staged_mtr_len =
-            usize::try_from(r.u32()?).map_err(|_| HtnError::Wire(WireError::Overflow))?;
-        if staged_mtr_len > dst.staged_mtr.len() {
-            return Err(HtnError::InvalidLimits);
-        }
-        for i in 0..staged_mtr_len {
-            dst.staged_mtr[i] = r.u16()?;
-        }
+        h.update(&[
+            u8::from(staged_preserves_active_mtr),
+            u8::from(staged_is_paused),
+        ]);
+        r.items(
+            staged_plan_len,
+            dst.as_deref_mut().map(|d| &mut d.staged_plan[..]),
+            |r| r.hashed_plan_step(&mut h),
+        )?;
+        staged_mtr_len = r.hashed_count(&mut h)?;
+        r.items(
+            staged_mtr_len,
+            dst.as_deref_mut().map(|d| &mut d.staged_mtr[..]),
+            |r| r.hashed_u16(&mut h),
+        )?;
         if staged_is_paused {
-            staged_pause_tail_len =
-                usize::try_from(r.u32()?).map_err(|_| HtnError::Wire(WireError::Overflow))?;
-            if staged_pause_tail_len > dst.staged_pause_tail.len() {
-                return Err(HtnError::InvalidLimits);
-            }
-            for i in 0..staged_pause_tail_len {
-                dst.staged_pause_tail[i] = r.stack_task()?;
-            }
+            staged_pause_tail_len = r.hashed_count(&mut h)?;
+            r.items(
+                staged_pause_tail_len,
+                dst.as_deref_mut().map(|d| &mut d.staged_pause_tail[..]),
+                |r| r.hashed_stack_task(&mut h),
+            )?;
         }
     }
 
     // Active search
     let search_active = r.bool()?;
+    h.update(&[u8::from(search_active)]);
     let search_expansions_used = r.u32()?;
+    h.update(&search_expansions_used.to_le_bytes());
+    let mut search_phase = SearchPhase::Decompose;
     let mut search_root = TaskId(0);
     let mut search_strict_mtr = false;
     let mut search_is_pause_resume = false;
@@ -829,28 +892,44 @@ pub fn decode_htn_checkpoint_into(
     let mut working_plan_len = 0usize;
     let mut working_mtr_len = 0usize;
     if search_active {
+        search_phase = match r.u8()? {
+            0 => SearchPhase::Decompose,
+            1 => SearchPhase::TryMethod,
+            2 => SearchPhase::Backtrack,
+            _ => return Err(WireError::InvalidFlags.into()),
+        };
         search_root = TaskId(r.u16()?);
         search_strict_mtr = r.bool()?;
         search_is_pause_resume = r.bool()?;
         search_deadline = Tick(r.u64()?);
-        for i in 0..fact_count {
-            dst.shadow_facts[i] = r.fact_value()?;
-        }
-        undo_len = usize::try_from(r.u32()?).map_err(|_| HtnError::Wire(WireError::Overflow))?;
-        if undo_len > dst.undo_stack.len() {
+        h.update(&[search_phase as u8]);
+        h.update(&search_root.0.to_le_bytes());
+        h.update(&[
+            u8::from(search_strict_mtr),
+            u8::from(search_is_pause_resume),
+        ]);
+        h.update(&search_deadline.0.to_le_bytes());
+        r.items(
+            fact_count,
+            dst.as_deref_mut().map(|d| &mut d.shadow_facts[..]),
+            |r| r.hashed_fact_value(&mut h),
+        )?;
+        undo_len = r.hashed_count(&mut h)?;
+        r.items(
+            undo_len,
+            dst.as_deref_mut().map(|d| &mut d.undo_stack[..]),
+            |r| {
+                let key = FactKey(r.u16()?);
+                let prev = r.fact_value()?;
+                h.update(&key.0.to_le_bytes());
+                hash_fact_value(prev, &mut h);
+                Ok(UndoEntry { key, prev })
+            },
+        )?;
+        frame_len = r.hashed_count(&mut h)?;
+        if dst.as_ref().is_some_and(|d| frame_len > d.frames.len()) {
             return Err(HtnError::InvalidLimits);
         }
-        for i in 0..undo_len {
-            dst.undo_stack[i] = UndoEntry {
-                key: FactKey(r.u16()?),
-                prev: r.fact_value()?,
-            };
-        }
-        frame_len = usize::try_from(r.u32()?).map_err(|_| HtnError::Wire(WireError::Overflow))?;
-        if frame_len > dst.frames.len() {
-            return Err(HtnError::InvalidLimits);
-        }
-        let task_cap = dst.task_stack.len();
         for fi in 0..frame_len {
             let f = SearchFrame {
                 compound_task: TaskId(r.u16()?),
@@ -861,40 +940,35 @@ pub fn decode_htn_checkpoint_into(
                 mtr_mark: r.u32()?,
                 saved_tail_len: r.u32()?,
             };
+            hash_frame(&f, &mut h);
             let tlen = f.saved_tail_len as usize;
-            if tlen > task_cap {
-                return Err(HtnError::InvalidLimits);
-            }
-            dst.frames[fi] = f;
-            let base = fi * task_cap;
-            for k in 0..tlen {
-                dst.frame_task_pool[base + k] = r.stack_task()?;
-            }
+            let tail = if let Some(d) = dst.as_deref_mut() {
+                let cap = d.task_stack.len();
+                d.frames[fi] = f;
+                Some(&mut d.frame_task_pool[fi * cap..(fi + 1) * cap])
+            } else {
+                None
+            };
+            r.items(tlen, tail, |r| r.hashed_stack_task(&mut h))?;
         }
-        task_stack_len =
-            usize::try_from(r.u32()?).map_err(|_| HtnError::Wire(WireError::Overflow))?;
-        if task_stack_len > dst.task_stack.len() {
-            return Err(HtnError::InvalidLimits);
-        }
-        for i in 0..task_stack_len {
-            dst.task_stack[i] = r.stack_task()?;
-        }
-        working_plan_len =
-            usize::try_from(r.u32()?).map_err(|_| HtnError::Wire(WireError::Overflow))?;
-        if working_plan_len > dst.working_plan.len() {
-            return Err(HtnError::InvalidLimits);
-        }
-        for i in 0..working_plan_len {
-            dst.working_plan[i] = r.plan_step()?;
-        }
-        working_mtr_len =
-            usize::try_from(r.u32()?).map_err(|_| HtnError::Wire(WireError::Overflow))?;
-        if working_mtr_len > dst.working_mtr.len() {
-            return Err(HtnError::InvalidLimits);
-        }
-        for i in 0..working_mtr_len {
-            dst.working_mtr[i] = r.u16()?;
-        }
+        task_stack_len = r.hashed_count(&mut h)?;
+        r.items(
+            task_stack_len,
+            dst.as_deref_mut().map(|d| &mut d.task_stack[..]),
+            |r| r.hashed_stack_task(&mut h),
+        )?;
+        working_plan_len = r.hashed_count(&mut h)?;
+        r.items(
+            working_plan_len,
+            dst.as_deref_mut().map(|d| &mut d.working_plan[..]),
+            |r| r.hashed_plan_step(&mut h),
+        )?;
+        working_mtr_len = r.hashed_count(&mut h)?;
+        r.items(
+            working_mtr_len,
+            dst.as_deref_mut().map(|d| &mut d.working_mtr[..]),
+            |r| r.hashed_u16(&mut h),
+        )?;
     }
 
     let last_outcome = match r.u8()? {
@@ -915,10 +989,22 @@ pub fn decode_htn_checkpoint_into(
 
     r.ensure_eof()?;
 
+    match last_outcome {
+        None => h.update(&[0]),
+        Some(o) => h.update(&[1, o as u8]),
+    }
+    if h.finalize() != canonical_digest {
+        return Err(HtnError::InvalidDomain);
+    }
+    let Some(dst) = dst else { return Ok(()) };
+    if !search_active {
+        dst.shadow_facts.copy_from_slice(&dst.committed_facts);
+    }
     dst.domain_hash = domain_hash;
     dst.canonical_digest = canonical_digest;
     dst.agent = agent;
     dst.search_active = search_active;
+    dst.search_phase = search_phase;
     dst.search_root = search_root;
     dst.search_strict_mtr = search_strict_mtr;
     dst.search_is_pause_resume = search_is_pause_resume;
@@ -948,7 +1034,6 @@ pub fn decode_htn_checkpoint_into(
     dst.active_invalidated_awaiting_settlement = active_invalidated_awaiting_settlement;
     dst.last_outcome = last_outcome;
     dst.validate_structure()?;
-    dst.validate_digest()?;
     dst.valid = true;
     Ok(())
 }
@@ -967,14 +1052,15 @@ fn planner_set_hasher(count: usize) -> CanonicalHasher {
 fn hash_planner_entry(
     h: &mut CanonicalHasher,
     previous: &mut Option<AgentId>,
-    snap: &HtnSnapshot<'_>,
+    agent: AgentId,
+    digest: &[u8; 32],
 ) -> Result<(), HtnError> {
-    if previous.is_some_and(|id| id >= snap.agent) {
+    if previous.is_some_and(|id| id >= agent) {
         return Err(WireError::Unsorted.into());
     }
-    *previous = Some(snap.agent);
-    h.update(&snap.agent.0.to_le_bytes());
-    h.update(&snap.canonical_digest);
+    *previous = Some(agent);
+    h.update(&agent.0.to_le_bytes());
+    h.update(digest);
     Ok(())
 }
 
@@ -988,7 +1074,7 @@ fn write_planner_set(
     w.u32(u32::from(count))?;
     w.bytes(&[0; 32])?;
     for snap in snaps {
-        hash_planner_entry(&mut h, &mut previous, snap)?;
+        hash_planner_entry(&mut h, &mut previous, snap.agent, &snap.canonical_digest)?;
         let offset = w.pos;
         w.u32(0)?;
         write_htn_checkpoint(snap, w)?;
@@ -1016,35 +1102,118 @@ pub fn encode_htn_planner_set(
     write_planner_set(snaps, &mut ByteWriter::writing(out))
 }
 
+fn read_set_count(r: &mut ByteReader<'_>) -> Result<usize, HtnError> {
+    Ok(usize::from(planner_set_count(r.u32()? as usize)?))
+}
+
 /// Read the bounded planner count from the header. Entries are verified during decode.
 pub fn decode_htn_planner_set_count(payload: &[u8]) -> Result<usize, HtnError> {
     let mut r = ByteReader::new(payload);
-    let count = planner_set_count(r.u32()? as usize)?;
+    let count = read_set_count(&mut r)?;
     r.take::<32>()?;
-    Ok(usize::from(count))
+    Ok(count)
 }
 
-fn decode_planner_entries(
-    mut r: ByteReader<'_>,
-    slots: &mut [&mut HtnSnapshot<'_>],
-) -> Result<(), HtnError> {
-    let expected = r.take::<32>()?;
-    let mut h = planner_set_hasher(slots.len());
-    let mut previous = None;
-    for slot in slots {
-        let len = r.u32()? as usize;
-        let end = r.pos.checked_add(len).ok_or(WireError::Overflow)?;
-        let entry = r.src.get(r.pos..end).ok_or(WireError::OutOfBounds)?;
-        decode_htn_checkpoint_into(entry, slot)?;
-        hash_planner_entry(&mut h, &mut previous, slot)?;
-        r.pos = end;
-    }
-    r.ensure_eof()?;
-    if h.finalize() != expected {
-        return Err(HtnError::InvalidDomain);
-    }
-    Ok(())
+/// Zero-allocation header and borrowed payload view for one entry in `HTN_PLANNER_SET`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HtnPlannerSetEntry<'a> {
+    /// Owning agent ID decoded from the entry header.
+    pub agent: AgentId,
+    /// Domain hash bound to this planner record.
+    pub domain_hash: [u8; 32],
+    /// Complete `HTN_PLANNER` v1 payload slice for [decode_htn_checkpoint_into].
+    pub payload: &'a [u8],
 }
+
+fn read_entry<'a>(r: &mut ByteReader<'a>) -> Result<(HtnPlannerSetEntry<'a>, [u8; 32]), HtnError> {
+    let len = r.u32()? as usize;
+    let payload = r.bytes(len)?;
+    let (domain_hash, digest, agent) = checkpoint_header(&mut ByteReader::new(payload))?;
+    Ok((
+        HtnPlannerSetEntry {
+            agent,
+            domain_hash,
+            payload,
+        },
+        digest,
+    ))
+}
+
+/// Validated zero-allocation view over an `HTN_PLANNER_SET` v1 payload.
+#[derive(Debug, Clone, Copy)]
+pub struct HtnPlannerSetView<'a> {
+    entries: &'a [u8],
+    count: usize,
+}
+
+impl<'a> HtnPlannerSetView<'a> {
+    /// Verify framing, strict agent order, each checkpoint digest and the set digest.
+    /// Route entries to matching slots with [decode_htn_checkpoint_into] for domain
+    /// and capacity checks before preparing a restore.
+    pub fn parse(payload: &'a [u8]) -> Result<Self, HtnError> {
+        let mut r = ByteReader::new(payload);
+        let count = read_set_count(&mut r)?;
+        let expected = r.take::<32>()?;
+        let entries = &payload[r.pos..];
+        let mut h = planner_set_hasher(count);
+        let mut previous = None;
+        for _ in 0..count {
+            let (entry, digest) = read_entry(&mut r)?;
+            hash_planner_entry(&mut h, &mut previous, entry.agent, &digest)?;
+            read_checkpoint(entry.payload, None)?;
+        }
+        r.ensure_eof()?;
+        if h.finalize() != expected {
+            return Err(HtnError::InvalidDomain);
+        }
+        Ok(Self { entries, count })
+    }
+
+    /// Number of planners in the validated set.
+    pub const fn len(&self) -> usize {
+        self.count
+    }
+
+    /// Whether this set has no planners.
+    pub const fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    /// Walk borrowed records in ascending agent order.
+    pub fn iter(&self) -> HtnPlannerSetIter<'a> {
+        HtnPlannerSetIter {
+            reader: ByteReader::new(self.entries),
+            remaining: self.count,
+        }
+    }
+}
+
+/// Iterator over a validated [HtnPlannerSetView].
+#[derive(Debug, Clone)]
+pub struct HtnPlannerSetIter<'a> {
+    reader: ByteReader<'a>,
+    remaining: usize,
+}
+
+impl<'a> Iterator for HtnPlannerSetIter<'a> {
+    type Item = HtnPlannerSetEntry<'a>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.remaining == 0 {
+            return None;
+        }
+        let (entry, _) = read_entry(&mut self.reader).expect("immutable validated planner set");
+        self.remaining -= 1;
+        Some(entry)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.remaining, Some(self.remaining))
+    }
+}
+
+impl ExactSizeIterator for HtnPlannerSetIter<'_> {}
+impl core::iter::FusedIterator for HtnPlannerSetIter<'_> {}
 
 /// Decode a planner set into preallocated slots in agent order. Any entry or integrity
 /// failure invalidates the entire declared set. Extra destination slots are untouched.
@@ -1052,14 +1221,19 @@ pub fn decode_htn_planner_set_into(
     payload: &[u8],
     dsts: &mut [&mut HtnSnapshot<'_>],
 ) -> Result<usize, HtnError> {
-    let mut r = ByteReader::new(payload);
-    let count = usize::from(planner_set_count(r.u32()? as usize)?);
+    // Identify slots even when the digest or subsequent framing is malformed.
+    let count = read_set_count(&mut ByteReader::new(payload))?;
     let slots = dsts.get_mut(..count).ok_or(HtnError::CapacityExceeded)?;
-    if let Err(err) = decode_planner_entries(r, slots) {
+    let result = HtnPlannerSetView::parse(payload).and_then(|view| {
+        for (entry, slot) in view.iter().zip(slots.iter_mut()) {
+            decode_htn_checkpoint_into(entry.payload, slot)?;
+        }
+        Ok(count)
+    });
+    if result.is_err() {
         for slot in slots {
             slot.valid = false;
         }
-        return Err(err);
     }
-    Ok(count)
+    result
 }

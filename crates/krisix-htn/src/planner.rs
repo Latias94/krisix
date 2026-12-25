@@ -25,6 +25,8 @@ use crate::{
     mtr::{is_strictly_better_mtr, is_strictly_better_mtr_for_pause, mtr_prefix_cannot_beat},
 };
 
+const UNDO_CHUNK: usize = 8;
+
 static NEXT_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 
 /// One executable primitive step emitted into a committed or staged plan.
@@ -66,6 +68,15 @@ pub struct UndoEntry {
     pub prev: FactValue,
 }
 
+// Stable tags in the active-search portion of HTN_PLANNER v1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum SearchPhase {
+    Decompose = 0,
+    TryMethod = 1,
+    Backtrack = 2,
+}
+
 /// One choice point saved on the explicit backtracking stack.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SearchFrame {
@@ -104,7 +115,35 @@ fn valid_step_key(key: FeedbackKey, agent: AgentId) -> bool {
     key.agent == agent && key.activation.0 != 0 && key.execution.0 != 0
 }
 
-fn hash_step_key(key: Option<FeedbackKey>, h: &mut CanonicalHasher) {
+pub(crate) fn planner_hasher(
+    domain_hash: &[u8; 32],
+    agent: AgentId,
+    limits: PlannerLimits,
+) -> CanonicalHasher {
+    let mut h = CanonicalHasher::new(b"htn.planner.v1");
+    h.update(domain_hash);
+    h.update(&agent.0.to_le_bytes());
+    h.update(&limits.max_depth.to_le_bytes());
+    h.update(&limits.max_frames.to_le_bytes());
+    h.update(&limits.max_facts.to_le_bytes());
+    h.update(&limits.max_expansions.to_le_bytes());
+    h.update(&limits.max_plan_steps.to_le_bytes());
+    h.update(&limits.max_undo_entries.to_le_bytes());
+
+    h
+}
+
+pub(crate) fn hash_frame(f: &SearchFrame, h: &mut CanonicalHasher) {
+    h.update(&f.compound_task.0.to_le_bytes());
+    h.update(&f.next_method_offset.to_le_bytes());
+    h.update(&f.depth.to_le_bytes());
+    h.update(&f.undo_mark.to_le_bytes());
+    h.update(&f.plan_mark.to_le_bytes());
+    h.update(&f.mtr_mark.to_le_bytes());
+    h.update(&f.saved_tail_len.to_le_bytes());
+}
+
+pub(crate) fn hash_step_key(key: Option<FeedbackKey>, h: &mut CanonicalHasher) {
     h.update(&[u8::from(key.is_some())]);
     if let Some(key) = key {
         h.update(&key.agent.0.to_le_bytes());
@@ -218,6 +257,7 @@ pub struct HtnSnapshot<'s> {
 
     // Scalar planner state:
     pub(crate) search_active: bool,
+    pub(crate) search_phase: SearchPhase,
     pub(crate) search_root: TaskId,
     pub(crate) search_strict_mtr: bool,
     pub(crate) search_is_pause_resume: bool,
@@ -269,15 +309,7 @@ pub struct HtnSnapshot<'s> {
 impl<'s> HtnSnapshot<'s> {
     pub(crate) fn validate_digest(&self) -> Result<(), HtnError> {
         // Recompute exact streaming `htn.planner.v1` canonical BLAKE3 digest with zero allocation!
-        let mut h = CanonicalHasher::new(b"htn.planner.v1");
-        h.update(&self.domain_hash);
-        h.update(&self.agent.0.to_le_bytes());
-        h.update(&self.limits.max_depth.to_le_bytes());
-        h.update(&self.limits.max_frames.to_le_bytes());
-        h.update(&self.limits.max_facts.to_le_bytes());
-        h.update(&self.limits.max_expansions.to_le_bytes());
-        h.update(&self.limits.max_plan_steps.to_le_bytes());
-        h.update(&self.limits.max_undo_entries.to_le_bytes());
+        let mut h = planner_hasher(&self.domain_hash, self.agent, self.limits);
 
         for &v in &self.committed_facts[..] {
             hash_fact_value(v, &mut h);
@@ -335,6 +367,7 @@ impl<'s> HtnSnapshot<'s> {
         h.update(&[u8::from(self.search_active)]);
         h.update(&self.search_expansions_used.to_le_bytes());
         if self.search_active {
+            h.update(&[self.search_phase as u8]);
             h.update(&self.search_root.0.to_le_bytes());
             h.update(&[
                 u8::from(self.search_strict_mtr),
@@ -351,13 +384,7 @@ impl<'s> HtnSnapshot<'s> {
             }
             h.update(&(self.frame_len as u64).to_le_bytes());
             for (fi, f) in self.frames[..self.frame_len].iter().enumerate() {
-                h.update(&f.compound_task.0.to_le_bytes());
-                h.update(&f.next_method_offset.to_le_bytes());
-                h.update(&f.depth.to_le_bytes());
-                h.update(&f.undo_mark.to_le_bytes());
-                h.update(&f.plan_mark.to_le_bytes());
-                h.update(&f.mtr_mark.to_le_bytes());
-                h.update(&f.saved_tail_len.to_le_bytes());
+                hash_frame(f, &mut h);
                 let base = fi * self.task_stack.len();
                 for st in &self.frame_task_pool[base..base + (f.saved_tail_len as usize)] {
                     h.update(&st.task.0.to_le_bytes());
@@ -430,7 +457,17 @@ impl<'s> HtnSnapshot<'s> {
                     || self.task_stack_len != 0
                     || self.working_plan_len != 0
                     || self.working_mtr_len != 0))
-            || (self.search_active && self.working_mtr_len != self.frame_len)
+            || (self.search_phase != SearchPhase::Decompose
+                && (!self.search_active || self.frame_len == 0))
+            || (self.search_phase == SearchPhase::Backtrack && self.task_stack_len != 0)
+            || (self.search_active
+                && self.search_phase == SearchPhase::Decompose
+                && self.task_stack_len == 0
+                && !(self.search_is_pause_resume && self.search_expansions_used == 0))
+            || self
+                .frame_len
+                .checked_sub(usize::from(self.search_phase == SearchPhase::TryMethod))
+                != Some(self.working_mtr_len)
             || (!self.has_staged_plan
                 && (self.staged_plan_len != 0
                     || self.staged_mtr_len != 0
@@ -465,8 +502,27 @@ impl<'s> HtnSnapshot<'s> {
         check_stack(&self.active_pause_tail[..self.active_pause_tail_len])?;
 
         // Validate search frames: compound task, method offset, depth, monotonic marks, `mtr_mark == fi`.
-        let mut prev_undo = 0u32;
-        let mut prev_plan = 0u32;
+        // Each primitive logs exactly one undo entry per effect. Check the actual
+        // rollback target against the saved plan prefix in one forward pass.
+        let mut plan_pos = 0;
+        let mut effects = 0usize;
+        let mut effects_through = |end: usize| -> Result<usize, HtnError> {
+            if end < plan_pos || end > self.working_plan_len {
+                return Err(HtnError::InvalidDomain);
+            }
+            for step in &self.working_plan[plan_pos..end] {
+                let Some(TaskDef::Primitive { effect_len, .. }) =
+                    self.tasks.get(usize::from(step.task.0))
+                else {
+                    return Err(HtnError::InvalidDomain);
+                };
+                effects = effects
+                    .checked_add(usize::from(*effect_len))
+                    .ok_or(HtnError::InvalidDomain)?;
+            }
+            plan_pos = end;
+            Ok(effects)
+        };
         for (fi, f) in self.frames[..self.frame_len].iter().enumerate() {
             let Some(TaskDef::Compound { method_len, .. }) =
                 self.tasks.get(usize::from(f.compound_task.0)).copied()
@@ -478,18 +534,36 @@ impl<'s> HtnSnapshot<'s> {
                 || f.depth >= self.limits.max_depth
                 || (f.saved_tail_len as usize) > self.task_stack.len()
                 || (f.undo_mark as usize) > self.undo_len
-                || (f.plan_mark as usize) > self.working_plan_len
+                || f.undo_mark as usize != effects_through(f.plan_mark as usize)?
                 || (f.mtr_mark as usize) != fi
-                || self.working_mtr[fi].checked_add(1) != Some(f.next_method_offset)
-                || f.undo_mark < prev_undo
-                || f.plan_mark < prev_plan
             {
                 return Err(HtnError::InvalidDomain);
             }
-            prev_undo = f.undo_mark;
-            prev_plan = f.plan_mark;
             let base = fi * self.task_stack.len();
-            check_stack(&self.frame_task_pool[base..base + (f.saved_tail_len as usize)])?;
+            let tail = &self.frame_task_pool[base..base + (f.saved_tail_len as usize)];
+            check_stack(tail)?;
+            if fi == self.working_mtr_len {
+                // Only TryMethod can have a frame without a selected method.
+                if f.next_method_offset >= method_len
+                    || f.plan_mark as usize != self.working_plan_len
+                    || f.undo_mark as usize != self.undo_len
+                    || tail != &self.task_stack[..self.task_stack_len]
+                {
+                    return Err(HtnError::InvalidDomain);
+                }
+            } else if self.working_mtr[fi].checked_add(1) != Some(f.next_method_offset) {
+                return Err(HtnError::InvalidDomain);
+            }
+        }
+        let logged = effects_through(self.working_plan_len)?;
+        if logged > self.limits.max_undo_entries as usize
+            || logged < self.undo_len
+            || (logged != self.undo_len
+                && (self.search_phase != SearchPhase::Backtrack
+                    || !(logged - self.undo_len).is_multiple_of(UNDO_CHUNK)
+                    || self.frames[self.frame_len - 1].undo_mark as usize == self.undo_len))
+        {
+            return Err(HtnError::InvalidDomain);
         }
 
         // Validate PlanSteps bind to valid Primitive tasks with matching ActionIds.
@@ -577,6 +651,7 @@ impl<'s> HtnSnapshot<'s> {
             agent: AgentId(0),
             canonical_digest: [0; 32],
             search_active: false,
+            search_phase: SearchPhase::Decompose,
             search_root: TaskId(0),
             search_strict_mtr: false,
             search_is_pause_resume: false,
@@ -653,6 +728,7 @@ impl HtnSnapshot<'static> {
             limits,
             agent: AgentId(0),
             search_active: false,
+            search_phase: SearchPhase::Decompose,
             search_root: TaskId(0),
             search_strict_mtr: false,
             search_is_pause_resume: false,
@@ -739,6 +815,7 @@ pub struct HtnPlanner<'d, 's> {
 
     // In-progress sliced search state:
     search_active: bool,
+    search_phase: SearchPhase,
     search_root: TaskId,
     search_strict_mtr: bool,
     search_is_pause_resume: bool,
@@ -814,6 +891,7 @@ impl<'d> HtnPlanner<'d, 'static> {
             req,
             agent,
             search_active: false,
+            search_phase: SearchPhase::Decompose,
             search_root: TaskId(0),
             search_strict_mtr: false,
             search_is_pause_resume: false,
@@ -930,6 +1008,7 @@ impl<'d, 's> HtnPlanner<'d, 's> {
             req,
             agent,
             search_active: false,
+            search_phase: SearchPhase::Decompose,
             search_root: TaskId(0),
             search_strict_mtr: false,
             search_is_pause_resume: false,
@@ -1188,6 +1267,7 @@ impl<'d, 's> HtnPlanner<'d, 's> {
         let deadline = now.checked_add(timeout).ok_or(HtnError::InvalidLimits)?;
         self.shadow_facts.copy_from_slice(&self.committed_facts);
         self.search_active = true;
+        self.search_phase = SearchPhase::Decompose;
         self.search_root = root_task;
         self.search_strict_mtr = strict_mtr_replan && self.has_active_plan;
         self.search_is_pause_resume = false;
@@ -1219,6 +1299,7 @@ impl<'d, 's> HtnPlanner<'d, 's> {
         let deadline = now.checked_add(timeout).ok_or(HtnError::InvalidLimits)?;
         self.shadow_facts.copy_from_slice(&self.committed_facts);
         self.search_active = true;
+        self.search_phase = SearchPhase::Decompose;
         self.search_root = self.active_root;
         self.search_strict_mtr = false;
         self.search_is_pause_resume = true;
@@ -1227,8 +1308,7 @@ impl<'d, 's> HtnPlanner<'d, 's> {
         self.undo_len = 0;
         self.frame_len = 0;
         self.working_plan_len = 0;
-        // Fresh working MTR for this resumed phase (keeps `working_mtr_len == frame_len` invariant
-        // and preserves the root-level `active_mtr` on publication to prevent `PausePlan` thrash).
+        // Preserve the root MTR separately while the resumed phase builds its own.
         self.working_mtr_len = 0;
         let tlen = self.active_pause_tail_len;
         self.task_stack[..tlen].copy_from_slice(&self.active_pause_tail[..tlen]);
@@ -1239,6 +1319,10 @@ impl<'d, 's> HtnPlanner<'d, 's> {
     }
 
     /// Advance the active planning request by at most `slice_budget` deterministic expansions.
+    ///
+    /// A unit decomposes one task (including the first method of a compound), tries one
+    /// further method, or unwinds up to eight effects of one frame. The top frame's
+    /// undo mark is the sole rollback target, including across checkpoint boundaries.
     ///
     /// 1. Mandatory deadline expiry runs FIRST even when `slice_budget == 0`, terminating the
     ///    request with `(PlanOutcome::Invalidated, Some(ExtensionMandatoryItem))` (clearly
@@ -1270,32 +1354,27 @@ impl<'d, 's> HtnPlanner<'d, 's> {
 
         let mut slice_remaining = slice_budget;
         loop {
-            // 1. Check completion (all remaining tasks decomposed!).
-            if self.task_stack_len == 0 {
-                if self.search_strict_mtr
-                    && !is_strictly_better_mtr(
+            // Only decomposition can finish with an empty stack. A rejected branch
+            // may still have alternatives even when it had no remaining tasks.
+            if self.search_phase == SearchPhase::Decompose && self.task_stack_len == 0 {
+                if !self.search_strict_mtr
+                    || is_strictly_better_mtr(
                         &self.working_mtr[..self.working_mtr_len],
                         &self.active_mtr[..self.active_mtr_len],
                     )
                 {
-                    match self.backtrack_one() {
-                        BacktrackResult::Resumed => continue,
-                        BacktrackResult::Exhausted => {
-                            self.abort_search(PlanOutcome::NoPlan);
-                            return (PlanOutcome::NoPlan, None);
-                        }
-                        BacktrackResult::CapacityExceeded => {
-                            self.abort_search(PlanOutcome::CapacityExceeded);
-                            return (PlanOutcome::CapacityExceeded, None);
-                        }
-                    }
+                    self.stage_working_plan(now, false);
+                    self.last_outcome = Some(PlanOutcome::Ready);
+                    return (PlanOutcome::Ready, None);
                 }
-                self.stage_working_plan(now, false);
-                self.last_outcome = Some(PlanOutcome::Ready);
-                return (PlanOutcome::Ready, None);
+                self.start_backtrack();
+            }
+            if self.search_phase == SearchPhase::Backtrack && self.frame_len == 0 {
+                self.abort_search(PlanOutcome::NoPlan);
+                return (PlanOutcome::NoPlan, None);
             }
 
-            // 2. Enforce expansion caps BEFORE every decomposition step (ADR-0009).
+            // All three phases share the same cumulative and per-call gate.
             if let Err(limit_outcome) = self
                 .limits
                 .check_expansion(self.search_expansions_used, slice_remaining)
@@ -1310,7 +1389,22 @@ impl<'d, 's> HtnPlanner<'d, 's> {
             self.search_expansions_used += 1;
             slice_remaining -= 1;
 
-            // 3. Pop next task from top of total-order stack.
+            match self.search_phase {
+                SearchPhase::Backtrack => {
+                    self.backtrack_one();
+                    continue;
+                }
+                SearchPhase::TryMethod => {
+                    if let Err(outcome) = self.try_advance_top_frame() {
+                        self.abort_search(outcome);
+                        return (outcome, None);
+                    }
+                    continue;
+                }
+                SearchPhase::Decompose => {}
+            }
+
+            // Pop the next task from the total-order stack.
             self.task_stack_len -= 1;
             let current = self.task_stack[self.task_stack_len];
             let Some(task_def) = self.domain.task(current.task) else {
@@ -1328,17 +1422,8 @@ impl<'d, 's> HtnPlanner<'d, 's> {
                             &self.active_mtr[..self.active_mtr_len],
                         )
                     {
-                        match self.backtrack_one() {
-                            BacktrackResult::Resumed => continue,
-                            BacktrackResult::Exhausted => {
-                                self.abort_search(PlanOutcome::NoPlan);
-                                return (PlanOutcome::NoPlan, None);
-                            }
-                            BacktrackResult::CapacityExceeded => {
-                                self.abort_search(PlanOutcome::CapacityExceeded);
-                                return (PlanOutcome::CapacityExceeded, None);
-                            }
-                        }
+                        self.start_backtrack();
+                        continue;
                     }
                     self.stage_working_plan(now, true);
                     self.last_outcome = Some(PlanOutcome::Pending);
@@ -1359,17 +1444,8 @@ impl<'d, 's> HtnPlanner<'d, 's> {
                         .domain
                         .eval_conditions(precond_start, precond_len, &self.shadow_facts)
                     {
-                        match self.backtrack_one() {
-                            BacktrackResult::Resumed => continue,
-                            BacktrackResult::Exhausted => {
-                                self.abort_search(PlanOutcome::NoPlan);
-                                return (PlanOutcome::NoPlan, None);
-                            }
-                            BacktrackResult::CapacityExceeded => {
-                                self.abort_search(PlanOutcome::CapacityExceeded);
-                                return (PlanOutcome::CapacityExceeded, None);
-                            }
-                        }
+                        self.start_backtrack();
+                        continue;
                     }
                     if self.working_plan_len >= self.req.plan_steps {
                         self.abort_search(PlanOutcome::CapacityExceeded);
@@ -1412,22 +1488,10 @@ impl<'d, 's> HtnPlanner<'d, 's> {
                     self.working_plan_len += 1;
                 }
 
-                TaskDef::Compound {
-                    method_start,
-                    method_len,
-                } => {
+                TaskDef::Compound { method_len, .. } => {
                     if current.depth >= self.limits.max_depth || method_len == 0 {
-                        match self.backtrack_one() {
-                            BacktrackResult::Resumed => continue,
-                            BacktrackResult::Exhausted => {
-                                self.abort_search(PlanOutcome::NoPlan);
-                                return (PlanOutcome::NoPlan, None);
-                            }
-                            BacktrackResult::CapacityExceeded => {
-                                self.abort_search(PlanOutcome::CapacityExceeded);
-                                return (PlanOutcome::CapacityExceeded, None);
-                            }
-                        }
+                        self.start_backtrack();
+                        continue;
                     }
 
                     if self.frame_len >= self.req.frames || self.working_mtr_len >= self.req.mtr_len
@@ -1452,26 +1516,10 @@ impl<'d, 's> HtnPlanner<'d, 's> {
                     };
                     self.frame_len += 1;
 
-                    match self.try_advance_top_frame(method_start, method_len) {
-                        AdvanceResult::Pushed => {}
-                        AdvanceResult::NoMatch => {
-                            self.frame_len -= 1;
-                            match self.backtrack_one() {
-                                BacktrackResult::Resumed => {}
-                                BacktrackResult::Exhausted => {
-                                    self.abort_search(PlanOutcome::NoPlan);
-                                    return (PlanOutcome::NoPlan, None);
-                                }
-                                BacktrackResult::CapacityExceeded => {
-                                    self.abort_search(PlanOutcome::CapacityExceeded);
-                                    return (PlanOutcome::CapacityExceeded, None);
-                                }
-                            }
-                        }
-                        AdvanceResult::CapacityExceeded => {
-                            self.abort_search(PlanOutcome::CapacityExceeded);
-                            return (PlanOutcome::CapacityExceeded, None);
-                        }
+                    // The first trial shares the compound's expansion.
+                    if let Err(outcome) = self.try_advance_top_frame() {
+                        self.abort_search(outcome);
+                        return (outcome, None);
                     }
                 }
             }
@@ -1669,6 +1717,7 @@ impl<'d, 's> HtnPlanner<'d, 's> {
         slot.limits = self.limits;
         slot.agent = self.agent;
         slot.search_active = self.search_active;
+        slot.search_phase = self.search_phase;
         slot.search_root = self.search_root;
         slot.search_strict_mtr = self.search_strict_mtr;
         slot.search_is_pause_resume = self.search_is_pause_resume;
@@ -1804,6 +1853,7 @@ impl<'d, 's> HtnPlanner<'d, 's> {
             .copy_from_slice(&slot.active_pause_tail[..slot.active_pause_tail_len]);
 
         self.search_active = slot.search_active;
+        self.search_phase = slot.search_phase;
         self.search_root = slot.search_root;
         self.search_strict_mtr = slot.search_strict_mtr;
         self.search_is_pause_resume = slot.search_is_pause_resume;
@@ -1837,15 +1887,7 @@ impl<'d, 's> HtnPlanner<'d, 's> {
 
     /// Canonical BLAKE3 digest of ALL authoritative planner state (ADR-0008).
     pub fn canonical_digest(&self) -> [u8; 32] {
-        let mut h = CanonicalHasher::new(b"htn.planner.v1");
-        h.update(&self.domain.hash());
-        h.update(&self.agent.0.to_le_bytes());
-        h.update(&self.limits.max_depth.to_le_bytes());
-        h.update(&self.limits.max_frames.to_le_bytes());
-        h.update(&self.limits.max_facts.to_le_bytes());
-        h.update(&self.limits.max_expansions.to_le_bytes());
-        h.update(&self.limits.max_plan_steps.to_le_bytes());
-        h.update(&self.limits.max_undo_entries.to_le_bytes());
+        let mut h = planner_hasher(&self.domain.hash(), self.agent, self.limits);
 
         for &v in self.committed_facts.iter() {
             hash_fact_value(v, &mut h);
@@ -1903,6 +1945,7 @@ impl<'d, 's> HtnPlanner<'d, 's> {
         h.update(&[u8::from(self.search_active)]);
         h.update(&self.search_expansions_used.to_le_bytes());
         if self.search_active {
+            h.update(&[self.search_phase as u8]);
             h.update(&self.search_root.0.to_le_bytes());
             h.update(&[
                 u8::from(self.search_strict_mtr),
@@ -1919,13 +1962,7 @@ impl<'d, 's> HtnPlanner<'d, 's> {
             }
             h.update(&(self.frame_len as u64).to_le_bytes());
             for (fi, f) in self.frames[..self.frame_len].iter().enumerate() {
-                h.update(&f.compound_task.0.to_le_bytes());
-                h.update(&f.next_method_offset.to_le_bytes());
-                h.update(&f.depth.to_le_bytes());
-                h.update(&f.undo_mark.to_le_bytes());
-                h.update(&f.plan_mark.to_le_bytes());
-                h.update(&f.mtr_mark.to_le_bytes());
-                h.update(&f.saved_tail_len.to_le_bytes());
+                hash_frame(f, &mut h);
                 let base = fi * self.req.task_stack;
                 for st in &self.frame_task_pool[base..base + (f.saved_tail_len as usize)] {
                     h.update(&st.task.0.to_le_bytes());
@@ -1983,8 +2020,11 @@ impl<'d, 's> HtnPlanner<'d, 's> {
     }
 
     fn clear_search_scratch(&mut self) {
-        self.rewind_undo(0);
+        // Shadow facts are private scratch, refreshed from committed facts at begin.
+        // Discard the log in O(1), even on deadline or cumulative budget expiry.
+        self.undo_len = 0;
         self.search_active = false;
+        self.search_phase = SearchPhase::Decompose;
         self.search_strict_mtr = false;
         self.search_is_pause_resume = false;
         self.frame_len = 0;
@@ -1996,14 +2036,6 @@ impl<'d, 's> HtnPlanner<'d, 's> {
     fn abort_search(&mut self, outcome: PlanOutcome) {
         self.clear_search_scratch();
         self.last_outcome = Some(outcome);
-    }
-
-    fn rewind_undo(&mut self, target_len: usize) {
-        while self.undo_len > target_len {
-            self.undo_len -= 1;
-            let entry = self.undo_stack[self.undo_len];
-            self.shadow_facts[usize::from(entry.key.0)] = entry.prev;
-        }
     }
 
     fn stage_working_plan(&mut self, now: Tick, is_paused: bool) {
@@ -2025,94 +2057,101 @@ impl<'d, 's> HtnPlanner<'d, 's> {
         }
         self.has_staged_plan = true;
         self.staged_completed_tick = now.0;
-        // Rewind & zero scratch immediately so idle snapshots carry zero dead search state!
         self.clear_search_scratch();
         self.commit_epoch = self.commit_epoch.wrapping_add(1);
     }
 
-    fn try_advance_top_frame(&mut self, method_start: u32, method_len: u16) -> AdvanceResult {
-        let frame_idx = self.frame_len - 1;
-        let frame = self.frames[frame_idx];
-        let mut offset = frame.next_method_offset;
-        let ms = method_start as usize;
-        let ml = method_len;
-
-        while offset < ml {
-            let method = self.domain.methods()[ms + usize::from(offset)];
-            offset += 1;
-
-            if !self.domain.eval_conditions(
-                method.precond_start,
-                method.precond_len,
-                &self.shadow_facts,
-            ) {
-                continue;
-            }
-
-            let mtr_pos = self.working_mtr_len;
-            if mtr_pos >= self.req.mtr_len {
-                return AdvanceResult::CapacityExceeded;
-            }
-            self.working_mtr[mtr_pos] = method.method_index;
-            self.working_mtr_len = mtr_pos + 1;
-            if self.search_strict_mtr
-                && mtr_prefix_cannot_beat(
-                    &self.working_mtr[..self.working_mtr_len],
-                    &self.active_mtr[..self.active_mtr_len],
-                )
-            {
-                self.working_mtr_len = mtr_pos;
-                continue;
-            }
-
-            let sub_start = method.subtask_start as usize;
-            let sub_len = usize::from(method.subtask_len);
-            if self.task_stack_len + sub_len > self.req.task_stack {
-                self.working_mtr_len = mtr_pos;
-                return AdvanceResult::CapacityExceeded;
-            }
-            let child_depth = frame.depth + 1;
-            for k in (0..sub_len).rev() {
-                self.task_stack[self.task_stack_len] = StackTask {
-                    task: self.domain.subtasks()[sub_start + k],
-                    depth: child_depth,
-                };
-                self.task_stack_len += 1;
-            }
-            self.frames[frame_idx].next_method_offset = offset;
-            return AdvanceResult::Pushed;
-        }
-        AdvanceResult::NoMatch
+    fn top_methods(&self) -> &[crate::domain::MethodDef] {
+        let frame = self.frames[self.frame_len - 1];
+        let Some(TaskDef::Compound {
+            method_start,
+            method_len,
+        }) = self.domain.task(frame.compound_task)
+        else {
+            unreachable!("only validated compound tasks have frames");
+        };
+        let start = method_start as usize;
+        &self.domain.methods()[start..start + usize::from(method_len)]
     }
 
-    fn backtrack_one(&mut self) -> BacktrackResult {
-        while self.frame_len > 0 {
-            let frame_idx = self.frame_len - 1;
-            let frame = self.frames[frame_idx];
+    fn try_advance_top_frame(&mut self) -> Result<(), PlanOutcome> {
+        let fi = self.frame_len - 1;
+        let frame = self.frames[fi];
+        let methods = self.top_methods();
+        let offset = usize::from(frame.next_method_offset);
+        let method = methods[offset];
+        let last = offset + 1 == methods.len();
+        self.frames[fi].next_method_offset += 1;
 
-            self.rewind_undo(frame.undo_mark as usize);
-            self.working_plan_len = frame.plan_mark as usize;
-            self.working_mtr_len = frame.mtr_mark as usize;
-            let tail_len = frame.saved_tail_len as usize;
-            let pool_base = frame_idx * self.req.task_stack;
-            self.task_stack[..tail_len]
-                .copy_from_slice(&self.frame_task_pool[pool_base..pool_base + tail_len]);
-            self.task_stack_len = tail_len;
-
-            if let Some(TaskDef::Compound {
-                method_start,
-                method_len,
-            }) = self.domain.task(frame.compound_task)
-            {
-                match self.try_advance_top_frame(method_start, method_len) {
-                    AdvanceResult::Pushed => return BacktrackResult::Resumed,
-                    AdvanceResult::CapacityExceeded => return BacktrackResult::CapacityExceeded,
-                    AdvanceResult::NoMatch => {}
-                }
+        // The unselected top frame owns a reserved MTR slot outside the live prefix.
+        self.working_mtr[fi] = method.method_index;
+        if !self.domain.eval_conditions(
+            method.precond_start,
+            method.precond_len,
+            &self.shadow_facts,
+        ) || (self.search_strict_mtr
+            && mtr_prefix_cannot_beat(
+                &self.working_mtr[..=fi],
+                &self.active_mtr[..self.active_mtr_len],
+            ))
+        {
+            if last {
+                // No method selected, so this frame has no effects to undo.
+                self.frame_len -= 1;
+                self.start_backtrack();
+            } else {
+                self.search_phase = SearchPhase::TryMethod;
             }
-            self.frame_len -= 1;
+            return Ok(());
         }
-        BacktrackResult::Exhausted
+
+        let start = method.subtask_start as usize;
+        let len = usize::from(method.subtask_len);
+        if self.task_stack_len + len > self.req.task_stack {
+            return Err(PlanOutcome::CapacityExceeded);
+        }
+        for &task in self.domain.subtasks()[start..start + len].iter().rev() {
+            self.task_stack[self.task_stack_len] = StackTask {
+                task,
+                depth: frame.depth + 1,
+            };
+            self.task_stack_len += 1;
+        }
+        self.working_mtr_len = self.frame_len;
+        self.search_phase = SearchPhase::Decompose;
+        Ok(())
+    }
+
+    fn start_backtrack(&mut self) {
+        self.task_stack_len = 0;
+        self.search_phase = SearchPhase::Backtrack;
+    }
+
+    fn backtrack_one(&mut self) {
+        let fi = self.frame_len - 1;
+        let frame = self.frames[fi];
+        let target = frame.undo_mark as usize;
+        let count = (self.undo_len - target).min(UNDO_CHUNK);
+        for _ in 0..count {
+            self.undo_len -= 1;
+            let entry = self.undo_stack[self.undo_len];
+            self.shadow_facts[usize::from(entry.key.0)] = entry.prev;
+        }
+        if self.undo_len != target {
+            return;
+        }
+
+        self.working_plan_len = frame.plan_mark as usize;
+        self.working_mtr_len = fi;
+        if usize::from(frame.next_method_offset) == self.top_methods().len() {
+            self.frame_len -= 1;
+            return;
+        }
+        let tail_len = frame.saved_tail_len as usize;
+        let base = fi * self.req.task_stack;
+        self.task_stack[..tail_len].copy_from_slice(&self.frame_task_pool[base..base + tail_len]);
+        self.task_stack_len = tail_len;
+        self.search_phase = SearchPhase::TryMethod;
     }
 
     fn apply_committed_step_effects(&mut self, task: TaskId) {
@@ -2136,19 +2175,7 @@ impl<'d, 's> HtnPlanner<'d, 's> {
     }
 }
 
-enum AdvanceResult {
-    Pushed,
-    NoMatch,
-    CapacityExceeded,
-}
-
-enum BacktrackResult {
-    Resumed,
-    Exhausted,
-    CapacityExceeded,
-}
-
-fn hash_plan_step(step: PlanStep, h: &mut CanonicalHasher) {
+pub(crate) fn hash_plan_step(step: PlanStep, h: &mut CanonicalHasher) {
     h.update(&step.task.0.to_le_bytes());
     h.update(&step.action.0.to_le_bytes());
     match step.target {

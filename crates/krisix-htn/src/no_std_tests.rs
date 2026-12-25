@@ -10,7 +10,10 @@ use crate::{
         HtnPlanner, HtnSnapshot, PlanStep, PlannerBuffers, PlannerRequirements, SearchFrame,
         StackTask, StepCommitOutcome, UndoEntry,
     },
-    wire_section::{decode_htn_planner_set_into, encode_htn_planner_set, htn_planner_set_len},
+    wire_section::{
+        HtnPlannerSetView, decode_htn_checkpoint_into, decode_htn_planner_set_into,
+        encode_htn_planner_set, htn_planner_set_len,
+    },
 };
 use krisix::{
     identity::{ActionId, ActivationId, AgentId, ChannelId, ExecutionId, SlotId, TargetKey},
@@ -18,6 +21,64 @@ use krisix::{
     tick::{Tick, TickDelta},
 };
 use verim::fp_guard::DeterministicFpGuard;
+
+const LIMITS: PlannerLimits = PlannerLimits {
+    max_depth: 2,
+    max_frames: 4,
+    max_facts: 2,
+    max_expansions: 16,
+    max_plan_steps: 4,
+    max_undo_entries: 4,
+};
+
+macro_rules! stack_buffers {
+    ($name:ident) => {
+        let mut cf = [FactValue::default(); 2];
+        let mut sf = [FactValue::default(); 2];
+        let mut us = [UndoEntry::default(); 4];
+        let mut fr = [SearchFrame::default(); 4];
+        let mut fp = [StackTask::default(); 32];
+        let mut ts = [StackTask::default(); 8];
+        let mut wp = [PlanStep::default(); 4];
+        let mut wm = [0u16; 4];
+        let mut sp = [PlanStep::default(); 4];
+        let mut sm = [0u16; 4];
+        let mut spt = [StackTask::default(); 8];
+        let mut ap = [PlanStep::default(); 4];
+        let mut am = [0u16; 4];
+        let mut apt = [StackTask::default(); 8];
+        let $name = PlannerBuffers {
+            committed_facts: &mut cf,
+            shadow_facts: &mut sf,
+            undo_stack: &mut us,
+            frames: &mut fr,
+            frame_task_pool: &mut fp,
+            task_stack: &mut ts,
+            working_plan: &mut wp,
+            working_mtr: &mut wm,
+            staged_plan: &mut sp,
+            staged_mtr: &mut sm,
+            staged_pause_tail: &mut spt,
+            active_plan: &mut ap,
+            active_mtr: &mut am,
+            active_pause_tail: &mut apt,
+        };
+    };
+}
+
+macro_rules! stack_planner {
+    ($name:ident, $domain:expr, $agent:expr) => {
+        stack_buffers!(buffers);
+        let mut $name = HtnPlanner::from_buffers($domain, LIMITS, $agent, buffers).unwrap();
+    };
+}
+
+macro_rules! stack_htn_snap {
+    ($name:ident, $domain:expr) => {
+        stack_buffers!(buffers);
+        let mut $name = HtnSnapshot::from_buffers($domain, LIMITS, buffers).unwrap();
+    };
+}
 
 #[test]
 fn pure_no_std_htn_planner_and_planner_set_roundtrip() {
@@ -71,104 +132,15 @@ fn pure_no_std_htn_planner_and_planner_set_roundtrip() {
     })
     .unwrap();
 
-    let limits = PlannerLimits {
-        max_depth: 2,
-        max_frames: 4,
-        max_facts: 2,
-        max_expansions: 16,
-        max_plan_steps: 4,
-        max_undo_entries: 4,
-    };
-    let req = PlannerRequirements::compute(&domain, limits).unwrap();
+    let req = PlannerRequirements::compute(&domain, LIMITS).unwrap();
     assert!(req.frame_task_pool <= 32 && req.task_stack <= 8);
 
-    macro_rules! stack_planner {
-        ($name:ident, $agent:expr) => {
-            let mut cf = [FactValue::default(); 2];
-            let mut sf = [FactValue::default(); 2];
-            let mut us = [UndoEntry::default(); 4];
-            let mut fr = [SearchFrame::default(); 4];
-            let mut fp = [StackTask::default(); 32];
-            let mut ts = [StackTask::default(); 8];
-            let mut wp = [PlanStep::default(); 4];
-            let mut wm = [0u16; 4];
-            let mut sp = [PlanStep::default(); 4];
-            let mut sm = [0u16; 4];
-            let mut spt = [StackTask::default(); 8];
-            let mut ap = [PlanStep::default(); 4];
-            let mut am = [0u16; 4];
-            let mut apt = [StackTask::default(); 8];
-            let mut $name = HtnPlanner::from_buffers(
-                &domain,
-                limits,
-                $agent,
-                PlannerBuffers {
-                    committed_facts: &mut cf,
-                    shadow_facts: &mut sf,
-                    undo_stack: &mut us,
-                    frames: &mut fr,
-                    frame_task_pool: &mut fp,
-                    task_stack: &mut ts,
-                    working_plan: &mut wp,
-                    working_mtr: &mut wm,
-                    staged_plan: &mut sp,
-                    staged_mtr: &mut sm,
-                    staged_pause_tail: &mut spt,
-                    active_plan: &mut ap,
-                    active_mtr: &mut am,
-                    active_pause_tail: &mut apt,
-                },
-            )
-            .unwrap();
-        };
-    }
-
-    macro_rules! stack_htn_snap {
-        ($name:ident) => {
-            let mut cf = [FactValue::default(); 2];
-            let mut sf = [FactValue::default(); 2];
-            let mut us = [UndoEntry::default(); 4];
-            let mut fr = [SearchFrame::default(); 4];
-            let mut fp = [StackTask::default(); 32];
-            let mut ts = [StackTask::default(); 8];
-            let mut wp = [PlanStep::default(); 4];
-            let mut wm = [0u16; 4];
-            let mut sp = [PlanStep::default(); 4];
-            let mut sm = [0u16; 4];
-            let mut spt = [StackTask::default(); 8];
-            let mut ap = [PlanStep::default(); 4];
-            let mut am = [0u16; 4];
-            let mut apt = [StackTask::default(); 8];
-            let mut $name = HtnSnapshot::from_buffers(
-                &domain,
-                limits,
-                PlannerBuffers {
-                    committed_facts: &mut cf,
-                    shadow_facts: &mut sf,
-                    undo_stack: &mut us,
-                    frames: &mut fr,
-                    frame_task_pool: &mut fp,
-                    task_stack: &mut ts,
-                    working_plan: &mut wp,
-                    working_mtr: &mut wm,
-                    staged_plan: &mut sp,
-                    staged_mtr: &mut sm,
-                    staged_pause_tail: &mut spt,
-                    active_plan: &mut ap,
-                    active_mtr: &mut am,
-                    active_pause_tail: &mut apt,
-                },
-            )
-            .unwrap();
-        };
-    }
-
-    stack_planner!(p1, AgentId(1));
-    stack_planner!(p2, AgentId(2));
-    stack_htn_snap!(s1);
-    stack_htn_snap!(s2);
-    stack_htn_snap!(d1);
-    stack_htn_snap!(d2);
+    stack_planner!(p1, &domain, AgentId(1));
+    stack_planner!(p2, &domain, AgentId(2));
+    stack_htn_snap!(s1, &domain);
+    stack_htn_snap!(s2, &domain);
+    stack_htn_snap!(d1, &domain);
+    stack_htn_snap!(d2, &domain);
 
     p1.begin_plan(TaskId(0), Tick(0), TickDelta(8), false)
         .unwrap();
@@ -228,4 +200,109 @@ fn pure_no_std_htn_planner_and_planner_set_roundtrip() {
     assert_eq!(p2.canonical_digest(), dig2);
     assert_eq!(p1.active_step_key(), Some(key1));
     assert_eq!(p2.fact(FactKey(0)), Some(FactValue::Integer(1)));
+}
+
+#[test]
+fn route_mixed_domains_to_stack_slots_without_roster_order() {
+    let _guard = DeterministicFpGuard::enter();
+    let facts = [FactDef {
+        kind: FactKind::Bool,
+        default: FactValue::Bool(false),
+    }];
+    let spec = DomainSpec {
+        facts: &facts,
+        tasks: &[TaskDef::PausePlan],
+        methods: &[],
+        subtasks: &[],
+        conditions: &[],
+        effects: &[],
+    };
+    let paused = CompiledDomain::bind(spec).unwrap();
+    let first = MethodDef {
+        method_index: 0,
+        precond_start: 0,
+        precond_len: 1,
+        subtask_start: 0,
+        subtask_len: 1,
+    };
+    let methods = [
+        first,
+        MethodDef {
+            method_index: 1,
+            precond_len: 0,
+            ..first
+        },
+    ];
+    let branching = CompiledDomain::bind(DomainSpec {
+        tasks: &[
+            TaskDef::Compound {
+                method_start: 0,
+                method_len: 2,
+            },
+            TaskDef::PausePlan,
+        ],
+        methods: &methods,
+        subtasks: &[TaskId(1)],
+        conditions: &[FactCondition::Eq {
+            key: FactKey(0),
+            value: FactValue::Bool(true),
+        }],
+        ..spec
+    })
+    .unwrap();
+    stack_planner!(p1, &paused, AgentId(2));
+    stack_planner!(p2, &branching, AgentId(9));
+    stack_planner!(p3, &paused, AgentId(33));
+    stack_htn_snap!(s1, &paused);
+    stack_htn_snap!(s2, &branching);
+    stack_htn_snap!(s3, &paused);
+    p1.begin_plan(TaskId(0), Tick(0), TickDelta(8), false)
+        .unwrap();
+    assert_eq!(p1.step_plan(Tick(0), 1).0, PlanOutcome::Pending);
+    p2.begin_plan(TaskId(0), Tick(0), TickDelta(8), false)
+        .unwrap();
+    assert_eq!(p2.step_plan(Tick(0), 1).0, PlanOutcome::BudgetExhausted);
+    p3.set_fact(FactKey(0), FactValue::Bool(true)).unwrap();
+    p1.capture(&mut s1).unwrap();
+    p2.capture(&mut s2).unwrap();
+    p3.capture(&mut s3).unwrap();
+    let mut wire = [0u8; 1024];
+    let n = encode_htn_planner_set(&[&s1, &s2, &s3], &mut wire).unwrap();
+    stack_htn_snap!(d3, &paused);
+    stack_htn_snap!(d1, &paused);
+    stack_htn_snap!(d2, &branching);
+    let view = HtnPlannerSetView::parse(&wire[..n]).unwrap();
+    assert_eq!(view.len(), 3);
+    assert!(!view.is_empty());
+    assert!(view.iter().map(|entry| entry.agent.0).eq([2, 9, 33]));
+    for entry in view.iter() {
+        let dst = match entry.agent.0 {
+            33 if entry.domain_hash == paused.hash() => &mut d3,
+            2 if entry.domain_hash == paused.hash() => &mut d1,
+            9 if entry.domain_hash == branching.hash() => &mut d2,
+            _ => panic!("unexpected roster entry"),
+        };
+        decode_htn_checkpoint_into(entry.payload, dst).unwrap();
+    }
+    assert_eq!(d1.canonical_digest(), p1.canonical_digest());
+    assert_eq!(d2.canonical_digest(), p2.canonical_digest());
+    assert_eq!(d3.canonical_digest(), p3.canonical_digest());
+    p2.cancel_plan();
+    p2.restore(&d2).unwrap();
+    assert_eq!(p2.step_plan(Tick(0), 1).0, PlanOutcome::BudgetExhausted);
+    assert_eq!(p2.step_plan(Tick(0), 1).0, PlanOutcome::Pending);
+    assert!(HtnPlannerSetView::parse(&wire[..n - 1]).is_err());
+    assert!(HtnPlannerSetView::parse(&wire[..n + 1]).is_err());
+    wire[4] ^= 1;
+    assert!(HtnPlannerSetView::parse(&wire[..n]).is_err());
+    wire[4] ^= 1;
+    // Swap two complete, variable-sized records.
+    let mut iter = HtnPlannerSetView::parse(&wire[..n]).unwrap().iter();
+    let a = 4 + iter.next().unwrap().payload.len();
+    let b = 4 + iter.next().unwrap().payload.len();
+    wire[36..36 + a + b].rotate_left(a);
+    assert!(matches!(
+        HtnPlannerSetView::parse(&wire[..n]),
+        Err(crate::HtnError::Wire(krisix::wire::WireError::Unsorted))
+    ));
 }

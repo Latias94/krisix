@@ -572,6 +572,10 @@ fn planner_set_rejects_noncanonical_order_and_invalidates_every_slot() {
             h.update(&snap.canonical_digest());
         }
         bad[4..36].copy_from_slice(&h.finalize());
+        assert!(matches!(
+            HtnPlannerSetView::parse(&bad),
+            Err(HtnError::Wire(krisix::wire::WireError::Unsorted))
+        ));
         assert!(decode_htn_planner_set_into(&bad, &mut slots.each_mut()).is_err());
         assert!(slots.iter().all(|s| !s.is_valid()));
         decode_htn_planner_set_into(&bytes, &mut slots.each_mut()).unwrap();
@@ -595,7 +599,372 @@ fn planner_set_rejects_noncanonical_order_and_invalidates_every_slot() {
         Ok(0)
     );
     assert!(slots.iter().all(|s| s.is_valid()));
+    let view = HtnPlannerSetView::parse(&empty).unwrap();
+    assert!(view.is_empty());
+    assert_eq!(view.iter().next(), None);
     empty[..4].copy_from_slice(&65536u32.to_le_bytes());
+    assert!(HtnPlannerSetView::parse(&empty).is_err());
     assert!(decode_htn_planner_set_count(&empty).is_err());
     assert!(decode_htn_planner_set_into(&empty, &mut slots.each_mut()).is_err());
+}
+
+fn search<'d>(d: &'d CompiledDomain<'d>, limits: PlannerLimits) -> HtnPlanner<'d, 'static> {
+    let mut p = HtnPlanner::new_owned(d, limits, KEY.agent).unwrap();
+    p.begin_plan(TaskId(0), Tick(0), TickDelta(10), false)
+        .unwrap();
+    p
+}
+
+// Keep the simulation clock fixed so the F+1 publication tick is identical.
+fn finish_search(p: &mut HtnPlanner<'_, '_>, slice: u32) -> (PlanOutcome, [u8; 32]) {
+    loop {
+        let before = p.expansions_used();
+        let (outcome, wake) = p.step_plan(Tick(0), slice);
+        assert!(wake.is_none());
+        assert!(p.expansions_used() - before <= slice);
+        if outcome == PlanOutcome::BudgetExhausted {
+            assert_eq!(p.expansions_used() - before, slice);
+            assert!(p.is_search_active());
+            continue;
+        }
+        assert!(!p.is_search_active());
+        let digest = p.canonical_digest();
+        p.commit(Tick(1), StepCommitOutcome::None).unwrap();
+        return (outcome, digest);
+    }
+}
+
+fn check_slices<'d>(
+    d: &'d CompiledDomain<'d>,
+    limits: PlannerLimits,
+    expected: PlanOutcome,
+) -> HtnPlanner<'d, 'static> {
+    let mut reference = search(d, limits);
+    let result = finish_search(&mut reference, 1000);
+    assert_eq!(result.0, expected);
+    for slice in [1, 2, 3, 7, u32::MAX] {
+        let mut p = search(d, limits);
+        assert_eq!(finish_search(&mut p, slice), result);
+        assert_eq!(p.expansions_used(), reference.expansions_used());
+        assert_eq!(p.active_plan(), reference.active_plan());
+        assert_eq!(p.active_mtr(), reference.active_mtr());
+        assert_eq!(p.canonical_digest(), reference.canonical_digest());
+    }
+    reference
+}
+
+fn primitive(id: u16, precond_len: u16, effect_start: u32, effect_len: u16) -> TaskDef {
+    TaskDef::Primitive {
+        action: ActionId(id),
+        default_target: TargetKey::None,
+        target_fact: None,
+        precond_start: 0,
+        precond_len,
+        exec_cond_start: 0,
+        exec_cond_len: 0,
+        effect_start,
+        effect_len,
+    }
+}
+
+fn trial_domain() -> CompiledDomain<'static> {
+    let mut methods = [method(1); 129];
+    for (i, m) in methods.iter_mut().enumerate() {
+        m.method_index = i as u16;
+        m.precond_len = u16::from(i != 128);
+    }
+    CompiledDomain::bind_owned(DomainSpec {
+        facts: FACTS,
+        tasks: &[
+            TaskDef::Compound {
+                method_start: 0,
+                method_len: 129,
+            },
+            primitive(1, 0, 0, 0),
+        ],
+        methods: &methods,
+        subtasks: &[TaskId(1)],
+        conditions: &[FactCondition::Eq {
+            key: FactKey(0),
+            value: FactValue::Bool(false),
+        }],
+        effects: &[],
+    })
+    .unwrap()
+}
+
+#[test]
+fn each_method_trial_spends_one_unit_and_resumes_at_the_next_offset() {
+    use crate::planner::SearchPhase;
+    let d = trial_domain();
+    let limits = PlannerLimits {
+        max_expansions: 130,
+        ..LIMITS
+    };
+    let reference = check_slices(&d, limits, PlanOutcome::Ready);
+    assert_eq!(reference.expansions_used(), 130);
+    assert_eq!(reference.active_mtr(), &[128]);
+    assert_eq!(reference.active_plan()[0].task, TaskId(1));
+
+    let mut p = search(&d, limits);
+    let mut slot = p.alloc_snapshot();
+    for offset in 1..=128 {
+        assert_eq!(p.step_plan(Tick(0), 1).0, PlanOutcome::BudgetExhausted);
+        assert_eq!(p.expansions_used(), u32::from(offset));
+        p.capture(&mut slot).unwrap();
+        assert_eq!(slot.search_phase, SearchPhase::TryMethod);
+        assert_eq!(slot.frames[0].next_method_offset, offset);
+        assert_eq!(slot.working_mtr_len, 0);
+        if offset == 64 {
+            let mut bytes = vec![0; htn_checkpoint_len(&slot).unwrap()];
+            encode_htn_checkpoint(&slot, &mut bytes).unwrap();
+            p.cancel_plan();
+            p.capture(&mut slot).unwrap();
+            decode_htn_checkpoint_into(&bytes, &mut slot).unwrap();
+            p.restore(&slot).unwrap();
+        }
+    }
+    assert_eq!(finish_search(&mut p, 1).0, PlanOutcome::Ready);
+    assert_eq!(p.canonical_digest(), reference.canonical_digest());
+    for cap in [1, 7, 64, 128, 129] {
+        let limited = check_slices(
+            &d,
+            PlannerLimits {
+                max_expansions: cap,
+                ..limits
+            },
+            PlanOutcome::ExpansionLimitReached,
+        );
+        assert_eq!(limited.expansions_used(), cap);
+    }
+
+    // With an incumbent at method zero all methods match, but MTR prunes each one.
+    let mut p = search(&d, limits);
+    p.set_fact(FactKey(0), FactValue::Bool(false)).unwrap();
+    p.begin_plan(TaskId(0), Tick(0), TickDelta(10), false)
+        .unwrap();
+    assert_eq!(finish_search(&mut p, 2).0, PlanOutcome::Ready);
+    assert_eq!(p.active_mtr(), &[0]);
+    p.begin_plan(TaskId(0), Tick(1), TickDelta(10), true)
+        .unwrap();
+    assert_eq!(p.step_plan(Tick(1), 128).0, PlanOutcome::BudgetExhausted);
+    assert_eq!(p.step_plan(Tick(1), 1).0, PlanOutcome::NoPlan);
+    assert_eq!(p.expansions_used(), 129);
+}
+
+fn rollback_domain() -> CompiledDomain<'static> {
+    let compound = |method_start, method_len| TaskDef::Compound {
+        method_start,
+        method_len,
+    };
+    let mut effects = [FactEffect {
+        key: FactKey(0),
+        op: FactEffectOp::Set(FactValue::Bool(false)),
+        effect_type: EffectType::PlanOnly,
+    }; 26];
+    effects[0].op = FactEffectOp::Set(FactValue::Bool(true));
+    // Root saves a prefix effect and a pending sibling. Its child tries a nested
+    // branch that writes 25 effects, fails, and must unwind before the fallback.
+    CompiledDomain::bind_owned(DomainSpec {
+        facts: FACTS,
+        tasks: &[
+            compound(0, 1),
+            primitive(1, 0, 0, 1),
+            compound(1, 2),
+            compound(3, 1),
+            primitive(4, 0, 1, 25),
+            primitive(5, 1, 0, 0),
+        ],
+        methods: &[
+            method(3),
+            MethodDef {
+                subtask_start: 3,
+                ..method(1)
+            },
+            MethodDef {
+                method_index: 1,
+                subtask_start: 2,
+                ..method(1)
+            },
+            MethodDef {
+                subtask_start: 4,
+                ..method(2)
+            },
+        ],
+        subtasks: &[
+            TaskId(1),
+            TaskId(2),
+            TaskId(5),
+            TaskId(3),
+            TaskId(4),
+            TaskId(5),
+        ],
+        conditions: &[FactCondition::Eq {
+            key: FactKey(0),
+            value: FactValue::Bool(true),
+        }],
+        effects: &effects,
+    })
+    .unwrap()
+}
+
+const ROLLBACK_LIMITS: PlannerLimits = PlannerLimits {
+    max_undo_entries: 26,
+    ..LIMITS
+};
+
+#[test]
+fn backtracking_slices_undo_and_frames_and_survives_every_checkpoint() {
+    use crate::planner::SearchPhase;
+    let d = rollback_domain();
+    let reference = check_slices(&d, ROLLBACK_LIMITS, PlanOutcome::Ready);
+    assert_eq!(reference.expansions_used(), 14);
+    assert_eq!(reference.active_mtr(), &[0, 1]);
+    assert!(
+        reference
+            .active_plan()
+            .iter()
+            .map(|s| s.task.0)
+            .eq([1, 5, 5])
+    );
+    let mut p = search(&d, ROLLBACK_LIMITS);
+    let mut snap = p.alloc_snapshot();
+    let mut dst = p.alloc_snapshot();
+    for unit in 1..14 {
+        assert_eq!(p.step_plan(Tick(0), 1).0, PlanOutcome::BudgetExhausted);
+        p.capture(&mut snap).unwrap();
+        if (6..=10).contains(&unit) {
+            assert_eq!(snap.search_phase, SearchPhase::Backtrack);
+            assert_eq!(snap.undo_len, [26, 18, 10, 2, 1][unit - 6]);
+            assert_eq!(snap.frame_len, if unit < 10 { 3 } else { 2 });
+        } else if unit == 11 {
+            assert_eq!(snap.search_phase, SearchPhase::TryMethod);
+            assert_eq!(snap.task_stack_len, 1);
+        }
+        let mut wire = vec![0; htn_planner_set_len(&[&snap]).unwrap()];
+        encode_htn_planner_set(&[&snap], &mut wire).unwrap();
+        decode_htn_planner_set_into(&wire, &mut [&mut dst]).unwrap();
+        p = search(&d, ROLLBACK_LIMITS);
+        p.restore(&dst).unwrap();
+        assert_eq!(p.canonical_digest(), snap.canonical_digest());
+    }
+    assert_eq!(finish_search(&mut p, 1).0, PlanOutcome::Ready);
+    assert_eq!(p.canonical_digest(), reference.canonical_digest());
+    for cap in 6..=13 {
+        check_slices(
+            &d,
+            PlannerLimits {
+                max_expansions: cap,
+                ..ROLLBACK_LIMITS
+            },
+            PlanOutcome::ExpansionLimitReached,
+        );
+    }
+    check_slices(&d, LIMITS, PlanOutcome::CapacityExceeded);
+    check_slices(
+        &d,
+        PlannerLimits {
+            max_depth: 1,
+            ..ROLLBACK_LIMITS
+        },
+        PlanOutcome::NoPlan,
+    );
+    check_slices(
+        &domain(&[TaskId(1), TaskId(4), TaskId(3)]),
+        LIMITS,
+        PlanOutcome::Pending,
+    );
+}
+
+#[test]
+fn restore_rejects_invalid_phases_and_undo_marks() {
+    use crate::planner::SearchPhase;
+    let d = rollback_domain();
+    let mut p = search(&d, ROLLBACK_LIMITS);
+    let mut snap = p.alloc_snapshot();
+    let mut dst = p.alloc_snapshot();
+    assert_eq!(p.step_plan(Tick(0), 7).0, PlanOutcome::BudgetExhausted);
+    p.capture(&mut snap).unwrap();
+    let mut wire = vec![0; htn_checkpoint_len(&snap).unwrap()];
+    encode_htn_checkpoint(&snap, &mut wire).unwrap();
+    // Fixed header, one boolean, absent active/staged plans, search flag and count.
+    const PHASE: usize = 98 + 2 + 2 + 1 + 4;
+    assert_eq!(wire[PHASE], 2);
+    // Root, flags, deadline, shadow fact, undo count and entries, frame count,
+    // two earlier frames (one saved sibling), then three u16 fields.
+    let mark = PHASE + 1 + 12 + 2 + 4 + 4 * snap.undo_len + 4 + 22 + 26 + 6;
+    assert_eq!(&wire[mark..mark + 4], &1u32.to_le_bytes());
+    for (offset, value) in [(PHASE, 3), (PHASE, 0), (PHASE, 1), (mark, 2), (mark, 255)] {
+        let mut bad = wire.clone();
+        bad[offset] = value;
+        assert!(decode_htn_checkpoint_into(&bad, &mut dst).is_err());
+        assert!(!dst.is_valid());
+    }
+    for phase in [SearchPhase::Decompose, SearchPhase::TryMethod] {
+        snap.search_phase = phase;
+        assert!(snap.validate_structure().is_err());
+        assert!(p.prepare_restore(&snap).is_err());
+    }
+    snap.search_phase = SearchPhase::Backtrack;
+    for mark in [0, 2, u32::MAX] {
+        snap.frames[2].undo_mark = mark;
+        assert!(snap.validate_structure().is_err());
+        assert!(p.prepare_restore(&snap).is_err());
+    }
+    p.cancel_plan();
+    p.capture(&mut snap).unwrap();
+    snap.search_phase = SearchPhase::Backtrack;
+    assert!(p.prepare_restore(&snap).is_err());
+}
+
+#[test]
+fn planner_set_view_binds_mixed_domain_headers_and_borrows_exact_records() {
+    let a = trial_domain();
+    let b = rollback_domain();
+    let limits = PlannerLimits {
+        max_expansions: 256,
+        ..ROLLBACK_LIMITS
+    };
+    let roster = [(77, &b, 7), (4, &a, 62), (91, &a, 130)];
+    let snaps = roster.map(|(id, d, units)| {
+        let mut p = HtnPlanner::new_owned(d, limits, AgentId(id)).unwrap();
+        p.begin_plan(TaskId(0), Tick(0), TickDelta(10), false)
+            .unwrap();
+        p.step_plan(Tick(0), units);
+        let mut snap = p.alloc_snapshot();
+        p.capture(&mut snap).unwrap();
+        snap
+    });
+    let ordered = [&snaps[1], &snaps[0], &snaps[2]];
+    let mut wire = vec![0; htn_planner_set_len(&ordered).unwrap()];
+    encode_htn_planner_set(&ordered, &mut wire).unwrap();
+    let view = HtnPlannerSetView::parse(&wire).unwrap();
+    let mut dsts = roster.map(|(_, d, _)| HtnSnapshot::new_owned(d, limits).unwrap());
+    let mut pos = 36;
+    assert_eq!(view.iter().len(), 3);
+    for (entry, source) in view.iter().zip(ordered) {
+        let i = roster
+            .iter()
+            .position(|&(id, d, _)| entry.agent == AgentId(id) && entry.domain_hash == d.hash())
+            .unwrap();
+        pos += 4;
+        let end = pos + htn_checkpoint_len(source).unwrap();
+        assert!(core::ptr::eq(entry.payload, &wire[pos..end]));
+        pos = end;
+        decode_htn_checkpoint_into(entry.payload, &mut dsts[i]).unwrap();
+    }
+    assert_eq!(pos, wire.len());
+    for (dst, src) in dsts.iter().zip(&snaps) {
+        assert!(dst.is_valid());
+        assert_eq!(dst.canonical_digest(), src.canonical_digest());
+    }
+    // Includes domain hashes, agent IDs, lengths, both digest levels and bodies.
+    for i in 0..wire.len() {
+        wire[i] ^= 1;
+        assert!(HtnPlannerSetView::parse(&wire).is_err(), "byte {i}");
+        wire[i] ^= 1;
+        assert!(HtnPlannerSetView::parse(&wire[..i]).is_err(), "prefix {i}");
+    }
+    wire.push(0);
+    assert!(HtnPlannerSetView::parse(&wire).is_err());
 }

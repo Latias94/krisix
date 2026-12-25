@@ -310,6 +310,7 @@ pub mod prelude {
             TaskDef, TaskId,
         },
         planner::{HtnPlanner, HtnSnapshot, PlanStep, StepCommitOutcome},
+        wire_section::{HtnPlannerSetEntry, HtnPlannerSetIter, HtnPlannerSetView},
     };
 }
 
