@@ -509,3 +509,177 @@ impl serde::Serialize for HydratedTrace {
         st.end()
     }
 }
+
+#[cfg(all(test, feature = "serde"))]
+mod serde_tests {
+    use super::*;
+    use alloc::{boxed::Box, vec, vec::Vec};
+    use serde::de::{
+        self, Deserializer, IntoDeserializer, MapAccess, SeqAccess, Visitor,
+        value::{Error as DeError, StrDeserializer, U16Deserializer},
+    };
+
+    #[derive(Clone)]
+    enum Node {
+        Pairs(Vec<(u16, &'static str)>),
+        Seq(Vec<Node>),
+        Map(Vec<(&'static str, Node)>),
+    }
+
+    struct NodeDe(Node);
+
+    impl<'de> Deserializer<'de> for NodeDe {
+        type Error = DeError;
+
+        fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+            match self.0 {
+                Node::Pairs(pairs) => visitor.visit_map(PairMap(pairs.into_iter(), None)),
+                Node::Seq(items) => visitor.visit_seq(NodeSeq(items.into_iter())),
+                Node::Map(fields) => visitor.visit_map(FieldMap(fields.into_iter(), None)),
+            }
+        }
+
+        serde::forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+            bytes byte_buf option unit unit_struct newtype_struct seq tuple
+            tuple_struct map struct enum identifier ignored_any
+        }
+    }
+
+    struct PairMap(
+        alloc::vec::IntoIter<(u16, &'static str)>,
+        Option<&'static str>,
+    );
+    impl<'de> MapAccess<'de> for PairMap {
+        type Error = DeError;
+
+        fn next_key_seed<K: de::DeserializeSeed<'de>>(
+            &mut self,
+            seed: K,
+        ) -> Result<Option<K::Value>, Self::Error> {
+            match self.0.next() {
+                Some((k, v)) => {
+                    self.1 = Some(v);
+                    seed.deserialize(U16Deserializer::<DeError>::new(k))
+                        .map(Some)
+                }
+                None => Ok(None),
+            }
+        }
+
+        fn next_value_seed<V: de::DeserializeSeed<'de>>(
+            &mut self,
+            seed: V,
+        ) -> Result<V::Value, Self::Error> {
+            let v = self.1.take().expect("value paired with key");
+            seed.deserialize(StrDeserializer::<DeError>::new(v))
+        }
+    }
+
+    struct NodeSeq(alloc::vec::IntoIter<Node>);
+    impl<'de> SeqAccess<'de> for NodeSeq {
+        type Error = DeError;
+
+        fn next_element_seed<T: de::DeserializeSeed<'de>>(
+            &mut self,
+            seed: T,
+        ) -> Result<Option<T::Value>, Self::Error> {
+            match self.0.next() {
+                Some(n) => seed.deserialize(NodeDe(n)).map(Some),
+                None => Ok(None),
+            }
+        }
+    }
+
+    struct FieldMap(alloc::vec::IntoIter<(&'static str, Node)>, Option<Node>);
+    impl<'de> MapAccess<'de> for FieldMap {
+        type Error = DeError;
+
+        fn next_key_seed<K: de::DeserializeSeed<'de>>(
+            &mut self,
+            seed: K,
+        ) -> Result<Option<K::Value>, Self::Error> {
+            match self.0.next() {
+                Some((k, v)) => {
+                    self.1 = Some(v);
+                    seed.deserialize(k.into_deserializer()).map(Some)
+                }
+                None => Ok(None),
+            }
+        }
+
+        fn next_value_seed<V: de::DeserializeSeed<'de>>(
+            &mut self,
+            seed: V,
+        ) -> Result<V::Value, Self::Error> {
+            let v = self.1.take().expect("value paired with key");
+            seed.deserialize(NodeDe(v))
+        }
+    }
+
+    #[test]
+    fn debug_symbol_table_deserializes_from_both_map_and_sequence() {
+        let fields = [
+            ("scopes", Node::Pairs(vec![(1, "root")])),
+            ("actions", Node::Pairs(vec![(2, "hide")])),
+            ("quota_pools", Node::Pairs(vec![(3, "cover")])),
+            ("transient_slots", Node::Pairs(vec![(4, "flag")])),
+            ("persistent_slots", Node::Pairs(vec![(5, "kills")])),
+            ("inputs", Node::Pairs(vec![(6, "hp")])),
+        ];
+        let from_map = <DebugSymbolTable as serde::Deserialize>::deserialize(NodeDe(Node::Map(
+            fields.to_vec(),
+        )))
+        .unwrap();
+        let seq_nodes: Vec<Node> = fields.iter().map(|(_, n)| n.clone()).collect();
+        let from_seq = <DebugSymbolTable as serde::Deserialize>::deserialize(NodeDe(Node::Seq(
+            seq_nodes.clone(),
+        )))
+        .unwrap();
+        assert_eq!(from_map, from_seq);
+        assert_eq!(from_map.scope_name(ScopeId(1)), Some("root"));
+        assert_eq!(from_map.action_name(ActionId(2)), Some("hide"));
+        assert_eq!(from_map.input_name(InputKey(6)), Some("hp"));
+
+        // Truncated 5-element sequence must fail cleanly.
+        let short = Box::new(Node::Seq(seq_nodes[..5].to_vec()));
+        assert!(<DebugSymbolTable as serde::Deserialize>::deserialize(NodeDe(*short)).is_err());
+    }
+
+    #[test]
+    fn debug_symbol_table_rejects_duplicate_fields_and_duplicate_ids() {
+        for field in [
+            "scopes",
+            "actions",
+            "quota_pools",
+            "transient_slots",
+            "persistent_slots",
+            "inputs",
+        ] {
+            let dup_field = Node::Map(vec![
+                (field, Node::Pairs(vec![])),
+                (field, Node::Pairs(vec![])),
+            ]);
+            assert!(
+                <DebugSymbolTable as serde::Deserialize>::deserialize(NodeDe(dup_field)).is_err(),
+                "duplicate field {field} must be rejected"
+            );
+
+            let dup_id = Node::Map(vec![(field, Node::Pairs(vec![(7, "a"), (7, "b")]))]);
+            assert!(
+                <DebugSymbolTable as serde::Deserialize>::deserialize(NodeDe(dup_id)).is_err(),
+                "duplicate symbol ID in {field} must be rejected"
+            );
+        }
+
+        let dup_seq = Node::Seq(vec![
+            Node::Pairs(vec![]),
+            Node::Pairs(vec![(7, "a"), (7, "b")]),
+            Node::Pairs(vec![]),
+            Node::Pairs(vec![]),
+            Node::Pairs(vec![]),
+            Node::Pairs(vec![]),
+        ]);
+        assert!(<DebugSymbolTable as serde::Deserialize>::deserialize(NodeDe(dup_seq)).is_err());
+    }
+}

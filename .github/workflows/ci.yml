@@ -102,11 +102,15 @@ jobs:
       - name: Workspace check under MSRV
         run: cargo check --locked --workspace --all-targets --all-features
 
-      - name: Standalone no-default-features checks under MSRV
+      - name: Standalone crate feature checks under MSRV
         run: |
           for pkg in krisix krisix-spatial krisix-htn krisix-cook; do
             cargo check --locked -p "$pkg" --no-default-features
           done
+          cargo check --locked -p krisix-cook --no-default-features --features alloc,htn
+          cargo check --locked -p krisix-cook --features htn
+          cargo check --locked -p krisix-cook --features spatial
+          cargo check --locked -p krisix-cook --all-features
 
   test:
     name: Test & Parity (${{ matrix.os }})

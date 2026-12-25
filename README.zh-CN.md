@@ -128,9 +128,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 | 目标平台 | 实跑后端 | 冻结 `KRISIXCP v1` 摘要前缀 | Core 状态摘要前缀 | Grid 状态摘要前缀 |
 | --- | --- | --- | --- | --- |
-| macOS `aarch64` | `Scalar4`, `Neon` | `df2c379f50890608` | `deb3934fcc37f9d9` | `f8a64d1efb6de4e2` |
-| Windows `x86_64` | `Scalar4`, `Sse2`, `Avx2` | `df2c379f50890608` | `deb3934fcc37f9d9` | `f8a64d1efb6de4e2` |
-| `wasm32-wasip1` (`wasmtime -W simd=y`) | `Scalar4`, `Wasm128` | `df2c379f50890608` | `deb3934fcc37f9d9` | `f8a64d1efb6de4e2` |
+| macOS `aarch64` | `Scalar4`, `Neon` | `50ae28379a375839` | `f702cd415c468e27` | `01f4aa71bf1cc905` |
+| Windows `x86_64` | `Scalar4`, `Sse2`, `Avx2` | `50ae28379a375839` | `f702cd415c468e27` | `01f4aa71bf1cc905` |
+| `wasm32-wasip1` (`wasmtime -W simd=y`) | `Scalar4`, `Wasm128` | `50ae28379a375839` | `f702cd415c468e27` | `01f4aa71bf1cc905` |
 
 ### 核心基准与验收门禁（Apple M4，单线程，`--release`）
 
