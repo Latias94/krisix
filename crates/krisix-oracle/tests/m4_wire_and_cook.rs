@@ -1,18 +1,13 @@
-//! M4 Frozen Wire v1 (`KRISIXBN v1` & `KRISIXCP v1`), `krisix-cook` bundler, cross-layout
+//! M4 Frozen Wire v1 (`KRISIXBN v1`, `KRISIXCP v1` & `KRISIXDL v1`), `krisix-cook` bundler, cross-layout
 //! portable checkpoints, joint failure injection, and hostile payload suite (ADR-0007, ADR-0008).
 #![forbid(unsafe_code)]
 
 use krisix::{
-    brain::{
-        ActionDeliveryPolicy, Aggregation, CompareOp, InputSource, ResponseCurve, SlotValue,
-        TransitionTrigger, UnavailableProbePolicy,
-    },
+    brain::{InputSource, ResponseCurve, SlotValue},
     error::KrisixError,
     iaus::ScoringMode,
-    identity::{
-        ActionId, AgentId, CellKey, ChannelId, InputKey, PhaseSlot, ProbeKind, SlotId, TargetKey,
-    },
-    intent::{ResourceMask, UnhandledCompletionPolicy},
+    identity::{ActionId, AgentId, CellKey, ChannelId, InputKey, PhaseSlot, SlotId, TargetKey},
+    intent::UnhandledCompletionPolicy,
     pipeline::{BatchOutput, Kernel, KernelConfig},
     scheduler::ExtensionMandatoryItem,
     score::{NormalizedScore, UtilityValue},
@@ -27,7 +22,7 @@ use krisix::{
         decode_core_checkpoint_into, decode_snapshot_payload_into, encode_core_checkpoint,
         encode_snapshot_payload, snapshot_payload_len,
     },
-    world::{Candidate, CandidateBatch, NoopTrace, TraceEvent, WorldView},
+    world::{NoopTrace, TraceEvent},
 };
 use krisix_cook::{
     BundleExtras, CookError, DecodeOptions,
@@ -37,8 +32,8 @@ use krisix_cook::{
     symbols::DebugSymbolTable,
 };
 use krisix_htn::{
-    EffectType, FactValue, PlannerLimits,
-    domain::{FactCondition, FactEffect, FactEffectOp, TaskId},
+    PlannerLimits,
+    domain::TaskId,
     planner::{HtnPlanner, StepCommitOutcome},
     wire_section::{
         HTN_SCHEMA_VERSION, decode_domain_payload_owned, decode_htn_checkpoint_into,
@@ -60,176 +55,12 @@ use krisix_spatial::{
 };
 use verim::{fp_guard::DeterministicFpGuard, simd::SimdMode};
 
-struct StaticWorld;
-impl WorldView for StaticWorld {
-    fn read_input(
-        &self,
-        agent: AgentId,
-        target: TargetKey,
-        input: InputKey,
-    ) -> Result<NormalizedScore, KrisixError> {
-        let base = ((agent.0.wrapping_mul(17) ^ u64::from(input.0).wrapping_mul(31)) % 70 + 20)
-            as f32
-            / 100.0;
-        let bonus = match target {
-            TargetKey::Slot(SlotId(s)) => (s % 4) as f32 * 0.05,
-            TargetKey::Entity(e) => (e % 3) as f32 * 0.03,
-            _ => 0.0,
-        };
-        let s = base + bonus;
-        NormalizedScore::try_new(if s > 1.0 { 1.0 } else { s })
-    }
-
-    fn gather_candidates(&self, _agent: AgentId, _action: ActionId) -> CandidateBatch<'_> {
-        static CANDS: [Candidate; 3] = [
-            Candidate {
-                target: TargetKey::Slot(SlotId(1)),
-            },
-            Candidate {
-                target: TargetKey::Slot(SlotId(2)),
-            },
-            Candidate {
-                target: TargetKey::Slot(SlotId(3)),
-            },
-        ];
-        CandidateBatch(&CANDS)
-    }
-}
+#[path = "support/wire.rs"]
+mod wire_fixture;
+use wire_fixture::{StaticWorld, build_rich_htn_domain};
 
 fn build_rich_core_brain() -> krisix_cook::builder::BuiltBrain {
-    let mut b = BrainBuilder::new(2, 1);
-    let cover_pool = b.add_quota_pool("cover", 1, true);
-    let tr = b.add_transient_slot("staged_flag", SlotValue::Bool(false));
-    let _pe = b.add_persistent_slot("kills", SlotValue::Int(0));
-    let lut = b
-        .add_monotonic_lut(&[
-            NormalizedScore::try_new(0.1).unwrap(),
-            NormalizedScore::try_new(0.4).unwrap(),
-            NormalizedScore::try_new(0.9).unwrap(),
-        ])
-        .unwrap();
-    let s_idle = b.add_scope("idle", None, UnhandledCompletionPolicy::Stay);
-    let s_combat = b.add_scope("combat", Some(s_idle), UnhandledCompletionPolicy::FailScope);
-
-    let act_cover = b.add_action(
-        "take_cover",
-        ActionDraft::new(ChannelId(0))
-            .targeted(true)
-            .priority(10)
-            .resources(ResourceMask(0b01))
-            .aggregation(Aggregation::CompensatedProduct)
-            .weight(UtilityValue::try_new(1.5).unwrap())
-            .quota(cover_pool, TickDelta(4))
-            .max_duration(TickDelta(6))
-            .delivery(ActionDeliveryPolicy::DeduplicatedEdge)
-            .consideration(
-                InputSource::TargetPaired(InputKey(1)),
-                ResponseCurve::RationalSigmoid {
-                    k: 4.0,
-                    y0: NormalizedScore::try_new(0.1).unwrap(),
-                    y1: NormalizedScore::ONE,
-                },
-            )
-            .consideration(
-                InputSource::SpatialProbe {
-                    kind: ProbeKind(2),
-                    on_unavailable: UnavailableProbePolicy::Fallback(
-                        NormalizedScore::try_new(0.6).unwrap(),
-                    ),
-                },
-                lut.as_curve(),
-            ),
-    );
-    let act_watch = b.add_action(
-        "overwatch",
-        ActionDraft::new(ChannelId(1))
-            .priority(5)
-            .resources(ResourceMask(0b10))
-            .aggregation(Aggregation::Minimum)
-            .consideration(
-                InputSource::Agent(InputKey(0)),
-                ResponseCurve::Polynomial {
-                    exponent: 3,
-                    y0: NormalizedScore::ZERO,
-                    y1: NormalizedScore::ONE,
-                },
-            )
-            .consideration(
-                InputSource::Agent(InputKey(2)),
-                ResponseCurve::Step {
-                    threshold: NormalizedScore::try_new(0.25).unwrap(),
-                    below: NormalizedScore::try_new(0.2).unwrap(),
-                    above: NormalizedScore::try_new(0.95).unwrap(),
-                },
-            ),
-    );
-    b.scope_action(s_idle, act_cover);
-    b.scope_action(s_idle, act_watch);
-    b.scope_action(s_combat, act_cover);
-    b.scope_action(s_combat, act_watch);
-    b.add_transition(
-        s_idle,
-        s_combat,
-        1,
-        10,
-        TransitionTrigger::OnInputThreshold {
-            input: InputKey(0),
-            op: CompareOp::Ge,
-            threshold: NormalizedScore::try_new(0.5).unwrap(),
-        },
-        &[krisix::brain::SlotWrite {
-            persistent: false,
-            slot_index: tr.0,
-            op: krisix::brain::SlotWriteOp::Set(SlotValue::Bool(true)),
-        }],
-    );
-    b.build().unwrap()
-}
-
-fn build_rich_htn_domain() -> krisix_cook::htn_builder::BuiltHtnDomain {
-    let mut hb = HtnDomainBuilder::new();
-    let f_alert = hb.add_bool_fact("alert", false);
-    let f_ammo = hb.add_int_fact("ammo", 3);
-    let f_hp = hb.add_score_fact("hp", NormalizedScore::try_new(0.85).unwrap());
-    let f_target = hb.add_target_fact("target", TargetKey::Slot(SlotId(2)));
-
-    let root = hb.add_compound("root");
-    let sub = hb.add_compound("sub_engage");
-    let p_cover = hb.add_primitive(
-        "move_cover",
-        PrimitiveDraft::new(ActionId(0))
-            .target_fact(f_target)
-            .precond(FactCondition::ScoreGte {
-                key: f_hp.0,
-                min: NormalizedScore::try_new(0.2).unwrap(),
-            })
-            .exec_cond(FactCondition::Eq {
-                key: f_alert.0,
-                value: FactValue::Bool(false),
-            })
-            .effect(FactEffect {
-                key: f_ammo.0,
-                op: FactEffectOp::AddInt(-1),
-                effect_type: EffectType::PlanAndExecute,
-            }),
-    );
-    let p_pause = hb.add_pause_plan("recon_pause");
-    let p_watch = hb.add_primitive(
-        "watch",
-        PrimitiveDraft::new(ActionId(1))
-            .precond(FactCondition::IntGte {
-                key: f_ammo.0,
-                min: 1,
-            })
-            .effect(FactEffect {
-                key: f_alert.0,
-                op: FactEffectOp::Set(FactValue::Bool(true)),
-                effect_type: EffectType::PlanOnly,
-            }),
-    );
-    hb.add_method(root, [], [p_cover, p_pause, sub]).unwrap();
-    hb.add_method(sub, [], [p_watch]).unwrap();
-    hb.build().unwrap()
+    wire_fixture::rich_core_builder().0.build().unwrap()
 }
 
 #[test]
@@ -369,14 +200,7 @@ fn joint_krisixcp_v1_portable_checkpoint_matches_live_trajectory_across_layout_s
     let built = build_rich_core_brain();
     let htn_built = build_rich_htn_domain();
     let htn_dom = htn_built.bind().unwrap();
-    let htn_lim = PlannerLimits {
-        max_depth: 6,
-        max_frames: 16,
-        max_facts: 8,
-        max_expansions: 128,
-        max_plan_steps: 8,
-        max_undo_entries: 16,
-    };
+    let htn_lim = wire_fixture::LIMITS;
 
     let mk_grid_cfg = |skew: u32| GridConfig {
         chunk_size: 4,
@@ -1182,14 +1006,7 @@ fn joint_five_section_portable_restore_failure_injection_is_atomic_and_retryable
     let built = build_rich_core_brain();
     let htn_built = build_rich_htn_domain();
     let htn_dom = htn_built.bind().unwrap();
-    let htn_lim = PlannerLimits {
-        max_depth: 6,
-        max_frames: 16,
-        max_facts: 8,
-        max_expansions: 128,
-        max_plan_steps: 8,
-        max_undo_entries: 16,
-    };
+    let htn_lim = wire_fixture::LIMITS;
 
     let grid_cfg = GridConfig {
         chunk_size: 4,

@@ -1,4 +1,4 @@
-//! Local verim and M1 IAUS/Kernel SIMD backend parity with explicit execution coverage (D1).
+//! SIMD backend parity and cross-ISA binary checkpoint and delta relay.
 #![forbid(unsafe_code)]
 
 use krisix::{
@@ -527,5 +527,27 @@ fn m4_portable_wire_v1_roundtrip_is_bit_exact_across_simd_modes_and_isa() {
         let actual = u64::from_be_bytes(digest[..8].try_into().unwrap());
         eprintln!("{label}={actual:016x}");
         assert_eq!(actual, prefix, "{label}");
+    }
+}
+
+#[path = "parity/relay.rs"]
+mod relay;
+#[path = "support/wire.rs"]
+mod wire_fixture;
+
+#[test]
+fn physical_cross_isa_relay_packet() {
+    let _guard = DeterministicFpGuard::enter();
+    let emit = std::env::var_os("KRISIX_RELAY_EMIT");
+    let verify = std::env::var_os("KRISIX_RELAY_VERIFY");
+    assert!(emit.is_none() || verify.is_none(), "choose one relay mode");
+    if let Some(dir) = verify {
+        relay::Packet::read(dir.as_ref()).verify(&[SimdMode::Scalar4, SimdMode::Auto]);
+    } else {
+        let packet = relay::Packet::produce();
+        packet.verify(&[SimdMode::Scalar4, SimdMode::Wide4, SimdMode::Auto]);
+        if let Some(dir) = emit {
+            packet.write(dir.as_ref());
+        }
     }
 }

@@ -329,7 +329,88 @@ let cp_bytes = writer.finish()?;
 
 加载时用 `EnvelopeView::parse_with_support` 声明支持的版本，核对 `cp_view.header().magic == KRISIXCP_MAGIC`，缺少所需段时拒绝恢复。`decode_snapshot_payload_into`、`decode_eqs_checkpoint_into` 和 `decode_htn_checkpoint_into` 可零分配写入预分配的快照。网格使用 `prepare_grid_wire_restore`。所有参与者准备成功后再联合发布，随后比对规范摘要，包括 `eqs.canonical_digest()`。
 
+### 在一个检查点中保存多个 HTN 规划器
+
+按 `AgentId` 严格升序把各规划器捕获到快照数组中。重复或乱序的 ID 会被拒绝。信封目录计数应包含一个必需的 `SectionKind::HTN_PLANNER_SET` 段，计算总长度时也要计入该段。下例在两端都使用预分配的数组。
+
+```rust
+use krisix_htn::wire_section::{
+    HTN_SCHEMA_VERSION, decode_htn_planner_set_into, encode_htn_planner_set,
+    htn_planner_set_len,
+};
+
+let refs = snapshots.each_ref();
+let payload_len = htn_planner_set_len(&refs)?;
+let written = encode_htn_planner_set(&refs, &mut scratch[..payload_len])?;
+writer.push(SectionKind::HTN_PLANNER_SET, HTN_SCHEMA_VERSION,
+            SectionFlags::REQUIRED, &scratch[..written])?;
+
+// Receiver, after validating the envelope and required section.
+let count = decode_htn_planner_set_into(payload, &mut slots.each_mut())?;
+if count != planners.len() {
+    return Err("unexpected planner count".into());
+}
+```
+
+`decode_htn_planner_set_count` 只用于估算所需容量。解码后核对数量与预期名单，再为每个对应的规划器调用 `prepare_restore`。所有参与者都准备成功后才能发布。
+
+### Core 和网格增量检查点（`KRISIXDL v1`）
+
+保留 Core 基线快照，在推进前调用 `grid.capture_with_digest(&mut base_grid)?`。编码完成前，网格快照必须留在原页池中。历史记录不再需要它时调用 `grid.try_recycle(&mut base_grid)?`。预分配好缓冲区后，`#![no_std]` 编解码器无需堆分配。
+
+```rust
+use krisix::wire::KRISIXDL_MAGIC;
+use krisix::wire_codec::{apply_core_delta_into, core_delta_len, encode_core_delta};
+use krisix_spatial::wire_section::{
+    encode_grid_delta, grid_delta_len, prepare_grid_delta_restore, publish_grid_delta_restore,
+};
+
+let size = SectionWriter::envelope_len(2,
+    core_delta_len(&base_core, &target_core)? + grid_delta_len(&base_grid, &grid)?)?;
+let mut writer = SectionWriter::new(&mut wire_buf[..size], KRISIXDL_MAGIC, 2)?;
+writer.push_with(SectionKind::CORE, CORE_SCHEMA_VERSION, SectionFlags::REQUIRED,
+                 |out| encode_core_delta(&base_core, &target_core, out))?;
+writer.push_with(SectionKind::SPATIAL_GRID, SPATIAL_SCHEMA_VERSION, SectionFlags::REQUIRED,
+                 |out| encode_grid_delta(&base_grid, &grid, out))?;
+let bytes = writer.finish()?;
+
+// Receiver, with a separate destination slot and both validated payloads.
+apply_core_delta_into(&base_core, core_payload, &mut dst)?;
+let pk = kernel.prepare_restore(&dst)?;
+let pg = prepare_grid_delta_restore(&receiver_grid, grid_payload)?;
+kernel.publish_restore(&dst, pk);
+publish_grid_delta_restore(&mut receiver_grid, pg);
+```
+
+应用前先核对 `KRISIXDL_MAGIC`、必需段和版本。Core 将增量合并到 `dst`，在 `prepare_restore` 中校验目标摘要。网格在准备阶段校验当前基线、重建后的摘要和可用的 Tile-CoW 页数。基线不匹配时需先取得正确的检查点。若世界包含五个子系统，还应写入完整的战术图、EQS 和规划器集合，并在上述两次发布前完成所有段的恢复准备。
+
+### 跨架构二进制文件中继
+
+[CI](../.github/workflows/ci.yml) 将 Linux x86_64 生成的资产包、检查点、增量和 `manifest.txt` 传给 Windows x86_64、Wasmtime 中的 32 位 `wasm32-wasip1 +simd128` 和可选的 macOS arm64。复现[中继测试](../crates/krisix-oracle/tests/parity.rs)时，在两台机器的工作区根目录分别执行对应命令。
+
+```sh
+KRISIX_RELAY_EMIT="$PWD/relay-packet" cargo test --locked -p krisix-oracle --test parity -- physical_cross_isa_relay_packet --nocapture
+# Transfer the whole relay-packet directory to the receiver.
+KRISIX_RELAY_VERIFY="$PWD/relay-packet" cargo test --locked -p krisix-oracle --test parity -- physical_cross_isa_relay_packet --nocapture
+```
+
+接收端先校验三个文件的哈希，再以 `FieldLayoutSkew(7)` 解码，发送端使用的偏移量为 `0`。接收端恢复第 12 帧，应用增量到第 16 帧，再续跑 50 帧到第 66 帧。`Scalar4` 和 `Auto` 各自在这三个时点核对 Core、网格、战术图、EQS 和三个规划器的七份完整 32 字节 BLAKE3 摘要。两个变量都未设置时，测试在内存中完成，并额外验证 `Wide4`。
+
 ### 跨机不同步（Desync）快速定位流程
+
+在相同帧比较两份完整的 `KRISIXCP v1` 检查点。如有增量，先应用增量再捕获完整状态。离线报告列出字段路径和两侧的值，浮点位模式可揭示小至 1 ULP 的差异。传入匹配的资产包可解析网格坐标和可选的调试符号。启用烘焙器的 `spatial` 和 `htn` 特性可查看扩展段的字段明细。
+
+```rust
+use krisix_cook::diff::{DiffOptions, diff_checkpoints};
+
+let options = DiffOptions::new().with_grid_bundle(bundle_bytes, &limits)?;
+let report = diff_checkpoints(left_cp, right_cp, &limits, symbols.as_ref(), options)?;
+println!("{}", report.format_report());
+```
+
+```sh
+cargo run --manifest-path sandbox/Cargo.toml --bin krisix_diff -- left.krisixcp right.krisixcp --bundle bundle.krisixbn
+```
 
 1. 每帧结束比对 `kernel.canonical_digest()`（以及 `grid.canonical_digest()`、`planner.canonical_digest()`）。
 2. 一旦发现某帧分叉，在问题窗口内传入 `StageDigestBuffer`（每帧容量 `StageDigestBuffer::STAGES_PER_TICK`，通过 `!buf.is_truncated()` 确认无截断）重放：
@@ -339,7 +420,6 @@ let cp_bytes = writer.finish()?;
 
 ### v0.1.0 Wire v1 已知边界说明
 
-- **单检查点单 `HTN_PLANNER` 段**：`KRISIXCP v1` 要求信封内每个 `SectionKind` 唯一，因此 `v0.1.0` 中 `SectionKind::HTN_PLANNER` 携带单个 `HtnPlanner` 状态。多 Agent HTN 项目可在宿主清单中分别封装各 Agent 的规划器检查点，或为每个 Agent 单独保存信封。
 - **对端 `KernelConfig` 一致性**：从 `KRISIXCP v1` 恢复的对端需绑定相同的 `CompiledBrain` 哈希与一致的 `KernelConfig`（尤其是 `MandatoryLimits` 容量边界），以确保恢复后的超载与容量行为完全等价。
 
 ---

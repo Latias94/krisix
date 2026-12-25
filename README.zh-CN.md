@@ -17,6 +17,9 @@ Krisix 将**决策仲裁**与宿主游戏循环清晰解耦：宿主掌控世界
 - **单提交 7 阶段流水线**：`plan_tick -> run_batch -> prepare_commit / publish_commit` 保证工作线程数与归并顺序无关（`1..=16` 线程完全等价）、五类强制工作优先于可选步频预算准入、失败原子回退，以及 `TraceOff == TraceOn` 观测无副作用。
 - **联合原子回滚与引用计数 Tile-CoW 快照**：热快照复用预分配内存，2.5D 网格采用引用计数瓦片写时复制（冷瓦片像素零拷贝；瓦片句柄表按瓦片数线性复制），联合恢复先全员校验与准备再一次性发布。
 - **冻结的 Wire v1 协议（`KRISIXBN v1` 与 `KRISIXCP v1`）**：可跨平台迁移的预烘焙大脑资产与仿真检查点，具备严格的前置 DoS 容量校验、流式 BLAKE3 完整性校验，且绝不泄漏物理内存布局。
+- **多 Agent 检查点**。一个必需的 `SectionKind::HTN_PLANNER_SET` 段就能按 `AgentId` 升序保存多个规划器。`KRISIXDL v1` 的 `#![no_std]` 编解码器可零分配地写入和恢复 Core 与 Tile-CoW 网格的增量检查点。
+- **跨架构二进制中继**。[CI](.github/workflows/ci.yml) 将 Linux x86_64 实际生成的文件传给 Windows x86_64、Wasmtime SIMD128 和可选的 macOS arm64。接收端在恢复检查点、应用增量和续跑 50 帧后分别核对完整的 32 字节 BLAKE3 摘要。
+- **不同步诊断**。用 `krisix_cook::diff::diff_checkpoints` 或 `sandbox/` 下的 `krisix_diff` CLI [比较完整检查点](docs/host-integration.zh-CN.md)，可从结构化字段路径与浮点位模式定位小至 1 ULP 的差异。
 
 ## Crate 架构（最大依赖 DAG 深度 ≤ 2）
 
@@ -155,7 +158,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## `v0.1.0` 已知边界
 
-- **单 `KRISIXCP v1` 检查点含单个 `HTN_PLANNER` 段**：Wire v1 约束每个信封内 `SectionKind` 唯一；多 Agent HTN 宿主可在 `v0.1.0` 使用宿主清单分装各规划器检查点，后续 `v0.2` 将引入多规划器容器段。
+- **增量基线**。Core 与网格都要匹配记录的基线摘要。中继包在这两个增量段之外，还携带完整的战术图、EQS 和规划器集合。
 - **恢复对端 `KernelConfig` 匹配**：跨机恢复 `KRISIXCP v1` 时需绑定相同 `CompiledBrain` 哈希及一致的 `KernelConfig` / `MandatoryLimits` 上界。
 - **外部 `shootout/` 适配器**：`v0.1.0` 提供透明的手写 Rust 标量基线对照，第三方生态库适配器暂记为 `Uncovered`。
 
