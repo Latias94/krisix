@@ -99,9 +99,41 @@ jobs:
       - name: Cross-ISA SIMD parity check
         run: cargo test --locked -p krisix-oracle --test parity -- --nocapture
 
+  qualification:
+    name: Qualification, Playtester, Soak, Fuzz & Sandbox Gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: L5 synthetic playtester gate (4 controls + 4 mutants)
+        run: cargo run --manifest-path bench/Cargo.toml --release --bin playtester
+
+      - name: B1-B12 quick qualification suite
+        run: cargo run --manifest-path bench/Cargo.toml --release --bin krisix_bench -- --quick
+
+      - name: Zero-alloc churn soak (2,000 ticks)
+        run: cargo run --manifest-path bench/Cargo.toml --release --bin soak20k -- --ticks 2000
+
+      - name: Fair common-judge shootout
+        run: cargo run --manifest-path shootout/Cargo.toml --release
+
+      - name: Deterministic wire and lifecycle fuzz smoke
+        run: cargo run --manifest-path fuzz/Cargo.toml --release -- --iters 1000
+
+      - name: Sandbox ECS integration, parity tests & WASM SIMD128 build
+        run: |
+          cargo test --manifest-path sandbox/Cargo.toml --release
+          cargo run --manifest-path sandbox/Cargo.toml --release --bin ecs_integration
+          RUSTFLAGS="-C target-feature=+simd128" cargo build --manifest-path sandbox/Cargo.toml --target wasm32-unknown-unknown --release --lib
+
   publish-crates:
     name: Publish Crates (DAG Order via OIDC)
-    needs: [verify, parity]
+    needs: [verify, parity, qualification]
     if: startsWith(github.ref, 'refs/tags/v') && (github.event_name != 'workflow_dispatch' || !inputs.dry_run)
     runs-on: ubuntu-24.04
     timeout-minutes: 25
@@ -131,7 +163,7 @@ jobs:
 
   github-release:
     name: Create GitHub Release
-    needs: [verify, parity, publish-crates]
+    needs: [verify, parity, qualification, publish-crates]
     if: startsWith(github.ref, 'refs/tags/v') && (github.event_name != 'workflow_dispatch' || !inputs.dry_run)
     runs-on: ubuntu-24.04
     timeout-minutes: 10

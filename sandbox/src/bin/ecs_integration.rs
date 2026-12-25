@@ -2,55 +2,38 @@
 //!
 //! Demonstrates clean zero-ECS-coupling host integration:
 //! - Single lightweight component (`KrisixAgent { id, phase }`) stored in any ECS or world array.
-//! - Offline-cooked `KRISIXBN v1` asset loaded & bound into `Kernel` + `ChunkedGridField` + `HtnPlanner`.
-//! - Full `plan_tick -> run_batch -> commit_tick` + `EqsPool` + `HtnPlanner` joint commit barrier.
-//! - Portable `KRISIXCP v1` save/load + `DebugSymbolTable` trace hydration.
+//! - Offline-cooked `KRISIXBN v1` bundle decoded in one pass via `krisix_cook::decode_bundle`.
+//! - Full `plan_tick -> run_batch -> prepare_commit -> prepared_verdict -> publish_commit` joint
+//!   barrier across `Kernel`, `ChunkedGridField`, `EqsPool`, and `HtnPlanner`.
+//! - Host reconciliation of all three `EffectDelivery` modes (`Continuous`, `DeduplicatedEdge`
+//!   with `EffectId` ledger, and `DeferredUntilSettlement`).
+//! - Zero-copy portable `KRISIXCP v1` save/load via `SectionWriter::push_with` +
+//!   `DebugSymbolTable` trace/intent hydration.
 #![forbid(unsafe_code)]
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use krisix::{
-    brain::{ActionDeliveryPolicy, InputSource, ResponseCurve},
-    error::KrisixError,
-    iaus::ScoringMode,
-    identity::{ActionId, AgentId, CellKey, ChannelId, InputKey, PhaseSlot, SlotId, TargetKey},
-    intent::{IntentEvent, ResourceMask, UnhandledCompletionPolicy},
-    pipeline::{BatchOutput, Kernel, KernelConfig},
-    scheduler::ExtensionMandatoryItem,
-    score::{NormalizedScore, UtilityValue},
-    snapshot::SnapshotContract,
-    tick::{Tick, TickDelta},
-    wire::{EnvelopeView, KRISIXCP_MAGIC, SectionFlags, SectionKind, SectionWriter, WireLimits},
+    prelude::*,
     wire_codec::{
-        CORE_SCHEMA_VERSION, decode_brain_payload_owned, decode_snapshot_payload_into,
-        encode_snapshot_payload, snapshot_payload_len,
+        CORE_SCHEMA_VERSION, decode_snapshot_payload_into, encode_snapshot_payload,
+        snapshot_payload_len,
     },
-    world::{Candidate, CandidateBatch, TraceEvent, TraceSink, WorldView},
 };
-use krisix_cook::{
-    BundleExtras,
-    builder::{ActionDraft, BrainBuilder},
-    cook_bundle, extract_debug_symbols,
-    htn_builder::{HtnDomainBuilder, PrimitiveDraft},
-};
+use krisix_cook::prelude::*;
 use krisix_htn::{
-    EffectType, PlannerLimits,
-    domain::{FactEffect, FactEffectOp, TaskId},
-    planner::{HtnPlanner, StepCommitOutcome},
+    prelude::*,
     wire_section::{
-        HTN_SCHEMA_VERSION, decode_domain_payload_owned, decode_htn_checkpoint_into,
-        encode_htn_checkpoint, htn_checkpoint_len,
+        HTN_SCHEMA_VERSION, decode_htn_checkpoint_into, encode_htn_checkpoint, htn_checkpoint_len,
     },
 };
 use krisix_spatial::{
-    FieldLayoutSkew, UpdatePolicy,
-    eqs::{EqsPool, EqsRequest, EqsRestartPolicy},
-    graph::{GraphConfig, TacticalGraphField},
-    grid::{ChunkedGridField, GridConfig},
+    prelude::*,
     wire_section::{
-        SPATIAL_SCHEMA_VERSION, decode_grid_config, encode_grid_checkpoint, grid_checkpoint_len,
+        SPATIAL_SCHEMA_VERSION, encode_grid_checkpoint, grid_checkpoint_len,
         prepare_grid_wire_restore, publish_grid_wire_restore,
     },
 };
-use verim::{fp_guard::DeterministicFpGuard, simd::SimdMode};
 
 /// Minimal single component attached to an entity in any host ECS (Bevy, hecs, custom SoA).
 #[derive(Debug, Clone, Copy)]
@@ -105,11 +88,11 @@ impl TraceSink for VecTrace {
     }
 }
 
-fn main() {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _guard = DeterministicFpGuard::enter();
 
     // 1. Offline cooking phase -> emit a unified `KRISIXBN v1` bundle with optional debug symbols.
-    let mut b = BrainBuilder::new(1, 1);
+    let mut b = BrainBuilder::new(2, 1);
     let cover_pool = b.add_quota_pool("cover", 1, true);
     let root = b.add_scope("patrol_or_cover", None, UnhandledCompletionPolicy::Stay);
     let take_cover = b.add_action(
@@ -123,21 +106,29 @@ fn main() {
             .delivery(ActionDeliveryPolicy::DeduplicatedEdge)
             .consideration(
                 InputSource::TargetPaired(InputKey(0)),
-                ResponseCurve::Linear {
-                    y0: NormalizedScore::ZERO,
-                    y1: NormalizedScore::ONE,
-                },
+                ResponseCurve::identity(),
             ),
     );
+    let radio_report = b.add_action(
+        "radio_report",
+        ActionDraft::new(ChannelId(1))
+            .priority(5)
+            .resources(ResourceMask(0b10))
+            .delivery(ActionDeliveryPolicy::DeferredUntilSettlement)
+            .consideration(InputSource::Agent(InputKey(1)), ResponseCurve::smoothstep()),
+    );
     b.scope_action(root, take_cover);
-    let built_core = b.build().unwrap();
+    b.scope_action(root, radio_report);
+    b.add_input_name(InputKey(0), "cover_score");
+    b.add_input_name(InputKey(1), "radio_urgency");
+    let built_core = b.build()?;
 
     let mut hb = HtnDomainBuilder::new();
     let f_moved = hb.add_int_fact("moves", 0);
     let h_root = hb.add_compound("squad_order");
     let h_step = hb.add_primitive(
         "move_to_cover",
-        PrimitiveDraft::new(ActionId(0))
+        PrimitiveDraft::new(take_cover.0)
             .target(TargetKey::Slot(SlotId(1)))
             .effect(FactEffect {
                 key: f_moved.0,
@@ -145,10 +136,10 @@ fn main() {
                 effect_type: EffectType::PlanAndExecute,
             }),
     );
-    hb.add_method(h_root, [], [h_step]).unwrap();
-    let built_htn = hb.build().unwrap();
+    hb.add_method(h_root, [], [h_step])?;
+    let built_htn = hb.build()?;
 
-    let grid_cfg = GridConfig {
+    let mut grid_cfg = GridConfig {
         chunk_size: 4,
         chunks_x: 2,
         chunks_y: 2,
@@ -161,39 +152,25 @@ fn main() {
         decay: 0.05,
         layout_skew: FieldLayoutSkew(0),
         max_portals: 2,
-        tile_pool_pages: 32,
+        tile_pool_pages: 1,
     };
+    grid_cfg.tile_pool_pages = grid_cfg.min_tile_pool_pages()? + 16;
+
     let bundle = cook_bundle(
         &built_core,
-        BundleExtras {
-            spatial_grid: Some(&grid_cfg),
-            htn_domain: Some(&built_htn),
-            include_symbols: true,
-            _marker: core::marker::PhantomData,
-        },
-    )
-    .unwrap();
+        BundleExtras::new()
+            .with_spatial_grid(&grid_cfg)
+            .with_htn_domain(&built_htn)
+            .with_symbols(true),
+    )?;
 
-    // 2. Runtime load phase -> decode `KRISIXBN v1` bundle with local `FieldLayoutSkew(256)`!
+    // 2. Runtime load phase -> single-pass `decode_bundle` with local `FieldLayoutSkew(256)`!
     let limits = WireLimits::default();
-    let view = EnvelopeView::parse_with_support(&bundle.0, &limits, |k, v| {
-        matches!(
-            (k, v),
-            (SectionKind::SPATIAL_GRID, SPATIAL_SCHEMA_VERSION)
-                | (SectionKind::HTN_DOMAIN, HTN_SCHEMA_VERSION)
-        )
-    })
-    .unwrap();
-    let brain = decode_brain_payload_owned(view.section(SectionKind::CORE).unwrap()).unwrap();
-    let local_grid_cfg = decode_grid_config(
-        view.section(SectionKind::SPATIAL_GRID).unwrap(),
-        FieldLayoutSkew(256),
-        32,
-    )
-    .unwrap();
-    let htn_dom =
-        decode_domain_payload_owned(view.section(SectionKind::HTN_DOMAIN).unwrap()).unwrap();
-    let symbols = extract_debug_symbols(&bundle.0, &limits).unwrap().unwrap();
+    let decoded = decode_bundle(&bundle.0, &limits, FieldLayoutSkew(256), 32)?;
+    let brain = decoded.brain;
+    let local_grid_cfg = decoded.spatial_grid.expect("grid config present");
+    let htn_dom = decoded.htn_domain.expect("htn domain present");
+    let symbols = decoded.symbols.expect("debug symbols present");
 
     // 3. Construct host ECS world with single-component `KrisixAgent`s.
     let mut ecs = GameEcsWorld {
@@ -220,11 +197,11 @@ fn main() {
         tick: 0,
     };
 
-    let mut kernel = Kernel::new_owned(&brain, KernelConfig::uniform(8, 16)).unwrap();
+    let mut kernel = Kernel::new_owned(&brain, KernelConfig::for_brain(&brain, 8, 16))?;
     for a in &ecs.agents {
-        kernel.spawn_agent(a.id, a.phase).unwrap();
+        kernel.spawn_agent(a.id, a.phase)?;
     }
-    let mut grid = ChunkedGridField::new_owned(local_grid_cfg).unwrap();
+    let mut grid = ChunkedGridField::new_owned(local_grid_cfg)?;
     grid.splat_stamp(
         0,
         CellKey {
@@ -235,9 +212,8 @@ fn main() {
             local_y: 1,
         },
         2,
-        UtilityValue::try_new(6.0).unwrap(),
-    )
-    .unwrap();
+        UtilityValue::try_new(6.0)?,
+    )?;
     let graph = TacticalGraphField::new_owned(
         GraphConfig {
             layers: 1,
@@ -249,21 +225,18 @@ fn main() {
         &[0, 1, 2],
         &[1, 0],
         &[NormalizedScore::ONE, NormalizedScore::ONE],
-    )
-    .unwrap();
-    let mut eqs = EqsPool::new_owned(4, 2).unwrap();
-    let _qid = eqs
-        .submit(
-            EqsRequest {
-                agent: AgentId(1),
-                top_k: 2,
-                restart_policy: EqsRestartPolicy::FailOnChange,
-                timeout: TickDelta(5),
-            },
-            graph.revision(),
-            Tick(0),
-        )
-        .unwrap();
+    )?;
+    let mut eqs = EqsPool::new_owned(4, 2)?;
+    let _qid = eqs.submit(
+        EqsRequest {
+            agent: AgentId(1),
+            top_k: 2,
+            restart_policy: EqsRestartPolicy::FailOnChange,
+            timeout: TickDelta(5),
+        },
+        graph.revision(),
+        Tick(0),
+    )?;
     let h_lim = PlannerLimits {
         max_depth: 4,
         max_frames: 8,
@@ -272,115 +245,157 @@ fn main() {
         max_plan_steps: 4,
         max_undo_entries: 8,
     };
-    let mut htn = HtnPlanner::new_owned(&htn_dom, h_lim, AgentId(1)).unwrap();
-    htn.begin_plan(TaskId(0), Tick(0), TickDelta(5), false)
-        .unwrap();
+    let mut htn = HtnPlanner::new_owned(&htn_dom, h_lim, AgentId(1))?;
+    htn.begin_plan(TaskId(0), Tick(0), TickDelta(5), false)?;
 
-    let mut batch = BatchOutput::new_owned(32, 32, true);
+    let mut batch = kernel.alloc_batch_output(true);
     let mut trace = VecTrace(Vec::new());
     let mut wakes = [ExtensionMandatoryItem {
         agent: AgentId(0),
         tag: 0,
     }; 4];
 
-    // 4. Tick loop: joint step + joint atomic commit + pure-data intent consumption!
+    // Host EffectDelivery ledgers (Continuous / DeduplicatedEdge / DeferredUntilSettlement).
+    let mut dedup_ledger: BTreeSet<EffectId> = BTreeSet::new();
+    let mut deferred_queue: BTreeMap<u64, Vec<FeedbackKey>> = BTreeMap::new();
+    let mut settled_effects = 0usize;
+
+    // 4. Tick loop: joint step + `prepared_verdict` before publish + pure-data intent consumption!
     for t in 0..4u64 {
         ecs.tick = t;
-        let _ = grid.step_slice(Tick(t), 32, SimdMode::Auto).unwrap();
-        let _ = eqs
-            .step_queries(
-                Tick(t),
-                4,
-                &graph,
-                |_, _| Some(UtilityValue::try_new(0.8).unwrap()),
-                &mut wakes,
-            )
-            .unwrap();
-        let _ = htn.step_plan(Tick(t), 8);
+        let _ = grid.step_slice(Tick(t), 32, SimdMode::Auto)?;
+        let (_scored, wake_count) = eqs.step_queries(
+            Tick(t),
+            4,
+            &graph,
+            |_, _| Some(UtilityValue::try_new(0.8).unwrap()),
+            &mut wakes,
+        )?;
+        for &w in &wakes[..wake_count] {
+            kernel.push_extension_mandatory(w)?;
+        }
+        let (_htn_outcome, htn_wake) = htn.step_plan(Tick(t), 8);
+        if let Some(w) = htn_wake {
+            kernel.push_extension_mandatory(w)?;
+        }
 
-        let plan = kernel
-            .plan_tick(&ecs, Tick(t), 8, &mut trace, None)
-            .unwrap();
+        // Submit active HTN step proposal (if published and not yet in flight).
+        let mut proposed_step = None;
+        if let Some(step) = htn.current_step()
+            && !htn.is_step_in_flight()
+            && let Some(prop) =
+                htn.propose_current_step(&brain.actions()[0], UtilityValue::ONE, false)?
+        {
+            kernel.push_external_proposal(prop)?;
+            proposed_step = Some(step);
+        }
+
+        let plan = kernel.plan_tick(&ecs, Tick(t), 8, &mut trace, None)?;
         batch.clear(trace.is_enabled());
-        kernel
-            .run_batch(
-                &plan,
-                0..plan.work_count,
-                &ecs,
-                SimdMode::Auto,
-                ScoringMode::Pruned,
-                &mut batch,
-            )
-            .unwrap();
+        kernel.run_batch(
+            &plan,
+            plan.worker_range(0, 1),
+            &ecs,
+            SimdMode::Auto,
+            ScoringMode::Pruned,
+            &mut batch,
+        )?;
 
-        // Joint Stage 5 atomic barrier (`prepare all -> publish all`)!
-        let pk = kernel
-            .prepare_commit(&plan, core::slice::from_ref(&batch))
-            .unwrap();
-        let pg = grid.prepare_commit(Tick(t)).unwrap();
-        let ph = htn
-            .prepare_commit(Tick(t), StepCommitOutcome::None)
-            .unwrap();
+        // Joint Stage 5 atomic barrier: inspect `prepared_verdict` BEFORE publishing Core!
+        let pk = kernel.prepare_commit(&plan, core::slice::from_ref(&batch))?;
+        let htn_outcome = if let Some(step) = proposed_step {
+            match kernel.prepared_verdict(&pk, AgentId(1), ChannelId(0))? {
+                Some(v) if v.accepted && v.action == step.action && v.target == step.target => {
+                    StepCommitOutcome::AcceptedInFlight
+                }
+                _ => StepCommitOutcome::Rejected,
+            }
+        } else {
+            StepCommitOutcome::None
+        };
+        let pg = grid.prepare_commit(Tick(t))?;
+        let ph = htn.prepare_commit(Tick(t), htn_outcome)?;
+
         let _rep = kernel.publish_commit(pk, core::slice::from_ref(&batch), &mut trace, None);
         grid.publish_commit(pg);
         htn.publish_commit(ph);
 
-        // Apply pure-data intents back to host ECS components!
+        // Apply pure-data intents back to host ECS components using all 3 EffectDelivery modes.
         for ev in kernel.committed_events() {
-            if let IntentEvent::Enter(slot, _) = ev
-                && let Some(a) = ecs.agents.iter_mut().find(|a| a.id == slot.key.agent)
-            {
-                a.x += 0.5;
-                a.y += 0.25;
+            if let IntentEvent::Enter(slot, delivery) = ev {
+                match *delivery {
+                    EffectDelivery::Continuous => {
+                        if let Some(a) = ecs.agents.iter_mut().find(|a| a.id == slot.key.agent) {
+                            a.x += 0.25;
+                        }
+                    }
+                    EffectDelivery::DeduplicatedEdge { effect_id } => {
+                        if dedup_ledger.insert(effect_id)
+                            && let Some(a) = ecs.agents.iter_mut().find(|a| a.id == slot.key.agent)
+                        {
+                            a.x += 0.5;
+                            a.y += 0.25;
+                        }
+                    }
+                    EffectDelivery::DeferredUntilSettlement => {
+                        deferred_queue.entry(t).or_default().push(slot.key);
+                    }
+                }
+            }
+        }
+        // Settle deferred effects once `tick <= settled_tick` (2-tick rollback horizon).
+        if let Some(settled_tick) = t.checked_sub(2) {
+            let ready_keys: Vec<u64> = deferred_queue
+                .range(..=settled_tick)
+                .map(|(&k, _)| k)
+                .collect();
+            for k in ready_keys {
+                if let Some(list) = deferred_queue.remove(&k) {
+                    settled_effects += list.len();
+                }
             }
         }
     }
 
-    // 5. Save & restore portable `KRISIXCP v1` checkpoint across `FieldLayoutSkew(256) -> FieldLayoutSkew(1024)`!
-    let mut ks = kernel.alloc_snapshot().unwrap();
+    // 5. Zero-copy portable `KRISIXCP v1` save via `SectionWriter::push_with` + cross-skew restore!
+    let mut ks = kernel.alloc_snapshot()?;
     let mut hs = htn.alloc_snapshot();
-    kernel.capture(&mut ks).unwrap();
-    htn.capture(&mut hs).unwrap();
-    let mut p_core = vec![0u8; snapshot_payload_len(&ks).unwrap()];
-    encode_snapshot_payload(&ks, &mut p_core).unwrap();
-    let mut p_grid = vec![0u8; grid_checkpoint_len(&grid).unwrap()];
-    encode_grid_checkpoint(&grid, &mut p_grid).unwrap();
-    let mut p_htn = vec![0u8; htn_checkpoint_len(&hs).unwrap()];
-    encode_htn_checkpoint(&hs, &mut p_htn).unwrap();
+    kernel.capture(&mut ks)?;
+    htn.capture(&mut hs)?;
 
-    let mut env = vec![0u8; 16 + 3 * 24 + p_core.len() + p_grid.len() + p_htn.len()];
-    let mut sw = SectionWriter::new(&mut env, KRISIXCP_MAGIC, 3).unwrap();
-    sw.push(
+    let core_len = snapshot_payload_len(&ks)?;
+    let grid_len = grid_checkpoint_len(&grid)?;
+    let htn_len = htn_checkpoint_len(&hs)?;
+    let total_env_len = SectionWriter::envelope_len(3, core_len + grid_len + htn_len)?;
+    let mut env = vec![0u8; total_env_len];
+    let mut sw = SectionWriter::new(&mut env, KRISIXCP_MAGIC, 3)?;
+    sw.push_with(
         SectionKind::CORE,
         CORE_SCHEMA_VERSION,
         SectionFlags::REQUIRED,
-        &p_core,
-    )
-    .unwrap();
-    sw.push(
+        |out| encode_snapshot_payload(&ks, out),
+    )?;
+    sw.push_with(
         SectionKind::SPATIAL_GRID,
         SPATIAL_SCHEMA_VERSION,
         SectionFlags::REQUIRED,
-        &p_grid,
-    )
-    .unwrap();
-    sw.push(
+        |out| encode_grid_checkpoint(&grid, out),
+    )?;
+    sw.push_with(
         SectionKind::HTN_PLANNER,
         HTN_SCHEMA_VERSION,
         SectionFlags::REQUIRED,
-        &p_htn,
-    )
-    .unwrap();
-    let cp_bytes = sw.finish().unwrap().to_vec();
+        |out| encode_htn_checkpoint(&hs, out),
+    )?;
+    let cp_bytes = sw.finish()?.to_vec();
 
-    let mut k2 = Kernel::new_owned(&brain, KernelConfig::uniform(8, 16)).unwrap();
+    let mut k2 = Kernel::new_owned(&brain, KernelConfig::for_brain(&brain, 8, 16))?;
     let mut g2 = ChunkedGridField::new_owned(GridConfig {
         layout_skew: FieldLayoutSkew(1024),
         ..local_grid_cfg
-    })
-    .unwrap();
-    let mut h2 = HtnPlanner::new_owned(&htn_dom, h_lim, AgentId(1)).unwrap();
-    let mut ks2 = k2.alloc_snapshot().unwrap();
+    })?;
+    let mut h2 = HtnPlanner::new_owned(&htn_dom, h_lim, AgentId(1))?;
+    let mut ks2 = k2.alloc_snapshot()?;
     let mut hs2 = h2.alloc_snapshot();
     let cp_view = EnvelopeView::parse_with_support(&cp_bytes, &limits, |k, v| {
         matches!(
@@ -388,15 +403,12 @@ fn main() {
             (SectionKind::SPATIAL_GRID, SPATIAL_SCHEMA_VERSION)
                 | (SectionKind::HTN_PLANNER, HTN_SCHEMA_VERSION)
         )
-    })
-    .unwrap();
-    decode_snapshot_payload_into(cp_view.section(SectionKind::CORE).unwrap(), &mut ks2).unwrap();
-    decode_htn_checkpoint_into(cp_view.section(SectionKind::HTN_PLANNER).unwrap(), &mut hs2)
-        .unwrap();
-    let pk2 = k2.prepare_restore(&ks2).unwrap();
-    let pg2 = prepare_grid_wire_restore(&g2, cp_view.section(SectionKind::SPATIAL_GRID).unwrap())
-        .unwrap();
-    let ph2 = h2.prepare_restore(&hs2).unwrap();
+    })?;
+    decode_snapshot_payload_into(cp_view.section(SectionKind::CORE).unwrap(), &mut ks2)?;
+    decode_htn_checkpoint_into(cp_view.section(SectionKind::HTN_PLANNER).unwrap(), &mut hs2)?;
+    let pk2 = k2.prepare_restore(&ks2)?;
+    let pg2 = prepare_grid_wire_restore(&g2, cp_view.section(SectionKind::SPATIAL_GRID).unwrap())?;
+    let ph2 = h2.prepare_restore(&hs2)?;
     k2.publish_restore(&ks2, pk2);
     publish_grid_wire_restore(&mut g2, pg2);
     h2.publish_restore(&hs2, ph2);
@@ -405,18 +417,20 @@ fn main() {
     assert_eq!(g2.canonical_digest(), grid.canonical_digest());
     assert_eq!(h2.canonical_digest(), htn.canonical_digest());
 
-    // 6. Hydrate trace sample using optional `DebugSymbolTable`!
+    // 6. Hydrate trace & intent samples using optional `DebugSymbolTable`!
     let sample = trace.0.first().copied().unwrap();
     let hydrated = symbols.hydrate_trace(
         sample,
         kernel.agent_scope(sample.agent).map(|(s, _)| s),
-        Some(ActionId(0)),
+        Some(take_cover.0),
     );
     println!("ECS INTEGRATION EXAMPLE PASSED:");
     println!(
-        "  agents={} live_leases={} cp_bytes={}",
+        "  agents={} live_leases={} dedup_effects={} settled_effects={} cp_bytes={}",
         ecs.agents.len(),
         kernel.live_leases(),
+        dedup_ledger.len(),
+        settled_effects,
         cp_bytes.len()
     );
     println!("  hydrated_trace: {}", hydrated.summary);
@@ -426,17 +440,19 @@ fn main() {
     );
 
     // Also smoke-verify the sandbox library scenarios (`32-agent squad` + `10k RTS`).
-    let squad = krisix_sandbox::run_sandbox_scenario(32, 6, 12);
+    let squad = krisix_sandbox::run_sandbox_scenario(32, 6, 16);
     let rts = krisix_sandbox::run_sandbox_scenario(10_000, 2, 0);
     println!(
-        "  sandbox_32_squad: tick={} leases={} core_digest=0x{:016x} traces={}",
+        "  sandbox_32_squad: tick={} leases={} core_digest=0x{:016x} grid_digest=0x{:016x} traces={}",
         squad.tick,
         squad.live_leases,
         squad.core_digest_prefix,
+        squad.grid_digest_prefix,
         squad.trace_lines.len()
     );
     println!(
         "  sandbox_10k_rts:  tick={} agents={} core_digest=0x{:016x}",
         rts.tick, rts.live_agents, rts.core_digest_prefix
     );
+    Ok(())
 }

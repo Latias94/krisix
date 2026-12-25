@@ -283,27 +283,30 @@ pub struct AiRuntime {
 
 ```rust
 use krisix::wire::{KRISIXCP_MAGIC, SectionFlags, SectionKind, SectionWriter};
-use krisix::wire_codec::{CORE_SCHEMA_VERSION, core_checkpoint_len, encode_core_checkpoint};
+use krisix::wire_codec::{CORE_SCHEMA_VERSION, encode_snapshot_payload, snapshot_payload_len};
 use krisix_spatial::wire_section::{
-    SPATIAL_SCHEMA_VERSION, grid_checkpoint_len, encode_grid_checkpoint,
+    SPATIAL_SCHEMA_VERSION, encode_grid_checkpoint, grid_checkpoint_len,
 };
 
-let mut writer = SectionWriter::new(&mut wire_buf, KRISIXCP_MAGIC)?;
+let total = SectionWriter::envelope_len(
+    2,
+    snapshot_payload_len(&core_snap)? + grid_checkpoint_len(&grid)?,
+)?;
+let mut wire_buf = vec![0u8; total];
+let mut writer = SectionWriter::new(&mut wire_buf, KRISIXCP_MAGIC, 2)?;
 writer.push_with(
     SectionKind::CORE,
-    SectionFlags::REQUIRED,
     CORE_SCHEMA_VERSION,
-    core_checkpoint_len(&kernel)?,
-    |out| encode_core_checkpoint(&kernel, out),
+    SectionFlags::REQUIRED,
+    |out| encode_snapshot_payload(&core_snap, out),
 )?;
 writer.push_with(
     SectionKind::SPATIAL_GRID,
-    SectionFlags::REQUIRED,
     SPATIAL_SCHEMA_VERSION,
-    grid_checkpoint_len(&grid)?,
+    SectionFlags::REQUIRED,
     |out| encode_grid_checkpoint(&grid, out),
 )?;
-let total_bytes = writer.finish()?;
+let cp_bytes = writer.finish()?;
 ```
 
 ### 跨机不同步（Desync）快速定位流程

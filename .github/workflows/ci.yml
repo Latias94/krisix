@@ -200,7 +200,7 @@ jobs:
       - name: Build browser sandbox crate for wasm32 +simd128
         env:
           RUSTFLAGS: "-C target-feature=+simd128"
-        run: cargo build --manifest-path sandbox/Cargo.toml --target wasm32-unknown-unknown --release
+        run: cargo build --manifest-path sandbox/Cargo.toml --target wasm32-unknown-unknown --release --lib
 
       - name: Execute live Wasm128 SIMD parity under wasmtime
         run: |
@@ -253,6 +253,11 @@ jobs:
 
       - name: Deterministic wire and lifecycle fuzz smoke
         run: cargo run --manifest-path fuzz/Cargo.toml --release -- --iters 1000
+
+      - name: Sandbox ECS integration & native parity test
+        run: |
+          cargo test --manifest-path sandbox/Cargo.toml --release
+          cargo run --manifest-path sandbox/Cargo.toml --release --bin ecs_integration
 
   miri:
     name: Miri Small-Model Contract Check

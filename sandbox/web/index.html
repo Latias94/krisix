@@ -3,52 +3,741 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Krisix WASM Sandbox &amp; Trace Inspector</title>
+  <title>Krisix — Deterministic Game AI WASM SIMD128 Sandbox</title>
   <style>
-    :root { color-scheme: dark; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
-    body { margin: 0; padding: 24px; background: #0f1117; color: #e6edf3; }
-    h1 { margin: 0 0 8px; font-size: 20px; }
-    p { margin: 0 0 16px; color: #9aa4b2; font-size: 13px; }
-    .controls { display: flex; gap: 12px; margin-bottom: 16px; flex-wrap: wrap; }
-    button { background: #238636; color: #fff; border: 0; border-radius: 6px; padding: 8px 14px; cursor: pointer; font: inherit; }
-    button:hover { background: #2ea043; }
-    pre { background: #161b22; border: 1px solid #30363d; border-radius: 8px; padding: 14px; overflow: auto; font-size: 13px; }
+    :root {
+      color-scheme: dark;
+      --bg: #0c0f14;
+      --surface: #131820;
+      --surface-alt: #181f2a;
+      --border: #263041;
+      --text: #e6edf3;
+      --muted: #8b98a8;
+      --accent: #38bdf8;
+      --ok: #2ea043;
+      --ok-bg: rgba(46, 160, 67, 0.14);
+      --warn: #d29922;
+      --warn-bg: rgba(210, 153, 34, 0.14);
+      --err: #f85149;
+      --err-bg: rgba(248, 81, 73, 0.14);
+      --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans SC", sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 24px 20px 40px;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--font-sans);
+      line-height: 1.5;
+    }
+    .shell { max-width: 1120px; margin: 0 auto; }
+    header {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 16px;
+      flex-wrap: wrap;
+      padding-bottom: 18px;
+      border-bottom: 1px solid var(--border);
+      margin-bottom: 20px;
+    }
+    .brand h1 { margin: 0 0 6px; font-size: 22px; font-weight: 650; letter-spacing: -0.01em; }
+    .brand p { margin: 0; color: var(--muted); font-size: 14px; max-width: 720px; }
+    .header-right { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .nav-links { display: flex; gap: 12px; font-size: 13px; margin-right: 4px; }
+    .nav-links a { color: var(--accent); text-decoration: none; }
+    .nav-links a:hover { text-decoration: underline; }
+    .lang-switch {
+      display: inline-flex;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 2px;
+    }
+    .lang-switch button {
+      background: transparent;
+      color: var(--muted);
+      border: 0;
+      border-radius: 6px;
+      padding: 5px 10px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .lang-switch button.active {
+      background: var(--surface-alt);
+      color: var(--text);
+    }
+
+    .toolbar {
+      display: flex;
+      gap: 10px;
+      flex-wrap: wrap;
+      align-items: center;
+      margin-bottom: 18px;
+    }
+    .btn {
+      background: var(--surface-alt);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 8px 14px;
+      font-size: 13px;
+      font-weight: 550;
+      cursor: pointer;
+      transition: background 120ms ease, border-color 120ms ease;
+    }
+    .btn:hover:not(:disabled) { border-color: #46566e; background: #1f2836; }
+    .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+    .btn.primary { background: #1f6feb; border-color: #388bfd; color: #fff; }
+    .btn.primary:hover:not(:disabled) { background: #2c7cf6; }
+    .btn.green { background: #238636; border-color: #2ea043; color: #fff; }
+    .btn.green:hover:not(:disabled) { background: #2ea043; }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      padding: 5px 10px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--muted);
+      margin-left: auto;
+    }
+    .pill.ok { color: #56d364; border-color: rgba(46, 160, 67, 0.5); background: var(--ok-bg); }
+    .pill.warn { color: #e3b341; border-color: rgba(210, 153, 34, 0.5); background: var(--warn-bg); }
+    .pill.err { color: #ff7b72; border-color: rgba(248, 81, 73, 0.5); background: var(--err-bg); }
+
+    .grid-layout {
+      display: grid;
+      grid-template-columns: minmax(320px, 500px) minmax(300px, 1fr);
+      gap: 18px;
+      align-items: start;
+    }
+    @media (max-width: 880px) {
+      .grid-layout { grid-template-columns: 1fr; }
+      .pill { margin-left: 0; }
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 16px;
+    }
+    .card h2 {
+      margin: 0 0 10px;
+      font-size: 14px;
+      font-weight: 650;
+      color: var(--text);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+    }
+    .card h2 span.sub { font-weight: 400; font-size: 12px; color: var(--muted); }
+    canvas#arena {
+      width: 100%;
+      max-width: 468px;
+      aspect-ratio: 1 / 1;
+      display: block;
+      margin: 0 auto;
+      background: #0a0d12;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+    }
+    .legend {
+      display: flex;
+      gap: 14px;
+      flex-wrap: wrap;
+      margin-top: 12px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .legend-item { display: inline-flex; align-items: center; gap: 6px; }
+    .swatch { width: 11px; height: 11px; border-radius: 3px; display: inline-block; }
+
+    .stats {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 10px;
+      margin-bottom: 14px;
+    }
+    @media (max-width: 560px) { .stats { grid-template-columns: repeat(2, 1fr); } }
+    .stat {
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+    }
+    .stat .label { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+    .stat .val { font-family: var(--font-mono); font-size: 18px; font-weight: 650; margin-top: 2px; }
+
+    .digest-box {
+      background: #0b0e14;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      margin-bottom: 14px;
+      overflow-x: auto;
+    }
+    .digest-row { display: flex; justify-content: space-between; gap: 12px; margin-bottom: 6px; }
+    .digest-row:last-child { margin-bottom: 0; }
+    .digest-row .k { color: var(--muted); white-space: nowrap; }
+    .digest-row .v { color: #d2e4ff; word-break: break-all; text-align: right; }
+
+    .parity-banner {
+      border-radius: 8px;
+      padding: 10px 12px;
+      font-size: 13px;
+      margin-bottom: 14px;
+      border: 1px solid var(--border);
+      background: var(--surface-alt);
+      white-space: pre-line;
+    }
+    .parity-banner.ok { border-color: rgba(46, 160, 67, 0.5); background: var(--ok-bg); color: #7ee787; }
+    .parity-banner.err { border-color: rgba(248, 81, 73, 0.5); background: var(--err-bg); color: #ffa198; }
+
+    pre#trace-log {
+      margin: 0;
+      background: #0b0e14;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      line-height: 1.55;
+      color: #c9d1d9;
+      max-height: 280px;
+      overflow: auto;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .stack { display: flex; flex-direction: column; gap: 18px; }
+    .rts-result {
+      margin-top: 10px;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: var(--muted);
+      background: #0b0e14;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+      white-space: pre-wrap;
+    }
   </style>
 </head>
 <body>
-  <h1>Krisix Deterministic AI — WASM SIMD128 Sandbox</h1>
-  <p>Loads <code>krisix_sandbox.wasm</code> compiled with <code>wasm32-unknown-unknown +simd128</code> and prints bit-exact canonical BLAKE3 digest prefixes.</p>
-  <div class="controls">
-    <button id="run-squad">Run 32-Agent Tactical Squad (6 ticks)</button>
-    <button id="run-rts">Run 10,000-Unit RTS (2 ticks)</button>
+  <div class="shell">
+    <header>
+      <div class="brand">
+        <h1 data-i18n="title">Krisix — Deterministic Game AI WASM SIMD128 Sandbox</h1>
+        <p data-i18n="subtitle">
+          Runs the real <code>krisix</code> + <code>krisix-spatial</code> + <code>krisix-cook</code> Rust crates compiled to <code>wasm32-unknown-unknown +simd128</code> directly in your browser, verifying bit-exact canonical BLAKE3 parity against native x86_64 AVX2 and ARM64 NEON builds.
+        </p>
+      </div>
+      <div class="header-right">
+        <nav class="nav-links" aria-label="Documentation links">
+          <a id="link-readme" href="https://github.com/Latias94/krisix/blob/main/README.md" target="_blank" rel="noopener" data-i18n="linkReadme">README</a>
+          <a id="link-guide" href="https://github.com/Latias94/krisix/blob/main/docs/host-integration.md" target="_blank" rel="noopener" data-i18n="linkGuide">Host Guide</a>
+          <a href="https://github.com/Latias94/krisix" target="_blank" rel="noopener">GitHub</a>
+        </nav>
+        <div class="lang-switch" role="group" aria-label="Language switcher">
+          <button id="lang-en" type="button">EN</button>
+          <button id="lang-zh" type="button">简体中文</button>
+        </div>
+      </div>
+    </header>
+
+    <div class="toolbar">
+      <button id="btn-play" class="btn primary" disabled data-i18n="btnPlay">Play</button>
+      <button id="btn-step" class="btn" disabled data-i18n="btnStep">Step +1 Tick</button>
+      <button id="btn-verify6" class="btn green" disabled data-i18n="btnVerify6">Verify Tick 6 Parity</button>
+      <button id="btn-reset" class="btn" disabled data-i18n="btnReset">Reset</button>
+      <button id="btn-rts" class="btn" disabled data-i18n="btnRts">Run 10,000-Unit RTS (2 ticks)</button>
+      <span id="status-pill" class="pill warn" data-i18n="statusLoading">Loading krisix_sandbox.wasm…</span>
+    </div>
+
+    <div class="grid-layout">
+      <section class="card">
+        <h2>
+          <span data-i18n="arenaHeading">32-Agent Tactical Squad · 2.5D Influence Grid</span>
+          <span class="sub" id="simd-label">SIMD: —</span>
+        </h2>
+        <canvas id="arena" width="468" height="468" aria-label="2.5D Influence Grid and Tactical Squad Canvas"></canvas>
+        <div class="legend">
+          <span class="legend-item"><span class="swatch" style="background:#f59e0b"></span><span data-i18n="legHeat">Influence Field</span></span>
+          <span class="legend-item"><span class="swatch" style="background:#334155;border:1px solid #64748b"></span><span data-i18n="legWall">Wall (0 Leakage)</span></span>
+          <span class="legend-item"><span class="swatch" style="background:#38bdf8"></span><span data-i18n="legCover">Exclusive Cover Lease (C1–C4)</span></span>
+          <span class="legend-item"><span class="swatch" style="background:#2ea043"></span><span data-i18n="legSuppress">Suppressing Agent</span></span>
+          <span class="legend-item"><span class="swatch" style="background:#64748b"></span><span data-i18n="legIdle">Waiting Agent</span></span>
+        </div>
+      </section>
+
+      <div class="stack">
+        <section class="card">
+          <h2>
+            <span data-i18n="telemetryHeading">Canonical State &amp; Cross-ISA Parity</span>
+            <span class="sub" id="step-ms">—</span>
+          </h2>
+          <div class="stats">
+            <div class="stat"><div class="label" data-i18n="statTick">Tick</div><div class="val" id="m-tick">0</div></div>
+            <div class="stat"><div class="label" data-i18n="statAgents">Agents</div><div class="val" id="m-agents">0</div></div>
+            <div class="stat"><div class="label" data-i18n="statLeases">Cover Leases</div><div class="val" id="m-leases">0</div></div>
+            <div class="stat"><div class="label" data-i18n="statEvents">Intent Events</div><div class="val" id="m-events">0</div></div>
+          </div>
+          <div id="parity-banner" class="parity-banner" data-i18n="parityIdle">
+            Step to Tick 6 (or click "Verify Tick 6 Parity") to compare live WASM digests against locked native AVX2 / NEON hashes.
+          </div>
+          <div class="digest-box">
+            <div class="digest-row"><span class="k">Core BLAKE3</span><span class="v" id="d-core">—</span></div>
+            <div class="digest-row"><span class="k">Grid BLAKE3</span><span class="v" id="d-grid">—</span></div>
+          </div>
+          <div id="rts-box" class="rts-result" data-i18n="rtsIdle">
+            10,000-unit RTS benchmark ready — click "Run 10,000-Unit RTS (2 ticks)" to measure live browser throughput and parity.
+          </div>
+        </section>
+
+        <section class="card">
+          <h2>
+            <span data-i18n="traceHeading">Hydrated Trace &amp; Intent Inspector</span>
+            <span class="sub" data-i18n="traceSub">DebugSymbolTable · TraceOff == TraceOn</span>
+          </h2>
+          <pre id="trace-log"></pre>
+        </section>
+      </div>
+    </div>
   </div>
-  <pre id="out">Build krisix_sandbox.wasm and serve this directory over HTTP to run interactively.</pre>
+
   <script type="module">
-    const out = document.getElementById("out");
-    let exports = null;
-    try {
-      const resp = await fetch("./krisix_sandbox.wasm");
-      if (resp.ok) {
-        const { instance } = await WebAssembly.instantiateStreaming(resp, {});
-        exports = instance.exports;
-        out.textContent = "Loaded krisix_sandbox.wasm (ready). Click a scenario above.";
+    const I18N = {
+      en: {
+        pageTitle: "Krisix — Deterministic Game AI WASM SIMD128 Sandbox",
+        title: "Krisix — Deterministic Game AI WASM SIMD128 Sandbox",
+        subtitle: "Runs the real <code>krisix</code> + <code>krisix-spatial</code> + <code>krisix-cook</code> Rust crates compiled to <code>wasm32-unknown-unknown +simd128</code> directly in your browser, verifying bit-exact canonical BLAKE3 parity against native x86_64 AVX2 and ARM64 NEON builds.",
+        linkReadme: "README",
+        linkGuide: "Host Guide",
+        readmeUrl: "https://github.com/Latias94/krisix/blob/main/README.md",
+        guideUrl: "https://github.com/Latias94/krisix/blob/main/docs/host-integration.md",
+        btnPlay: "Play",
+        btnPause: "Pause",
+        btnStep: "Step +1 Tick",
+        btnVerify6: "Verify Tick 6 Parity",
+        btnReset: "Reset",
+        btnRts: "Run 10,000-Unit RTS (2 ticks)",
+        statusLoading: "Loading krisix_sandbox.wasm…",
+        statusReady: "WASM Ready",
+        statusError: "Load Failed",
+        arenaHeading: "32-Agent Tactical Squad · 2.5D Influence Grid",
+        legHeat: "Influence Field",
+        legWall: "Wall (0 Leakage)",
+        legCover: "Exclusive Cover Lease (C1–C4)",
+        legSuppress: "Suppressing Agent",
+        legIdle: "Waiting Agent",
+        telemetryHeading: "Canonical State & Cross-ISA Parity",
+        statTick: "Tick",
+        statAgents: "Agents",
+        statLeases: "Cover Leases",
+        statEvents: "Intent Events",
+        parityIdle: "Step to Tick 6 (or click \"Verify Tick 6 Parity\") to compare live WASM digests against locked native AVX2 / NEON hashes.",
+        parityMatch: (c, g) => `BIT-EXACT CROSS-ISA PARITY MATCH ✓ (Tick 6)\nWASM == Native AVX2 / NEON | Core=${c} | Grid=${g}`,
+        parityMismatch: (gotC, expC, gotG, expG) => `PARITY MISMATCH ✗ (Tick 6)\nCore got=${gotC} expected=${expC}\nGrid got=${gotG} expected=${expG}`,
+        parityRunning: (t) => `Tick ${t} live — deterministic state advancing cleanly. Jump to Tick 6 anytime to check locked cross-ISA hashes.`,
+        rtsIdle: "10,000-unit RTS benchmark ready — click \"Run 10,000-Unit RTS (2 ticks)\" to measure live browser throughput and parity.",
+        rtsDone: (ms, got, exp, ok) => `[10,000-Unit RTS · 2 ticks]\nwall_time = ${ms} ms (${(ms / 2).toFixed(2)} ms/tick)\ncore_digest_prefix = ${got}\nnative_reference   = ${exp} → ${ok ? "MATCH ✓" : "MISMATCH ✗"}`,
+        traceHeading: "Hydrated Trace & Intent Inspector",
+        traceSub: "DebugSymbolTable · TraceOff == TraceOn",
+        traceEmpty: "(Tick 0 initialized — click Play or Step +1 Tick to inspect hydrated events.)",
+        loadHttpErr: (status) => `Failed to fetch ./krisix_sandbox.wasm (HTTP ${status}). Build the WASM module and serve this folder over HTTP.`,
+        loadNetErr: (msg) => `WASM module not loaded: ${msg}`,
+        arenaAria: "2.5D Influence Grid and Tactical Squad Canvas",
+        fmtStepMs: (ms) => `${ms} ms/tick`,
+        fmtBatchMs: (n, ms) => `${n} ticks in ${ms} ms`,
+      },
+      zh: {
+        pageTitle: "Krisix — 确定性游戏 AI WASM SIMD128 在线沙盒",
+        title: "Krisix — 确定性游戏 AI WASM SIMD128 在线沙盒",
+        subtitle: "在浏览器内直接运行由 <code>krisix</code> + <code>krisix-spatial</code> + <code>krisix-cook</code> 编译生成的 <code>wasm32-unknown-unknown +simd128</code> 真实内核，实时校验与原生 x86_64 AVX2 / ARM64 NEON 的逐比特 BLAKE3 状态一致性。",
+        linkReadme: "中文文档",
+        linkGuide: "宿主接入指南",
+        readmeUrl: "https://github.com/Latias94/krisix/blob/main/README.zh-CN.md",
+        guideUrl: "https://github.com/Latias94/krisix/blob/main/docs/host-integration.zh-CN.md",
+        btnPlay: "播放",
+        btnPause: "暂停",
+        btnStep: "单步 +1 帧",
+        btnVerify6: "校验第 6 帧一致性",
+        btnReset: "重置",
+        btnRts: "运行 10,000 单位 RTS（2 帧）",
+        statusLoading: "正在加载 krisix_sandbox.wasm…",
+        statusReady: "WASM 已就绪",
+        statusError: "加载失败",
+        arenaHeading: "32 人战术小队 · 2.5D 影响力场",
+        legHeat: "影响力场热力",
+        legWall: "掩体墙（零穿透）",
+        legCover: "独占掩体租约（C1–C4）",
+        legSuppress: "火力压制中",
+        legIdle: "待命单位",
+        telemetryHeading: "规范状态摘要与跨指令集一致性",
+        statTick: "当前帧",
+        statAgents: "存活单位",
+        statLeases: "掩体租约",
+        statEvents: "意图事件",
+        parityIdle: "步进至第 6 帧（或点击「校验第 6 帧一致性」），将实时 WASM 哈希与锁定的原生 AVX2 / NEON 摘要逐比特比对。",
+        parityMatch: (c, g) => `跨指令集逐比特一致性通过 ✓（第 6 帧）\nWASM == 原生 AVX2 / NEON | Core=${c} | Grid=${g}`,
+        parityMismatch: (gotC, expC, gotG, expG) => `一致性不匹配 ✗（第 6 帧）\nCore 实际=${gotC} 期望=${expC}\nGrid 实际=${gotG} 期望=${expG}`,
+        parityRunning: (t) => `当前第 ${t} 帧实时推进中；可随时点击「校验第 6 帧一致性」验证锁定跨平台摘要。`,
+        rtsIdle: "10,000 单位 RTS 压力测试已就绪 — 点击「运行 10,000 单位 RTS（2 帧）」实测浏览器吞吐与逐比特一致性。",
+        rtsDone: (ms, got, exp, ok) => `[10,000 单位 RTS · 2 帧]\n耗时 = ${ms} ms（约 ${(ms / 2).toFixed(2)} ms/帧）\ncore_digest_prefix = ${got}\n原生参考摘要       = ${exp} → ${ok ? "一致 ✓" : "不匹配 ✗"}`,
+        traceHeading: "符号水合 Trace 与意图检查器",
+        traceSub: "DebugSymbolTable · TraceOff == TraceOn",
+        traceEmpty: "（已初始化至第 0 帧 — 点击「播放」或「单步 +1 帧」查看水合后的决策日志。）",
+        loadHttpErr: (status) => `无法加载 ./krisix_sandbox.wasm（HTTP ${status}）。请先编译 WASM 模块并通过 HTTP 服务访问本目录。`,
+        loadNetErr: (msg) => `WASM 模块未能加载：${msg}`,
+        arenaAria: "2.5D 影响力场与 32 人战术小队实时画布",
+        fmtStepMs: (ms) => `${ms} ms/帧`,
+        fmtBatchMs: (n, ms) => `${n} 帧耗时 ${ms} ms`,
       }
-    } catch (err) {
-      out.textContent = "WASM module not loaded yet: " + err;
+    };
+
+    const BACKEND_NAMES = { 0: "Scalar4", 1: "Sse2", 2: "Avx2", 3: "Neon", 4: "Wasm128" };
+    const COVER_POS = [
+      { slot: 1, x: 3.5, y: 4.5, label: "C1" },
+      { slot: 2, x: 12.5, y: 4.5, label: "C2" },
+      { slot: 3, x: 5.5, y: 10.5, label: "C3" },
+      { slot: 4, x: 10.5, y: 10.5, label: "C4" },
+    ];
+
+    function detectLang() {
+      const q = new URLSearchParams(window.location.search).get("lang");
+      if (q && q.toLowerCase().startsWith("zh")) return "zh";
+      if (q && q.toLowerCase().startsWith("en")) return "en";
+      try {
+        const saved = localStorage.getItem("krisix_lang");
+        if (saved === "zh" || saved === "en") return saved;
+      } catch (_) {}
+      return (navigator.language || "en").toLowerCase().startsWith("zh") ? "zh" : "en";
     }
-    const fmt = (v) => "0x" + BigInt.asUintN(64, v).toString(16).padStart(16, "0");
-    document.getElementById("run-squad").onclick = () => {
-      if (!exports) return;
-      const t0 = performance.now();
-      const digest = exports.krisix_wasm_run_squad(6);
-      out.textContent = `[32-Agent Squad | 6 ticks]\ncore_digest_prefix = ${fmt(digest)}\nwall_ms = ${(performance.now() - t0).toFixed(2)} ms`;
+
+    let lang = detectLang();
+    let wasm = null;
+    let playing = false;
+    let timerId = null;
+    let lastRts = null;
+    let lastTiming = null;
+    let loadErrorMsg = null;
+
+    const el = (id) => document.getElementById(id);
+    const canvas = el("arena");
+    const ctx = canvas.getContext("2d");
+
+    function applyI18n() {
+      const t = I18N[lang];
+      document.documentElement.lang = lang === "zh" ? "zh-CN" : "en";
+      document.title = t.pageTitle;
+      el("lang-en").classList.toggle("active", lang === "en");
+      el("lang-zh").classList.toggle("active", lang === "zh");
+      el("link-readme").href = t.readmeUrl;
+      el("link-guide").href = t.guideUrl;
+      canvas.setAttribute("aria-label", t.arenaAria);
+
+      for (const node of document.querySelectorAll("[data-i18n]")) {
+        const key = node.getAttribute("data-i18n");
+        if (key === "subtitle") {
+          node.innerHTML = t.subtitle;
+        } else if (key === "btnPlay") {
+          node.textContent = playing ? t.btnPause : t.btnPlay;
+        } else if (typeof t[key] === "string") {
+          node.textContent = t[key];
+        }
+      }
+      if (wasm) {
+        const backend = BACKEND_NAMES[wasm.krisix_wasm_simd_backend_id()] || "Unknown";
+        el("status-pill").textContent = `${t.statusReady} · ${backend}`;
+        renderAll();
+      } else if (loadErrorMsg) {
+        el("status-pill").textContent = t.statusError;
+        el("trace-log").textContent = loadErrorMsg;
+      }
+    }
+
+    el("lang-en").onclick = () => { lang = "en"; try { localStorage.setItem("krisix_lang", "en"); } catch (_) {} applyI18n(); };
+    el("lang-zh").onclick = () => { lang = "zh"; try { localStorage.setItem("krisix_lang", "zh"); } catch (_) {} applyI18n(); };
+
+    const fmtU64 = (v) => "0x" + BigInt.asUintN(64, v).toString(16).padStart(16, "0");
+    const bytesToHex = (arr) => Array.from(arr, (b) => b.toString(16).padStart(2, "0")).join("");
+    const lePrefixU64 = (bytes) => {
+      let v = 0n;
+      for (let i = 0; i < 8; i++) v |= BigInt(bytes[i]) << BigInt(i * 8);
+      return v;
     };
-    document.getElementById("run-rts").onclick = () => {
-      if (!exports) return;
-      const t0 = performance.now();
-      const digest = exports.krisix_wasm_run_rts_10k(2);
-      out.textContent = `[10,000-Unit RTS | 2 ticks]\ncore_digest_prefix = ${fmt(digest)}\nwall_ms = ${(performance.now() - t0).toFixed(2)} ms`;
+
+    function drawArena(dim, cells, walls, agents) {
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const cssW = canvas.clientWidth || 468;
+      const targetPx = Math.round(cssW * dpr);
+      if (canvas.width !== targetPx || canvas.height !== targetPx) {
+        canvas.width = targetPx;
+        canvas.height = targetPx;
+      }
+      ctx.save();
+      ctx.scale(dpr, dpr);
+      const size = cssW;
+      const cellPx = size / dim;
+
+      ctx.fillStyle = "#0a0d12";
+      ctx.fillRect(0, 0, size, size);
+
+      // 1. Influence heatmap & zero-leakage walls.
+      let maxVal = 0.001;
+      for (let i = 0; i < cells.length; i++) {
+        if (cells[i] > maxVal) maxVal = cells[i];
+      }
+      for (let gy = 0; gy < dim; gy++) {
+        for (let gx = 0; gx < dim; gx++) {
+          const idx = gy * dim + gx;
+          const x = gx * cellPx;
+          const y = gy * cellPx;
+          if (walls[idx] === 0) {
+            ctx.fillStyle = "#263244";
+            ctx.fillRect(x + 0.5, y + 0.5, cellPx - 1, cellPx - 1);
+            ctx.strokeStyle = "#475569";
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+            ctx.moveTo(x + 3, y + 3);
+            ctx.lineTo(x + cellPx - 3, y + cellPx - 3);
+            ctx.stroke();
+          } else {
+            const norm = Math.min(1, Math.pow(cells[idx] / Math.max(maxVal, 1.5), 0.65));
+            if (norm > 0.01) {
+              const r = Math.round(18 + norm * 227);
+              const g = Math.round(28 + norm * 124);
+              const b = Math.round(42 + (1 - norm) * 28);
+              ctx.fillStyle = `rgba(${r},${g},${b},${0.18 + norm * 0.72})`;
+              ctx.fillRect(x + 0.5, y + 0.5, cellPx - 1, cellPx - 1);
+            }
+          }
+          ctx.strokeStyle = "rgba(148, 163, 184, 0.08)";
+          ctx.lineWidth = 1;
+          ctx.strokeRect(x, y, cellPx, cellPx);
+        }
+      }
+
+      // 2. Exclusive cover slots (C1..C4) + owner lookup.
+      const slotOwners = new Map();
+      for (let i = 0; i < agents.length; i += 4) {
+        const aid = agents[i];
+        const slot = agents[i + 2];
+        if (slot >= 1 && slot <= 4) slotOwners.set(slot, aid);
+      }
+
+      for (const c of COVER_POS) {
+        const px = c.x * cellPx;
+        const py = c.y * cellPx;
+        const owner = slotOwners.get(c.slot);
+        ctx.fillStyle = owner ? "rgba(56, 189, 248, 0.22)" : "rgba(56, 189, 248, 0.07)";
+        ctx.strokeStyle = owner ? "#38bdf8" : "rgba(56, 189, 248, 0.45)";
+        ctx.lineWidth = owner ? 2 : 1.25;
+        ctx.beginPath();
+        ctx.arc(px, py, cellPx * 0.78, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = "#e0f2fe";
+        ctx.font = `600 ${Math.max(10, Math.round(cellPx * 0.36))}px var(--font-mono)`;
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText(owner ? `${c.label}:#${owner}` : c.label, px, py);
+      }
+
+      // 3. Render 32 tactical squad agents.
+      const count = agents.length / 4;
+      for (let i = 0; i < count; i++) {
+        const aid = agents[i * 4];
+        const ch0Act = agents[i * 4 + 1];
+        const ch0Slot = agents[i * 4 + 2];
+        const ch1Act = agents[i * 4 + 3];
+
+        let ax, ay;
+        if (ch0Slot >= 1 && ch0Slot <= 4) {
+          const c = COVER_POS[ch0Slot - 1];
+          ax = (c.x + 0.55) * cellPx;
+          ay = (c.y - 0.55) * cellPx;
+        } else {
+          // Arrange remaining agents cleanly along northern and southern squad staging lines.
+          const row = i < 16 ? 1.15 : 14.35;
+          const col = 0.85 + (i % 16) * 0.92;
+          ax = col * cellPx;
+          ay = row * cellPx;
+        }
+
+        const color = ch0Act > 0 ? "#38bdf8" : ch1Act > 0 ? "#2ea043" : "#64748b";
+        ctx.fillStyle = color;
+        ctx.beginPath();
+        ctx.arc(ax, ay, Math.max(4.5, cellPx * 0.22), 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = "#0c0f14";
+        ctx.lineWidth = 1.2;
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    function renderAll() {
+      if (!wasm) return;
+      const t = I18N[lang];
+      const mem = wasm.memory.buffer;
+      const dim = wasm.krisix_wasm_grid_dim();
+      const cells = new Float32Array(mem, wasm.krisix_wasm_grid_cells_ptr(), dim * dim);
+      const walls = new Uint8Array(mem, wasm.krisix_wasm_grid_walls_ptr(), dim * dim);
+      const nAgents = wasm.krisix_wasm_agent_count();
+      const agents = new Uint32Array(mem, wasm.krisix_wasm_agents_ptr(), nAgents * 4);
+      const summary = new Uint32Array(mem, wasm.krisix_wasm_summary_ptr(), 4);
+      const coreBytes = new Uint8Array(mem, wasm.krisix_wasm_core_digest_ptr(), 32);
+      const gridBytes = new Uint8Array(mem, wasm.krisix_wasm_grid_digest_ptr(), 32);
+      const traceLen = wasm.krisix_wasm_trace_len();
+      const traceBytes = new Uint8Array(mem, wasm.krisix_wasm_trace_ptr(), traceLen);
+      const traceStr = new TextDecoder().decode(traceBytes).trim();
+
+      drawArena(dim, cells, walls, agents);
+
+      const [tick, liveAgents, liveLeases, events] = summary;
+      el("m-tick").textContent = String(tick);
+      el("m-agents").textContent = String(liveAgents);
+      el("m-leases").textContent = String(liveLeases);
+      el("m-events").textContent = String(events);
+      el("d-core").textContent = bytesToHex(coreBytes);
+      el("d-grid").textContent = bytesToHex(gridBytes);
+      el("trace-log").textContent = traceStr || t.traceEmpty;
+
+      const banner = el("parity-banner");
+      banner.className = "parity-banner";
+      if (tick === 6) {
+        const gotC = lePrefixU64(coreBytes);
+        const gotG = lePrefixU64(gridBytes);
+        const expC = BigInt.asUintN(64, wasm.krisix_wasm_expected_squad6_core_digest());
+        const expG = BigInt.asUintN(64, wasm.krisix_wasm_expected_squad6_grid_digest());
+        const ok = gotC === expC && gotG === expG;
+        banner.classList.add(ok ? "ok" : "err");
+        banner.textContent = ok
+          ? t.parityMatch(fmtU64(gotC), fmtU64(gotG))
+          : t.parityMismatch(fmtU64(gotC), fmtU64(expC), fmtU64(gotG), fmtU64(expG));
+      } else if (tick === 0) {
+        banner.textContent = t.parityIdle;
+      } else {
+        banner.textContent = t.parityRunning(tick);
+      }
+
+      if (lastRts) {
+        el("rts-box").textContent = t.rtsDone(lastRts.ms, lastRts.got, lastRts.exp, lastRts.ok);
+      }
+      if (lastTiming) {
+        el("step-ms").textContent = lastTiming.batch
+          ? t.fmtBatchMs(lastTiming.batch, lastTiming.ms)
+          : t.fmtStepMs(lastTiming.ms);
+      } else {
+        el("step-ms").textContent = "—";
+      }
+    }
+
+    function stopPlay() {
+      playing = false;
+      if (timerId !== null) { clearInterval(timerId); timerId = null; }
+      el("btn-play").textContent = I18N[lang].btnPlay;
+    }
+
+    el("btn-play").onclick = () => {
+      if (!wasm) return;
+      if (playing) {
+        stopPlay();
+      } else {
+        playing = true;
+        el("btn-play").textContent = I18N[lang].btnPause;
+        timerId = setInterval(() => {
+          const t0 = performance.now();
+          wasm.krisix_wasm_step_squad();
+          lastTiming = { batch: null, ms: (performance.now() - t0).toFixed(2) };
+          renderAll();
+        }, 260);
+      }
     };
+
+    el("btn-step").onclick = () => {
+      if (!wasm) return;
+      stopPlay();
+      const t0 = performance.now();
+      wasm.krisix_wasm_step_squad();
+      lastTiming = { batch: null, ms: (performance.now() - t0).toFixed(2) };
+      renderAll();
+    };
+
+    el("btn-verify6").onclick = () => {
+      if (!wasm) return;
+      stopPlay();
+      const t0 = performance.now();
+      wasm.krisix_wasm_run_squad(6);
+      lastTiming = { batch: 6, ms: (performance.now() - t0).toFixed(2) };
+      renderAll();
+    };
+
+    el("btn-reset").onclick = () => {
+      if (!wasm) return;
+      stopPlay();
+      wasm.krisix_wasm_init_squad();
+      lastTiming = null;
+      renderAll();
+    };
+
+    el("btn-rts").onclick = () => {
+      if (!wasm) return;
+      const t0 = performance.now();
+      const got = BigInt.asUintN(64, wasm.krisix_wasm_run_rts_10k(2));
+      const ms = (performance.now() - t0).toFixed(2);
+      const exp = BigInt.asUintN(64, wasm.krisix_wasm_expected_rts2_core_digest());
+      lastRts = { ms, got: fmtU64(got), exp: fmtU64(exp), ok: got === exp };
+      renderAll();
+    };
+
+    async function boot() {
+      applyI18n();
+      try {
+        const resp = await fetch("./krisix_sandbox.wasm");
+        if (!resp.ok) {
+          throw new Error(I18N[lang].loadHttpErr(resp.status));
+        }
+        let instance;
+        try {
+          const streamed = await WebAssembly.instantiateStreaming(resp.clone(), {});
+          instance = streamed.instance;
+        } catch (_) {
+          const bytes = await resp.arrayBuffer();
+          const fallback = await WebAssembly.instantiate(bytes, {});
+          instance = fallback.instance;
+        }
+        wasm = instance.exports;
+        wasm.krisix_wasm_init_squad();
+        const backend = BACKEND_NAMES[wasm.krisix_wasm_simd_backend_id()] || "Unknown";
+        el("simd-label").textContent = `SIMD: ${backend}`;
+        const pill = el("status-pill");
+        pill.className = "pill ok";
+        pill.textContent = `${I18N[lang].statusReady} · ${backend}`;
+        for (const id of ["btn-play", "btn-step", "btn-verify6", "btn-reset", "btn-rts"]) {
+          el(id).disabled = false;
+        }
+        renderAll();
+      } catch (err) {
+        loadErrorMsg = err instanceof Error ? err.message : I18N[lang].loadNetErr(String(err));
+        const pill = el("status-pill");
+        pill.className = "pill err";
+        pill.textContent = I18N[lang].statusError;
+        el("trace-log").textContent = loadErrorMsg;
+      }
+    }
+
+    boot();
   </script>
 </body>
 </html>

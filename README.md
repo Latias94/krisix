@@ -136,13 +136,13 @@ All numbers below were measured in `--release` on a single core of an Apple M4 (
 
 | Workload | Result (p50 / p99) | Hot-Loop Allocs | Baseline / Gate |
 | --- | --- | --- | --- |
-| Shootout Task A: 10,000 agents × 4 actions × 4 targets × 4 axes (full 7-stage kernel) | `4.65 ms` / `4.87 ms` | `0` | 10,000/10,000 exact winners vs scalar judge |
-| Shootout Task B: 256×256×4 masked influence diffusion + snapshot | `324 µs` sweep / `2.29 µs` capture | `0` | Capture 7.1× faster than `Vec::clone` (`16.3 µs`, 8 allocs); exact peak `3.04364` |
-| Shootout Task C: 200× backtracking HTN decompositions | `0.08 µs` / `0.12 µs` | `0` | 2.1× faster p50, 10× tighter p99 vs recursive `Vec`-cloning baseline (1,800 allocs) |
-| B3/B4 Sleep scalability (`active = 200`, `sleepers = 0 / 1,000 / 5,000`, `--quick`) | `268 µs` / `263 µs` / `274 µs` | `0` | Flat `O(active)` scaling (`1.02×` ratio) |
-| B5 Mandatory-only overload (`1,000` agents, `optional = 0`, `128` mandatory, `--quick`) | `16.25 µs` | `0` | Atomic fail-closed overload preservation |
+| Shootout Task A: 10,000 agents × 4 actions × 4 targets × 4 axes (full 7-stage kernel) | `5.44 ms` / `7.65 ms` | `0` | 10,000/10,000 exact winners vs scalar judge |
+| Shootout Task B: 256×256×4 masked influence diffusion + snapshot | `318 µs` sweep / `2.17 µs` capture | `0` | Capture 7.3× faster than `Vec::clone` (`15.8 µs`, 8 allocs); exact peak `3.04364` |
+| Shootout Task C: 200× backtracking HTN decompositions | `0.08 µs` / `0.17 µs` | `0` | 1.5× faster p50, 3.2× tighter p99 vs recursive `Vec`-cloning baseline (1,800 allocs) |
+| B3/B4 Sleep scalability (`active = 200`, `sleepers = 0 / 1,000 / 5,000`, `--quick`) | `308 µs` / `301 µs` / `288 µs` | `0` | Flat `O(active)` scaling (`<= 1.00×` ratio) |
+| B5 Mandatory-only overload (`1,000` agents, `optional = 0`, `128` mandatory, `--quick`) | `17.0 µs` | `0` | Atomic fail-closed overload preservation |
 | L5 Synthetic Playtester (`playtester`) | 4/4 controls PASS, 4/4 mutants DETECTED | — | Plus 3/3 starvation, livelock, and HTN fault-rewind gates |
-| 20,000-tick churn soak (`soak20k`) | Pending Wave 3 refresh | `0` | Zero latency creep, zero storage watermark drift |
+| 20,000-tick churn soak (`soak20k --ticks 20000`) | `2.79 µs` early -> `1.96 µs` late | `0` | Zero latency creep, zero storage watermark drift (`24/32` agents, `6/6` leases) |
 
 ## Excluded Verification & Demo Workspaces
 

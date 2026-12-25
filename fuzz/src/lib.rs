@@ -475,7 +475,7 @@ pub fn generate_seed_corpus() -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
     let mut p_g = vec![0u8; grid_checkpoint_len(&grid).unwrap()];
     encode_grid_checkpoint(&grid, &mut p_g).unwrap();
 
-    let mut graph = TacticalGraphField::new_owned(
+    let graph = TacticalGraphField::new_owned(
         GraphConfig {
             layers: 1,
             update_policy: UpdatePolicy::EveryTick,
@@ -493,7 +493,7 @@ pub fn generate_seed_corpus() -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
     let mut p_gr = vec![0u8; graph_checkpoint_len(&grs).unwrap()];
     encode_graph_checkpoint(&grs, &mut p_gr).unwrap();
 
-    let mut eqs = EqsPool::new_owned(2, 2).unwrap();
+    let eqs = EqsPool::new_owned(2, 2).unwrap();
     let mut eqs_s = eqs.alloc_snapshot();
     eqs.capture(&mut eqs_s).unwrap();
     let mut p_eq = vec![0u8; eqs_checkpoint_len(&eqs_s).unwrap()];
@@ -507,7 +507,7 @@ pub fn generate_seed_corpus() -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
     let _ = f;
     let h_built = hb.build().unwrap();
     let h_dom = h_built.bind().unwrap();
-    let mut htn = HtnPlanner::new_owned(
+    let htn = HtnPlanner::new_owned(
         &h_dom,
         PlannerLimits {
             max_depth: 4,
