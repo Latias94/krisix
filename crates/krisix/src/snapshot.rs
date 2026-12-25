@@ -215,6 +215,7 @@ pub struct SnapshotBuffers<'s> {
 #[derive(Debug)]
 pub struct KrisixSnapshot<'s> {
     pub(crate) valid: bool,
+    pub(crate) capture_gen: u64,
     pub(crate) brain_hash: [u8; 32],
     pub(crate) min_next_tick: Tick,
     pub(crate) next_activation_id: u64,
@@ -274,6 +275,7 @@ impl<'s> KrisixSnapshot<'s> {
         }
         Ok(Self {
             valid: false,
+            capture_gen: 0,
             brain_hash: [0; 32],
             min_next_tick: Tick(0),
             next_activation_id: 1,
@@ -376,6 +378,7 @@ impl KrisixSnapshot<'static> {
         let default_ev = IntentEvent::Exit(default_fb.key, crate::intent::ExitReason::Invalidated);
         Self {
             valid: false,
+            capture_gen: 0,
             brain_hash: [0; 32],
             min_next_tick: Tick(0),
             next_activation_id: 1,
@@ -430,6 +433,7 @@ impl KrisixSnapshot<'static> {
 /// Token proving a snapshot passed full validation and can be infallibly published (ADR-0007).
 #[derive(Debug)]
 pub struct PreparedRestore {
+    pub(crate) capture_gen: u64,
     pub(crate) brain_hash: [u8; 32],
     pub(crate) min_next_tick: Tick,
     pub(crate) agent_count: usize,

@@ -327,3 +327,199 @@ fn m2_grid_simd_stencil_is_bit_exact_across_modes_and_partial_widths() {
         );
     }
 }
+
+#[test]
+fn m4_portable_wire_v1_roundtrip_is_bit_exact_across_simd_modes_and_isa() {
+    use krisix::{
+        identity::CellKey,
+        snapshot::SnapshotContract,
+        wire::{KRISIXCP_MAGIC, SectionFlags, SectionKind, SectionWriter, WireLimits},
+        wire_codec::{
+            CORE_SCHEMA_VERSION, decode_brain_envelope_owned, decode_snapshot_payload_into,
+            encode_snapshot_payload, snapshot_payload_len,
+        },
+    };
+    use krisix_cook::cook_brain;
+    use krisix_spatial::{
+        FieldLayoutSkew, UpdatePolicy,
+        grid::{ChunkedGridField, GridConfig},
+        wire_section::{
+            SPATIAL_SCHEMA_VERSION, encode_grid_checkpoint, grid_checkpoint_len,
+            prepare_grid_wire_restore, publish_grid_wire_restore,
+        },
+    };
+
+    let _guard = DeterministicFpGuard::enter();
+    let mut bb = BrainBuilder::new(1, 1);
+    let root = bb.add_scope("root", None, UnhandledCompletionPolicy::Stay);
+    let act = bb.add_action(
+        "engage",
+        ActionDraft::new(ChannelId(0)).targeted(true).consideration(
+            InputSource::TargetPaired(InputKey(1)),
+            ResponseCurve::Smoothstep {
+                y0: NormalizedScore::try_new(0.1).unwrap(),
+                y1: NormalizedScore::ONE,
+            },
+        ),
+    );
+    bb.scope_action(root, act);
+    let built = bb.build().unwrap();
+    let cooked = cook_brain(&built, true).unwrap();
+    let decoded_brain = decode_brain_envelope_owned(&cooked.0, &WireLimits::default()).unwrap();
+    assert_eq!(decoded_brain.hash(), built.brain.hash());
+
+    let mut world = MapWorld::default();
+    let targets = [
+        TargetKey::Entity(1),
+        TargetKey::Entity(2),
+        TargetKey::Entity(3),
+    ];
+    for i in 1..=8u64 {
+        let a = AgentId(i);
+        world.set_candidates(a, act.0, &targets);
+        for &t in &targets {
+            let v = (((i * 13
+                + match t {
+                    TargetKey::Entity(e) => e * 7,
+                    _ => 0,
+                })
+                % 80)
+                + 10) as f32
+                / 100.0;
+            world.set_input(a, t, InputKey(1), v);
+        }
+    }
+
+    let run_with_mode = |mode: SimdMode| -> ([u8; 32], [u8; 32], [u8; 32]) {
+        let mut k = Kernel::new_owned(&decoded_brain, KernelConfig::uniform(8, 16)).unwrap();
+        for i in 1..=8u64 {
+            k.spawn_agent(AgentId(i), PhaseSlot(i as u32)).unwrap();
+        }
+        let gcfg = GridConfig {
+            chunk_size: 4,
+            chunks_x: 2,
+            chunks_y: 2,
+            floors: 1,
+            layers: 1,
+            origin_chunk_x: 0,
+            origin_chunk_y: 0,
+            update_policy: UpdatePolicy::EveryTick,
+            diffusion: 0.5,
+            decay: 0.05,
+            layout_skew: FieldLayoutSkew(0),
+            max_portals: 2,
+            tile_pool_pages: 32,
+        };
+        let mut g = ChunkedGridField::new_owned(gcfg).unwrap();
+        g.splat_stamp(
+            0,
+            CellKey {
+                chunk_x: 0,
+                chunk_y: 0,
+                floor: 0,
+                local_x: 1,
+                local_y: 1,
+            },
+            3,
+            UtilityValue::try_new(8.0).unwrap(),
+        )
+        .unwrap();
+        let mut batch = BatchOutput::new_owned(32, 32, false);
+        let mut trace = NoopTrace;
+        for t in 0..3u64 {
+            let _ = g.step_slice(Tick(t), u32::MAX, mode).unwrap();
+            let _ = k
+                .tick_all(
+                    &world,
+                    Tick(t),
+                    8,
+                    mode,
+                    ScoringMode::Pruned,
+                    &mut batch,
+                    &mut trace,
+                    None,
+                )
+                .unwrap();
+            let pg = g.prepare_commit(Tick(t)).unwrap();
+            g.publish_commit(pg);
+        }
+
+        let mut snap = k.alloc_snapshot().unwrap();
+        k.capture(&mut snap).unwrap();
+        let mut p_core = vec![0u8; snapshot_payload_len(&snap).unwrap()];
+        encode_snapshot_payload(&snap, &mut p_core).unwrap();
+        let mut p_grid = vec![0u8; grid_checkpoint_len(&g).unwrap()];
+        encode_grid_checkpoint(&g, &mut p_grid).unwrap();
+        let mut env = vec![0u8; 16 + 2 * 24 + p_core.len() + p_grid.len()];
+        let bytes = {
+            let mut sw = SectionWriter::new(&mut env, KRISIXCP_MAGIC, 2).unwrap();
+            sw.push(
+                SectionKind::CORE,
+                CORE_SCHEMA_VERSION,
+                SectionFlags::REQUIRED,
+                &p_core,
+            )
+            .unwrap();
+            sw.push(
+                SectionKind::SPATIAL_GRID,
+                SPATIAL_SCHEMA_VERSION,
+                SectionFlags::REQUIRED,
+                &p_grid,
+            )
+            .unwrap();
+            sw.finish().unwrap().to_vec()
+        };
+        let wire_hash = *blake3::hash(&bytes).as_bytes();
+
+        let view = krisix::wire::EnvelopeView::parse_with_support(
+            &bytes,
+            &WireLimits::default(),
+            |kind, ver| kind == SectionKind::SPATIAL_GRID && ver == SPATIAL_SCHEMA_VERSION,
+        )
+        .unwrap();
+        let mut k2 = Kernel::new_owned(&decoded_brain, KernelConfig::uniform(8, 16)).unwrap();
+        let mut snap2 = k2.alloc_snapshot().unwrap();
+        let (c_entry, c_payload) = view.section_entry(SectionKind::CORE).unwrap();
+        assert_eq!(c_entry.flags, SectionFlags::REQUIRED);
+        assert_eq!(c_entry.schema_version, CORE_SCHEMA_VERSION);
+        decode_snapshot_payload_into(c_payload, &mut snap2).unwrap();
+        let pk = k2.prepare_restore(&snap2).unwrap();
+        let mut g2 = ChunkedGridField::new_owned(GridConfig {
+            layout_skew: FieldLayoutSkew(512),
+            ..gcfg
+        })
+        .unwrap();
+        let (g_entry, g_payload) = view.section_entry(SectionKind::SPATIAL_GRID).unwrap();
+        assert_eq!(g_entry.flags, SectionFlags::REQUIRED);
+        assert_eq!(g_entry.schema_version, SPATIAL_SCHEMA_VERSION);
+        let pg = prepare_grid_wire_restore(&g2, g_payload).unwrap();
+        k2.publish_restore(&snap2, pk);
+        publish_grid_wire_restore(&mut g2, pg);
+
+        for t in 3..6u64 {
+            let _ = g2.step_slice(Tick(t), u32::MAX, mode).unwrap();
+            let _ = k2
+                .tick_all(
+                    &world,
+                    Tick(t),
+                    8,
+                    mode,
+                    ScoringMode::Pruned,
+                    &mut batch,
+                    &mut trace,
+                    None,
+                )
+                .unwrap();
+            let p = g2.prepare_commit(Tick(t)).unwrap();
+            g2.publish_commit(p);
+        }
+        (wire_hash, k2.canonical_digest(), g2.canonical_digest())
+    };
+
+    let base = run_with_mode(SimdMode::Scalar4);
+    assert_eq!(run_with_mode(SimdMode::Wide4), base);
+    assert_eq!(run_with_mode(SimdMode::Auto), base);
+    eprintln!("M4_CP_WIRE_HASH={:02x?}", &base.0[..8]);
+    eprintln!("M4_CP_CORE_DIGEST={:02x?}", &base.1[..8]);
+    eprintln!("M4_CP_GRID_DIGEST={:02x?}", &base.2[..8]);
+}

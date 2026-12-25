@@ -12,11 +12,26 @@ use verim::math::canonicalize_zero_f32;
 use crate::{CandidateSource, FieldRevision, FieldSample, SpatialError, UpdatePolicy, buf::MutBuf};
 
 #[inline(always)]
-fn canon_nonneg_f32(x: f32) -> f32 {
+pub(crate) fn canon_nonneg_f32(x: f32) -> f32 {
     if x.is_nan() || x <= 0.0 || (x.to_bits() & 0x7F80_0000) == 0 {
         0.0
     } else if x >= f32::MAX || x.is_infinite() {
         f32::MAX
+    } else {
+        canonicalize_zero_f32(x)
+    }
+}
+
+#[inline(always)]
+pub(crate) fn canon_signed_f32(x: f32) -> f32 {
+    if x.is_nan() || x == 0.0 || (x.to_bits() & 0x7F80_0000) == 0 {
+        0.0
+    } else if x.is_infinite() {
+        if x.is_sign_positive() {
+            f32::MAX
+        } else {
+            -f32::MAX
+        }
     } else {
         canonicalize_zero_f32(x)
     }
@@ -590,12 +605,12 @@ impl<'s> TacticalGraphField<'s> {
                 let e = start + self.slice_edge_cursor + k;
                 let nb = self.col_indices[e] as usize;
                 let w = self.edge_weights[e].get();
-                self.slice_w_sum += w;
+                self.slice_w_sum = canon_nonneg_f32(self.slice_w_sum + w);
                 if self.open_nodes[nb] != 0 {
                     // Difference-form flux: zero-flux on uniform fields (`nb_val - c == 0.0`)
                     // and blocked neighbors (`c - c == 0.0`) with zero ULP drift!
                     let nb_val = self.front_values[base + nb];
-                    self.slice_diff_acc += (nb_val - c) * w;
+                    self.slice_diff_acc = canon_signed_f32(self.slice_diff_acc + (nb_val - c) * w);
                 }
             }
             self.slice_edge_cursor += take;
@@ -708,21 +723,101 @@ impl<'s> TacticalGraphField<'s> {
             || slot.front_values.len() < self.front_values.len()
             || slot.back_values.len() < self.back_values.len()
             || slot.open_nodes.len() < self.node_count
-            || slot.slice_cursor > total_nodes
+            || (slot.slice_in_progress && slot.has_staged_commit)
+            || (!slot.has_staged_commit && slot.staged_completed_tick != u64::MAX)
         {
             return Err(SpatialError::InvalidField);
         }
-        if slot.slice_in_progress && slot.slice_cursor < total_nodes {
-            let u = slot.slice_cursor % self.node_count;
-            let deg = (self.row_offsets[u + 1] - self.row_offsets[u]) as usize;
-            if slot.slice_edge_cursor > deg
-                || !slot.slice_w_sum.is_finite()
-                || slot.slice_w_sum < 0.0
-                || !slot.slice_diff_acc.is_finite()
-            {
+        for &m in &slot.open_nodes[..self.node_count] {
+            if m > 1 {
                 return Err(SpatialError::InvalidField);
             }
         }
+        if slot.slice_in_progress {
+            if slot.slice_cursor >= total_nodes {
+                return Err(SpatialError::InvalidField);
+            }
+            if slot.slice_w_sum.to_bits() != canon_nonneg_f32(slot.slice_w_sum).to_bits()
+                || slot.slice_diff_acc.to_bits() != canon_signed_f32(slot.slice_diff_acc).to_bits()
+            {
+                return Err(SpatialError::InvalidField);
+            }
+            let u = slot.slice_cursor % self.node_count;
+            let deg = (self.row_offsets[u + 1] - self.row_offsets[u]) as usize;
+            if slot.open_nodes[u] == 0 || deg == 0 {
+                if slot.slice_edge_cursor != 0
+                    || slot.slice_w_sum.to_bits() != 0
+                    || slot.slice_diff_acc.to_bits() != 0
+                {
+                    return Err(SpatialError::InvalidField);
+                }
+            } else if slot.slice_edge_cursor >= deg {
+                return Err(SpatialError::InvalidField);
+            }
+        } else if slot.slice_cursor != 0
+            || slot.slice_edge_cursor != 0
+            || slot.slice_w_sum.to_bits() != 0
+            || slot.slice_diff_acc.to_bits() != 0
+        {
+            return Err(SpatialError::InvalidField);
+        }
+
+        // Validate every cell float bit pattern + zero-on-blocked invariant AND recompute
+        // canonical BLAKE3 digest with zero allocation!
+        let mut h = CanonicalHasher::new(b"spatial.graph.v1");
+        h.update(&slot.topology_hash);
+        h.update(&slot.revision.0.to_le_bytes());
+        h.update(&[
+            u8::from(slot.dirty),
+            u8::from(slot.slice_in_progress),
+            u8::from(slot.has_staged_commit),
+        ]);
+        if slot.slice_in_progress {
+            h.update(&(slot.slice_cursor as u64).to_le_bytes());
+            h.update(&(slot.slice_edge_cursor as u64).to_le_bytes());
+            h.update(&canon_nonneg_f32(slot.slice_w_sum).to_bits().to_le_bytes());
+            h.update(
+                &canon_signed_f32(slot.slice_diff_acc)
+                    .to_bits()
+                    .to_le_bytes(),
+            );
+        }
+        if slot.has_staged_commit {
+            h.update(&slot.staged_completed_tick.to_le_bytes());
+        }
+        h.update(&slot.open_nodes[..self.node_count]);
+
+        for (idx, &v) in slot.front_values[..total_nodes].iter().enumerate() {
+            let cv = canon_nonneg_f32(v);
+            if v.to_bits() != cv.to_bits() {
+                return Err(SpatialError::InvalidField);
+            }
+            if slot.open_nodes[idx % self.node_count] == 0 && cv.to_bits() != 0 {
+                return Err(SpatialError::InvalidField);
+            }
+            h.update(&cv.to_bits().to_le_bytes());
+        }
+        let back_count = if slot.has_staged_commit {
+            total_nodes
+        } else if slot.slice_in_progress {
+            slot.slice_cursor
+        } else {
+            0
+        };
+        for (idx, &v) in slot.back_values[..back_count].iter().enumerate() {
+            let cv = canon_nonneg_f32(v);
+            if v.to_bits() != cv.to_bits() {
+                return Err(SpatialError::InvalidField);
+            }
+            if slot.open_nodes[idx % self.node_count] == 0 && cv.to_bits() != 0 {
+                return Err(SpatialError::InvalidField);
+            }
+            h.update(&cv.to_bits().to_le_bytes());
+        }
+        if h.finalize() != slot.canonical_digest {
+            return Err(SpatialError::InvalidField);
+        }
+
         Ok(PreparedGraphRestore {
             capture_gen: slot.capture_gen,
             topology_hash: slot.topology_hash,
@@ -773,13 +868,9 @@ impl<'s> TacticalGraphField<'s> {
         if self.slice_in_progress {
             h.update(&(self.slice_cursor as u64).to_le_bytes());
             h.update(&(self.slice_edge_cursor as u64).to_le_bytes());
+            h.update(&canon_nonneg_f32(self.slice_w_sum).to_bits().to_le_bytes());
             h.update(
-                &canonicalize_zero_f32(self.slice_w_sum)
-                    .to_bits()
-                    .to_le_bytes(),
-            );
-            h.update(
-                &canonicalize_zero_f32(self.slice_diff_acc)
+                &canon_signed_f32(self.slice_diff_acc)
                     .to_bits()
                     .to_le_bytes(),
             );

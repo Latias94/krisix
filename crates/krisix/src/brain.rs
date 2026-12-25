@@ -696,7 +696,10 @@ fn validate_spec(spec: &BrainSpec<'_>) -> Result<(), KrisixError> {
                 }
             }
             ResponseCurve::RationalSigmoid { k, .. } => {
-                if !k.is_finite() || k < 0.0 {
+                let Ok(uv) = UtilityValue::try_new(k) else {
+                    return Err(KrisixError::InvalidBrain);
+                };
+                if uv.to_bits() != k.to_bits() {
                     return Err(KrisixError::InvalidBrain);
                 }
             }

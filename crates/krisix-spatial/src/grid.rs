@@ -451,6 +451,7 @@ pub struct ChunkedGridField<'s> {
 
     // Non-digest runtime bookkeeping:
     pool_id: u64,
+    pool_epoch: u64,
     commit_epoch: u64,
     next_capture_gen: u64,
     alloc_hint: usize,
@@ -517,6 +518,7 @@ impl ChunkedGridField<'static> {
             has_staged_commit: false,
             portal_count: 0,
             pool_id: NEXT_POOL_ID.fetch_add(1, Ordering::Relaxed),
+            pool_epoch: 1,
             commit_epoch: 1,
             next_capture_gen: 1,
             alloc_hint: 0,
@@ -626,6 +628,7 @@ impl<'s> ChunkedGridField<'s> {
             has_staged_commit: false,
             portal_count: 0,
             pool_id: NEXT_POOL_ID.fetch_add(1, Ordering::Relaxed),
+            pool_epoch: 1,
             commit_epoch: 1,
             next_capture_gen: 1,
             alloc_hint: 0,
@@ -1304,6 +1307,7 @@ impl<'s> ChunkedGridField<'s> {
             self.staged_completed_tick = u64::MAX;
             self.dirty = false;
             self.commit_epoch = self.commit_epoch.wrapping_add(1);
+            self.pool_epoch = self.pool_epoch.wrapping_add(1);
         }
     }
 
@@ -1355,6 +1359,7 @@ impl<'s> ChunkedGridField<'s> {
         slot.portal_count = self.portal_count;
         slot.canonical_digest = self.canonical_digest();
         slot.valid = true;
+        self.pool_epoch = self.pool_epoch.wrapping_add(1);
         Ok(())
     }
 
@@ -1454,6 +1459,7 @@ impl<'s> ChunkedGridField<'s> {
         self.staged_completed_tick = slot.staged_completed_tick;
         self.has_staged_commit = slot.has_staged_commit;
         self.commit_epoch = self.commit_epoch.wrapping_add(1);
+        self.pool_epoch = self.pool_epoch.wrapping_add(1);
         self.rebuild_candidate_keys();
     }
 
@@ -1483,6 +1489,7 @@ impl<'s> ChunkedGridField<'s> {
         slot.valid = false;
         slot.owner_pool_id = None;
         slot.capture_gen = 0;
+        self.pool_epoch = self.pool_epoch.wrapping_add(1);
         Ok(())
     }
 
@@ -1547,7 +1554,133 @@ impl<'s> ChunkedGridField<'s> {
         h.finalize()
     }
 
-    // ---- Internal helpers ----
+    // ---- Internal wire & storage helpers ----
+
+    pub(crate) const fn config_hash(&self) -> [u8; 32] {
+        self.config_hash
+    }
+
+    pub(crate) const fn pool_id(&self) -> u64 {
+        self.pool_id
+    }
+
+    pub(crate) const fn pool_epoch(&self) -> u64 {
+        self.pool_epoch
+    }
+
+    pub(crate) fn set_wire_portal(&mut self, idx: usize, portal: FloorPortal) {
+        self.portals[idx] = portal;
+    }
+
+    pub(crate) const fn wire_flags(&self) -> (bool, bool, bool, usize, u64) {
+        (
+            self.dirty,
+            self.slice_in_progress,
+            self.has_staged_commit,
+            self.slice_cursor,
+            self.staged_completed_tick,
+        )
+    }
+
+    pub(crate) fn open_mask_slice(&self) -> &[u8] {
+        &self.open_mask
+    }
+
+    pub(crate) fn portals_slice(&self) -> &[FloorPortal] {
+        &self.portals[..self.portal_count]
+    }
+
+    pub(crate) fn read_front_canonical(
+        &self,
+        layer: usize,
+        floor: usize,
+        gy: usize,
+        gx: usize,
+    ) -> f32 {
+        canon_nonneg_f32(self.read_front_cell(layer, floor, gy, gx))
+    }
+
+    pub(crate) fn read_back_canonical(
+        &self,
+        layer: usize,
+        floor: usize,
+        gy: usize,
+        gx: usize,
+    ) -> f32 {
+        canon_nonneg_f32(self.read_back_cell(layer, floor, gy, gx))
+    }
+
+    pub(crate) fn wire_cow_needed(&self, writes_back: bool) -> usize {
+        let mut needed = 0usize;
+        for t in 0..self.total_tiles {
+            if self.page_refs[self.front_pages[t] as usize] > 1 {
+                needed += 1;
+            }
+            if writes_back && self.page_refs[self.back_pages[t] as usize] > 1 {
+                needed += 1;
+            }
+        }
+        needed
+    }
+
+    pub(crate) fn has_free_cow_pages(&self, needed: usize) -> bool {
+        needed <= self.count_free_pages()
+    }
+
+    /// Infallibly replace logical state during wire restore (caller MUST pre-validate CoW pages!).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn install_wire_metadata(
+        &mut self,
+        revision: FieldRevision,
+        origin_chunk_x: i32,
+        origin_chunk_y: i32,
+        dirty: bool,
+        slice_in_progress: bool,
+        slice_cursor: usize,
+        has_staged_commit: bool,
+        staged_completed_tick: u64,
+        open_mask: &[u8],
+        portal_count: usize,
+    ) {
+        let mlen = self.open_mask.len();
+        self.open_mask.copy_from_slice(&open_mask[..mlen]);
+        self.portal_count = portal_count;
+        self.revision = revision;
+        self.origin_chunk_x = origin_chunk_x;
+        self.origin_chunk_y = origin_chunk_y;
+        self.dirty = dirty;
+        self.slice_in_progress = slice_in_progress;
+        self.slice_cursor = slice_cursor;
+        self.has_staged_commit = has_staged_commit;
+        self.staged_completed_tick = staged_completed_tick;
+        self.commit_epoch = self.commit_epoch.wrapping_add(1);
+        self.pool_epoch = self.pool_epoch.wrapping_add(1);
+        self.rebuild_candidate_keys();
+    }
+
+    pub(crate) fn write_front_wire_cell(
+        &mut self,
+        layer: usize,
+        floor: usize,
+        gy: usize,
+        gx: usize,
+        value: f32,
+    ) {
+        self.write_front_cell(layer, floor, gy, gx, value)
+            .expect("wire restore pre-verified CoW page capacity");
+    }
+
+    pub(crate) fn write_back_wire_cell(
+        &mut self,
+        layer: usize,
+        floor: usize,
+        gy: usize,
+        gx: usize,
+        value: f32,
+    ) {
+        self.write_back_cell(layer, floor, gy, gx, value)
+            .expect("wire restore pre-verified CoW page capacity");
+    }
 
     #[inline]
     fn on_front_mutated(&mut self) {
@@ -1558,6 +1691,7 @@ impl<'s> ChunkedGridField<'s> {
         self.dirty = true;
         self.revision = FieldRevision(self.revision.0.saturating_add(1));
         self.commit_epoch = self.commit_epoch.wrapping_add(1);
+        self.pool_epoch = self.pool_epoch.wrapping_add(1);
     }
 
     #[inline]
@@ -1742,6 +1876,7 @@ impl<'s> ChunkedGridField<'s> {
         let (tile, local) = self.tile_and_local(layer, floor, gy, gx);
         let page = self.ensure_unique_back_page(tile)? as usize;
         self.page_data[page * self.tile_stride + local] = canon_nonneg_f32(value);
+        self.pool_epoch = self.pool_epoch.wrapping_add(1);
         Ok(())
     }
 

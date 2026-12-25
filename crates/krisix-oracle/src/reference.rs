@@ -84,8 +84,16 @@ pub enum RefWireError {
     UnknownRequired(u32),
 }
 
-/// Decode either M0 envelope using a sequential reader and wide arithmetic.
+/// Decode either v1 envelope using a sequential reader and wide arithmetic (Core-only support).
 pub fn wire(bytes: &[u8]) -> Result<(RefHeader, Vec<RefEntry<'_>>), RefWireError> {
+    wire_with_support(bytes, |_, _| false)
+}
+
+/// Decode either v1 envelope with an explicit required-section support predicate.
+pub fn wire_with_support(
+    bytes: &[u8],
+    supports: impl Fn(u32, u16) -> bool,
+) -> Result<(RefHeader, Vec<RefEntry<'_>>), RefWireError> {
     use RefWireError::*;
     use std::io::Read;
     fn take<const N: usize>(input: &mut &[u8]) -> Result<[u8; N], RefWireError> {
@@ -145,8 +153,9 @@ pub fn wire(bytes: &[u8]) -> Result<(RefHeader, Vec<RefEntry<'_>>), RefWireError
             return Err(OutOfBounds);
         }
         match (kind, schema_version, flags) {
-            (1, _, 0) => return Err(InvalidFlags),
+            (1..=6, _, 0) => return Err(InvalidFlags),
             (_, _, 0) | (1, 1, 1) => (),
+            (k, v, 1) if supports(k, v) => (),
             (_, _, 1) => return Err(UnknownRequired(kind)),
             _ => return Err(InvalidFlags),
         }

@@ -2810,8 +2810,21 @@ impl<'b, 's> Kernel<'b, 's> {
             slot.channels[dst * num_ch..(dst + 1) * num_ch]
                 .copy_from_slice(&self.channels[src * num_ch..(src + 1) * num_ch]);
             if tr_stride > 0 {
-                slot.transient_slots[dst * tr_stride..(dst + 1) * tr_stride]
-                    .copy_from_slice(&self.transient_slots[src * tr_stride..(src + 1) * tr_stride]);
+                let tr_defs = self.brain.transient_slots();
+                let src_base = src * tr_stride;
+                let dst_base = dst * tr_stride;
+                let cur_act = self.agents[src].activation_id;
+                for k in 0..tr_stride {
+                    let entry = self.transient_slots[src_base + k];
+                    slot.transient_slots[dst_base + k] = if entry.stamp == cur_act {
+                        entry
+                    } else {
+                        TransientSlotEntry {
+                            stamp: ActivationId(0),
+                            value: tr_defs[k].initial,
+                        }
+                    };
+                }
             }
             if pe_stride > 0 {
                 slot.persistent_slots[dst * pe_stride..(dst + 1) * pe_stride].copy_from_slice(
@@ -2869,6 +2882,7 @@ impl<'b, 's> Kernel<'b, 's> {
         slot.pending_external_proposals_len = self.pending_external_proposals_len;
         slot.committed_events_len = self.committed_events_len;
         slot.canonical_digest = self.canonical_digest();
+        slot.capture_gen = slot.capture_gen.wrapping_add(1).max(1);
         slot.valid = true;
         Ok(())
     }
@@ -2882,6 +2896,9 @@ impl<'b, 's> Kernel<'b, 's> {
     ) -> Result<PreparedRestore, KrisixError> {
         if !slot.valid
             || slot.brain_hash != self.brain.hash()
+            || slot.next_activation_id == 0
+            || slot.next_execution_id == 0
+            || slot.next_lease_id == 0
             || slot.num_channels != self.brain.num_channels()
             || slot.transient_stride != self.brain.transient_slots().len()
             || slot.persistent_stride != self.brain.persistent_slots().len()
@@ -2903,38 +2920,293 @@ impl<'b, 's> Kernel<'b, 's> {
             return Err(KrisixError::RestoreFailed);
         }
 
-        let num_ch = usize::from(self.brain.num_channels());
-        for i in 0..slot.agent_count {
-            let a = slot.agents[i];
-            if i > 0 && a.id <= slot.agents[i - 1].id {
-                return Err(KrisixError::RestoreFailed);
-            }
-            if a.cadence_period == 0 || usize::from(a.active_scope.0) >= self.brain.scopes().len() {
-                return Err(KrisixError::RestoreFailed);
-            }
-            for c in 0..num_ch {
-                if let Some(exec) = slot.channels[i * num_ch + c]
-                    && usize::from(exec.action.0) >= self.brain.actions().len()
-                {
-                    return Err(KrisixError::RestoreFailed);
-                }
-            }
-        }
+        // Validate active leases FIRST (strictly ascending `lease_id`, valid pools/owners,
+        // and exact per-`LeaseKey` capacity check using a stack bitset filter).
+        let mut lease_key_bits = [0u64; 128];
         for i in 0..slot.lease_count {
             let l = slot.leases[i];
             if !l.active
                 || l.lease_id == 0
-                || usize::from(l.key.pool.0) >= self.brain.quota_pools().len()
+                || l.lease_id >= slot.next_lease_id
                 || l.owner.channel.0 >= self.brain.num_channels()
+                || l.owner.activation.0 == 0
+                || l.owner.activation.0 >= slot.next_activation_id
+                || l.owner.execution.0 == 0
+                || l.owner.execution.0 >= slot.next_execution_id
             {
                 return Err(KrisixError::RestoreFailed);
             }
             if i > 0 && l.lease_id <= slot.leases[i - 1].lease_id {
                 return Err(KrisixError::RestoreFailed);
             }
+            let Some(pool_def) = self.brain.quota_pools().get(usize::from(l.key.pool.0)) else {
+                return Err(KrisixError::RestoreFailed);
+            };
+            if l.key.slot.is_some() != pool_def.keyed_by_target_slot || pool_def.capacity == 0 {
+                return Err(KrisixError::RestoreFailed);
+            }
+            let key_hash = u64::from(l.key.pool.0).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                ^ l.key
+                    .slot
+                    .map_or(0, |s| u64::from(s.0).wrapping_mul(0xBF58_476D_1CE4_E5B9));
+            let bit = (key_hash as usize) & 8191;
+            let word = bit >> 6;
+            let mask = 1u64 << (bit & 63);
+            if (lease_key_bits[word] & mask) != 0 {
+                let mut seen = 0u32;
+                for prev in &slot.leases[..i] {
+                    if prev.key == l.key {
+                        seen += 1;
+                        if seen >= pool_def.capacity {
+                            return Err(KrisixError::RestoreFailed);
+                        }
+                    }
+                }
+            } else {
+                lease_key_bits[word] |= mask;
+            }
+        }
+
+        let num_ch = usize::from(self.brain.num_channels());
+        let tr_defs = self.brain.transient_slots();
+        let pe_defs = self.brain.persistent_slots();
+        let ac_stride = self.brain.actions().len();
+        let qp_stride = self.brain.quota_pools().len();
+        let mut matched_leases = 0usize;
+        let mut exec_id_bits = [0u64; 128];
+
+        // Simultaneously verify all agent/channel/slot invariants AND recompute the exact
+        // canonical BLAKE3 digest with zero allocation.
+        let mut h = CanonicalHasher::new(b"kernel.state.v1");
+        h.update(&slot.brain_hash);
+        h.update(&slot.min_next_tick.0.to_le_bytes());
+        h.update(&slot.next_activation_id.to_le_bytes());
+        h.update(&slot.next_execution_id.to_le_bytes());
+        h.update(&slot.next_lease_id.to_le_bytes());
+        h.update(&(slot.agent_count as u64).to_le_bytes());
+
+        for i in 0..slot.agent_count {
+            let a = slot.agents[i];
+            if i > 0 && a.id <= slot.agents[i - 1].id {
+                return Err(KrisixError::RestoreFailed);
+            }
+            if a.cadence_period == 0
+                || usize::from(a.active_scope.0) >= self.brain.scopes().len()
+                || a.activation_id.0 == 0
+                || a.activation_id.0 >= slot.next_activation_id
+            {
+                return Err(KrisixError::RestoreFailed);
+            }
+            h.update(&a.id.0.to_le_bytes());
+            h.update(&a.phase_slot.0.to_le_bytes());
+            h.update(&a.cadence_period.to_le_bytes());
+            h.update(&a.active_scope.0.to_le_bytes());
+            h.update(&a.activation_id.0.to_le_bytes());
+            h.update(&a.last_optional_tick.to_le_bytes());
+            h.update(&[u8::from(a.sleeping)]);
+
+            for (k, def) in tr_defs.iter().enumerate() {
+                let entry = slot.transient_slots[i * tr_defs.len() + k];
+                if !entry.value.same_kind(def.initial) {
+                    return Err(KrisixError::RestoreFailed);
+                }
+                if entry.stamp == ActivationId(0) {
+                    if entry.value != def.initial {
+                        return Err(KrisixError::RestoreFailed);
+                    }
+                    def.initial.hash_into(&mut h);
+                } else if entry.stamp == a.activation_id {
+                    entry.value.hash_into(&mut h);
+                } else {
+                    return Err(KrisixError::RestoreFailed);
+                }
+            }
+            for (k, def) in pe_defs.iter().enumerate() {
+                let val = slot.persistent_slots[i * pe_defs.len() + k];
+                if !val.same_kind(def.initial) {
+                    return Err(KrisixError::RestoreFailed);
+                }
+                val.hash_into(&mut h);
+            }
+
+            let mut used_resources = 0u32;
+            for c in 0..num_ch {
+                match slot.channels[i * num_ch + c] {
+                    None => h.update(&[0]),
+                    Some(exec) => {
+                        let Some(def) = self.brain.actions().get(usize::from(exec.action.0)) else {
+                            return Err(KrisixError::RestoreFailed);
+                        };
+                        if usize::from(def.channel.0) != c
+                            || exec.resources != def.resources
+                            || exec.priority != def.priority
+                            || (used_resources & exec.resources.0) != 0
+                            || exec.activation_id != a.activation_id
+                            || exec.execution_id.0 == 0
+                            || exec.execution_id.0 >= slot.next_execution_id
+                            || exec.status != TaskStatus::Running
+                            || def.targeted != (exec.target != TargetKey::None)
+                        {
+                            return Err(KrisixError::RestoreFailed);
+                        }
+                        used_resources |= exec.resources.0;
+
+                        // Guarantee global `ExecutionId` uniqueness across all live executions.
+                        let eid_hash = exec.execution_id.0.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                        let bit = (eid_hash as usize) & 8191;
+                        let word = bit >> 6;
+                        let mask = 1u64 << (bit & 63);
+                        if (exec_id_bits[word] & mask) != 0 {
+                            for pi in 0..=i {
+                                let pc_end = if pi == i { c } else { num_ch };
+                                for pc in 0..pc_end {
+                                    if let Some(prev_exec) = slot.channels[pi * num_ch + pc]
+                                        && prev_exec.execution_id == exec.execution_id
+                                    {
+                                        return Err(KrisixError::RestoreFailed);
+                                    }
+                                }
+                            }
+                        } else {
+                            exec_id_bits[word] |= mask;
+                        }
+
+                        if let Some(pool) = def.quota_pool {
+                            if exec.lease_id == 0 {
+                                return Err(KrisixError::RestoreFailed);
+                            }
+                            let pool_def = &self.brain.quota_pools()[usize::from(pool.0)];
+                            let Some(expected_key) = lease_key_for_proposal(
+                                pool,
+                                pool_def.keyed_by_target_slot,
+                                exec.target,
+                            ) else {
+                                return Err(KrisixError::RestoreFailed);
+                            };
+                            let Ok(lpos) = slot.leases[..slot.lease_count]
+                                .binary_search_by_key(&exec.lease_id, |l| l.lease_id)
+                            else {
+                                return Err(KrisixError::RestoreFailed);
+                            };
+                            let lease = slot.leases[lpos];
+                            if lease.key != expected_key
+                                || lease.owner != exec.feedback_key(a.id, ChannelId(c as u8))
+                            {
+                                return Err(KrisixError::RestoreFailed);
+                            }
+                            matched_leases += 1;
+                        } else if exec.lease_id != 0 {
+                            return Err(KrisixError::RestoreFailed);
+                        }
+
+                        h.update(&[1]);
+                        h.update(&exec.execution_id.0.to_le_bytes());
+                        h.update(&exec.activation_id.0.to_le_bytes());
+                        h.update(&exec.action.0.to_le_bytes());
+                        hash_target(exec.target, &mut h);
+                        h.update(&exec.resources.0.to_le_bytes());
+                        h.update(&exec.priority.to_le_bytes());
+                        h.update(&exec.started_tick.0.to_le_bytes());
+                        h.update(&exec.commit_until.0.to_le_bytes());
+                        match exec.deadline {
+                            None => h.update(&[0]),
+                            Some(d) => {
+                                h.update(&[1]);
+                                h.update(&d.0.to_le_bytes());
+                            }
+                        }
+                        h.update(&exec.lease_id.to_le_bytes());
+                    }
+                }
+            }
+            for &cd in &slot.cooldowns[i * ac_stride..(i + 1) * ac_stride] {
+                h.update(&cd.0.to_le_bytes());
+            }
+            for &age in &slot.waiting_ages[i * qp_stride..(i + 1) * qp_stride] {
+                h.update(&age.to_le_bytes());
+            }
+        }
+        if matched_leases != slot.lease_count {
+            return Err(KrisixError::RestoreFailed);
+        }
+
+        h.update(&(slot.lease_count as u64).to_le_bytes());
+        for lease in &slot.leases[..slot.lease_count] {
+            h.update(&lease.lease_id.to_le_bytes());
+            h.update(&lease.key.pool.0.to_le_bytes());
+            match lease.key.slot {
+                None => h.update(&[0]),
+                Some(s) => {
+                    h.update(&[1]);
+                    h.update(&s.0.to_le_bytes());
+                }
+            }
+            h.update(&lease.owner.agent.0.to_le_bytes());
+            h.update(&lease.owner.activation.0.to_le_bytes());
+            h.update(&[lease.owner.channel.0]);
+            h.update(&lease.owner.execution.0.to_le_bytes());
+            h.update(&lease.expires_at.0.to_le_bytes());
+        }
+
+        h.update(&(slot.pending_feedback_len as u64).to_le_bytes());
+        for fb in &slot.pending_feedback[..slot.pending_feedback_len] {
+            h.update(&fb.key.agent.0.to_le_bytes());
+            h.update(&fb.key.activation.0.to_le_bytes());
+            h.update(&[fb.key.channel.0]);
+            h.update(&fb.key.execution.0.to_le_bytes());
+            h.update(&[fb.status as u8]);
+        }
+        h.update(&(slot.pending_events_len as u64).to_le_bytes());
+        for ev in &slot.pending_events[..slot.pending_events_len] {
+            h.update(&ev.agent.0.to_le_bytes());
+            h.update(&ev.event_code.to_le_bytes());
+        }
+        h.update(&(slot.pending_invalidations_len as u64).to_le_bytes());
+        for inv in &slot.pending_invalidations[..slot.pending_invalidations_len] {
+            if let Some(ch) = inv.channel
+                && ch.0 >= self.brain.num_channels()
+            {
+                return Err(KrisixError::RestoreFailed);
+            }
+            h.update(&inv.agent.0.to_le_bytes());
+            match inv.channel {
+                None => h.update(&[0]),
+                Some(c) => h.update(&[1, c.0]),
+            }
+        }
+        h.update(&(slot.pending_ext_mandatory_len as u64).to_le_bytes());
+        for ex in &slot.pending_ext_mandatory[..slot.pending_ext_mandatory_len] {
+            h.update(&ex.agent.0.to_le_bytes());
+            h.update(&ex.tag.to_le_bytes());
+        }
+        h.update(&(slot.pending_external_proposals_len as u64).to_le_bytes());
+        for prop in &slot.pending_external_proposals[..slot.pending_external_proposals_len] {
+            let Some(def) = self.brain.actions().get(usize::from(prop.action.0)) else {
+                return Err(KrisixError::RestoreFailed);
+            };
+            if prop.channel != def.channel
+                || prop.priority != def.priority
+                || prop.resources != def.resources
+                || prop.quota_pool != def.quota_pool
+                || prop.quota_lease_ticks != def.quota_lease_ticks
+                || (def.targeted && prop.target == TargetKey::None)
+                || (!def.targeted && prop.target != TargetKey::None)
+            {
+                return Err(KrisixError::RestoreFailed);
+            }
+            hash_proposal(prop, &mut h);
+        }
+        h.update(&(slot.committed_events_len as u64).to_le_bytes());
+        for ev in &slot.committed_events[..slot.committed_events_len] {
+            hash_intent_event(ev, &mut h);
+        }
+
+        if h.finalize() != slot.canonical_digest {
+            return Err(KrisixError::RestoreFailed);
         }
 
         Ok(PreparedRestore {
+            capture_gen: slot.capture_gen,
             brain_hash: slot.brain_hash,
             min_next_tick: slot.min_next_tick,
             agent_count: slot.agent_count,
@@ -2947,10 +3219,12 @@ impl<'b, 's> Kernel<'b, 's> {
     /// and deterministically rebuilds all derived indexes (`id_map`, `SleepBitset`, `active_lease_slots`,
     /// and deadline heaps).
     pub fn publish_restore(&mut self, slot: &KrisixSnapshot<'_>, prepared: PreparedRestore) {
-        debug_assert_eq!(prepared.brain_hash, slot.brain_hash);
-        debug_assert_eq!(prepared.agent_count, slot.agent_count);
-        debug_assert_eq!(prepared.lease_count, slot.lease_count);
-        let _ = prepared;
+        assert!(slot.valid, "invalid KrisixSnapshot");
+        assert_eq!(prepared.capture_gen, slot.capture_gen);
+        assert_eq!(prepared.brain_hash, slot.brain_hash);
+        assert_eq!(prepared.agent_count, slot.agent_count);
+        assert_eq!(prepared.lease_count, slot.lease_count);
+        assert_eq!(prepared.canonical_digest, slot.canonical_digest);
 
         let num_ch = usize::from(self.brain.num_channels());
         let tr_stride = self.brain.transient_slots().len();

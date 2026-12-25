@@ -474,6 +474,7 @@ impl<'s> EqsPool<'s> {
                     if now.0 > s.deadline.0 || source_rev != s.source_revision {
                         s.status = EqsStatus::Stale;
                         s.top_k_len = 0;
+                        s.completed_at_tick = Tick(u64::MAX);
                     }
                 }
                 EqsStatus::InProgress => {
@@ -559,13 +560,26 @@ impl<'s> EqsPool<'s> {
         Ok((total_scored, wakes_written))
     }
 
-    /// Capture authoritative pool state into `slot`.
+    /// Capture authoritative pool state into `slot` in canonical `EqsQueryId ASC` order.
     pub fn capture(&mut self, slot: &mut EqsSnapshot<'_>) -> Result<(), SpatialError> {
         if slot.slots.len() < self.max_queries || slot.results.len() < self.results.len() {
             return Err(SpatialError::CapacityExceeded);
         }
-        slot.slots[..self.max_queries].copy_from_slice(&self.slots);
-        slot.results[..self.results.len()].copy_from_slice(&self.results);
+        slot.slots[..self.max_queries].fill(EqsSlotState::default());
+        slot.results[..self.results.len()].fill(EqsResult::default());
+        for oi in 0..self.active_len {
+            let src_idx = self.active_order[oi] as usize;
+            let mut s = self.slots[src_idx];
+            if s.status != EqsStatus::Ready {
+                s.completed_at_tick = Tick(u64::MAX);
+            }
+            slot.slots[oi] = s;
+            let klen = usize::from(s.top_k_len);
+            let src_base = src_idx * self.max_top_k;
+            let dst_base = oi * self.max_top_k;
+            slot.results[dst_base..dst_base + klen]
+                .copy_from_slice(&self.results[src_base..src_base + klen]);
+        }
         slot.capture_gen = self.next_capture_gen;
         self.next_capture_gen = self.next_capture_gen.wrapping_add(1).max(1);
         slot.max_queries = self.max_queries;
@@ -576,7 +590,8 @@ impl<'s> EqsPool<'s> {
         Ok(())
     }
 
-    /// Validate phase of joint atomic restore (checks per-slot invariants & ID uniqueness).
+    /// Validate phase of joint atomic restore (checks per-slot invariants, Top-K ordering,
+    /// ID uniqueness, and canonical BLAKE3 digest integrity).
     pub fn prepare_restore(
         &self,
         slot: &EqsSnapshot<'_>,
@@ -590,11 +605,24 @@ impl<'s> EqsPool<'s> {
         {
             return Err(SpatialError::InvalidField);
         }
+
+        let mut active_count = 0usize;
+        let mut is_compacted_sorted = true;
+        let mut seen_inactive = false;
+        let mut last_id = 0u64;
+
         for i in 0..self.max_queries {
             let s = &slot.slots[i];
             if !s.active {
+                seen_inactive = true;
                 continue;
             }
+            if seen_inactive || s.id.0 <= last_id {
+                is_compacted_sorted = false;
+            }
+            last_id = s.id.0;
+            active_count += 1;
+
             if s.id.0 == 0
                 || s.id.0 >= slot.next_query_id
                 || s.top_k_cap == 0
@@ -603,12 +631,115 @@ impl<'s> EqsPool<'s> {
             {
                 return Err(SpatialError::InvalidField);
             }
-            for j in (i + 1)..self.max_queries {
-                if slot.slots[j].active && slot.slots[j].id == s.id {
+            match s.status {
+                EqsStatus::Ready => {
+                    if s.top_k_len == 0 {
+                        return Err(SpatialError::InvalidField);
+                    }
+                }
+                EqsStatus::InProgress => {
+                    if s.completed_at_tick != Tick(u64::MAX) {
+                        return Err(SpatialError::InvalidField);
+                    }
+                }
+                EqsStatus::Stale | EqsStatus::Failed => {
+                    if s.top_k_len != 0 || s.completed_at_tick != Tick(u64::MAX) {
+                        return Err(SpatialError::InvalidField);
+                    }
+                }
+            }
+            match s.restart_policy {
+                EqsRestartPolicy::RestartOnChange { max_restarts } => {
+                    if s.restarts_used > max_restarts {
+                        return Err(SpatialError::InvalidField);
+                    }
+                }
+                EqsRestartPolicy::FailOnChange => {
+                    if s.restarts_used != 0 {
+                        return Err(SpatialError::InvalidField);
+                    }
+                }
+            }
+            let base = i * self.max_top_k;
+            let klen = usize::from(s.top_k_len);
+            for k in 0..klen {
+                let r = slot.results[base + k];
+                if r.score == UtilityValue::ZERO {
                     return Err(SpatialError::InvalidField);
+                }
+                if k > 0 && slot.results[base + k - 1].cmp_best_first(&r) != Ordering::Less {
+                    return Err(SpatialError::InvalidField);
+                }
+                for prev in 0..k {
+                    if slot.results[base + prev].target == r.target {
+                        return Err(SpatialError::InvalidField);
+                    }
+                }
+            }
+            if !is_compacted_sorted {
+                for j in (i + 1)..self.max_queries {
+                    if slot.slots[j].active && slot.slots[j].id == s.id {
+                        return Err(SpatialError::InvalidField);
+                    }
                 }
             }
         }
+
+        // Recompute canonical BLAKE3 digest in `EqsQueryId ASC` order with zero allocation!
+        let mut h = CanonicalHasher::new(b"spatial.eqs.v1");
+        h.update(&slot.next_query_id.to_le_bytes());
+        let hash_slot = |idx: usize, h: &mut CanonicalHasher| {
+            let s = &slot.slots[idx];
+            h.update(&s.id.0.to_le_bytes());
+            h.update(&s.agent.0.to_le_bytes());
+            h.update(&[s.status as u8]);
+            h.update(&s.source_revision.0.to_le_bytes());
+            h.update(&(s.cursor as u64).to_le_bytes());
+            h.update(&s.top_k_cap.to_le_bytes());
+            h.update(&s.top_k_len.to_le_bytes());
+            h.update(&s.restarts_used.to_le_bytes());
+            match s.restart_policy {
+                EqsRestartPolicy::RestartOnChange { max_restarts } => {
+                    h.update(&[0]);
+                    h.update(&max_restarts.to_le_bytes());
+                }
+                EqsRestartPolicy::FailOnChange => {
+                    h.update(&[1]);
+                }
+            }
+            h.update(&s.deadline.0.to_le_bytes());
+            if s.status == EqsStatus::Ready {
+                h.update(&s.completed_at_tick.0.to_le_bytes());
+            }
+            let base = idx * self.max_top_k;
+            for r in &slot.results[base..base + usize::from(s.top_k_len)] {
+                hash_target_key(r.target, h);
+                h.update(&r.score.to_bits().to_le_bytes());
+            }
+        };
+        if is_compacted_sorted {
+            for idx in 0..active_count {
+                hash_slot(idx, &mut h);
+            }
+        } else {
+            let mut min_prev = 0u64;
+            for _ in 0..active_count {
+                let mut best: Option<(u64, usize)> = None;
+                for idx in 0..self.max_queries {
+                    let s = &slot.slots[idx];
+                    if s.active && s.id.0 > min_prev && best.is_none_or(|(bid, _)| s.id.0 < bid) {
+                        best = Some((s.id.0, idx));
+                    }
+                }
+                let (id, idx) = best.ok_or(SpatialError::InvalidField)?;
+                min_prev = id;
+                hash_slot(idx, &mut h);
+            }
+        }
+        if h.finalize() != slot.canonical_digest {
+            return Err(SpatialError::InvalidField);
+        }
+
         Ok(PreparedEqsRestore {
             capture_gen: slot.capture_gen,
             max_queries: slot.max_queries,

@@ -17,6 +17,10 @@ use krisix::{
     snapshot::{SnapshotContract, StageDigestEntry},
     tick::{Tick, TickDelta},
     wire::*,
+    wire_codec::{
+        decode_core_checkpoint_into, decode_snapshot_payload_into, encode_core_checkpoint,
+        encode_snapshot_payload, snapshot_payload_len,
+    },
     world::{Candidate, CandidateBatch, TraceEvent, TraceSink, WorldView},
 };
 use krisix_cook::builder::{ActionDraft, BrainBuilder};
@@ -26,6 +30,7 @@ use krisix_htn::{
         CompiledDomain, DomainSpec, FactDef, FactEffect, FactEffectOp, MethodDef, TaskDef, TaskId,
     },
     planner::{HtnPlanner, StepCommitOutcome},
+    wire_section::{decode_htn_checkpoint_into, encode_htn_checkpoint, htn_checkpoint_len},
 };
 use krisix_spatial::{
     FieldLayoutSkew, UpdatePolicy,
@@ -33,6 +38,12 @@ use krisix_spatial::{
     graph::{GraphConfig, TacticalGraphField},
     grid::{ChunkedGridField, GridConfig},
     reservation::propose_reservation_from_eqs,
+    wire_section::{
+        decode_eqs_checkpoint_into, decode_graph_checkpoint_into, decode_grid_config,
+        encode_eqs_checkpoint, encode_graph_checkpoint, encode_grid_checkpoint, encode_grid_config,
+        eqs_checkpoint_len, graph_checkpoint_len, grid_checkpoint_len, grid_config_payload_len,
+        prepare_grid_wire_restore, publish_grid_wire_restore,
+    },
 };
 use std::alloc::System;
 use verim::simd::SimdMode;
@@ -281,6 +292,10 @@ fn steady_state_ticks_snapshots_and_error_paths_allocate_nothing() {
     let mut htn = HtnPlanner::new_owned(&htn_domain, htn_limits, AgentId(1)).unwrap();
     let mut htn_snap = htn.alloc_snapshot();
 
+    // M4 portable checkpoint scratch buffers (preallocated ONCE before measured region).
+    let mut cp_scratch = vec![0u8; 64 * 1024];
+    let mut cp_env_buf = vec![0u8; 64 * 1024];
+
     // ===== MEASURED HOT REGION: ZERO HEAP ALLOCATIONS PERMITTED =====
     let before = CALLS.load(Ordering::SeqCst);
 
@@ -452,6 +467,43 @@ fn steady_state_ticks_snapshots_and_error_paths_allocate_nothing() {
     black_box(htn.canonical_digest());
     let h_rprep = htn.prepare_restore(&htn_snap).unwrap();
     htn.publish_restore(&htn_snap, h_rprep);
+
+    // 7. M4 portable Wire v1 config + checkpoint encode/decode + full prepare/publish across ALL 5 subsystems allocate nothing!
+    let gcfg_val = grid.config();
+    let cfg_n = encode_grid_config(&gcfg_val, &mut cp_scratch).unwrap();
+    assert_eq!(cfg_n, grid_config_payload_len(&gcfg_val).unwrap());
+    let _ = black_box(decode_grid_config(&cp_scratch[..cfg_n], FieldLayoutSkew(128), 32).unwrap());
+
+    let cn = encode_snapshot_payload(&snap, &mut cp_scratch).unwrap();
+    assert_eq!(cn, snapshot_payload_len(&snap).unwrap());
+    decode_snapshot_payload_into(&cp_scratch[..cn], &mut bad_snap).unwrap();
+    kernel.restore(&bad_snap).unwrap();
+    let cp_env = encode_core_checkpoint(&snap, &mut cp_scratch, &mut cp_env_buf).unwrap();
+    decode_core_checkpoint_into(cp_env, &WireLimits::default(), &mut bad_snap).unwrap();
+    kernel.restore(&bad_snap).unwrap();
+
+    let gn = encode_grid_checkpoint(&grid, &mut cp_scratch).unwrap();
+    assert_eq!(gn, grid_checkpoint_len(&grid).unwrap());
+    let gwp = prepare_grid_wire_restore(&grid, &cp_scratch[..gn]).unwrap();
+    publish_grid_wire_restore(&mut grid, gwp);
+
+    let grn = encode_graph_checkpoint(&gr_snap, &mut cp_scratch).unwrap();
+    assert_eq!(grn, graph_checkpoint_len(&gr_snap).unwrap());
+    decode_graph_checkpoint_into(&cp_scratch[..grn], &mut gr_snap).unwrap();
+    let gr_wp = graph.prepare_restore(&gr_snap).unwrap();
+    graph.publish_restore(&gr_snap, gr_wp);
+
+    let en = encode_eqs_checkpoint(&eqs_snap, &mut cp_scratch).unwrap();
+    assert_eq!(en, eqs_checkpoint_len(&eqs_snap).unwrap());
+    decode_eqs_checkpoint_into(&cp_scratch[..en], &mut eqs_snap).unwrap();
+    let eq_wp = eqs.prepare_restore(&eqs_snap).unwrap();
+    eqs.publish_restore(&eqs_snap, eq_wp);
+
+    let hn = encode_htn_checkpoint(&htn_snap, &mut cp_scratch).unwrap();
+    assert_eq!(hn, htn_checkpoint_len(&htn_snap).unwrap());
+    decode_htn_checkpoint_into(&cp_scratch[..hn], &mut htn_snap).unwrap();
+    let h_wp = htn.prepare_restore(&htn_snap).unwrap();
+    htn.publish_restore(&htn_snap, h_wp);
 
     let after = CALLS.load(Ordering::SeqCst);
     assert_eq!(

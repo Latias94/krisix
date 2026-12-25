@@ -20,4 +20,5 @@ pub mod snapshot;
 pub mod state;
 pub mod tick;
 pub mod wire;
+pub mod wire_codec;
 pub mod world;

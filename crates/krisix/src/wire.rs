@@ -1,4 +1,5 @@
-//! Experimental v1 framing. Payload validation belongs to each section owner.
+//! Frozen v1 wire framing (`KRISIXBN v1` & `KRISIXCP v1`).
+//! Payload validation belongs to each section owner.
 //! All integers are little-endian and offsets start at the envelope magic.
 
 /// Cooked brain magic.
@@ -14,8 +15,20 @@ const ENTRY: usize = 24;
 pub struct SectionKind(pub u32);
 
 impl SectionKind {
-    /// Core section shared by both families. Always required when present.
+    /// Core section shared by both families (`KRISIXBN` brain / `KRISIXCP` snapshot). Always required.
     pub const CORE: Self = Self(1);
+    /// Spatial 2.5D chunked grid config (`KRISIXBN`) or logical state (`KRISIXCP`). Required when present.
+    pub const SPATIAL_GRID: Self = Self(2);
+    /// Spatial CSR tactical graph checkpoint state (`KRISIXCP`). Required when present.
+    pub const SPATIAL_GRAPH: Self = Self(3);
+    /// Spatial sliced EQS pool checkpoint state (`KRISIXCP`). Required when present.
+    pub const SPATIAL_EQS: Self = Self(4);
+    /// Compiled HTN domain definition (`KRISIXBN`). Required when present.
+    pub const HTN_DOMAIN: Self = Self(5);
+    /// HTN planner checkpoint state (`KRISIXCP`). Required when present.
+    pub const HTN_PLANNER: Self = Self(6);
+    /// Optional human-readable debug symbol table (`KRISIXBN`). May be skipped by runtime readers.
+    pub const DEBUG_SYMBOLS: Self = Self(100);
 }
 
 /// Whether a reader must understand the section.
@@ -29,9 +42,18 @@ impl SectionFlags {
     pub const REQUIRED: Self = Self(1);
 
     fn validate(self, kind: SectionKind) -> Result<(), WireError> {
+        let authoritative = matches!(
+            kind,
+            SectionKind::CORE
+                | SectionKind::SPATIAL_GRID
+                | SectionKind::SPATIAL_GRAPH
+                | SectionKind::SPATIAL_EQS
+                | SectionKind::HTN_DOMAIN
+                | SectionKind::HTN_PLANNER
+        );
         match self {
             Self::REQUIRED => Ok(()),
-            Self::OPTIONAL if kind != SectionKind::CORE => Ok(()),
+            Self::OPTIONAL if !authoritative => Ok(()),
             _ => Err(WireError::InvalidFlags),
         }
     }

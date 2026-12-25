@@ -123,7 +123,7 @@ fn failed_write_is_retryable() {
     );
     let mut w = SectionWriter::new(&mut data, KRISIXBN_MAGIC, 1).unwrap();
     assert_eq!(
-        w.push(SectionKind(3), 1, SectionFlags::OPTIONAL, b"xx"),
+        w.push(SectionKind(101), 1, SectionFlags::OPTIONAL, b"xx"),
         Err(WireError::OutOfBounds)
     );
     w.push(SectionKind::CORE, 1, SectionFlags::REQUIRED, b"a")
@@ -151,15 +151,15 @@ fn empty_directory_and_zero_length_payloads() {
         w.push(SectionKind::CORE, 1, SectionFlags::REQUIRED, &[]),
         Err(WireError::DuplicateKind)
     );
-    w.push(SectionKind(2), 1, SectionFlags::OPTIONAL, &[])
+    w.push(SectionKind(101), 1, SectionFlags::OPTIONAL, &[])
         .unwrap();
     assert_eq!(
-        w.push(SectionKind(3), 1, SectionFlags::OPTIONAL, &[]),
+        w.push(SectionKind(102), 1, SectionFlags::OPTIONAL, &[]),
         Err(WireError::SectionCount)
     );
     let view = EnvelopeView::parse_with_limits(w.finish().unwrap(), &limits).unwrap();
     assert_eq!(view.section(SectionKind::CORE), Some(&[][..]));
-    assert_eq!(view.section(SectionKind(2)), Some(&[][..]));
+    assert_eq!(view.section(SectionKind(101)), Some(&[][..]));
 }
 
 #[test]
