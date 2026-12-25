@@ -202,12 +202,17 @@ jobs:
           RUSTFLAGS: "-C target-feature=+simd128"
         run: cargo build --manifest-path sandbox/Cargo.toml --target wasm32-unknown-unknown --release --lib
 
-      - name: Execute live Wasm128 SIMD parity under wasmtime
+      - name: Execute live 32-bit Wasm128 SIMD parity and full oracle suites under wasmtime
         run: |
-          RUSTFLAGS="-C target-feature=+simd128" cargo test --locked --target wasm32-wasip1 -p krisix-oracle --test parity --no-run
-          WASM_BIN=$(find target/wasm32-wasip1/debug -name 'parity-*.wasm' -print0 | xargs -0 ls -t | head -n 1)
-          test -n "$WASM_BIN"
-          wasmtime -W simd=y "$WASM_BIN" --nocapture
+          RUSTFLAGS="-C target-feature=+simd128" cargo test --locked --target wasm32-wasip1 -p krisix-oracle --no-run \
+            --test contracts --test m2_spatial --test m3_htn --test m4_wire_and_cook \
+            --test orthogonal_torture --test parity --test real_world_issues --test torture
+          for suite in contracts m2_spatial m3_htn m4_wire_and_cook orthogonal_torture parity real_world_issues torture; do
+            WASM_BIN=$(find target/wasm32-wasip1/debug -name "${suite}-*.wasm" -type f -print0 | xargs -0 ls -t | head -n 1)
+            test -n "$WASM_BIN"
+            echo "=== wasmtime 32-bit +simd128: $suite ==="
+            wasmtime -W simd=y "$WASM_BIN" --nocapture
+          done
 
   qualification:
     name: Qualification, Playtester, Soak & Fuzz Smoke

@@ -1,7 +1,9 @@
 //! Differential checks over structured wire mutations and M1 torture qualification.
 #![forbid(unsafe_code)]
 
+mod cross_extension_chaos;
 mod m1_torture;
+mod stateful_fuzz;
 
 use krisix::wire::*;
 use krisix_cook::CookedBrain;

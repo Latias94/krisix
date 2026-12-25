@@ -881,6 +881,73 @@ fn hostile_and_malformed_wire_payloads_never_panic_and_fail_closed() {
         assert!(decode_htn_checkpoint_into(&htn_cp[..cut], &mut h_snap).is_err());
     }
 
+    // 3b. Exhaustive byte-by-byte 1-bit flip across EVERY byte of ALL 7 BLAKE3-verified Wire v1
+    //     payloads so no non-canonical or unverified byte can exist in any codec!
+    for idx in 0..valid_brain_payload.len() {
+        let mut bad = valid_brain_payload.to_vec();
+        bad[idx] ^= 1;
+        assert!(
+            decode_brain_payload_owned(&bad).is_err(),
+            "exhaustive 1-bit flip at BRAIN byte {idx} must fail"
+        );
+    }
+    for idx in 0..valid_htn_dom_payload.len() {
+        let mut bad = valid_htn_dom_payload.to_vec();
+        bad[idx] ^= 1;
+        assert!(
+            decode_domain_payload_owned(&bad).is_err(),
+            "exhaustive 1-bit flip at HTN_DOMAIN byte {idx} must fail"
+        );
+    }
+    for kidx in 0..k_cp_payload.len() {
+        let mut bad_k = k_cp_payload.clone();
+        bad_k[kidx] ^= 1;
+        let k_ok = decode_snapshot_payload_into(&bad_k, &mut k_dst_snap)
+            .and_then(|()| k.prepare_restore(&k_dst_snap).map(|_| ()));
+        assert!(
+            k_ok.is_err(),
+            "exhaustive 1-bit flip at CORE cp byte {kidx} must fail"
+        );
+    }
+    for gidx in 0..grid_cp.len() {
+        let mut bad_g = grid_cp.clone();
+        bad_g[gidx] ^= 1;
+        assert!(
+            prepare_grid_wire_restore(&grid, &bad_g).is_err(),
+            "exhaustive 1-bit flip at GRID cp byte {gidx} must fail"
+        );
+    }
+    for gridx in 0..graph_cp.len() {
+        let mut bad_gr = graph_cp.clone();
+        bad_gr[gridx] ^= 1;
+        let gr_ok = decode_graph_checkpoint_into(&bad_gr, &mut gr_snap)
+            .and_then(|()| graph.prepare_restore(&gr_snap).map(|_| ()));
+        assert!(
+            gr_ok.is_err(),
+            "exhaustive 1-bit flip at GRAPH cp byte {gridx} must fail"
+        );
+    }
+    for eidx in 0..eqs_cp.len() {
+        let mut bad_eq = eqs_cp.clone();
+        bad_eq[eidx] ^= 1;
+        let eq_ok = decode_eqs_checkpoint_into(&bad_eq, &mut e_snap)
+            .and_then(|()| eqs.prepare_restore(&e_snap).map(|_| ()));
+        assert!(
+            eq_ok.is_err(),
+            "exhaustive 1-bit flip at EQS cp byte {eidx} must fail"
+        );
+    }
+    for hidx in 0..htn_cp.len() {
+        let mut bad_h = htn_cp.clone();
+        bad_h[hidx] ^= 1;
+        let h_ok = decode_htn_checkpoint_into(&bad_h, &mut h_snap)
+            .and_then(|()| htn.prepare_restore(&h_snap).map(|_| ()));
+        assert!(
+            h_ok.is_err(),
+            "exhaustive 1-bit flip at HTN cp byte {hidx} must fail"
+        );
+    }
+
     // 4. Randomized 1-bit-flip hostility sweep across ALL 8 payloads: zero panics & EVERY single
     //    1-bit flip on all 7 BLAKE3-verified codecs MUST fail closed!
     let mut rng = SplitMix64::new(0x0004_BAAD_F00D);

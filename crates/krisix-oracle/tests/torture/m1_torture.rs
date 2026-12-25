@@ -481,6 +481,7 @@ fn d2_worker_parity_1_through_16_and_reversed_batch_order() {
                     .map(|_| BatchOutput::new_owned(n * 2, n * 2, false))
                     .collect();
 
+                #[cfg(not(target_arch = "wasm32"))]
                 {
                     let kernel_ref = &kernel;
                     std::thread::scope(|scope| {
@@ -504,6 +505,14 @@ fn d2_worker_parity_1_through_16_and_reversed_batch_order() {
                             h.join().unwrap();
                         }
                     });
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    for (r, out) in ranges.into_iter().zip(outputs.iter_mut()) {
+                        kernel
+                            .run_batch(&plan, r, world, SimdMode::Auto, ScoringMode::Pruned, out)
+                            .unwrap();
+                    }
                 }
 
                 if reverse_batches {

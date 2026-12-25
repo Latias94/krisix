@@ -7,7 +7,7 @@ use crate::{
     intent::{ActionFeedback, IntentEvent},
     quota::{ActionProposal, LeaseRecord},
     scheduler::{AgentEvent, AgentInvalidation, ExtensionMandatoryItem, MandatoryLimits},
-    state::{ActiveExecution, AgentHeader, TransientSlotEntry},
+    state::{ActiveExecution, AgentHeader},
     tick::Tick,
 };
 
@@ -185,8 +185,8 @@ pub struct SnapshotBuffers<'s> {
     pub agents: &'s mut [AgentHeader],
     /// Channel execution storage (`>= max_agents * num_channels`).
     pub channels: &'s mut [Option<ActiveExecution>],
-    /// Transient slot storage (`>= max_agents * transient_slots`).
-    pub transient_slots: &'s mut [TransientSlotEntry],
+    /// Logical transient slot storage (`>= max_agents * transient_slots`).
+    pub transient_slots: &'s mut [SlotValue],
     /// Persistent slot storage (`>= max_agents * persistent_slots`).
     pub persistent_slots: &'s mut [SlotValue],
     /// Action cooldown storage (`>= max_agents * actions`).
@@ -237,7 +237,7 @@ pub struct KrisixSnapshot<'s> {
     pub(crate) canonical_digest: [u8; 32],
     pub(crate) agents: MutBuf<'s, AgentHeader>,
     pub(crate) channels: MutBuf<'s, Option<ActiveExecution>>,
-    pub(crate) transient_slots: MutBuf<'s, TransientSlotEntry>,
+    pub(crate) transient_slots: MutBuf<'s, SlotValue>,
     pub(crate) persistent_slots: MutBuf<'s, SlotValue>,
     pub(crate) cooldowns: MutBuf<'s, Tick>,
     pub(crate) waiting_ages: MutBuf<'s, u32>,
@@ -395,10 +395,7 @@ impl KrisixSnapshot<'static> {
             canonical_digest: [0; 32],
             agents: MutBuf::owned_filled(req.max_agents, AgentHeader::default()),
             channels: MutBuf::owned_filled(req.channel_slots, None),
-            transient_slots: MutBuf::owned_filled(
-                req.transient_slots,
-                TransientSlotEntry::default(),
-            ),
+            transient_slots: MutBuf::owned_filled(req.transient_slots, SlotValue::Bool(false)),
             persistent_slots: MutBuf::owned_filled(req.persistent_slots, SlotValue::Bool(false)),
             cooldowns: MutBuf::owned_filled(req.cooldown_slots, Tick(0)),
             waiting_ages: MutBuf::owned_filled(req.waiting_age_slots, 0),

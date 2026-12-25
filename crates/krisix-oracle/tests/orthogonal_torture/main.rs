@@ -2,3 +2,4 @@
 #![forbid(unsafe_code)]
 
 mod metamorphic;
+mod netcode_chaos;

@@ -66,8 +66,6 @@ pub struct ActiveExecution {
     pub(crate) lease_slot: u32,
     /// Authoritative lease identifier (`0` if none).
     pub lease_id: u64,
-    /// Current task progress.
-    pub status: TaskStatus,
 }
 
 impl ActiveExecution {

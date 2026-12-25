@@ -128,9 +128,9 @@ All numbers below were measured in `--release` on a single core of an Apple M4 (
 
 | Target | Executed Backends | Frozen `KRISIXCP v1` Wire Prefix | Core State Digest Prefix | Grid State Digest Prefix |
 | --- | --- | --- | --- | --- |
-| macOS `aarch64` | `Scalar4`, `Neon` | `024ef994172e0a78` | `deb3934fcc37f9d9` | `f8a64d1efb6de4e2` |
-| Windows `x86_64` | `Scalar4`, `Sse2`, `Avx2` | `024ef994172e0a78` | `deb3934fcc37f9d9` | `f8a64d1efb6de4e2` |
-| `wasm32-wasip1` (`wasmtime -W simd=y`) | `Scalar4`, `Wasm128` | `024ef994172e0a78` | `deb3934fcc37f9d9` | `f8a64d1efb6de4e2` |
+| macOS `aarch64` | `Scalar4`, `Neon` | `df2c379f50890608` | `deb3934fcc37f9d9` | `f8a64d1efb6de4e2` |
+| Windows `x86_64` | `Scalar4`, `Sse2`, `Avx2` | `df2c379f50890608` | `deb3934fcc37f9d9` | `f8a64d1efb6de4e2` |
+| `wasm32-wasip1` (`wasmtime -W simd=y`) | `Scalar4`, `Wasm128` | `df2c379f50890608` | `deb3934fcc37f9d9` | `f8a64d1efb6de4e2` |
 
 ### Selected Benchmarks & Qualification Gates (Apple M4, 1 Worker, `--release`)
 

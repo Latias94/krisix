@@ -2037,12 +2037,16 @@ impl<'b, 's> Kernel<'b, 's> {
             return Err(KrisixError::InvalidInput);
         }
 
-        // Gather and strictly validate all worker and external proposals against bound `ActionDef`.
+        // Gather and validate all worker and external proposals against bound `ActionDef`.
+        // External proposals that fail *structural* validation fail the batch, whereas temporal
+        // runtime ineligibility (agent despawned, active/same-tick cooldown, or Stage 1 scope
+        // transition removing the action) cleanly declines that proposal in arbitration so one
+        // agent's cooldown or scope switch never aborts the entire simulation tick.
         let mut merged_len = 0usize;
         for batch in batches {
             for i in 0..batch.proposal_len {
                 let p = batch.proposals[i];
-                self.validate_proposal_against_brain(&p, false, tick, stamp)?;
+                self.validate_proposal_static(&p)?;
                 if merged_len >= self.merged_proposals.len() {
                     return Err(KrisixError::CapacityExceeded);
                 }
@@ -2053,7 +2057,10 @@ impl<'b, 's> Kernel<'b, 's> {
         let ext_prop_len = self.pending_external_proposals_len;
         for i in 0..ext_prop_len {
             let p = self.pending_external_proposals[i];
-            self.validate_proposal_against_brain(&p, true, tick, stamp)?;
+            self.validate_proposal_static(&p)?;
+            if !self.external_proposal_eligible(&p, tick, stamp)? {
+                continue;
+            }
             if merged_len >= self.merged_proposals.len() {
                 return Err(KrisixError::CapacityExceeded);
             }
@@ -2849,7 +2856,6 @@ impl<'b, 's> Kernel<'b, 's> {
                     deadline,
                     lease_slot: w.assigned_lease_slot,
                     lease_id: w.assigned_lease_id,
-                    status: TaskStatus::Running,
                 };
 
                 let flat = self.channel_flat_index(dense, prop.channel);
@@ -3324,12 +3330,9 @@ impl<'b, 's> Kernel<'b, 's> {
                 for k in 0..tr_stride {
                     let entry = self.transient_slots[src_base + k];
                     slot.transient_slots[dst_base + k] = if entry.stamp == cur_act {
-                        entry
+                        entry.value
                     } else {
-                        TransientSlotEntry {
-                            stamp: ActivationId(0),
-                            value: tr_defs[k].initial,
-                        }
+                        tr_defs[k].initial
                     };
                 }
             }
@@ -3513,20 +3516,11 @@ impl<'b, 's> Kernel<'b, 's> {
             h.update(&[u8::from(a.sleeping)]);
 
             for (k, def) in tr_defs.iter().enumerate() {
-                let entry = slot.transient_slots[i * tr_defs.len() + k];
-                if !entry.value.same_kind(def.initial) {
+                let val = slot.transient_slots[i * tr_defs.len() + k];
+                if !val.same_kind(def.initial) {
                     return Err(KrisixError::RestoreFailed);
                 }
-                if entry.stamp == ActivationId(0) {
-                    if entry.value != def.initial {
-                        return Err(KrisixError::RestoreFailed);
-                    }
-                    def.initial.hash_into(&mut h);
-                } else if entry.stamp == a.activation_id {
-                    entry.value.hash_into(&mut h);
-                } else {
-                    return Err(KrisixError::RestoreFailed);
-                }
+                val.hash_into(&mut h);
             }
             for (k, def) in pe_defs.iter().enumerate() {
                 let val = slot.persistent_slots[i * pe_defs.len() + k];
@@ -3551,7 +3545,6 @@ impl<'b, 's> Kernel<'b, 's> {
                             || exec.activation_id != a.activation_id
                             || exec.execution_id.0 == 0
                             || exec.execution_id.0 >= slot.next_execution_id
-                            || exec.status != TaskStatus::Running
                             || def.targeted != (exec.target != TargetKey::None)
                         {
                             return Err(KrisixError::RestoreFailed);
@@ -3810,8 +3803,13 @@ impl<'b, 's> Kernel<'b, 's> {
                 self.channels[flat] = exec_opt;
             }
             if tr_stride > 0 {
-                self.transient_slots[i * tr_stride..(i + 1) * tr_stride]
-                    .copy_from_slice(&slot.transient_slots[i * tr_stride..(i + 1) * tr_stride]);
+                let base = i * tr_stride;
+                for k in 0..tr_stride {
+                    self.transient_slots[base + k] = TransientSlotEntry {
+                        stamp: hdr.activation_id,
+                        value: slot.transient_slots[base + k],
+                    };
+                }
             }
             if pe_stride > 0 {
                 self.persistent_slots[i * pe_stride..(i + 1) * pe_stride]
@@ -4145,46 +4143,44 @@ impl<'b, 's> Kernel<'b, 's> {
         Ok(())
     }
 
-    fn validate_proposal_against_brain(
+    /// Check temporal runtime eligibility of an external proposal at Stage 2 without aborting the
+    /// whole tick when an agent's cooldown or Stage 1 scope transition invalidates one proposal.
+    fn external_proposal_eligible(
         &self,
         p: &ActionProposal,
-        is_external: bool,
         tick: Tick,
         stamp: u64,
-    ) -> Result<(), KrisixError> {
-        self.validate_proposal_static(p)?;
-        if is_external && let Some(idx) = id_map_find(&self.id_map[..self.live_agents], p.agent) {
-            let dense = idx.0 as usize;
-            let ac_stride = self.brain.actions().len();
-            if tick < self.cooldowns[dense * ac_stride + usize::from(p.action.0)] {
-                return Err(KrisixError::InvalidInput);
-            }
-            let ov = &self.staged_overrides[dense];
-            if ov.stamp == stamp && ov.exited_channel_mask != 0 {
-                let cd = self.brain.actions()[usize::from(p.action.0)].cooldown_ticks;
-                if cd.0 > 0 {
-                    let num_ch = self.brain.num_channels();
-                    for ec in 0..num_ch {
-                        if (ov.exited_channel_mask & (1u32 << ec)) != 0
-                            && let Some(ex) =
-                                self.channels[self.channel_flat_index(dense, ChannelId(ec))]
-                            && ex.action == p.action
-                        {
-                            return Err(KrisixError::InvalidInput);
-                        }
+    ) -> Result<bool, KrisixError> {
+        let Some(idx) = id_map_find(&self.id_map[..self.live_agents], p.agent) else {
+            return Ok(false);
+        };
+        let dense = idx.0 as usize;
+        let ac_stride = self.brain.actions().len();
+        if tick < self.cooldowns[dense * ac_stride + usize::from(p.action.0)] {
+            return Ok(false);
+        }
+        let ov = &self.staged_overrides[dense];
+        if ov.stamp == stamp && ov.exited_channel_mask != 0 {
+            let cd = self.brain.actions()[usize::from(p.action.0)].cooldown_ticks;
+            if cd.0 > 0 {
+                let num_ch = self.brain.num_channels();
+                for ec in 0..num_ch {
+                    if (ov.exited_channel_mask & (1u32 << ec)) != 0
+                        && let Some(ex) =
+                            self.channels[self.channel_flat_index(dense, ChannelId(ec))]
+                        && ex.action == p.action
+                    {
+                        return Ok(false);
                     }
                 }
             }
-            let (eff_scope, _, _) = self.effective_agent_scope_and_exit(dense, stamp, p.channel);
-            let scope_acts = self.brain.scopes()[usize::from(eff_scope.0)]
-                .actions
-                .slice(self.brain.scope_actions())
-                .ok_or(KrisixError::InvalidBrain)?;
-            if !scope_acts.contains(&p.action) {
-                return Err(KrisixError::InvalidInput);
-            }
         }
-        Ok(())
+        let (eff_scope, _, _) = self.effective_agent_scope_and_exit(dense, stamp, p.channel);
+        let scope_acts = self.brain.scopes()[usize::from(eff_scope.0)]
+            .actions
+            .slice(self.brain.scope_actions())
+            .ok_or(KrisixError::InvalidBrain)?;
+        Ok(scope_acts.contains(&p.action))
     }
 
     #[inline]

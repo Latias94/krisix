@@ -34,7 +34,7 @@ use crate::{
     scheduler::{AgentEvent, AgentInvalidation, ExtensionMandatoryItem},
     score::{NormalizedScore, UtilityValue},
     snapshot::KrisixSnapshot,
-    state::{ActiveExecution, AgentHeader, NO_LEASE_SLOT, TransientSlotEntry},
+    state::{ActiveExecution, AgentHeader, NO_LEASE_SLOT},
     tick::{Tick, TickDelta},
     wire::{
         EnvelopeView, KRISIXCP_MAGIC, SectionFlags, SectionKind, SectionWriter, WireError,
@@ -1051,18 +1051,11 @@ fn write_snapshot(snap: &KrisixSnapshot<'_>, w: &mut ByteWriter<'_>) -> Result<(
                     }
                     // Exclude derived `lease_slot`; emit authoritative `lease_id` only!
                     w.u64(exec.lease_id)?;
-                    w.u8(match exec.status {
-                        TaskStatus::Running => 0,
-                        TaskStatus::Success => 1,
-                        TaskStatus::Failure => 2,
-                    })?;
                 }
             }
         }
         for k in 0..snap.transient_stride {
-            let e = snap.transient_slots[i * snap.transient_stride + k];
-            w.u64(e.stamp.0)?;
-            w.slot_value(e.value)?;
+            w.slot_value(snap.transient_slots[i * snap.transient_stride + k])?;
         }
         for k in 0..snap.persistent_stride {
             w.slot_value(snap.persistent_slots[i * snap.persistent_stride + k])?;
@@ -1275,12 +1268,6 @@ pub fn decode_snapshot_payload_into(
                         _ => return Err(KrisixError::Wire(WireError::InvalidFlags)),
                     };
                     let lease_id = r.u64()?;
-                    let status = match r.u8()? {
-                        0 => TaskStatus::Running,
-                        1 => TaskStatus::Success,
-                        2 => TaskStatus::Failure,
-                        _ => return Err(KrisixError::Wire(WireError::InvalidFlags)),
-                    };
                     Some(ActiveExecution {
                         execution_id,
                         activation_id,
@@ -1293,17 +1280,13 @@ pub fn decode_snapshot_payload_into(
                         deadline,
                         lease_slot: NO_LEASE_SLOT,
                         lease_id,
-                        status,
                     })
                 }
                 _ => return Err(KrisixError::Wire(WireError::InvalidFlags)),
             };
         }
         for k in 0..transient_stride {
-            dst.transient_slots[i * transient_stride + k] = TransientSlotEntry {
-                stamp: ActivationId(r.u64()?),
-                value: r.slot_value()?,
-            };
+            dst.transient_slots[i * transient_stride + k] = r.slot_value()?;
         }
         for k in 0..persistent_stride {
             dst.persistent_slots[i * persistent_stride + k] = r.slot_value()?;
