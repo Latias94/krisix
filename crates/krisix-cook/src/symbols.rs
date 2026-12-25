@@ -139,13 +139,19 @@ impl DebugSymbolTable {
         };
         let scope_name = scope.and_then(|s| self.scope_name(s)).map(String::from);
         let action_name = action.and_then(|a| self.action_name(a)).map(String::from);
+        let scope_disp = match (&scope_name, scope) {
+            (Some(name), _) => name.clone(),
+            (None, Some(s)) => format!("#{}", s.0),
+            (None, None) => String::from("-"),
+        };
+        let action_disp = match (&action_name, action) {
+            (Some(name), _) => name.clone(),
+            (None, Some(a)) => format!("#{}", a.0),
+            (None, None) => String::from("-"),
+        };
         let summary = format!(
             "tick={} agent={} stage={} scope={} action={}",
-            event.tick.0,
-            event.agent.0,
-            stage,
-            scope_name.as_deref().unwrap_or("-"),
-            action_name.as_deref().unwrap_or("-"),
+            event.tick.0, event.agent.0, stage, scope_disp, action_disp,
         );
         HydratedTrace {
             tick: event.tick.0,
@@ -316,6 +322,37 @@ impl serde::Serialize for DebugSymbolTable {
 }
 
 #[cfg(feature = "serde")]
+struct UniqueU16Map(BTreeMap<u16, String>);
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for UniqueU16Map {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct UniqueMapVisitor;
+        impl<'de> serde::de::Visitor<'de> for UniqueMapVisitor {
+            type Value = UniqueU16Map;
+
+            fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                f.write_str("a map of unique u16 IDs to symbol names")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut out = BTreeMap::new();
+                while let Some((k, v)) = map.next_entry::<u16, String>()? {
+                    if out.insert(k, v).is_some() {
+                        return Err(serde::de::Error::custom(format!("duplicate symbol ID {k}")));
+                    }
+                }
+                Ok(UniqueU16Map(out))
+            }
+        }
+        deserializer.deserialize_map(UniqueMapVisitor)
+    }
+}
+
+#[cfg(feature = "serde")]
 impl<'de> serde::Deserialize<'de> for DebugSymbolTable {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct TableVisitor;
@@ -323,46 +360,124 @@ impl<'de> serde::Deserialize<'de> for DebugSymbolTable {
             type Value = DebugSymbolTable;
 
             fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-                f.write_str("a map representing DebugSymbolTable")
+                f.write_str("a map or 6-field sequence representing DebugSymbolTable")
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let scopes: UniqueU16Map = seq
+                    .next_element()?
+                    .ok_or_else(|| serde::de::Error::invalid_length(0, &self))?;
+                let actions: UniqueU16Map = seq
+                    .next_element()?
+                    .ok_or_else(|| serde::de::Error::invalid_length(1, &self))?;
+                let quota_pools: UniqueU16Map = seq
+                    .next_element()?
+                    .ok_or_else(|| serde::de::Error::invalid_length(2, &self))?;
+                let transient_slots: UniqueU16Map = seq
+                    .next_element()?
+                    .ok_or_else(|| serde::de::Error::invalid_length(3, &self))?;
+                let persistent_slots: UniqueU16Map = seq
+                    .next_element()?
+                    .ok_or_else(|| serde::de::Error::invalid_length(4, &self))?;
+                let inputs: UniqueU16Map = seq
+                    .next_element()?
+                    .ok_or_else(|| serde::de::Error::invalid_length(5, &self))?;
+                Ok(DebugSymbolTable {
+                    scopes: scopes.0.into_iter().map(|(k, v)| (ScopeId(k), v)).collect(),
+                    actions: actions
+                        .0
+                        .into_iter()
+                        .map(|(k, v)| (ActionId(k), v))
+                        .collect(),
+                    quota_pools: quota_pools
+                        .0
+                        .into_iter()
+                        .map(|(k, v)| (PoolId(k), v))
+                        .collect(),
+                    transient_slots: transient_slots.0,
+                    persistent_slots: persistent_slots.0,
+                    inputs: inputs
+                        .0
+                        .into_iter()
+                        .map(|(k, v)| (InputKey(k), v))
+                        .collect(),
+                })
             }
 
             fn visit_map<A: serde::de::MapAccess<'de>>(
                 self,
                 mut map: A,
             ) -> Result<Self::Value, A::Error> {
-                let mut table = DebugSymbolTable::default();
+                let mut scopes: Option<BTreeMap<ScopeId, String>> = None;
+                let mut actions: Option<BTreeMap<ActionId, String>> = None;
+                let mut quota_pools: Option<BTreeMap<PoolId, String>> = None;
+                let mut transient_slots: Option<BTreeMap<u16, String>> = None;
+                let mut persistent_slots: Option<BTreeMap<u16, String>> = None;
+                let mut inputs: Option<BTreeMap<InputKey, String>> = None;
                 while let Some(key) = map.next_key::<String>()? {
                     match key.as_str() {
                         "scopes" => {
-                            let raw: BTreeMap<u16, String> = map.next_value()?;
-                            table.scopes = raw.into_iter().map(|(k, v)| (ScopeId(k), v)).collect();
+                            if scopes.is_some() {
+                                return Err(serde::de::Error::duplicate_field("scopes"));
+                            }
+                            let raw: UniqueU16Map = map.next_value()?;
+                            scopes =
+                                Some(raw.0.into_iter().map(|(k, v)| (ScopeId(k), v)).collect());
                         }
                         "actions" => {
-                            let raw: BTreeMap<u16, String> = map.next_value()?;
-                            table.actions =
-                                raw.into_iter().map(|(k, v)| (ActionId(k), v)).collect();
+                            if actions.is_some() {
+                                return Err(serde::de::Error::duplicate_field("actions"));
+                            }
+                            let raw: UniqueU16Map = map.next_value()?;
+                            actions =
+                                Some(raw.0.into_iter().map(|(k, v)| (ActionId(k), v)).collect());
                         }
                         "quota_pools" => {
-                            let raw: BTreeMap<u16, String> = map.next_value()?;
-                            table.quota_pools =
-                                raw.into_iter().map(|(k, v)| (PoolId(k), v)).collect();
+                            if quota_pools.is_some() {
+                                return Err(serde::de::Error::duplicate_field("quota_pools"));
+                            }
+                            let raw: UniqueU16Map = map.next_value()?;
+                            quota_pools =
+                                Some(raw.0.into_iter().map(|(k, v)| (PoolId(k), v)).collect());
                         }
                         "transient_slots" => {
-                            table.transient_slots = map.next_value()?;
+                            if transient_slots.is_some() {
+                                return Err(serde::de::Error::duplicate_field("transient_slots"));
+                            }
+                            let raw: UniqueU16Map = map.next_value()?;
+                            transient_slots = Some(raw.0);
                         }
                         "persistent_slots" => {
-                            table.persistent_slots = map.next_value()?;
+                            if persistent_slots.is_some() {
+                                return Err(serde::de::Error::duplicate_field("persistent_slots"));
+                            }
+                            let raw: UniqueU16Map = map.next_value()?;
+                            persistent_slots = Some(raw.0);
                         }
                         "inputs" => {
-                            let raw: BTreeMap<u16, String> = map.next_value()?;
-                            table.inputs = raw.into_iter().map(|(k, v)| (InputKey(k), v)).collect();
+                            if inputs.is_some() {
+                                return Err(serde::de::Error::duplicate_field("inputs"));
+                            }
+                            let raw: UniqueU16Map = map.next_value()?;
+                            inputs =
+                                Some(raw.0.into_iter().map(|(k, v)| (InputKey(k), v)).collect());
                         }
                         _ => {
                             let _ = map.next_value::<serde::de::IgnoredAny>()?;
                         }
                     }
                 }
-                Ok(table)
+                Ok(DebugSymbolTable {
+                    scopes: scopes.unwrap_or_default(),
+                    actions: actions.unwrap_or_default(),
+                    quota_pools: quota_pools.unwrap_or_default(),
+                    transient_slots: transient_slots.unwrap_or_default(),
+                    persistent_slots: persistent_slots.unwrap_or_default(),
+                    inputs: inputs.unwrap_or_default(),
+                })
             }
         }
         deserializer.deserialize_struct(

@@ -30,10 +30,18 @@ DIRECT = {
 }
 COOK_OPTIONAL = {SPATIAL, HTN, "serde"}
 COOK_FEATURES = {
-    "default": {"std"}, "std": {"alloc", "krisix/std", "serde?/std"},
-    "alloc": {"krisix/alloc"}, "serde": {"alloc", "dep:serde"},
-    "spatial": {"dep:krisix-spatial"}, "htn": {"dep:krisix-htn"},
+    "default": {"std"},
+    "std": {"alloc", "krisix/std", "krisix-spatial?/std", "krisix-htn?/std", "serde?/std"},
+    "alloc": {"krisix/alloc", "krisix-spatial?/alloc", "krisix-htn?/alloc"},
+    "serde": {"alloc", "dep:serde"},
+    "spatial": {"dep:krisix-spatial"},
+    "htn": {"dep:krisix-htn"},
 }
+ORACLE_REF_MODULES = ("reference.rs", "m1_ref.rs", "m2_ref.rs", "m3_ref.rs")
+ORACLE_REF_FORBIDDEN = re.compile(
+    r"\b(?:use|extern\s+crate)\s+(?:krisix(?:_spatial|_htn|_cook)?|verim)\b|"
+    r"\b(?:krisix(?:_spatial|_htn|_cook)?|verim)\s*::"
+)
 
 
 def metadata(*options: str) -> dict:
@@ -55,6 +63,9 @@ def check_dag(packages: list[dict]) -> list[str]:
         # Cargo reports the original package name even when the import is renamed.
         edges[name] = {d["name"] for d in deps} & MEMBERS
         if name not in PUBLISHED:
+            missing_oracle = PUBLISHED - edges[name]
+            if missing_oracle:
+                errors.append(f"{name}: oracle must depend on all published crates, missing {sorted(missing_oracle)}")
             continue
         if len(deps) != len(DIRECT[name]) or {d["name"] for d in deps} != DIRECT[name]:
             errors.append(f"{name}: expected direct dependencies {sorted(DIRECT[name])}")
@@ -126,6 +137,8 @@ def check_tree(root: str, mode: str, tree: str) -> list[str]:
             allowed = {"pure"} if name == "blake3" else set()
             if name == root and mode == "default":
                 allowed.add("default")
+            if mode == "alloc only" and name in RUNTIME:
+                allowed.add("alloc")
             if enabled != allowed:
                 errors.append(f"{root} ({mode}): unexpected {name} features {sorted(enabled)}")
     missing = {root, CORE, "verim", "blake3"} - seen
@@ -137,7 +150,11 @@ def check_tree(root: str, mode: str, tree: str) -> list[str]:
 def isolated_trees() -> list[str]:
     errors = []
     for root in sorted(RUNTIME):
-        for mode, options in [("default", []), ("no defaults", ["--no-default-features"])]:
+        for mode, options in [
+            ("default", []),
+            ("no defaults", ["--no-default-features"]),
+            ("alloc only", ["--no-default-features", "--features", "alloc"]),
+        ]:
             tree = subprocess.check_output([
                 "cargo", "tree", "--offline", "-p", root, *options, "--edges", "normal",
                 "--target", "all", "--prefix", "none", "--no-dedupe", "--format", "{p}|{f}",
@@ -214,11 +231,37 @@ def mask_literals(source: str) -> str:
 
 def code_only(source: str) -> str:
     code = mask_literals(source)
-    # Skip exactly one item, keeping neighboring production code visible.
+    # Skip item-level #[cfg(test)] items while never letting parameter-level
+    # attributes inside `(...)` swallow the enclosing production function body.
     pos = 0
     while match := CFG.search(code, pos):
         if not requires_test(match[1]):
             pos = match.end()
+            continue
+        paren_depth = 0
+        for ch in code[:match.start()]:
+            if ch == "(":
+                paren_depth += 1
+            elif ch == ")":
+                paren_depth = max(0, paren_depth - 1)
+        if paren_depth > 0:
+            # Attribute is inside a parameter/argument list: skip only up to the comma or `)`.
+            end_i = match.end()
+            sub = 0
+            for i in range(match.end(), len(code)):
+                ch = code[i]
+                if ch in "[{(":
+                    sub += 1
+                elif ch in "]})":
+                    if sub == 0 and ch == ")":
+                        end_i = i
+                        break
+                    sub = max(0, sub - 1)
+                elif sub == 0 and ch == ",":
+                    end_i = i + 1
+                    break
+            code = code[:match.start()] + blank(code[match.start():end_i]) + code[end_i:]
+            pos = end_i
             continue
         depth = 0
         for i in range(match.end(), len(code)):
@@ -309,13 +352,26 @@ def check_files() -> list[str]:
                     continue
             errors.extend(scan(str(path.relative_to(ROOT)), source, name in RUNTIME,
                                path == src / "lib.rs"))
+    oracle_src = ROOT / "crates" / ORACLE / "src"
+    for ref_name in ORACLE_REF_MODULES:
+        ref_path = oracle_src / ref_name
+        if not ref_path.is_file():
+            errors.append(f"{ORACLE}: missing reference module {ref_name}")
+            continue
+        ref_code = code_only(ref_path.read_text(encoding="utf-8"))
+        for match in ORACLE_REF_FORBIDDEN.finditer(ref_code):
+            line = ref_code.count("\n", 0, match.start()) + 1
+            errors.append(f"{ref_path.relative_to(ROOT)}:{line}: reference oracle must stay independent of production crates")
     agents = ROOT / "AGENTS.md"
     if not agents.exists() or len(agents.read_text(encoding="utf-8").splitlines()) > 150:
         errors.append("AGENTS.md must exist and fit within 150 lines")
+    scan_exts = {".md", ".mdx", ".rst", ".txt", ".rs", ".toml", ".yml", ".yaml", ".py", ".html"}
     for path in ROOT.rglob("*"):
-        if path.suffix.lower() not in {".md", ".mdx", ".rst", ".txt"} or not path.is_file():
+        if path.suffix.lower() not in scan_exts or not path.is_file():
             continue
-        if ".git" in path.parts:
+        if any(part in {".git", "target"} for part in path.parts):
+            continue
+        if path == Path(__file__).resolve():
             continue
         for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
             if PRIVATE.search(line):
@@ -345,7 +401,8 @@ def self_test() -> None:
                 "#[cfg(all(any(test, unix), windows))] fn f() { x.sin() }",
                 "#[cfg(all(test, any(unix, windows)))] mod t; x.recip()",
                 "mem /*x*/ ::forget(x)", "process::abort()", "pub mod __private {}",
-                "#[cfg(test)] mod t {} unsafe {}", "#[cfg(test)] mod t; x.hypot(y)"]:
+                "#[cfg(test)] mod t {} unsafe {}", "#[cfg(test)] mod t; x.hypot(y)",
+                "fn prod(#[cfg(test)] _dbg: bool) { core::mem::forget(1); }"]:
         assert scan("bad", bad, True), bad
     assert scan("cook", "unsafe fn x() {}", False)
     assert len(scan("attrs", "// #![no_std]", True, True)) == 2
@@ -366,6 +423,12 @@ def self_test() -> None:
     tree = "krisix-htn v0.1|default\nkrisix v0.1|\nverim v0.3|\nblake3 v1.8|pure"
     assert not check_tree(HTN, "default", tree)
     assert not check_tree(HTN, "no defaults", tree.replace("|default", "|"))
+    assert not check_tree(
+        HTN, "alloc only", "krisix-htn v0.1|alloc\nkrisix v0.1|alloc\nverim v0.3|\nblake3 v1.8|pure"
+    )
+    assert check_tree(
+        HTN, "alloc only", "krisix-htn v0.1|alloc\nkrisix v0.1|alloc\nverim v0.3|std\nblake3 v1.8|pure"
+    )
     assert check_tree(HTN, "no defaults", tree)
     assert check_tree(HTN, "default", tree.replace("krisix v0.1|", "krisix v0.1|std"))
     for leak in ["verim v0.3|std", "blake3 v1.8|pure,std", "krisix v0.1|alloc,std",

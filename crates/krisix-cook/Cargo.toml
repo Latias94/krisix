@@ -14,8 +14,14 @@ repository.workspace = true
 
 [features]
 default = ["std"]
-alloc = ["krisix/alloc"]
-std = ["alloc", "krisix/std", "serde?/std"]
+alloc = ["krisix/alloc", "krisix-spatial?/alloc", "krisix-htn?/alloc"]
+std = [
+    "alloc",
+    "krisix/std",
+    "krisix-spatial?/std",
+    "krisix-htn?/std",
+    "serde?/std",
+]
 spatial = ["dep:krisix-spatial"]
 htn = ["dep:krisix-htn"]
 serde = ["alloc", "dep:serde"]

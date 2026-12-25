@@ -304,6 +304,7 @@ impl<'a> CompiledDomain<'a> {
     }
 }
 
+#[cfg(feature = "alloc")]
 impl CompiledDomain<'static> {
     /// Validate and allocate an owned [CompiledDomain].
     pub fn bind_owned(spec: DomainSpec<'_>) -> Result<Self, HtnError> {
@@ -457,25 +458,7 @@ fn validate_spec(spec: &DomainSpec<'_>) -> Result<usize, HtnError> {
 }
 
 fn hash_target_key(tk: TargetKey, h: &mut CanonicalHasher) {
-    match tk {
-        TargetKey::None => h.update(&[0]),
-        TargetKey::Entity(id) => {
-            h.update(&[1]);
-            h.update(&id.to_le_bytes());
-        }
-        TargetKey::Cell(c) => {
-            h.update(&[2]);
-            h.update(&c.chunk_x.to_le_bytes());
-            h.update(&c.chunk_y.to_le_bytes());
-            h.update(&c.floor.to_le_bytes());
-            h.update(&c.local_x.to_le_bytes());
-            h.update(&c.local_y.to_le_bytes());
-        }
-        TargetKey::Slot(s) => {
-            h.update(&[3]);
-            h.update(&s.0.to_le_bytes());
-        }
-    }
+    h.update_target_key(tk);
 }
 
 pub(crate) fn hash_fact_value(v: FactValue, h: &mut CanonicalHasher) {

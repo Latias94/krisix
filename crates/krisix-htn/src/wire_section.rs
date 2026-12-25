@@ -3,6 +3,7 @@
 //!
 //! All encoding and checkpoint decoding paths are `#![no_std]` and zero-allocation.
 
+#[cfg(feature = "alloc")]
 use alloc::vec::Vec;
 
 use krisix::{
@@ -12,12 +13,14 @@ use krisix::{
     wire::WireError,
 };
 
+#[cfg(feature = "alloc")]
 use crate::{
-    EffectType, FactKey, FactKind, FactValue, HtnError, PlanOutcome, PlannerLimits,
-    domain::{
-        CompiledDomain, DomainSpec, FactCondition, FactDef, FactEffect, FactEffectOp, MethodDef,
-        TaskDef, TaskId,
-    },
+    EffectType, FactKind,
+    domain::{DomainSpec, FactDef, FactEffect, MethodDef},
+};
+use crate::{
+    FactKey, FactValue, HtnError, PlanOutcome, PlannerLimits,
+    domain::{CompiledDomain, FactCondition, FactEffectOp, TaskDef, TaskId},
     planner::{HtnSnapshot, PlanStep, SearchFrame, StackTask, UndoEntry},
 };
 
@@ -370,6 +373,7 @@ pub fn encode_domain_payload(
 }
 
 /// Decode, validate, and bind an owned [CompiledDomain] from a `SectionKind::HTN_DOMAIN` payload.
+#[cfg(feature = "alloc")]
 pub fn decode_domain_payload_owned(payload: &[u8]) -> Result<CompiledDomain<'static>, HtnError> {
     let mut r = ByteReader::new(payload);
     let expected_hash = r.take::<32>()?;

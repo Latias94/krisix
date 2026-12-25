@@ -62,7 +62,9 @@ pub(crate) fn lower_builder(builder: BrainBuilder) -> Result<BuiltBrain, CookErr
         let mut depth = 0u16;
         while let Some(pid) = cursor {
             depth = depth.checked_add(1).ok_or(CookError::InvalidBrain)?;
-            if usize::from(depth) > scope_count {
+            if usize::from(depth) > krisix::brain::MAX_SCOPE_DEPTH
+                || usize::from(depth) > scope_count
+            {
                 return Err(CookError::InvalidBrain);
             }
             let parent = builder

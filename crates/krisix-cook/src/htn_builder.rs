@@ -182,49 +182,45 @@ impl HtnDomainBuilder {
         Self::default()
     }
 
-    fn alloc_fact_key(&mut self) -> FactKey {
-        match u16::try_from(self.facts.len()) {
-            Ok(id) => FactKey(id),
-            Err(_) => {
-                self.overflowed = true;
-                FactKey(u16::MAX)
-            }
+    fn alloc_fact_key(&mut self) -> Option<FactKey> {
+        if self.overflowed || self.facts.len() >= usize::from(u16::MAX) {
+            self.overflowed = true;
+            return None;
         }
+        Some(FactKey(self.facts.len() as u16))
     }
 
-    fn alloc_task_id(&mut self) -> TaskId {
-        match u16::try_from(self.tasks.len()) {
-            Ok(id) => TaskId(id),
-            Err(_) => {
-                self.overflowed = true;
-                TaskId(u16::MAX)
-            }
+    fn alloc_task_id(&mut self) -> Option<TaskId> {
+        if self.overflowed || self.tasks.len() >= usize::from(u16::MAX) {
+            self.overflowed = true;
+            return None;
         }
+        Some(TaskId(self.tasks.len() as u16))
     }
 
     /// Declare a boolean fact slot.
     pub fn add_bool_fact(&mut self, name: impl Into<String>, default: bool) -> FactHandle {
-        let key = self.alloc_fact_key();
+        let Some(key) = self.alloc_fact_key() else {
+            return FactHandle(FactKey(u16::MAX));
+        };
         self.facts.push(FactDef {
             kind: FactKind::Bool,
             default: FactValue::Bool(default),
         });
-        if !self.overflowed {
-            self.fact_names.insert(key, name.into());
-        }
+        self.fact_names.insert(key, name.into());
         FactHandle(key)
     }
 
     /// Declare an integer fact slot.
     pub fn add_int_fact(&mut self, name: impl Into<String>, default: i32) -> FactHandle {
-        let key = self.alloc_fact_key();
+        let Some(key) = self.alloc_fact_key() else {
+            return FactHandle(FactKey(u16::MAX));
+        };
         self.facts.push(FactDef {
             kind: FactKind::Integer,
             default: FactValue::Integer(default),
         });
-        if !self.overflowed {
-            self.fact_names.insert(key, name.into());
-        }
+        self.fact_names.insert(key, name.into());
         FactHandle(key)
     }
 
@@ -234,39 +230,39 @@ impl HtnDomainBuilder {
         name: impl Into<String>,
         default: NormalizedScore,
     ) -> FactHandle {
-        let key = self.alloc_fact_key();
+        let Some(key) = self.alloc_fact_key() else {
+            return FactHandle(FactKey(u16::MAX));
+        };
         self.facts.push(FactDef {
             kind: FactKind::Score,
             default: FactValue::Score(default),
         });
-        if !self.overflowed {
-            self.fact_names.insert(key, name.into());
-        }
+        self.fact_names.insert(key, name.into());
         FactHandle(key)
     }
 
     /// Declare a target fact slot.
     pub fn add_target_fact(&mut self, name: impl Into<String>, default: TargetKey) -> FactHandle {
-        let key = self.alloc_fact_key();
+        let Some(key) = self.alloc_fact_key() else {
+            return FactHandle(FactKey(u16::MAX));
+        };
         self.facts.push(FactDef {
             kind: FactKind::Target,
             default: FactValue::Target(default),
         });
-        if !self.overflowed {
-            self.fact_names.insert(key, name.into());
-        }
+        self.fact_names.insert(key, name.into());
         FactHandle(key)
     }
 
     /// Declare a compound task (attach methods afterward via [Self::add_method]).
     pub fn add_compound(&mut self, name: impl Into<String>) -> TaskHandle {
-        let id = self.alloc_task_id();
+        let Some(id) = self.alloc_task_id() else {
+            return TaskHandle(TaskId(u16::MAX));
+        };
         self.tasks.push(TaskDraft::Compound(CompoundDraft {
             methods: Vec::new(),
         }));
-        if !self.overflowed {
-            self.task_names.insert(id, name.into());
-        }
+        self.task_names.insert(id, name.into());
         TaskHandle(id)
     }
 
@@ -287,7 +283,9 @@ impl HtnDomainBuilder {
 
     /// Declare a primitive task bound to a Core [ActionId].
     pub fn add_primitive(&mut self, name: impl Into<String>, draft: PrimitiveDraft) -> TaskHandle {
-        let id = self.alloc_task_id();
+        let Some(id) = self.alloc_task_id() else {
+            return TaskHandle(TaskId(u16::MAX));
+        };
         self.tasks.push(TaskDraft::Primitive {
             action: draft.action,
             default_target: draft.default_target,
@@ -296,19 +294,17 @@ impl HtnDomainBuilder {
             exec_conds: draft.exec_conds,
             effects: draft.effects,
         });
-        if !self.overflowed {
-            self.task_names.insert(id, name.into());
-        }
+        self.task_names.insert(id, name.into());
         TaskHandle(id)
     }
 
     /// Declare an explicit `PausePlan` continuation boundary task.
     pub fn add_pause_plan(&mut self, name: impl Into<String>) -> TaskHandle {
-        let id = self.alloc_task_id();
+        let Some(id) = self.alloc_task_id() else {
+            return TaskHandle(TaskId(u16::MAX));
+        };
         self.tasks.push(TaskDraft::PausePlan);
-        if !self.overflowed {
-            self.task_names.insert(id, name.into());
-        }
+        self.task_names.insert(id, name.into());
         TaskHandle(id)
     }
 

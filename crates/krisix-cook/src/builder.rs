@@ -296,11 +296,11 @@ impl BrainBuilder {
         capacity: u32,
         keyed_by_target_slot: bool,
     ) -> PoolHandle {
-        let Ok(raw) = u16::try_from(self.quota_pools.len()) else {
+        if self.quota_pools.len() >= usize::from(u16::MAX) {
             self.overflowed = true;
             return PoolHandle(PoolId(u16::MAX));
-        };
-        let id = PoolId(raw);
+        }
+        let id = PoolId(self.quota_pools.len() as u16);
         self.quota_pools.push(PoolDraft {
             id,
             capacity,
@@ -312,10 +312,11 @@ impl BrainBuilder {
 
     /// Declare a generation-stamped transient slot reset on every scope entry.
     pub fn add_transient_slot(&mut self, name: &str, initial: SlotValue) -> TransientSlotHandle {
-        let Ok(idx) = u16::try_from(self.transient_slots.len()) else {
+        if self.transient_slots.len() >= usize::from(u16::MAX) {
             self.overflowed = true;
             return TransientSlotHandle(u16::MAX);
-        };
+        }
+        let idx = self.transient_slots.len() as u16;
         self.transient_slots.push(SlotDef { initial });
         self.symbols.transient_slots.insert(idx, String::from(name));
         TransientSlotHandle(idx)
@@ -323,10 +324,11 @@ impl BrainBuilder {
 
     /// Declare a persistent slot retained across scope entries.
     pub fn add_persistent_slot(&mut self, name: &str, initial: SlotValue) -> PersistentSlotHandle {
-        let Ok(idx) = u16::try_from(self.persistent_slots.len()) else {
+        if self.persistent_slots.len() >= usize::from(u16::MAX) {
             self.overflowed = true;
             return PersistentSlotHandle(u16::MAX);
-        };
+        }
+        let idx = self.persistent_slots.len() as u16;
         self.persistent_slots.push(SlotDef { initial });
         self.symbols
             .persistent_slots
@@ -359,11 +361,11 @@ impl BrainBuilder {
 
     /// Register a new action and return its typed handle.
     pub fn add_action(&mut self, name: &str, draft: ActionDraft) -> ActionHandle {
-        let Ok(raw) = u16::try_from(self.actions.len()) else {
+        if self.actions.len() >= usize::from(u16::MAX) {
             self.overflowed = true;
             return ActionHandle(ActionId(u16::MAX));
-        };
-        let id = ActionId(raw);
+        }
+        let id = ActionId(self.actions.len() as u16);
         self.actions.push(draft);
         self.symbols.actions.insert(id, String::from(name));
         ActionHandle(id)
@@ -376,11 +378,11 @@ impl BrainBuilder {
         parent: Option<ScopeHandle>,
         unhandled_completion: UnhandledCompletionPolicy,
     ) -> ScopeHandle {
-        let Ok(raw) = u16::try_from(self.scopes.len()) else {
+        if self.scopes.len() >= usize::from(u16::MAX) {
             self.overflowed = true;
             return ScopeHandle(ScopeId(u16::MAX));
-        };
-        let id = ScopeId(raw);
+        }
+        let id = ScopeId(self.scopes.len() as u16);
         if self.root_scope.is_none() {
             self.root_scope = Some(id);
         }
@@ -430,10 +432,11 @@ impl BrainBuilder {
         slot_writes: &[SlotWrite],
     ) {
         if let Some(s) = self.scopes.get_mut(usize::from(from.0.0)) {
-            let Ok(declaration_order) = u16::try_from(s.transitions.len()) else {
+            if s.transitions.len() >= usize::from(u16::MAX) {
                 self.overflowed = true;
                 return;
-            };
+            }
+            let declaration_order = s.transitions.len() as u16;
             s.transitions.push(TransitionDraft {
                 from: from.0,
                 to: to.0,

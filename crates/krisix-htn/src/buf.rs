@@ -1,14 +1,14 @@
 //! `#![no_std]` buffer wrapper supporting borrowed slices and fixed-capacity owned `Box<[T]>`.
 
-use alloc::sync::Arc;
 #[cfg(feature = "alloc")]
-use alloc::{boxed::Box, vec};
+use alloc::{boxed::Box, sync::Arc, vec};
 use core::ops::{Deref, DerefMut};
 
 /// Fixed-capacity read-only buffer backed by either a borrowed slice or an owned `Arc<[T]>`.
 #[derive(Debug, Clone)]
 pub(crate) enum RoBuf<'a, T> {
     Borrowed(&'a [T]),
+    #[cfg(feature = "alloc")]
     Owned(Arc<[T]>),
 }
 
@@ -19,6 +19,7 @@ impl<'a, T> RoBuf<'a, T> {
     }
 }
 
+#[cfg(feature = "alloc")]
 impl<T: Clone> RoBuf<'static, T> {
     #[inline]
     pub(crate) fn owned_from_slice(slice: &[T]) -> Self {
@@ -33,6 +34,7 @@ impl<T> Deref for RoBuf<'_, T> {
     fn deref(&self) -> &[T] {
         match self {
             Self::Borrowed(s) => s,
+            #[cfg(feature = "alloc")]
             Self::Owned(b) => b,
         }
     }

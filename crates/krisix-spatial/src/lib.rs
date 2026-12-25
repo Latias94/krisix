@@ -228,21 +228,7 @@ fn hash_cell_key(c: CellKey, h: &mut CanonicalHasher) {
 }
 
 fn hash_target_key(tk: TargetKey, h: &mut CanonicalHasher) {
-    match tk {
-        TargetKey::None => h.update(&[0]),
-        TargetKey::Entity(id) => {
-            h.update(&[1]);
-            h.update(&id.to_le_bytes());
-        }
-        TargetKey::Cell(c) => {
-            h.update(&[2]);
-            hash_cell_key(c, h);
-        }
-        TargetKey::Slot(s) => {
-            h.update(&[3]);
-            h.update(&s.0.to_le_bytes());
-        }
-    }
+    h.update_target_key(tk);
 }
 
 #[cfg(all(test, feature = "alloc"))]

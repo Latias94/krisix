@@ -22,7 +22,7 @@
 //! | --- | --- | --- |
 //! | `std` | **on** | Implies `alloc`. |
 //! | `alloc` | via `std` | Enables builders, `cook_brain`, `cook_bundle`, `decode_bundle`, and `symbols`. |
-//! | `spatial` | off | Enables `SPATIAL_GRID` / `SPATIAL_GRAPH` sections in `BundleExtras` and `DecodedBundle`. |
+//! | `spatial` | off | Enables `SPATIAL_GRID` sections in `BundleExtras`, `DecodeOptions`, and `DecodedBundle`. |
 //! | `htn` | off | Enables `htn_builder` and cross-validated `HTN_DOMAIN` bundle sections. |
 //! | `serde` | off | Adds `serde` traits on `CookedBrain`, `DebugSymbolTable`, and `HydratedTrace`. |
 //!
@@ -63,15 +63,8 @@
 //!         .with_symbols(true),
 //! )?;
 //!
-//! // 3. Decode the bundle in one pass at runtime.
-//! let decoded = decode_bundle(
-//!     &cooked.0,
-//!     &WireLimits::default(),
-//!     #[cfg(feature = "spatial")]
-//!     krisix_spatial::FieldLayoutSkew(0),
-//!     #[cfg(feature = "spatial")]
-//!     4,
-//! )?;
+//! // 3. Decode the bundle in one pass at runtime (fixed arity across all feature sets).
+//! let decoded = decode_bundle(&cooked.0, &WireLimits::default(), DecodeOptions::new())?;
 //! assert_eq!(decoded.brain.hash(), built.brain.hash());
 //! assert_eq!(
 //!     decoded.symbols.as_ref().unwrap().input_name(InputKey(0)),
@@ -249,7 +242,7 @@ pub mod prelude {
     };
     #[cfg(feature = "alloc")]
     pub use crate::{
-        BundleExtras, CookedBrain, DecodedBundle,
+        BundleExtras, CookedBrain, DecodeOptions, DecodedBundle,
         builder::{
             ActionDraft, ActionHandle, BrainBuilder, BuiltBrain, LutHandle, PersistentSlotHandle,
             PoolHandle, ScopeHandle, TransientSlotHandle,
@@ -381,12 +374,100 @@ pub struct DecodedBundle {
     pub symbols: Option<symbols::DebugSymbolTable>,
 }
 
+/// Local host options for [decode_bundle] (keeps arity fixed across Cargo feature combinations).
+#[cfg(feature = "alloc")]
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DecodeOptions {
+    /// Local host physical tile layout skew applied if a `SectionKind::SPATIAL_GRID` section is present.
+    #[cfg(feature = "spatial")]
+    pub spatial_skew: krisix_spatial::FieldLayoutSkew,
+    /// Local host Tile-CoW page pool budget applied if a `SectionKind::SPATIAL_GRID` section is present.
+    #[cfg(feature = "spatial")]
+    pub spatial_tile_pool_pages: usize,
+}
+
+#[cfg(feature = "alloc")]
+impl Default for DecodeOptions {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(feature = "alloc")]
+impl DecodeOptions {
+    /// Create default decode options (`FieldLayoutSkew(0)` and `0` pool pages when `spatial` is enabled).
+    pub const fn new() -> Self {
+        Self {
+            #[cfg(feature = "spatial")]
+            spatial_skew: krisix_spatial::FieldLayoutSkew(0),
+            #[cfg(feature = "spatial")]
+            spatial_tile_pool_pages: 0,
+        }
+    }
+
+    /// Supply local host physical storage parameters for decoding a `SectionKind::SPATIAL_GRID` section.
+    #[cfg(feature = "spatial")]
+    pub const fn with_spatial(
+        mut self,
+        skew: krisix_spatial::FieldLayoutSkew,
+        tile_pool_pages: usize,
+    ) -> Self {
+        self.spatial_skew = skew;
+        self.spatial_tile_pool_pages = tile_pool_pages;
+        self
+    }
+}
+
+/// Shared cross-asset validator verifying that every HTN primitive task matches its bound Core
+/// action's existence, `targeted` contract, and `keyed_by_target_slot` quota-pool requirement.
+#[cfg(all(feature = "alloc", feature = "htn"))]
+fn validate_htn_against_brain(
+    brain: &krisix::brain::CompiledBrain<'_>,
+    facts: &[krisix_htn::domain::FactDef],
+    tasks: &[krisix_htn::domain::TaskDef],
+) -> Result<(), CookError> {
+    for task in tasks {
+        if let krisix_htn::domain::TaskDef::Primitive {
+            action,
+            default_target,
+            target_fact,
+            ..
+        } = *task
+        {
+            let Some(act_def) = brain.actions().get(usize::from(action.0)) else {
+                return Err(CookError::InvalidBrain);
+            };
+            if let Some(fk) = target_fact {
+                let Some(fdef) = facts.get(usize::from(fk.0)) else {
+                    return Err(CookError::InvalidBrain);
+                };
+                if fdef.kind != krisix_htn::FactKind::Target || !act_def.targeted {
+                    return Err(CookError::InvalidBrain);
+                }
+            } else {
+                if act_def.targeted != (default_target != krisix::identity::TargetKey::None) {
+                    return Err(CookError::InvalidBrain);
+                }
+                if let Some(pool_id) = act_def.quota_pool
+                    && let Some(pool) = brain.quota_pools().get(usize::from(pool_id.0))
+                    && pool.keyed_by_target_slot
+                    && !matches!(default_target, krisix::identity::TargetKey::Slot(_))
+                {
+                    return Err(CookError::InvalidBrain);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Cook a full `KRISIXBN v1` asset bundle containing Core brain plus optional Spatial, HTN, and
 /// debug symbol sections in strictly ascending `SectionKind` directory order.
 ///
 /// When `htn` is enabled and `extras.htn_domain` is present, validates cross-asset consistency:
 /// every HTN primitive task's `ActionId` must exist in `built.brain` and satisfy its `targeted`
-/// contract (static `default_target` or dynamic `FactKind::Target` binding).
+/// and `keyed_by_target_slot` quota-pool contracts.
 #[cfg(feature = "alloc")]
 pub fn cook_bundle(
     built: &builder::BuiltBrain,
@@ -394,30 +475,7 @@ pub fn cook_bundle(
 ) -> Result<CookedBrain, CookError> {
     #[cfg(feature = "htn")]
     if let Some(dom) = extras.htn_domain {
-        for task in &dom.tasks {
-            if let krisix_htn::domain::TaskDef::Primitive {
-                action,
-                default_target,
-                target_fact,
-                ..
-            } = *task
-            {
-                let Some(act_def) = built.brain.actions().get(usize::from(action.0)) else {
-                    return Err(CookError::InvalidBrain);
-                };
-                if let Some(fk) = target_fact {
-                    let Some(fdef) = dom.facts.get(usize::from(fk.0)) else {
-                        return Err(CookError::InvalidBrain);
-                    };
-                    if fdef.kind != krisix_htn::FactKind::Target || !act_def.targeted {
-                        return Err(CookError::InvalidBrain);
-                    }
-                } else if act_def.targeted != (default_target != krisix::identity::TargetKey::None)
-                {
-                    return Err(CookError::InvalidBrain);
-                }
-            }
-        }
+        validate_htn_against_brain(&built.brain, &dom.facts, &dom.tasks)?;
     }
 
     let core_len = brain_payload_len(&built.brain).map_err(CookError::Wire)?;
@@ -509,15 +567,18 @@ pub fn cook_bundle(
 
 /// Decode a `KRISIXBN v1` asset bundle in a single validated envelope pass.
 ///
-/// When `spatial` is enabled, `spatial_skew` and `spatial_tile_pool_pages` supply the local
-/// host's physical storage parameters if a `SectionKind::SPATIAL_GRID` section is present.
+/// Uses [DecodeOptions] so the function signature remains identical across all Cargo feature
+/// combinations (preserving Cargo feature additivity). When `htn` is enabled and a
+/// `SectionKind::HTN_DOMAIN` section is present, runs the exact same cross-asset validation
+/// against the decoded Core brain as [cook_bundle].
 #[cfg(feature = "alloc")]
 pub fn decode_bundle(
     bytes: &[u8],
     limits: &WireLimits,
-    #[cfg(feature = "spatial")] spatial_skew: krisix_spatial::FieldLayoutSkew,
-    #[cfg(feature = "spatial")] spatial_tile_pool_pages: usize,
+    options: DecodeOptions,
 ) -> Result<DecodedBundle, CookError> {
+    #[cfg(not(feature = "spatial"))]
+    let _ = options;
     let view = EnvelopeView::parse_with_support(bytes, limits, |kind, ver| {
         #[cfg(feature = "spatial")]
         if kind == SectionKind::SPATIAL_GRID
@@ -556,8 +617,8 @@ pub fn decode_bundle(
             Some(
                 krisix_spatial::wire_section::decode_grid_config(
                     payload,
-                    spatial_skew,
-                    spatial_tile_pool_pages,
+                    options.spatial_skew,
+                    options.spatial_tile_pool_pages,
                 )
                 .map_err(CookError::Spatial)?,
             )
@@ -571,10 +632,10 @@ pub fn decode_bundle(
             if e.schema_version != krisix_htn::wire_section::HTN_SCHEMA_VERSION {
                 return Err(CookError::Wire(WireError::UnsupportedVersion));
             }
-            Some(
-                krisix_htn::wire_section::decode_domain_payload_owned(payload)
-                    .map_err(CookError::Htn)?,
-            )
+            let dom = krisix_htn::wire_section::decode_domain_payload_owned(payload)
+                .map_err(CookError::Htn)?;
+            validate_htn_against_brain(&brain, dom.facts(), dom.tasks())?;
+            Some(dom)
         }
         None => None,
     };
