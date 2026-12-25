@@ -8,7 +8,7 @@ impl<'a> Reader<'a> {
     }
 }
 
-impl<'a> Walk<'a, '_> {
+impl<'a> Walk<'a, '_, '_> {
     pub(super) fn planner_set(&mut self) -> ResultWire {
         let counts = self.count("count")?;
         self.field("set_digest", Reader::digest)?;

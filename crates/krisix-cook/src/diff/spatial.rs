@@ -72,7 +72,7 @@ impl fmt::Display for Position {
     }
 }
 
-impl Walk<'_, '_> {
+impl Walk<'_, '_, '_> {
     pub(super) fn grid(&mut self) -> ResultWire {
         let hashes = self.field("config_hash", Reader::digest)?;
         self.field("canonical_digest", Reader::digest)?;

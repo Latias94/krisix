@@ -252,7 +252,10 @@ pub mod prelude {
             PoolHandle, ScopeHandle, TransientSlotHandle,
         },
         cook_brain, cook_bundle, decode_bundle,
-        diff::{self, CheckpointDiff, DiffOptions, FieldDiff, SectionDiff, diff_checkpoints},
+        diff::{
+            self, CheckpointDiff, DiffOptions, FieldDiff, SectionComparison, SectionDiff,
+            diff_checkpoints,
+        },
         extract_debug_symbols,
         symbols::{DebugSymbolTable, HydratedTrace},
     };
@@ -432,7 +435,13 @@ fn validate_htn_against_brain(
     brain: &krisix::brain::CompiledBrain<'_>,
     facts: &[krisix_htn::domain::FactDef],
     tasks: &[krisix_htn::domain::TaskDef],
+    effects: &[krisix_htn::domain::FactEffect],
 ) -> Result<(), CookError> {
+    use krisix::identity::TargetKey;
+    use krisix_htn::{FactValue, domain::FactEffectOp};
+
+    // A different primitive may write a target consumed by a slot-keyed action.
+    let mut slot_facts = vec![false; facts.len()];
     for task in tasks {
         if let krisix_htn::domain::TaskDef::Primitive {
             action,
@@ -444,6 +453,10 @@ fn validate_htn_against_brain(
             let Some(act_def) = brain.actions().get(usize::from(action.0)) else {
                 return Err(CookError::InvalidBrain);
             };
+            let keyed = act_def
+                .quota_pool
+                .and_then(|id| brain.quota_pools().get(usize::from(id.0)))
+                .is_some_and(|pool| pool.keyed_by_target_slot);
             if let Some(fk) = target_fact {
                 let Some(fdef) = facts.get(usize::from(fk.0)) else {
                     return Err(CookError::InvalidBrain);
@@ -451,18 +464,30 @@ fn validate_htn_against_brain(
                 if fdef.kind != krisix_htn::FactKind::Target || !act_def.targeted {
                     return Err(CookError::InvalidBrain);
                 }
-            } else {
-                if act_def.targeted != (default_target != krisix::identity::TargetKey::None) {
-                    return Err(CookError::InvalidBrain);
+                if keyed {
+                    if !matches!(
+                        fdef.default,
+                        FactValue::Target(TargetKey::Slot(_) | TargetKey::None)
+                    ) {
+                        return Err(CookError::InvalidBrain);
+                    }
+                    slot_facts[usize::from(fk.0)] = true;
                 }
-                if let Some(pool_id) = act_def.quota_pool
-                    && let Some(pool) = brain.quota_pools().get(usize::from(pool_id.0))
-                    && pool.keyed_by_target_slot
-                    && !matches!(default_target, krisix::identity::TargetKey::Slot(_))
-                {
-                    return Err(CookError::InvalidBrain);
-                }
+            } else if act_def.targeted != (default_target != TargetKey::None)
+                || (keyed && !matches!(default_target, TargetKey::Slot(_)))
+            {
+                return Err(CookError::InvalidBrain);
             }
+        }
+    }
+    for effect in effects {
+        if slot_facts.get(usize::from(effect.key.0)) == Some(&true)
+            && matches!(
+                effect.op,
+                FactEffectOp::Set(FactValue::Target(TargetKey::Entity(_) | TargetKey::Cell(_)))
+            )
+        {
+            return Err(CookError::InvalidBrain);
         }
     }
     Ok(())
@@ -481,7 +506,7 @@ pub fn cook_bundle(
 ) -> Result<CookedBrain, CookError> {
     #[cfg(feature = "htn")]
     if let Some(dom) = extras.htn_domain {
-        validate_htn_against_brain(&built.brain, &dom.facts, &dom.tasks)?;
+        validate_htn_against_brain(&built.brain, &dom.facts, &dom.tasks, &dom.effects)?;
     }
 
     let core_len = brain_payload_len(&built.brain).map_err(CookError::Wire)?;
@@ -640,7 +665,7 @@ pub fn decode_bundle(
             }
             let dom = krisix_htn::wire_section::decode_domain_payload_owned(payload)
                 .map_err(CookError::Htn)?;
-            validate_htn_against_brain(&brain, dom.facts(), dom.tasks())?;
+            validate_htn_against_brain(&brain, dom.facts(), dom.tasks(), dom.effects())?;
             Some(dom)
         }
         None => None,
@@ -727,5 +752,97 @@ impl<'de> serde::Deserialize<'de> for CookedBrain {
             }
         }
         deserializer.deserialize_byte_buf(BytesVisitor)
+    }
+}
+
+#[cfg(all(test, feature = "alloc", feature = "htn"))]
+mod target_fact_tests {
+    use super::prelude::*;
+    use alloc::vec;
+    use krisix::{
+        prelude::*,
+        wire_codec::{brain_payload_len, encode_brain_payload},
+    };
+    use krisix_htn::prelude::*;
+
+    fn assets(default: TargetKey, write: Option<TargetKey>) -> (BuiltBrain, BuiltHtnDomain) {
+        let mut brain = BrainBuilder::new(1, 1);
+        let scope = brain.add_scope("root", None, UnhandledCompletionPolicy::Stay);
+        let pool = brain.add_quota_pool("cover", 1, true);
+        let action = brain.add_action(
+            "reserve",
+            ActionDraft::new(ChannelId(0))
+                .targeted(true)
+                .quota(pool, TickDelta(2))
+                .consideration(InputSource::Agent(InputKey(0)), ResponseCurve::identity()),
+        );
+        brain.scope_action(scope, action);
+        let mut domain = HtnDomainBuilder::new();
+        let target = domain.add_target_fact("target", default);
+        domain.add_primitive("reserve", PrimitiveDraft::new(action.0).target_fact(target));
+        if let Some(value) = write {
+            domain.add_primitive(
+                "update",
+                PrimitiveDraft::new(action.0)
+                    .target(TargetKey::Slot(SlotId(1)))
+                    .effect(FactEffect {
+                        key: target.0,
+                        op: FactEffectOp::Set(FactValue::Target(value)),
+                        effect_type: EffectType::PlanOnly,
+                    }),
+            );
+        }
+        (brain.build().unwrap(), domain.build().unwrap())
+    }
+
+    #[test]
+    fn slot_quota_rejects_non_slot_defaults_and_writes_on_cook_and_decode() {
+        let _fp = DeterministicFpGuard::enter();
+        let cell = CellKey {
+            chunk_x: 0,
+            chunk_y: 0,
+            floor: 0,
+            local_x: 0,
+            local_y: 0,
+        };
+        for bad in [TargetKey::Entity(7), TargetKey::Cell(cell)] {
+            for (default, write) in [(bad, None), (TargetKey::None, Some(bad))] {
+                let (built, domain) = assets(default, write);
+                assert_eq!(
+                    cook_bundle(&built, BundleExtras::new().with_htn_domain(&domain)),
+                    Err(CookError::InvalidBrain)
+                );
+                // Encode the individually valid sections without invoking cook_bundle.
+                let htn = domain.encode_wire_payload().unwrap();
+                let len = brain_payload_len(&built.brain).unwrap() + htn.len();
+                let mut buf = vec![0; SectionWriter::envelope_len(2, len).unwrap()];
+                let mut w = SectionWriter::new(&mut buf, KRISIXBN_MAGIC, 2).unwrap();
+                w.push_with(SectionKind::CORE, 1, SectionFlags::REQUIRED, |out| {
+                    encode_brain_payload(&built.brain, out)
+                })
+                .unwrap();
+                w.push(SectionKind::HTN_DOMAIN, 1, SectionFlags::REQUIRED, &htn)
+                    .unwrap();
+                assert_eq!(
+                    decode_bundle(
+                        w.finish().unwrap(),
+                        &WireLimits::default(),
+                        DecodeOptions::new()
+                    )
+                    .unwrap_err(),
+                    CookError::InvalidBrain
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn slot_quota_allows_slot_and_unset_defaults_and_writes() {
+        let _fp = DeterministicFpGuard::enter();
+        for default in [TargetKey::None, TargetKey::Slot(SlotId(7))] {
+            let (built, domain) = assets(default, Some(default));
+            let bundle = cook_bundle(&built, BundleExtras::new().with_htn_domain(&domain)).unwrap();
+            decode_bundle(&bundle.0, &WireLimits::default(), DecodeOptions::new()).unwrap();
+        }
     }
 }
