@@ -7,7 +7,10 @@
 use alloc::vec::Vec;
 
 use krisix::{
-    identity::{ActionId, AgentId, CellKey, SlotId, TargetKey},
+    identity::{
+        ActionId, ActivationId, AgentId, CellKey, ChannelId, ExecutionId, SlotId, TargetKey,
+    },
+    intent::FeedbackKey,
     score::NormalizedScore,
     snapshot::CanonicalHasher,
     tick::Tick,
@@ -565,7 +568,13 @@ fn write_htn_checkpoint(snap: &HtnSnapshot<'_>, w: &mut ByteWriter<'_>) -> Resul
         w.u32(to_u32(snap.active_plan_len)?)?;
         w.u32(to_u32(snap.active_cursor)?)?;
         w.bool(snap.active_is_paused)?;
-        w.bool(snap.active_step_in_flight)?;
+        w.bool(snap.active_step_key.is_some())?;
+        if let Some(key) = snap.active_step_key {
+            w.u64(key.agent.0)?;
+            w.u64(key.activation.0)?;
+            w.u8(key.channel.0)?;
+            w.u64(key.execution.0)?;
+        }
         w.bool(snap.active_invalidated_awaiting_settlement)?;
         for s in &snap.active_plan[..snap.active_plan_len] {
             w.plan_step(*s)?;
@@ -677,7 +686,7 @@ pub fn encode_htn_checkpoint(snap: &HtnSnapshot<'_>, dst: &mut [u8]) -> Result<u
 /// Decode a `SectionKind::HTN_PLANNER` checkpoint payload into `dst` (zero-alloc).
 ///
 /// Fails closed (`dst.valid = false`) on any malformed field or capacity overflow.
-/// Caller then runs `HtnPlanner::prepare_restore(&dst)` + `HtnPlanner::publish_restore(&dst, prep)`.
+/// Caller then runs `planner.prepare_restore(&dst)` followed by `planner.publish_restore(prep)`.
 pub fn decode_htn_checkpoint_into(
     payload: &[u8],
     dst: &mut HtnSnapshot<'_>,
@@ -719,7 +728,7 @@ pub fn decode_htn_checkpoint_into(
     let mut active_plan_len = 0usize;
     let mut active_cursor = 0usize;
     let mut active_is_paused = false;
-    let mut active_step_in_flight = false;
+    let mut active_step_key = None;
     let mut active_invalidated_awaiting_settlement = false;
     let mut active_mtr_len = 0usize;
     let mut active_pause_tail_len = 0usize;
@@ -730,7 +739,14 @@ pub fn decode_htn_checkpoint_into(
         active_cursor =
             usize::try_from(r.u32()?).map_err(|_| HtnError::Wire(WireError::Overflow))?;
         active_is_paused = r.bool()?;
-        active_step_in_flight = r.bool()?;
+        if r.bool()? {
+            active_step_key = Some(FeedbackKey {
+                agent: AgentId(r.u64()?),
+                activation: ActivationId(r.u64()?),
+                channel: ChannelId(r.u8()?),
+                execution: ExecutionId(r.u64()?),
+            });
+        }
         active_invalidated_awaiting_settlement = r.bool()?;
         if active_plan_len > dst.active_plan.len() {
             return Err(HtnError::InvalidLimits);
@@ -928,11 +944,11 @@ pub fn decode_htn_checkpoint_into(
     dst.active_mtr_len = active_mtr_len;
     dst.active_is_paused = active_is_paused;
     dst.active_pause_tail_len = active_pause_tail_len;
-    dst.active_step_in_flight = active_step_in_flight;
+    dst.active_step_key = active_step_key;
     dst.active_invalidated_awaiting_settlement = active_invalidated_awaiting_settlement;
     dst.last_outcome = last_outcome;
     dst.validate_structure()?;
-    dst.capture_gen = dst.capture_gen.wrapping_add(1).max(1);
+    dst.validate_digest()?;
     dst.valid = true;
     Ok(())
 }
@@ -1020,7 +1036,6 @@ fn decode_planner_entries(
         let end = r.pos.checked_add(len).ok_or(WireError::Overflow)?;
         let entry = r.src.get(r.pos..end).ok_or(WireError::OutOfBounds)?;
         decode_htn_checkpoint_into(entry, slot)?;
-        slot.validate_digest()?;
         hash_planner_entry(&mut h, &mut previous, slot)?;
         r.pos = end;
     }
