@@ -331,9 +331,17 @@ fn hostile_input_atomic_rejection_gauntlet_across_all_crates() {
         Err(HtnError::InvalidDomain)
     );
     assert_eq!(
-        htn.prepare_commit(Tick(0), StepCommitOutcome::AcceptedInFlight)
-            .unwrap_err(),
-        HtnError::InvalidDomain
+        htn.prepare_commit(
+            Tick(0),
+            StepCommitOutcome::AcceptedInFlight(FeedbackKey {
+                agent: AgentId(1),
+                activation: ActivationId(1),
+                channel: ChannelId(0),
+                execution: ExecutionId(1),
+            })
+        )
+        .unwrap_err(),
+        HtnError::InvalidSettlement
     );
     assert_eq!(htn.canonical_digest(), hd0);
     let _ = TaskDef::PausePlan;

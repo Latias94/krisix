@@ -248,7 +248,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             restart_policy: EqsRestartPolicy::FailOnChange,
             timeout: TickDelta(5),
         },
-        graph.revision(),
+        graph.source_stamp(),
         Tick(0),
     )?;
     let h_lim = PlannerLimits {
@@ -298,7 +298,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // Submit active HTN step proposal (if published and not yet in flight).
         let mut proposed_step = None;
         if let Some(step) = htn.current_step()
-            && !htn.is_step_in_flight()
+            && !htn.is_active_step_in_flight()
             && let Some(prop) = htn.propose_current_step(
                 &brain.actions()[usize::from(step.action.0)],
                 UtilityValue::ONE,
@@ -326,7 +326,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let action = &brain.actions()[usize::from(step.action.0)];
             match kernel.prepared_verdict(&pk, htn.agent(), action.channel)? {
                 Some(v) if v.accepted && v.action == step.action && v.target == step.target => {
-                    StepCommitOutcome::AcceptedInFlight
+                    StepCommitOutcome::AcceptedInFlight(
+                        v.feedback_key.ok_or("accepted winner missing key")?,
+                    )
                 }
                 _ => StepCommitOutcome::Rejected,
             }
@@ -478,20 +480,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     let pe2 = e2.prepare_restore(&es2)?;
     let ph2 = h2.prepare_restore(&hs2)?;
-    k2.publish_restore(&ks2, pk2);
+    k2.publish_restore(pk2);
     publish_grid_wire_restore(&mut g2, pg2);
-    e2.publish_restore(&es2, pe2);
-    h2.publish_restore(&hs2, ph2);
+    e2.publish_restore(pe2);
+    h2.publish_restore(ph2);
 
     assert_eq!(k2.canonical_digest(), kernel.canonical_digest());
     assert_eq!(g2.canonical_digest(), grid.canonical_digest());
     assert_eq!(e2.canonical_digest(), eqs.canonical_digest());
     let results = eqs
-        .ready_results_for_revision(qid, Tick(4), graph.revision())
+        .ready_results_for_stamp(qid, graph.source_stamp())
         .ok_or("query not ready")?;
     assert_eq!(results.len(), 2);
     assert_eq!(
-        e2.ready_results_for_revision(qid, Tick(4), graph.revision()),
+        e2.ready_results_for_stamp(qid, graph.source_stamp()),
         Some(results)
     );
     assert_eq!(h2.canonical_digest(), htn.canonical_digest());

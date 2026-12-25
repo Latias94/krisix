@@ -303,7 +303,7 @@ fn joint_krisixcp_v1_portable_checkpoint_matches_live_trajectory_across_layout_s
                 restart_policy: EqsRestartPolicy::RestartOnChange { max_restarts: 3 },
                 timeout: TickDelta(10),
             },
-            graph_src.revision(),
+            graph_src.source_stamp(),
             Tick(0),
         )
         .unwrap();
@@ -483,11 +483,11 @@ fn joint_krisixcp_v1_portable_checkpoint_matches_live_trajectory_across_layout_s
     let pe = eqs_dst.prepare_restore(&ed_snap).unwrap();
     let ph = htn_dst.prepare_restore(&hd_snap).unwrap();
 
-    k_dst.publish_restore(&kd_snap, pk);
+    k_dst.publish_restore(pk);
     publish_grid_wire_restore(&mut grid_dst, pg);
-    graph_dst.publish_restore(&grd_snap, pgr);
-    eqs_dst.publish_restore(&ed_snap, pe);
-    htn_dst.publish_restore(&hd_snap, ph);
+    graph_dst.publish_restore(pgr);
+    eqs_dst.publish_restore(pe);
+    htn_dst.publish_restore(ph);
 
     // ALL 5 canonical digests MUST match BIT-FOR-BIT right after portable restore!
     assert_eq!(k_dst.canonical_digest(), k_src.canonical_digest());
@@ -1066,7 +1066,7 @@ fn joint_five_section_portable_restore_failure_injection_is_atomic_and_retryable
                 restart_policy: EqsRestartPolicy::RestartOnChange { max_restarts: 1 },
                 timeout: TickDelta(5),
             },
-            gr_src.revision(),
+            gr_src.source_stamp(),
             Tick(0),
         )
         .unwrap();
@@ -1222,11 +1222,11 @@ fn joint_five_section_portable_restore_failure_injection_is_atomic_and_retryable
         if ks.min_next_tick() != capture.tick || sections.map(blake3::hash) != capture.hashes {
             return Err("capture_mismatch");
         }
-        k.publish_restore(ks, pk);
+        k.publish_restore(pk);
         publish_grid_wire_restore(g, pg);
-        gr.publish_restore(grs, pgr);
-        eq.publish_restore(eqs, pe);
-        h.publish_restore(hs, ph);
+        gr.publish_restore(pgr);
+        eq.publish_restore(pe);
+        h.publish_restore(ph);
         Ok(())
     }
 
@@ -1437,10 +1437,10 @@ fn m4_audit_regressions_locked() {
         };
         // Pool A: submit 1 (slot 0), submit 2 (slot 1), release 1, submit 3 (reuses slot 0!).
         let mut a = EqsPool::new_owned(2, 2).unwrap();
-        let q1 = a.submit(req(1), graph.revision(), Tick(0)).unwrap();
-        let _q2 = a.submit(req(2), graph.revision(), Tick(0)).unwrap();
+        let q1 = a.submit(req(1), graph.source_stamp(), Tick(0)).unwrap();
+        let _q2 = a.submit(req(2), graph.source_stamp(), Tick(0)).unwrap();
         a.release(q1);
-        let _q3 = a.submit(req(3), graph.revision(), Tick(0)).unwrap();
+        let _q3 = a.submit(req(3), graph.source_stamp(), Tick(0)).unwrap();
         let mut sa = a.alloc_snapshot();
         a.capture(&mut sa).unwrap();
         let mut ba = vec![0u8; eqs_checkpoint_len(&sa).unwrap()];
@@ -1448,10 +1448,10 @@ fn m4_audit_regressions_locked() {
 
         // Pool B: submit 1 (slot 0), release 1, submit 2 (slot 0), submit 3 (slot 1).
         let mut b = EqsPool::new_owned(2, 2).unwrap();
-        let qb1 = b.submit(req(1), graph.revision(), Tick(0)).unwrap();
+        let qb1 = b.submit(req(1), graph.source_stamp(), Tick(0)).unwrap();
         b.release(qb1);
-        let _qb2 = b.submit(req(2), graph.revision(), Tick(0)).unwrap();
-        let _qb3 = b.submit(req(3), graph.revision(), Tick(0)).unwrap();
+        let _qb2 = b.submit(req(2), graph.source_stamp(), Tick(0)).unwrap();
+        let _qb3 = b.submit(req(3), graph.source_stamp(), Tick(0)).unwrap();
         let mut sb = b.alloc_snapshot();
         b.capture(&mut sb).unwrap();
         let mut bb = vec![0u8; eqs_checkpoint_len(&sb).unwrap()];

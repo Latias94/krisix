@@ -285,6 +285,7 @@ impl RefGrid {
         let w = self.width();
         let h = self.height();
         let diff = self.diffusion;
+        let keep = 1.0_f32 - diff;
         let retain = 1.0_f32 - self.decay;
         let mut next = vec![0.0_f32; self.values.len()];
 
@@ -317,7 +318,7 @@ impl RefGrid {
                         let blended = if [n, s, we, ea] == [c; 4] {
                             c
                         } else {
-                            c + ((avg - c) * diff)
+                            (c * keep) + (avg * diff)
                         };
                         let decayed = ref_canon_nonneg(blended) * retain;
                         next[self.val_idx(l, f, gy, gx)] = ref_canon_nonneg(decayed);
@@ -397,39 +398,34 @@ impl RefGraph {
                     continue;
                 }
                 let c = self.values[l][u];
-                let mut w_sum = 0.0_f32;
-                let mut diff_acc = 0.0_f32;
+                let mut w_sum = 0.0_f64;
+                let mut val_sum = 0.0_f64;
+                let mut any_diff = false;
                 for &(nb, w) in &self.adj[u] {
-                    let w = ref_canon_nonneg(w);
-                    w_sum = ref_canon_nonneg(w_sum + w);
-                    if self.open[nb] {
-                        let sum = diff_acc + (self.values[l][nb] - c) * w;
-                        diff_acc = if sum.is_infinite() {
-                            if sum.is_sign_positive() {
-                                f32::MAX
-                            } else {
-                                -f32::MAX
-                            }
-                        } else if sum.is_normal() {
-                            sum
-                        } else {
-                            0.0
-                        };
-                    }
+                    let w = f64::from(ref_canon_nonneg(w));
+                    let eff_nb = if self.open[nb] {
+                        let nb_val = self.values[l][nb];
+                        any_diff |= nb_val.to_bits() != c.to_bits();
+                        nb_val
+                    } else {
+                        c
+                    };
+                    w_sum += w;
+                    val_sum += f64::from(eff_nb) * w;
                 }
-                let blended = if w_sum > 0.0 && self.diffusion > 0.0 {
-                    let flux = (diff_acc / w_sum) * self.diffusion;
-                    if flux.is_finite() {
-                        c + flux
-                    } else if flux.is_sign_positive() {
+                let blended = if !any_diff || w_sum == 0.0 || self.diffusion == 0.0 {
+                    c
+                } else {
+                    let avg = val_sum / w_sum;
+                    let diff = f64::from(self.diffusion);
+                    let blended = f64::from(c) * (1.0 - diff) + avg * diff;
+                    if blended >= f64::from(f32::MAX) {
                         f32::MAX
                     } else {
-                        0.0
+                        blended as f32
                     }
-                } else {
-                    c
                 };
-                next[l][u] = ref_canon_nonneg(ref_canon_nonneg(blended) * retain);
+                next[l][u] = ref_canon_nonneg(blended * retain);
             }
         }
         self.values = next;

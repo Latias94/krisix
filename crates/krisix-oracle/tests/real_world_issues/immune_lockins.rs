@@ -1151,6 +1151,8 @@ fn p0_4_no_std_from_buffers_handles_oversized_slices_and_dirty_reuse() {
         );
         req.trace_scratch
     ];
+    let mut staged_tr =
+        vec![krisix::pipeline::StagedTransitionNode::default(); req.staged_transitions];
 
     let buffers = KernelBuffers {
         agents: &mut agents,
@@ -1190,6 +1192,7 @@ fn p0_4_no_std_from_buffers_handles_oversized_slices_and_dirty_reuse() {
         stage1_lease_released_gen: &mut s1_rel,
         prepare_lease_released_gen: &mut p_rel,
         trace_scratch: &mut trace_s,
+        staged_transitions: &mut staged_tr,
     };
 
     let mut k = Kernel::from_buffers(&built.brain, cfg, buffers).unwrap();
@@ -1634,15 +1637,21 @@ fn audit_p1_1_and_p1_3_prepared_verdict_and_batch_validation_and_error_traits() 
     )
     .unwrap();
     // P1-11: prepare_commit must reject AcceptedInFlight / StepCompleted before any plan is active.
+    let dummy_key = FeedbackKey {
+        agent: AgentId(1),
+        activation: ActivationId(1),
+        channel: ChannelId(0),
+        execution: ExecutionId(1),
+    };
     assert_eq!(
-        htn.prepare_commit(Tick(0), StepCommitOutcome::AcceptedInFlight)
+        htn.prepare_commit(Tick(0), StepCommitOutcome::AcceptedInFlight(dummy_key))
             .unwrap_err(),
-        HtnError::InvalidDomain
+        HtnError::InvalidSettlement
     );
     assert_eq!(
-        htn.prepare_commit(Tick(0), StepCommitOutcome::StepCompleted)
+        htn.prepare_commit(Tick(0), StepCommitOutcome::StepCompleted(dummy_key))
             .unwrap_err(),
-        HtnError::InvalidDomain
+        HtnError::InvalidSettlement
     );
 
     htn.begin_plan(TaskId(0), Tick(0), TickDelta(4), false)
@@ -1688,14 +1697,14 @@ fn audit_p1_1_and_p1_3_prepared_verdict_and_batch_validation_and_error_traits() 
     assert_eq!(verdict.action, step.action);
     let outcome =
         if verdict.accepted && verdict.action == step.action && verdict.target == step.target {
-            StepCommitOutcome::AcceptedInFlight
+            StepCommitOutcome::AcceptedInFlight(verdict.feedback_key.unwrap())
         } else {
             StepCommitOutcome::Rejected
         };
     let ph = htn.prepare_commit(Tick(1), outcome).unwrap();
     let _ = k.publish_commit(pk, core::slice::from_ref(&batch), &mut trace, None);
     htn.publish_commit(ph);
-    assert!(htn.is_step_in_flight());
+    assert!(htn.is_active_step_in_flight());
 
     // P1-11 + P1-12: While step 0 is in flight, stage a replacement `[p0, pause]` compound task.
     // On Tick(2) commit with None (still in flight), the replacement plan must stay staged
@@ -1705,15 +1714,22 @@ fn audit_p1_1_and_p1_3_prepared_verdict_and_batch_validation_and_error_traits() 
     let _ = htn.step_plan(Tick(1), 8);
     assert!(!htn.is_awaiting_pause_continuation());
     htn.commit(Tick(2), StepCommitOutcome::None).unwrap();
-    assert!(htn.is_step_in_flight());
-    htn.commit(Tick(3), StepCommitOutcome::StepCompleted)
+    assert!(htn.is_active_step_in_flight());
+    let key0 = htn.active_step_key().unwrap();
+    htn.commit(Tick(3), StepCommitOutcome::StepCompleted(key0))
         .unwrap();
-    assert!(!htn.is_step_in_flight());
+    assert!(!htn.is_active_step_in_flight());
     assert_eq!(htn.active_plan_remaining().len(), 1);
     assert!(!htn.is_awaiting_pause_continuation());
-    htn.commit(Tick(4), StepCommitOutcome::AcceptedInFlight)
+    let key1 = FeedbackKey {
+        agent: AgentId(1),
+        activation: ActivationId(1),
+        channel: ChannelId(0),
+        execution: ExecutionId(2),
+    };
+    htn.commit(Tick(4), StepCommitOutcome::AcceptedInFlight(key1))
         .unwrap();
-    htn.commit(Tick(5), StepCommitOutcome::StepCompleted)
+    htn.commit(Tick(5), StepCommitOutcome::StepCompleted(key1))
         .unwrap();
     assert!(htn.active_plan_remaining().is_empty());
     assert!(htn.is_awaiting_pause_continuation());

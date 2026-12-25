@@ -493,7 +493,7 @@ fn m4_portable_wire_v1_roundtrip_is_bit_exact_across_simd_modes_and_isa() {
         assert_eq!(g_entry.flags, SectionFlags::REQUIRED);
         assert_eq!(g_entry.schema_version, SPATIAL_SCHEMA_VERSION);
         let pg = prepare_grid_wire_restore(&g2, g_payload).unwrap();
-        k2.publish_restore(&snap2, pk);
+        k2.publish_restore(pk);
         publish_grid_wire_restore(&mut g2, pg);
 
         for t in 3..6u64 {
@@ -522,7 +522,7 @@ fn m4_portable_wire_v1_roundtrip_is_bit_exact_across_simd_modes_and_isa() {
     for (label, digest, prefix) in [
         ("M4_CP_WIRE_HASH", base.0, 0x50ae28379a375839_u64),
         ("M4_CP_CORE_DIGEST", base.1, 0xf702cd415c468e27),
-        ("M4_CP_GRID_DIGEST", base.2, 0x01f4aa71bf1cc905),
+        ("M4_CP_GRID_DIGEST", base.2, 0x2f0721a47d717258),
     ] {
         let actual = u64::from_be_bytes(digest[..8].try_into().unwrap());
         eprintln!("{label}={actual:016x}");

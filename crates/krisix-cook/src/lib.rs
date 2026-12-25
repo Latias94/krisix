@@ -128,14 +128,16 @@
 //!     .prepared_verdict(&prepared_k, AgentId(1), ChannelId(0))?
 //!     .expect("proposal verdict available before publish");
 //! let outcome = if verdict.accepted {
-//!     StepCommitOutcome::AcceptedInFlight
+//!     StepCommitOutcome::AcceptedInFlight(
+//!         verdict.feedback_key.expect("accepted verdict carries feedback key"),
+//!     )
 //! } else {
 //!     StepCommitOutcome::Rejected
 //! };
 //! let prepared_h = planner.prepare_commit(Tick(1), outcome)?;
 //! let _report = kernel.publish_commit(prepared_k, core::slice::from_ref(&batch), &mut trace, None);
 //! planner.publish_commit(prepared_h);
-//! assert!(planner.is_step_in_flight());
+//! assert!(planner.is_active_step_in_flight());
 //! Ok(())
 //! # }
 //! # #[cfg(not(all(feature = "alloc", feature = "htn")))]

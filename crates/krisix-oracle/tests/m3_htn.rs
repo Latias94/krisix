@@ -7,8 +7,11 @@ use krisix::{
     brain::{ActionDeliveryPolicy, InputSource, ResponseCurve},
     error::KrisixError,
     iaus::ScoringMode,
-    identity::{ActionId, AgentId, CellKey, ChannelId, InputKey, PhaseSlot, SlotId, TargetKey},
-    intent::{ActionFeedback, ResourceMask, TaskStatus, UnhandledCompletionPolicy},
+    identity::{
+        ActionId, ActivationId, AgentId, CellKey, ChannelId, ExecutionId, InputKey, PhaseSlot,
+        SlotId, TargetKey,
+    },
+    intent::{ActionFeedback, FeedbackKey, ResourceMask, TaskStatus, UnhandledCompletionPolicy},
     pipeline::{BatchOutput, Kernel, KernelConfig},
     scheduler::ExtensionMandatoryItem,
     score::{NormalizedScore, UtilityValue},
@@ -39,7 +42,7 @@ use krisix_oracle::{
     },
 };
 use krisix_spatial::{
-    CandidateSource, FieldLayoutSkew, FieldRevision, UpdatePolicy,
+    CandidateSource, FieldLayoutSkew, SourceStamp, UpdatePolicy,
     eqs::{EqsPool, EqsRequest, EqsRestartPolicy},
     grid::{ChunkedGridField, GridConfig},
     reservation::propose_reservation_from_eqs,
@@ -71,6 +74,27 @@ fn default_limits(max_facts: u32) -> PlannerLimits {
         max_plan_steps: 16,
         max_undo_entries: 64,
     }
+}
+
+fn test_step_key(agent: AgentId, exec: u64) -> FeedbackKey {
+    FeedbackKey {
+        agent,
+        channel: ChannelId(0),
+        execution: ExecutionId(exec),
+        activation: ActivationId(1),
+    }
+}
+
+fn accept_and_complete_step(planner: &mut HtnPlanner<'_, '_>, tick: Tick, exec: u64) {
+    let key = test_step_key(planner.agent(), exec);
+    let p_in = planner
+        .prepare_commit(tick, StepCommitOutcome::AcceptedInFlight(key))
+        .unwrap();
+    planner.publish_commit(p_in);
+    let p_done = planner
+        .prepare_commit(tick, StepCommitOutcome::StepCompleted(key))
+        .unwrap();
+    planner.publish_commit(p_done);
 }
 
 fn finish_and_publish(
@@ -994,10 +1018,7 @@ fn pause_plan_continuation_resumes_from_new_committed_facts() {
     assert!(!planner.is_awaiting_pause_continuation());
 
     // Complete Scout -> applies `scouted = true`, reaches PausePlan continuation!
-    let pc = planner
-        .prepare_commit(Tick(t1.0 + 1), StepCommitOutcome::StepCompleted)
-        .unwrap();
-    planner.publish_commit(pc);
+    accept_and_complete_step(&mut planner, Tick(t1.0 + 1), 1);
     assert_eq!(planner.fact(FactKey(1)), Some(FactValue::Bool(true)));
     assert!(planner.is_awaiting_pause_continuation());
 
@@ -1246,18 +1267,29 @@ fn zero_speculative_poisoning_forced_rejection_at_every_step_and_exec_invalidati
             )
             .unwrap();
         let pk2 = kernel.prepare_commit(&plan2, &batches).unwrap();
+        let accepted_key = kernel
+            .prepared_verdict(&pk2, AgentId(2), ChannelId(0))
+            .unwrap()
+            .unwrap()
+            .feedback_key
+            .unwrap();
+        let ph_in = planner
+            .prepare_commit(tick, StepCommitOutcome::AcceptedInFlight(accepted_key))
+            .unwrap();
         let _ = kernel.publish_commit(pk2, &batches, &mut trace, None);
+        planner.publish_commit(ph_in);
         let live = kernel.active_execution(AgentId(2), ChannelId(0)).unwrap();
         assert_eq!(live.action, step.action);
+        assert_eq!(live.feedback_key(AgentId(2), ChannelId(0)), accepted_key);
         // Settle completion feedback on next tick.
         kernel
             .push_feedback(ActionFeedback {
-                key: live.feedback_key(AgentId(2), ChannelId(0)),
+                key: accepted_key,
                 status: TaskStatus::Success,
             })
             .unwrap();
         let ph_done = planner
-            .prepare_commit(tick, StepCommitOutcome::StepCompleted)
+            .prepare_commit(tick, StepCommitOutcome::StepCompleted(accepted_key))
             .unwrap();
         planner.publish_commit(ph_done);
         assert_eq!(
@@ -1383,10 +1415,10 @@ fn joint_core_spatial_htn_transaction_failure_injection_and_rollback_chaos() {
         let pg = grid.prepare_restore(&gs).map_err(|_| "grid")?;
         let pe = eqs.prepare_restore(&es).map_err(|_| "eqs")?;
         let ph = htn.prepare_restore(&bad_hs).map_err(|_| "htn")?;
-        kernel.publish_restore(&ks, pk);
-        grid.publish_restore(&gs, pg);
-        eqs.publish_restore(&es, pe);
-        htn.publish_restore(&bad_hs, ph);
+        kernel.publish_restore(pk);
+        grid.publish_restore(pg);
+        eqs.publish_restore(pe);
+        htn.publish_restore(ph);
         Ok(())
     })();
     assert_eq!(fail_res, Err("htn"));
@@ -1415,9 +1447,9 @@ fn joint_core_spatial_htn_transaction_failure_injection_and_rollback_chaos() {
         tag: 0,
     }; 4];
     let cover_slots = [TargetKey::Slot(SlotId(1)), TargetKey::Slot(SlotId(2))];
-    struct Src<'a>(FieldRevision, &'a [TargetKey]);
+    struct Src<'a>(SourceStamp, &'a [TargetKey]);
     impl CandidateSource for Src<'_> {
-        fn candidates(&self) -> (FieldRevision, &[TargetKey]) {
+        fn candidates(&self) -> (SourceStamp, &[TargetKey]) {
             (self.0, self.1)
         }
     }
@@ -1449,7 +1481,7 @@ fn joint_core_spatial_htn_transaction_failure_injection_and_rollback_chaos() {
 
         // Spatial step -> host projects health/ammo -> HTN sliced plan -> Core commit!
         let _ = grid.step_slice(Tick(cur_tick), 16, SimdMode::Auto).unwrap();
-        let src = Src(grid.revision(), &cover_slots);
+        let src = Src(grid.source_stamp(), &cover_slots);
         let now = Tick(cur_tick);
         let agent = AgentId(1);
         let channel = ChannelId(0);
@@ -1476,7 +1508,7 @@ fn joint_core_spatial_htn_transaction_failure_injection_and_rollback_chaos() {
         }
         let id = query.unwrap();
         let mut competitor = None;
-        match eqs.status_at_revision(id, now, src.0).unwrap() {
+        match eqs.status_at_stamp(id, now, src.0).unwrap() {
             krisix_spatial::EqsStatus::InProgress => (),
             status => {
                 if status == krisix_spatial::EqsStatus::Ready {
@@ -1513,11 +1545,12 @@ fn joint_core_spatial_htn_transaction_failure_injection_and_rollback_chaos() {
         if let Some(w) = wake_opt {
             kernel.push_extension_mandatory(w).unwrap();
         }
-        let finishing = htn.is_step_in_flight();
+        let active_key = htn.active_step_key();
         if let Some(exec) = kernel.active_execution(agent, channel) {
-            if finishing {
+            if let Some(key) = active_key {
                 let step = htn.current_step().unwrap();
                 assert_eq!((exec.action, exec.target), (step.action, step.target));
+                assert_eq!(exec.feedback_key(agent, channel), key);
             } else {
                 assert_eq!(exec.action, reservation.id);
             }
@@ -1528,10 +1561,12 @@ fn joint_core_spatial_htn_transaction_failure_injection_and_rollback_chaos() {
                 })
                 .unwrap();
         } else {
-            assert!(!finishing);
+            assert!(active_key.is_none());
         }
         let mut proposed = None;
-        if !finishing && let Some(step) = htn.current_step() {
+        if active_key.is_none()
+            && let Some(step) = htn.current_step()
+        {
             let def = &built.brain.actions()[usize::from(step.action.0)];
             let prop = htn
                 .propose_current_step(def, UtilityValue::try_new(0.9).unwrap(), false)
@@ -1569,7 +1604,7 @@ fn joint_core_spatial_htn_transaction_failure_injection_and_rollback_chaos() {
                 .unwrap();
             if verdict.accepted && (verdict.action, verdict.target) == (prop.action, prop.target) {
                 accepted += 1;
-                StepCommitOutcome::AcceptedInFlight
+                StepCommitOutcome::AcceptedInFlight(verdict.feedback_key.unwrap())
             } else {
                 let winner = competitor.unwrap();
                 assert!(verdict.accepted);
@@ -1580,9 +1615,9 @@ fn joint_core_spatial_htn_transaction_failure_injection_and_rollback_chaos() {
                 rejected += 1;
                 StepCommitOutcome::Rejected
             }
-        } else if finishing {
+        } else if let Some(key) = active_key {
             completed += 1;
-            StepCommitOutcome::StepCompleted
+            StepCommitOutcome::StepCompleted(key)
         } else {
             StepCommitOutcome::None
         };
@@ -1601,10 +1636,10 @@ fn joint_core_spatial_htn_transaction_failure_injection_and_rollback_chaos() {
             let rpg = grid.prepare_restore(&g_ring[rslot]).unwrap();
             let rpe = eqs.prepare_restore(&e_ring[rslot]).unwrap();
             let rph = htn.prepare_restore(&h_ring[rslot]).unwrap();
-            kernel.publish_restore(&k_ring[rslot], rpk);
-            grid.publish_restore(&g_ring[rslot], rpg);
-            eqs.publish_restore(&e_ring[rslot], rpe);
-            htn.publish_restore(&h_ring[rslot], rph);
+            kernel.publish_restore(rpk);
+            grid.publish_restore(rpg);
+            eqs.publish_restore(rpe);
+            htn.publish_restore(rph);
             query = query_ring[rslot];
             rollbacks += 1;
             assert_eq!(
@@ -1734,7 +1769,7 @@ fn no_std_from_buffers_matches_owned_bit_exact() {
 
     b_htn.capture(&mut b_snap).unwrap();
     let prep = b_htn.prepare_restore(&b_snap).unwrap();
-    b_htn.publish_restore(&b_snap, prep);
+    b_htn.publish_restore(prep);
     assert_eq!(b_htn.canonical_digest(), o_htn.canonical_digest());
 }
 
@@ -1803,9 +1838,9 @@ fn headless_arena_1_tactical_squad_cover_exclusivity_and_progress() {
         TargetKey::Slot(SlotId(2)),
         TargetKey::Slot(SlotId(3)),
     ];
-    struct CoverSrc<'a>(FieldRevision, &'a [TargetKey]);
+    struct CoverSrc<'a>(SourceStamp, &'a [TargetKey]);
     impl CandidateSource for CoverSrc<'_> {
-        fn candidates(&self) -> (FieldRevision, &[TargetKey]) {
+        fn candidates(&self) -> (SourceStamp, &[TargetKey]) {
             (self.0, self.1)
         }
     }
@@ -1820,7 +1855,7 @@ fn headless_arena_1_tactical_squad_cover_exclusivity_and_progress() {
                     restart_policy: EqsRestartPolicy::RestartOnChange { max_restarts: 4 },
                     timeout: TickDelta(20),
                 },
-                grid.revision(),
+                grid.source_stamp(),
                 Tick(0),
             )
             .unwrap(),
@@ -1835,7 +1870,7 @@ fn headless_arena_1_tactical_squad_cover_exclusivity_and_progress() {
     let mut grants_per_agent = [0u32; 6];
 
     for t in 0..24u64 {
-        let src = CoverSrc(grid.revision(), &cover_slots);
+        let src = CoverSrc(grid.source_stamp(), &cover_slots);
         let _ = eqs
             .step_queries(
                 Tick(t),
@@ -1860,7 +1895,7 @@ fn headless_arena_1_tactical_squad_cover_exclusivity_and_progress() {
                     &eqs,
                     qid,
                     Tick(t),
-                    grid.revision(),
+                    grid.source_stamp(),
                     aid,
                     act_def,
                     |_| false,
@@ -2100,10 +2135,7 @@ fn headless_arena_4_multi_phase_pause_plan_recon_branches_accurately() {
             .unwrap();
         let (o1, t1) = finish_and_publish(&mut p, Tick(0), 10);
         assert_eq!(o1, PlanOutcome::Pending);
-        let c1 = p
-            .prepare_commit(Tick(t1.0 + 1), StepCommitOutcome::StepCompleted)
-            .unwrap();
-        p.publish_commit(c1);
+        accept_and_complete_step(&mut p, Tick(t1.0 + 1), 1);
         assert!(p.is_awaiting_pause_continuation());
         p.set_fact(FactKey(0), FactValue::Bool(threat_after_recon))
             .unwrap();
@@ -2141,10 +2173,7 @@ fn audit_lock_mid_search_active_completion_clears_strict_mtr_guard() {
     assert!(planner.is_search_active());
 
     // Mid-search: active plan completes -> `has_active_plan` becomes false AND `search_strict_mtr` MUST clear!
-    let pc = planner
-        .prepare_commit(t1, StepCommitOutcome::StepCompleted)
-        .unwrap();
-    planner.publish_commit(pc);
+    accept_and_complete_step(&mut planner, t1, 1);
     assert!(planner.active_plan().is_empty());
 
     // Resuming the paused search MUST succeed (NOT prune everything against `&[]` into spurious NoPlan)!
@@ -2268,10 +2297,7 @@ fn audit_lock_pause_plan_resume_preserves_root_mtr_prevents_thrash_and_keeps_ful
     assert_eq!(p.active_mtr(), &[1, 0]);
 
     // Complete Scout -> resume PausePlan -> MUST succeed (no spurious CapacityExceeded) & preserve root MTR [1, 0]!
-    let pc = p
-        .prepare_commit(Tick(t1.0 + 1), StepCommitOutcome::StepCompleted)
-        .unwrap();
-    p.publish_commit(pc);
+    accept_and_complete_step(&mut p, Tick(t1.0 + 1), 1);
     let t2 = Tick(t1.0 + 2);
     p.begin_resume_pause(t2, TickDelta(10)).unwrap();
     let (o2, t3) = finish_and_publish(&mut p, t2, 20);
@@ -2444,20 +2470,23 @@ fn audit_lock_strict_mtr_replan_ne_intlte_cell_and_cancelled_in_flight_outcomes(
     assert_eq!(p.active_plan()[0].target, cell_a);
 
     // AcceptedInFlight -> marks in-flight WITHOUT advancing cursor or mutating committed_facts!
+    let step_key = test_step_key(AgentId(1), 1);
     let p_in = p
-        .prepare_commit(t1, StepCommitOutcome::AcceptedInFlight)
+        .prepare_commit(t1, StepCommitOutcome::AcceptedInFlight(step_key))
         .unwrap();
     p.publish_commit(p_in);
-    assert!(p.is_step_in_flight());
+    assert!(p.is_active_step_in_flight());
+    assert_eq!(p.active_step_key(), Some(step_key));
     assert_eq!(p.active_cursor(), 0);
     assert_eq!(p.fact(FactKey(0)), Some(FactValue::Integer(0)));
 
     // Cancelled -> clears in-flight WITHOUT advancing cursor or mutating committed_facts!
     let p_can = p
-        .prepare_commit(Tick(t1.0 + 1), StepCommitOutcome::Cancelled)
+        .prepare_commit(Tick(t1.0 + 1), StepCommitOutcome::Cancelled(step_key))
         .unwrap();
     p.publish_commit(p_can);
-    assert!(!p.is_step_in_flight());
+    assert!(!p.is_active_step_in_flight());
+    assert_eq!(p.active_step_key(), None);
     assert_eq!(p.active_cursor(), 0);
     assert_eq!(p.fact(FactKey(0)), Some(FactValue::Integer(0)));
 
@@ -2623,7 +2652,7 @@ fn audit_lock_negative_validation_and_set_fact_epoch_invalidation() {
     let mut snap = p.alloc_snapshot();
     p.capture(&mut snap).unwrap();
     let rp = p.prepare_restore(&snap).unwrap();
-    p.publish_restore(&snap, rp);
+    p.publish_restore(rp);
 }
 
 #[test]

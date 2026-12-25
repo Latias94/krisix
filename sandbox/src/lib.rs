@@ -40,7 +40,7 @@ pub const COVER_COORDS_MILLI: [(i32, i32); 4] = [
 
 /// Locked native canonical digests for the default deterministic 12-tick squad run and 2-tick 10k RTS.
 pub const EXPECTED_SQUAD_CORE_DIGEST: u64 = 0x99ea10d5_7df767bd;
-pub const EXPECTED_SQUAD_GRID_DIGEST: u64 = 0xe8f061cd_4dca069c;
+pub const EXPECTED_SQUAD_GRID_DIGEST: u64 = 0x0587151e_d99ce967;
 pub const EXPECTED_RTS2_CORE_DIGEST: u64 = 0xbd3b1b01_f0b72b0a;
 
 // Action IDs inside the interactive tactical brain:
@@ -694,8 +694,8 @@ impl SquadSession {
         }
         let pk = self.kernel.prepare_restore(&slot.core)?;
         let pg = self.grid.prepare_restore(&slot.grid)?;
-        self.kernel.publish_restore(&slot.core, pk);
-        self.grid.publish_restore(&slot.grid, pg);
+        self.kernel.publish_restore(pk);
+        self.grid.publish_restore(pg);
         self.tick = tick;
         self.units = slot.units;
         self.drone = slot.drone;

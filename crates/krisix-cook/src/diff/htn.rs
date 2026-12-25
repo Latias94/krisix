@@ -54,7 +54,8 @@ impl<'a> Walk<'a, '_> {
             let steps = w.count("active_plan_len")?;
             w.field("active_cursor", Reader::u32)?;
             let paused = w.field("active_is_paused", Reader::flag)?;
-            w.field("active_step_in_flight", Reader::flag)?;
+            let in_flight = w.field("active_step_in_flight", Reader::flag)?;
+            w.branch(present(in_flight), |w| w.feedback_key("active_step_key."))?;
             w.field("active_invalidated_awaiting_settlement", Reader::flag)?;
             w.indexed("active_plan", steps, Self::step)?;
             let mtr = w.count("active_mtr_len")?;

@@ -280,7 +280,7 @@ impl<'a> World<'a> {
                         timeout: TickDelta(8),
                         restart_policy: EqsRestartPolicy::RestartOnChange { max_restarts: 2 },
                     },
-                    self.graph.revision(),
+                    self.graph.source_stamp(),
                     now,
                 )
                 .unwrap();
@@ -319,18 +319,20 @@ impl<'a> World<'a> {
             let batches = core::slice::from_ref(&batch);
             let prepared = self.core.prepare_commit(&plan, batches).unwrap();
             let htn = self.planners.each_ref().map(|p| {
-                let outcome = if p.is_step_in_flight() {
-                    StepCommitOutcome::StepCompleted
+                let outcome = if let Some(key) = p.active_step_key() {
+                    StepCommitOutcome::StepCompleted(key)
                 } else if let Some(step) = p.current_step() {
                     let action = &self.core.brain().actions()[usize::from(step.action.0)];
                     let verdict = self
                         .core
                         .prepared_verdict(&prepared, p.agent(), action.channel)
                         .unwrap();
-                    if verdict.is_some_and(|v| {
-                        v.accepted && (v.action, v.target) == (step.action, step.target)
+                    if let Some(key) = verdict.and_then(|v| {
+                        (v.accepted && (v.action, v.target) == (step.action, step.target))
+                            .then_some(v.feedback_key)
+                            .flatten()
                     }) {
-                        StepCommitOutcome::AcceptedInFlight
+                        StepCommitOutcome::AcceptedInFlight(key)
                     } else {
                         StepCommitOutcome::Rejected
                     }
@@ -456,11 +458,11 @@ impl<'a> World<'a> {
             let token = prepare_grid_wire_restore(&self.grid, payload).unwrap();
             publish_grid_wire_restore(&mut self.grid, token);
         }
-        self.core.publish_restore(&core, pk);
-        self.graph.publish_restore(&graph, pg);
-        self.eqs.publish_restore(&eqs, pe);
-        for ((p, snap), token) in self.planners.iter_mut().zip(&snaps).zip(ph) {
-            p.publish_restore(snap, token);
+        self.core.publish_restore(pk);
+        self.graph.publish_restore(pg);
+        self.eqs.publish_restore(pe);
+        for (p, token) in self.planners.iter_mut().zip(ph) {
+            p.publish_restore(token);
         }
     }
 }
@@ -496,12 +498,13 @@ fn plan_step(p: &mut HtnPlanner<'_, '_>, kernel: &mut Kernel<'_, '_>, now: Tick)
 
     if let Some(step) = p.current_step() {
         let action = &kernel.brain().actions()[usize::from(step.action.0)];
-        if p.is_step_in_flight() {
+        if let Some(key) = p.active_step_key() {
             let exec = kernel.active_execution(p.agent(), action.channel).unwrap();
             assert_eq!((exec.action, exec.target), (step.action, step.target));
+            assert_eq!(exec.feedback_key(p.agent(), action.channel), key);
             kernel
                 .push_feedback(ActionFeedback {
-                    key: exec.feedback_key(p.agent(), action.channel),
+                    key,
                     status: TaskStatus::Success,
                 })
                 .unwrap();

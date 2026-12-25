@@ -612,7 +612,7 @@ fn bench_b8_b9_b10(quick: bool) {
                     restart_policy: EqsRestartPolicy::RestartOnChange { max_restarts: 2 },
                     timeout: TickDelta(16),
                 },
-                graph.revision(),
+                graph.source_stamp(),
                 Tick(0),
             )
             .unwrap();
@@ -745,7 +745,7 @@ fn bench_b11_b12(quick: bool) {
         let t0 = Instant::now();
         // 1 restore (8 frames back -> tick 1) + 8 replays (ticks 2..=9) + 8 captures!
         let pr = k.prepare_restore(&ring[1]).unwrap();
-        k.publish_restore(&ring[1], pr);
+        k.publish_restore(pr);
         for t in 2..10u64 {
             let _ = k
                 .tick_all(
