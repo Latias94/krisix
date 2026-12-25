@@ -1,5 +1,6 @@
 //! Frozen v1 wire section codecs for Spatial configs (`KRISIXBN v1`) and portable checkpoints
-//! (`KRISIXCP v1`) across `ChunkedGridField`, `TacticalGraphField`, and `EqsPool` (ADR-0007..0009).
+//! (`KRISIXCP v1`) across `ChunkedGridField`, `TacticalGraphField`, and `EqsPool`, plus incremental
+//! grid checkpoints (`KRISIXDL v1`).
 //!
 //! Pure `#![no_std]` and zero-allocation. Strictly excludes `FieldLayoutSkew`, physical Tile-CoW
 //! page indices, `pool_id`, and `cow_copy_count` so checkpoints restore bit-exact across arbitrary
@@ -19,7 +20,7 @@ use crate::{
     EqsQueryId, EqsStatus, FieldLayoutSkew, FieldRevision, SpatialError, UpdatePolicy,
     eqs::{EqsRestartPolicy, EqsResult, EqsSlotState, EqsSnapshot},
     graph::{GraphSnapshot, canon_nonneg_f32, canon_signed_f32},
-    grid::{ChunkedGridField, FloorPortal, GridConfig},
+    grid::{self, ChunkedGridField, FloorPortal, GridConfig, GridMetadata, GridSnapshot},
 };
 
 /// Frozen spatial wire schema version for `SPATIAL_GRID`, `SPATIAL_GRAPH`, and `SPATIAL_EQS`.
@@ -306,20 +307,17 @@ fn write_grid_checkpoint(
     w: &mut ByteWriter<'_>,
 ) -> Result<(), SpatialError> {
     let cfg = field.config();
-    let (dirty, slice_in_progress, has_staged_commit, slice_cursor, staged_completed_tick) =
-        field.wire_flags();
-    let (ox, oy) = field.origin_chunk();
-
+    let meta = field.metadata();
     w.bytes(&field.config_hash())?;
     w.bytes(&field.canonical_digest())?;
-    w.u64(field.revision().0)?;
-    w.i32(ox)?;
-    w.i32(oy)?;
-    w.bool(dirty)?;
-    w.bool(slice_in_progress)?;
-    w.bool(has_staged_commit)?;
-    w.u64(slice_cursor as u64)?;
-    w.u64(staged_completed_tick)?;
+    w.u64(meta.revision.0)?;
+    w.i32(meta.origin.0)?;
+    w.i32(meta.origin.1)?;
+    w.bool(meta.dirty)?;
+    w.bool(meta.slice_in_progress)?;
+    w.bool(meta.has_staged_commit)?;
+    w.u64(meta.slice_cursor as u64)?;
+    w.u64(meta.staged_completed_tick)?;
 
     let mask = field.open_mask_slice();
     w.u32(u32::try_from(mask.len()).map_err(|_| SpatialError::Wire(WireError::Overflow))?)?;
@@ -330,13 +328,7 @@ fn write_grid_checkpoint(
     let width = cfg.width();
     let height = cfg.height();
     let total_cells = layers * floors * width * height;
-    let back_count = if has_staged_commit {
-        total_cells
-    } else if slice_in_progress {
-        slice_cursor
-    } else {
-        0
-    };
+    let back_count = meta.back_count(total_cells);
     w.u32(u32::try_from(total_cells).map_err(|_| SpatialError::Wire(WireError::Overflow))?)?;
     w.u32(u32::try_from(back_count).map_err(|_| SpatialError::Wire(WireError::Overflow))?)?;
 
@@ -355,7 +347,10 @@ fn write_grid_checkpoint(
         }
     }
 
-    let portals = field.portals_slice();
+    write_portals(field.portals_slice(), w)
+}
+
+fn write_portals(portals: &[FloorPortal], w: &mut ByteWriter<'_>) -> Result<(), SpatialError> {
     w.u32(u32::try_from(portals.len()).map_err(|_| SpatialError::Wire(WireError::Overflow))?)?;
     for p in portals {
         w.cell(p.from)?;
@@ -389,19 +384,11 @@ pub struct PreparedGridWireRestore<'a> {
     pool_epoch: u64,
     config_hash: [u8; 32],
     expected_digest: [u8; 32],
-    revision: FieldRevision,
-    origin_chunk_x: i32,
-    origin_chunk_y: i32,
-    dirty: bool,
-    slice_in_progress: bool,
-    has_staged_commit: bool,
-    slice_cursor: usize,
-    staged_completed_tick: u64,
+    meta: GridMetadata,
     open_mask: &'a [u8],
     values_bytes: &'a [u8],
     back_count: usize,
-    portals_bytes: &'a [u8],
-    portal_count: usize,
+    portals: WirePortals<'a>,
 }
 
 fn cell_in_restored_grid(
@@ -426,6 +413,100 @@ fn cell_in_restored_grid(
         && rel_cy < i32::from(cfg.chunks_y)
 }
 
+fn validate_grid_metadata(
+    cfg: &GridConfig,
+    meta: GridMetadata,
+    back_count: usize,
+) -> Result<(), SpatialError> {
+    let total = cfg.total_tiles()? * cfg.tile_cells();
+    if meta
+        .origin
+        .0
+        .checked_add(i32::from(cfg.chunks_x - 1))
+        .is_none()
+        || meta
+            .origin
+            .1
+            .checked_add(i32::from(cfg.chunks_y - 1))
+            .is_none()
+        || (meta.slice_in_progress && meta.has_staged_commit)
+        || meta.slice_in_progress != (meta.slice_cursor != 0)
+        || meta.slice_cursor >= total
+        || (!meta.has_staged_commit && meta.staged_completed_tick != u64::MAX)
+        || back_count != meta.back_count(total)
+    {
+        return Err(SpatialError::InvalidField);
+    }
+    Ok(())
+}
+
+fn read_mask<'a>(r: &mut ByteReader<'a>, len: usize) -> Result<&'a [u8], SpatialError> {
+    let mask = r.take_slice(len)?;
+    if mask.iter().any(|&m| m > 1) {
+        return Err(WireError::InvalidFlags.into());
+    }
+    Ok(mask)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct WirePortals<'a> {
+    count: usize,
+    bytes: &'a [u8],
+}
+
+impl<'a> WirePortals<'a> {
+    fn read(r: &mut ByteReader<'a>, cfg: &GridConfig) -> Result<Self, SpatialError> {
+        let count = r.u32()? as usize;
+        if count > cfg.max_portals {
+            return Err(SpatialError::CapacityExceeded);
+        }
+        // Two 14-byte CellKeys and a binary32 weight.
+        let bytes = r.take_slice(count.checked_mul(32).ok_or(WireError::Overflow)?)?;
+        Ok(Self { count, bytes })
+    }
+
+    fn entries(self) -> impl Iterator<Item = Result<FloorPortal, SpatialError>> + 'a {
+        self.bytes.as_chunks::<32>().0.iter().map(|bytes| {
+            let mut r = ByteReader::new(bytes);
+            Ok(FloorPortal {
+                from: r.cell()?,
+                to: r.cell()?,
+                weight: r.score()?,
+            })
+        })
+    }
+
+    fn publish(self, field: &mut ChunkedGridField<'_>) {
+        for (i, portal) in self.entries().enumerate() {
+            field.set_wire_portal(i, portal.expect("pre-validated portal"));
+        }
+    }
+}
+
+fn hash_grid_portals(
+    h: &mut CanonicalHasher,
+    cfg: &GridConfig,
+    origin: (i32, i32),
+    count: usize,
+    portals: impl Iterator<Item = Result<FloorPortal, SpatialError>>,
+) -> Result<(), SpatialError> {
+    h.update(&(count as u64).to_le_bytes());
+    let mut previous = None;
+    for portal in portals {
+        let p = portal?;
+        if p.from == p.to
+            || !cell_in_restored_grid(cfg, origin.0, origin.1, p.from)
+            || !cell_in_restored_grid(cfg, origin.0, origin.1, p.to)
+            || previous.is_some_and(|prev| prev >= (p.to, p.from))
+        {
+            return Err(SpatialError::InvalidField);
+        }
+        previous = Some((p.to, p.from));
+        p.hash_into(h);
+    }
+    Ok(())
+}
+
 /// Validate phase of portable `ChunkedGridField` restore (ADR-0007): zero mutation on error!
 ///
 /// Validates geometry, slice invariants, wall zeroes, portal bounds/order, CoW page headroom,
@@ -441,43 +522,22 @@ pub fn prepare_grid_wire_restore<'a>(
     if config_hash != field.config_hash() {
         return Err(SpatialError::InvalidField);
     }
-    let revision = FieldRevision(r.u64()?);
-    let origin_chunk_x = r.i32()?;
-    let origin_chunk_y = r.i32()?;
-    if origin_chunk_x
-        .checked_add(i32::from(cfg.chunks_x - 1))
-        .is_none()
-        || origin_chunk_y
-            .checked_add(i32::from(cfg.chunks_y - 1))
-            .is_none()
-    {
-        return Err(SpatialError::InvalidField);
-    }
-    let dirty = r.bool()?;
-    let slice_in_progress = r.bool()?;
-    let has_staged_commit = r.bool()?;
-    if slice_in_progress && has_staged_commit {
-        return Err(SpatialError::InvalidField);
-    }
-    let slice_cursor =
-        usize::try_from(r.u64()?).map_err(|_| SpatialError::Wire(WireError::Overflow))?;
-    let staged_completed_tick = r.u64()?;
-    if !has_staged_commit && staged_completed_tick != u64::MAX {
-        return Err(SpatialError::InvalidField);
-    }
+    let meta = GridMetadata {
+        revision: FieldRevision(r.u64()?),
+        origin: (r.i32()?, r.i32()?),
+        dirty: r.bool()?,
+        slice_in_progress: r.bool()?,
+        has_staged_commit: r.bool()?,
+        slice_cursor: usize::try_from(r.u64()?).map_err(|_| WireError::Overflow)?,
+        staged_completed_tick: r.u64()?,
+    };
 
     let mask_len =
         usize::try_from(r.u32()?).map_err(|_| SpatialError::Wire(WireError::Overflow))?;
     if mask_len != field.open_mask_slice().len() {
         return Err(SpatialError::InvalidField);
     }
-    let open_mask = r.take_slice(mask_len)?;
-    for &m in open_mask {
-        if m > 1 {
-            return Err(SpatialError::Wire(WireError::InvalidFlags));
-        }
-    }
-
+    let open_mask = read_mask(&mut r, mask_len)?;
     let cells_per_layer = usize::from(cfg.floors) * cfg.width() * cfg.height();
     let total_cells = usize::from(cfg.layers) * cells_per_layer;
     let wire_total =
@@ -487,42 +547,8 @@ pub fn prepare_grid_wire_restore<'a>(
     if wire_total != total_cells {
         return Err(SpatialError::InvalidField);
     }
-    if slice_in_progress {
-        if slice_cursor == 0 || slice_cursor >= total_cells {
-            return Err(SpatialError::InvalidField);
-        }
-    } else if slice_cursor != 0 {
-        return Err(SpatialError::InvalidField);
-    }
-    let expected_back = if has_staged_commit {
-        total_cells
-    } else if slice_in_progress {
-        slice_cursor
-    } else {
-        0
-    };
-    if back_count != expected_back {
-        return Err(SpatialError::InvalidField);
-    }
-
-    // Stream exact `spatial.grid.v1` canonical BLAKE3 digest while validating every cell!
-    let mut h = CanonicalHasher::new(b"spatial.grid.v1");
-    h.update(&config_hash);
-    h.update(&revision.0.to_le_bytes());
-    h.update(&origin_chunk_x.to_le_bytes());
-    h.update(&origin_chunk_y.to_le_bytes());
-    h.update(&[
-        u8::from(dirty),
-        u8::from(slice_in_progress),
-        u8::from(has_staged_commit),
-    ]);
-    if slice_in_progress {
-        h.update(&(slice_cursor as u64).to_le_bytes());
-    }
-    if has_staged_commit {
-        h.update(&staged_completed_tick.to_le_bytes());
-    }
-    h.update(open_mask);
+    validate_grid_metadata(&cfg, meta, back_count)?;
+    let mut h = meta.hasher(&config_hash, open_mask);
 
     // Validate EVERY cell float bit pattern + zero-on-wall invariant before publishing!
     let vals_start = r.pos;
@@ -543,36 +569,8 @@ pub fn prepare_grid_wire_restore<'a>(
     }
     let values_bytes = &payload[vals_start..r.pos];
 
-    let portal_count =
-        usize::try_from(r.u32()?).map_err(|_| SpatialError::Wire(WireError::Overflow))?;
-    if portal_count > cfg.max_portals {
-        return Err(SpatialError::CapacityExceeded);
-    }
-    h.update(&(portal_count as u64).to_le_bytes());
-    let portals_start = r.pos;
-    let mut prev_key: Option<(CellKey, CellKey)> = None;
-    for _ in 0..portal_count {
-        let from = r.cell()?;
-        let to = r.cell()?;
-        let w = r.score()?;
-        if from == to
-            || !cell_in_restored_grid(&cfg, origin_chunk_x, origin_chunk_y, from)
-            || !cell_in_restored_grid(&cfg, origin_chunk_x, origin_chunk_y, to)
-        {
-            return Err(SpatialError::InvalidField);
-        }
-        // Verify canonical sorted unique portal order!
-        if let Some((prev_to, prev_from)) = prev_key
-            && (to, from) <= (prev_to, prev_from)
-        {
-            return Err(SpatialError::InvalidField);
-        }
-        prev_key = Some((to, from));
-        crate::hash_cell_key(from, &mut h);
-        crate::hash_cell_key(to, &mut h);
-        h.update(&w.to_bits().to_le_bytes());
-    }
-    let portals_bytes = &payload[portals_start..r.pos];
+    let portals = WirePortals::read(&mut r, &cfg)?;
+    hash_grid_portals(&mut h, &cfg, meta.origin, portals.count, portals.entries())?;
     r.ensure_eof()?;
 
     if h.finalize() != expected_digest {
@@ -590,19 +588,11 @@ pub fn prepare_grid_wire_restore<'a>(
         pool_epoch: field.pool_epoch(),
         config_hash,
         expected_digest,
-        revision,
-        origin_chunk_x,
-        origin_chunk_y,
-        dirty,
-        slice_in_progress,
-        has_staged_commit,
-        slice_cursor,
-        staged_completed_tick,
+        meta,
         open_mask,
         values_bytes,
         back_count,
-        portals_bytes,
-        portal_count,
+        portals,
     })
 }
 
@@ -649,25 +639,11 @@ pub fn publish_grid_wire_restore(
         }
     }
 
-    let mut pr = ByteReader::new(prepared.portals_bytes);
-    for idx in 0..prepared.portal_count {
-        let from = pr.cell().expect("pre-validated portal from");
-        let to = pr.cell().expect("pre-validated portal to");
-        let weight = pr.score().expect("pre-validated portal weight");
-        field.set_wire_portal(idx, FloorPortal { from, to, weight });
-    }
-
+    prepared.portals.publish(field);
     field.install_wire_metadata(
-        prepared.revision,
-        prepared.origin_chunk_x,
-        prepared.origin_chunk_y,
-        prepared.dirty,
-        prepared.slice_in_progress,
-        prepared.slice_cursor,
-        prepared.has_staged_commit,
-        prepared.staged_completed_tick,
-        prepared.open_mask,
-        prepared.portal_count,
+        prepared.meta,
+        Some(prepared.open_mask),
+        prepared.portals.count,
     );
     debug_assert_eq!(
         field.canonical_digest(),
@@ -1008,4 +984,404 @@ pub fn decode_eqs_checkpoint_into(
     dst.capture_gen = dst.capture_gen.wrapping_add(1).max(1);
     dst.valid = true;
     Ok(())
+}
+
+// =========================================================================
+// KRISIXDL v1 — logical grid tiles, independent of physical page placement
+// =========================================================================
+
+const MASK_CHANGED: u8 = 1;
+const PORTALS_CHANGED: u8 = 2;
+
+// Global row-major prefixes intersect each tile in a local row-major prefix.
+// A slice can stop partway through several horizontally adjacent tiles.
+fn tile_prefix(cfg: &GridConfig, ti: usize, count: usize) -> usize {
+    let cs = usize::from(cfg.chunk_size);
+    let cols = usize::from(cfg.chunks_x);
+    let first = (ti / cols * cfg.width() + ti % cols) * cs;
+    let remaining = count.saturating_sub(first);
+    let rows = remaining / cfg.width();
+    if rows >= cs {
+        cfg.tile_cells()
+    } else {
+        rows * cs + (remaining % cfg.width()).min(cs)
+    }
+}
+
+fn write_dirty_tiles(
+    base: &GridSnapshot<'_>,
+    target: &ChunkedGridField<'_>,
+    back: bool,
+    w: &mut ByteWriter<'_>,
+) -> Result<(), SpatialError> {
+    let cfg = target.config();
+    let tiles = cfg.total_tiles()?;
+    let total = tiles * cfg.tile_cells();
+    let old_count = base.metadata().back_count(total);
+    let new_count = target.metadata().back_count(total);
+    let same_origin = target.origin_chunk() == (base.origin_chunk_x, base.origin_chunk_y);
+    let old_pages = if back {
+        &base.back_pages
+    } else {
+        &base.front_pages
+    };
+    let offset = w.pos;
+    w.u32(0)?;
+    // GridConfig requires at least two pages per tile and fewer than u32::MAX pages.
+    let mut dirty = 0u32;
+    for ti in 0..tiles {
+        let len = if back {
+            tile_prefix(&cfg, ti, new_count)
+        } else {
+            cfg.tile_cells()
+        };
+        if len == 0 {
+            break;
+        }
+        let page = target.wire_tile_page(ti, back);
+        let covered = !back || len <= tile_prefix(&cfg, ti, old_count);
+        if covered && same_origin && page == old_pages[ti] {
+            continue;
+        }
+        let current = target.wire_page(page);
+        if covered {
+            let old = target.wire_page(old_pages[ti]);
+            if current[..len]
+                .iter()
+                .zip(old)
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+            {
+                continue;
+            }
+        }
+        dirty += 1;
+        w.u32(ti as u32)?;
+        if w.dst.is_none() {
+            w.pos = w
+                .pos
+                .checked_add(cfg.tile_cells() * 4)
+                .ok_or(WireError::Overflow)?;
+            continue;
+        }
+        for &v in &current[..len] {
+            w.u32(grid::canon_nonneg_f32(v).to_bits())?;
+        }
+        for _ in len..cfg.tile_cells() {
+            w.u32(0)?;
+        }
+    }
+    if let Some(dst) = w.dst.as_deref_mut() {
+        dst[offset..offset + 4].copy_from_slice(&dirty.to_le_bytes());
+    }
+    Ok(())
+}
+
+fn write_grid_delta(
+    base: &GridSnapshot<'_>,
+    target: &ChunkedGridField<'_>,
+    w: &mut ByteWriter<'_>,
+) -> Result<usize, SpatialError> {
+    if !base.valid
+        || base.owner_pool_id != Some(target.pool_id())
+        || base.config_hash != target.config_hash()
+    {
+        return Err(SpatialError::InvalidField);
+    }
+    let cfg = target.config();
+    let meta = target.metadata();
+    w.bytes(&target.config_hash())?;
+    if w.dst.is_some() {
+        w.bytes(&target.snapshot_digest(base))?;
+        w.bytes(&target.canonical_digest())?;
+    } else {
+        w.bytes(&[0; 64])?;
+    }
+    w.u64(meta.revision.0)?;
+    w.i32(meta.origin.0)?;
+    w.i32(meta.origin.1)?;
+    w.bool(meta.dirty)?;
+    w.bool(meta.slice_in_progress)?;
+    w.u64(meta.slice_cursor as u64)?;
+    w.bool(meta.has_staged_commit)?;
+    w.u64(meta.staged_completed_tick)?;
+    w.u64(meta.back_count(cfg.total_tiles()? * cfg.tile_cells()) as u64)?;
+    let mask = target.open_mask_slice();
+    let portals = target.portals_slice();
+    let mask_changed = &base.open_mask[..mask.len()] != mask;
+    let portals_changed = &base.portals[..base.portal_count] != portals;
+    w.u8(u8::from(mask_changed) | (u8::from(portals_changed) << 1))?;
+    if mask_changed {
+        w.bytes(mask)?;
+    }
+    if portals_changed {
+        write_portals(portals, w)?;
+    }
+    write_dirty_tiles(base, target, false, w)?;
+    write_dirty_tiles(base, target, true, w)?;
+    Ok(w.pos)
+}
+
+/// Exact SPATIAL_GRID delta size. The base must be a live snapshot of the target pool.
+pub fn grid_delta_len(
+    base: &GridSnapshot<'_>,
+    target: &ChunkedGridField<'_>,
+) -> Result<usize, SpatialError> {
+    write_grid_delta(base, target, &mut ByteWriter::sizing())
+}
+
+/// Encode a portable KRISIXDL v1 grid payload. A cached snapshot digest avoids rehashing the base.
+pub fn encode_grid_delta(
+    base: &GridSnapshot<'_>,
+    target: &ChunkedGridField<'_>,
+    out: &mut [u8],
+) -> Result<usize, SpatialError> {
+    write_grid_delta(base, target, &mut ByteWriter::writing(out))
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DirtyTiles<'a> {
+    bytes: &'a [u8],
+    stride: usize,
+}
+
+impl<'a> DirtyTiles<'a> {
+    fn read(
+        r: &mut ByteReader<'a>,
+        field: &ChunkedGridField<'_>,
+        back: bool,
+        valid_cells: usize,
+        cow_needed: &mut usize,
+    ) -> Result<Self, SpatialError> {
+        let cfg = field.config();
+        let tiles = cfg.total_tiles()?;
+        let count = r.u32()? as usize;
+        if count > tiles {
+            return Err(SpatialError::InvalidField);
+        }
+        let stride = 4 + cfg.tile_cells() * 4;
+        let bytes = r.take_slice(count.checked_mul(stride).ok_or(WireError::Overflow)?)?;
+        let dirty = Self { bytes, stride };
+        let mut previous = None;
+        for (ti, values) in dirty.entries() {
+            if ti >= tiles || previous.is_some_and(|prev| prev >= ti) {
+                return Err(SpatialError::InvalidField);
+            }
+            previous = Some(ti);
+            let len = tile_prefix(&cfg, ti, valid_cells);
+            if len == 0 || values[len * 4..].iter().any(|&v| v != 0) {
+                return Err(SpatialError::InvalidField);
+            }
+            let mut cells = ByteReader::new(values);
+            for _ in 0..len {
+                cells.canon_nonneg_f32()?;
+            }
+            *cow_needed += usize::from(field.wire_tile_shared(ti, back));
+        }
+        Ok(dirty)
+    }
+
+    fn entries(self) -> impl Iterator<Item = (usize, &'a [u8])> + Clone {
+        self.bytes.chunks_exact(self.stride).map(|entry| {
+            let (idx, values) = entry
+                .split_first_chunk::<4>()
+                .expect("fixed-width tile header");
+            (u32::from_le_bytes(*idx) as usize, values)
+        })
+    }
+
+    fn publish(self, field: &mut ChunkedGridField<'_>, back: bool) {
+        for (ti, bytes) in self.entries() {
+            let tile = field.wire_tile_mut(ti, back);
+            for (v, &cell) in tile.iter_mut().zip(bytes.as_chunks::<4>().0) {
+                *v = f32::from_le_bytes(cell);
+            }
+        }
+    }
+}
+
+/// Validated, borrowed grid delta. Publish once against the unchanged receiver.
+#[derive(Debug)]
+pub struct PreparedGridDeltaRestore<'a> {
+    pool_id: u64,
+    pool_epoch: u64,
+    config_hash: [u8; 32],
+    target_digest: [u8; 32],
+    meta: GridMetadata,
+    mask: Option<&'a [u8]>,
+    portals: Option<WirePortals<'a>>,
+    front: DirtyTiles<'a>,
+    back: DirtyTiles<'a>,
+}
+
+fn hash_overlay_cell(
+    h: &mut CanonicalHasher,
+    patch: Option<&[u8]>,
+    original: &[f32],
+    local: usize,
+    wall: bool,
+) -> Result<(), SpatialError> {
+    let bytes = match patch {
+        Some(tile) => tile.as_chunks::<4>().0[local],
+        None => grid::canon_nonneg_f32(original[local]).to_le_bytes(),
+    };
+    if wall && bytes != [0; 4] {
+        return Err(SpatialError::InvalidField);
+    }
+    h.update(&bytes);
+    Ok(())
+}
+
+impl PreparedGridDeltaRestore<'_> {
+    fn verify_digest(&self, field: &ChunkedGridField<'_>) -> Result<(), SpatialError> {
+        let cfg = field.config();
+        let cols = usize::from(cfg.chunks_x);
+        let cs = usize::from(cfg.chunk_size);
+        let tiles = cfg.total_tiles()?;
+        let total = tiles * cfg.tile_cells();
+        let base_back = field.metadata().back_count(total);
+        let target_back = self.meta.back_count(total);
+        let mask = self.mask.unwrap_or_else(|| field.open_mask_slice());
+        let mut h = self.meta.hasher(&self.config_hash, mask);
+        let mut front = self.front.entries().peekable();
+        let mut back = self.back.entries().peekable();
+        let mut linear = 0;
+        // Rewind just the current chunk row for each local scanline. Both cursors
+        // advance in tile order, with constant space and no per-cell searches.
+        for row in (0..tiles).step_by(cols) {
+            let row_front = front.clone();
+            let row_back = back.clone();
+            for ly in 0..cs {
+                front = row_front.clone();
+                back = row_back.clone();
+                for ti in row..row + cols {
+                    let f = front.next_if(|&(idx, _)| idx == ti).map(|(_, v)| v);
+                    let b = back.next_if(|&(idx, _)| idx == ti).map(|(_, v)| v);
+                    let old_f = field.wire_page(field.wire_tile_page(ti, false));
+                    let old_b = field.wire_page(field.wire_tile_page(ti, true));
+                    for local in ly * cs..(ly + 1) * cs {
+                        let wall = mask[linear % mask.len()] == 0;
+                        hash_overlay_cell(&mut h, f, old_f, local, wall)?;
+                        if linear < target_back {
+                            if b.is_none() && linear >= base_back {
+                                // Physical bytes beyond the old prefix are not logical state.
+                                return Err(SpatialError::InvalidField);
+                            }
+                            hash_overlay_cell(&mut h, b, old_b, local, wall)?;
+                        }
+                        linear += 1;
+                    }
+                }
+            }
+        }
+        if let Some(portals) = self.portals {
+            hash_grid_portals(
+                &mut h,
+                &cfg,
+                self.meta.origin,
+                portals.count,
+                portals.entries(),
+            )?;
+        } else {
+            let portals = field.portals_slice();
+            hash_grid_portals(
+                &mut h,
+                &cfg,
+                self.meta.origin,
+                portals.len(),
+                portals.iter().copied().map(Ok),
+            )?;
+        }
+        if h.finalize() != self.target_digest {
+            return Err(SpatialError::InvalidField);
+        }
+        Ok(())
+    }
+}
+
+/// Validate the base, effective target state and exact shared-page headroom without mutation.
+pub fn prepare_grid_delta_restore<'a>(
+    field: &ChunkedGridField<'_>,
+    payload: &'a [u8],
+) -> Result<PreparedGridDeltaRestore<'a>, SpatialError> {
+    let mut r = ByteReader::new(payload);
+    let cfg = field.config();
+    let config_hash = r.take::<32>()?;
+    let base_digest = r.take::<32>()?;
+    let target_digest = r.take::<32>()?;
+    if config_hash != field.config_hash() || base_digest != field.canonical_digest() {
+        return Err(SpatialError::InvalidField);
+    }
+    let meta = GridMetadata {
+        revision: FieldRevision(r.u64()?),
+        origin: (r.i32()?, r.i32()?),
+        dirty: r.bool()?,
+        slice_in_progress: r.bool()?,
+        slice_cursor: usize::try_from(r.u64()?).map_err(|_| WireError::Overflow)?,
+        has_staged_commit: r.bool()?,
+        staged_completed_tick: r.u64()?,
+    };
+    let back_count = usize::try_from(r.u64()?).map_err(|_| WireError::Overflow)?;
+    validate_grid_metadata(&cfg, meta, back_count)?;
+    let flags = r.u8()?;
+    if flags & !(MASK_CHANGED | PORTALS_CHANGED) != 0 {
+        return Err(WireError::InvalidFlags.into());
+    }
+    let mask = (flags & MASK_CHANGED != 0)
+        .then(|| read_mask(&mut r, field.open_mask_slice().len()))
+        .transpose()?;
+    let portals = (flags & PORTALS_CHANGED != 0)
+        .then(|| WirePortals::read(&mut r, &cfg))
+        .transpose()?;
+    let mut needed = 0;
+    let total = cfg.total_tiles()? * cfg.tile_cells();
+    let front = DirtyTiles::read(&mut r, field, false, total, &mut needed)?;
+    let back = DirtyTiles::read(&mut r, field, true, back_count, &mut needed)?;
+    r.ensure_eof()?;
+    let prepared = PreparedGridDeltaRestore {
+        pool_id: field.pool_id(),
+        pool_epoch: field.pool_epoch(),
+        config_hash,
+        target_digest,
+        meta,
+        mask,
+        portals,
+        front,
+        back,
+    };
+    prepared.verify_digest(field)?;
+    if !field.has_free_cow_pages(needed) {
+        return Err(SpatialError::CapacityExceeded);
+    }
+    Ok(prepared)
+}
+
+/// Apply only the verified dirty tiles, metadata and changed mask or portals.
+///
+/// # Panics
+/// Panics if the token belongs to another grid or the receiver changed after preparation.
+pub fn publish_grid_delta_restore(
+    field: &mut ChunkedGridField<'_>,
+    prepared: PreparedGridDeltaRestore<'_>,
+) {
+    assert_eq!(
+        prepared.pool_id,
+        field.pool_id(),
+        "foreign grid delta token"
+    );
+    assert_eq!(
+        prepared.pool_epoch,
+        field.pool_epoch(),
+        "stale grid delta token"
+    );
+    assert_eq!(prepared.config_hash, field.config_hash());
+    prepared.front.publish(field, false);
+    prepared.back.publish(field, true);
+    let portal_count = if let Some(portals) = prepared.portals {
+        portals.publish(field);
+        portals.count
+    } else {
+        field.portals_slice().len()
+    };
+    field.install_wire_metadata(prepared.meta, prepared.mask, portal_count);
+    debug_assert_eq!(field.canonical_digest(), prepared.target_digest);
 }

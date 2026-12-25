@@ -22,7 +22,7 @@ const NO_PAGE: u32 = u32::MAX;
 
 /// Flush true IEEE-754 binary32 subnormals and `-0.0` to `+0.0` (matching `krisix::score`).
 #[inline(always)]
-fn canon_nonneg_f32(x: f32) -> f32 {
+pub(crate) fn canon_nonneg_f32(x: f32) -> f32 {
     if x.is_nan() || x <= 0.0 || (x.to_bits() & 0x7F80_0000) == 0 {
         0.0
     } else if x >= f32::MAX || x.is_infinite() {
@@ -344,6 +344,59 @@ pub struct GridSnapshot<'s> {
     pub(crate) portals: MutBuf<'s, FloorPortal>,
 }
 
+/// Logical state shared by grid checkpoints and deltas.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct GridMetadata {
+    pub revision: FieldRevision,
+    pub origin: (i32, i32),
+    pub dirty: bool,
+    pub slice_in_progress: bool,
+    pub slice_cursor: usize,
+    pub has_staged_commit: bool,
+    pub staged_completed_tick: u64,
+}
+
+impl GridMetadata {
+    pub(crate) fn back_count(self, total: usize) -> usize {
+        if self.has_staged_commit {
+            total
+        } else if self.slice_in_progress {
+            self.slice_cursor
+        } else {
+            0
+        }
+    }
+
+    pub(crate) fn hasher(self, config_hash: &[u8; 32], mask: &[u8]) -> CanonicalHasher {
+        let mut h = CanonicalHasher::new(b"spatial.grid.v1");
+        h.update(config_hash);
+        h.update(&self.revision.0.to_le_bytes());
+        h.update(&self.origin.0.to_le_bytes());
+        h.update(&self.origin.1.to_le_bytes());
+        h.update(&[
+            u8::from(self.dirty),
+            u8::from(self.slice_in_progress),
+            u8::from(self.has_staged_commit),
+        ]);
+        if self.slice_in_progress {
+            h.update(&(self.slice_cursor as u64).to_le_bytes());
+        }
+        if self.has_staged_commit {
+            h.update(&self.staged_completed_tick.to_le_bytes());
+        }
+        h.update(mask);
+        h
+    }
+}
+
+impl FloorPortal {
+    pub(crate) fn hash_into(&self, h: &mut CanonicalHasher) {
+        crate::hash_cell_key(self.from, h);
+        crate::hash_cell_key(self.to, h);
+        h.update(&self.weight.to_bits().to_le_bytes());
+    }
+}
+
 impl<'s> GridSnapshot<'s> {
     /// Construct a `#![no_std]` reusable Tile-CoW snapshot slot from caller-owned slices.
     pub fn from_buffers(
@@ -386,6 +439,18 @@ impl<'s> GridSnapshot<'s> {
             open_mask: MutBuf::borrowed(om),
             portals: MutBuf::borrowed(pt),
         })
+    }
+
+    pub(crate) fn metadata(&self) -> GridMetadata {
+        GridMetadata {
+            revision: self.revision,
+            origin: (self.origin_chunk_x, self.origin_chunk_y),
+            dirty: self.dirty,
+            slice_in_progress: self.slice_in_progress,
+            slice_cursor: self.slice_cursor,
+            has_staged_commit: self.has_staged_commit,
+            staged_completed_tick: self.staged_completed_tick,
+        }
     }
 
     /// Return whether this slot currently holds a valid captured snapshot.
@@ -703,7 +768,10 @@ impl<'s> ChunkedGridField<'s> {
 
     /// Mark the field dirty for [UpdatePolicy::DirtyEvent].
     pub fn mark_dirty(&mut self) {
-        self.dirty = true;
+        if !self.dirty {
+            self.dirty = true;
+            self.pool_epoch = self.pool_epoch.wrapping_add(1);
+        }
     }
 
     /// Map a logical [CellKey] into local grid coordinates `(floor, gy, gx)` if inside bounds.
@@ -1661,52 +1729,60 @@ impl<'s> ChunkedGridField<'s> {
     ///
     /// Strictly excludes `FieldLayoutSkew`, physical page handles, `pool_id`, and `cow_copy_count`.
     pub fn canonical_digest(&self) -> [u8; 32] {
-        let mut h = CanonicalHasher::new(b"spatial.grid.v1");
-        h.update(&self.config_hash);
-        h.update(&self.revision.0.to_le_bytes());
-        h.update(&self.origin_chunk_x.to_le_bytes());
-        h.update(&self.origin_chunk_y.to_le_bytes());
-        h.update(&[
-            u8::from(self.dirty),
-            u8::from(self.slice_in_progress),
-            u8::from(self.has_staged_commit),
-        ]);
-        if self.slice_in_progress {
-            h.update(&(self.slice_cursor as u64).to_le_bytes());
-        }
-        if self.has_staged_commit {
-            h.update(&self.staged_completed_tick.to_le_bytes());
-        }
-        h.update(&self.open_mask);
+        self.digest_pages(
+            self.metadata(),
+            &self.front_pages,
+            &self.back_pages,
+            &self.open_mask,
+            self.portals_slice(),
+        )
+    }
 
-        let layers = usize::from(self.config.layers);
-        let floors = usize::from(self.config.floors);
-        let width = self.config.width();
-        let height = self.config.height();
-        let mut linear = 0usize;
-        for layer in 0..layers {
-            for floor in 0..floors {
-                for gy in 0..height {
-                    for gx in 0..width {
-                        let fv = canon_nonneg_f32(self.read_front_cell(layer, floor, gy, gx));
-                        h.update(&fv.to_bits().to_le_bytes());
-                        if self.has_staged_commit
-                            || (self.slice_in_progress && linear < self.slice_cursor)
-                        {
-                            let bv = canon_nonneg_f32(self.read_back_cell(layer, floor, gy, gx));
-                            h.update(&bv.to_bits().to_le_bytes());
+    /// The caller has verified that the snapshot belongs to this pool.
+    pub(crate) fn snapshot_digest(&self, base: &GridSnapshot<'_>) -> [u8; 32] {
+        base.canonical_digest.unwrap_or_else(|| {
+            self.digest_pages(
+                base.metadata(),
+                &base.front_pages,
+                &base.back_pages,
+                &base.open_mask[..self.open_mask.len()],
+                &base.portals[..base.portal_count],
+            )
+        })
+    }
+
+    fn digest_pages(
+        &self,
+        meta: GridMetadata,
+        front: &[u32],
+        back: &[u32],
+        mask: &[u8],
+        portals: &[FloorPortal],
+    ) -> [u8; 32] {
+        let mut h = meta.hasher(&self.config_hash, mask);
+        let back_count = meta.back_count(self.total_tiles * self.config.tile_cells());
+        let cs = usize::from(self.config.chunk_size);
+        let cols = usize::from(self.config.chunks_x);
+        let mut linear = 0;
+        // Flatten layer, floor and chunk row while retaining global cell row order.
+        for row in (0..self.total_tiles).step_by(cols) {
+            for ly in 0..cs {
+                for ti in row..row + cols {
+                    let f = self.wire_page(front[ti]);
+                    let b = self.wire_page(back[ti]);
+                    for local in ly * cs..(ly + 1) * cs {
+                        h.update(&canon_nonneg_f32(f[local]).to_bits().to_le_bytes());
+                        if linear < back_count {
+                            h.update(&canon_nonneg_f32(b[local]).to_bits().to_le_bytes());
                         }
                         linear += 1;
                     }
                 }
             }
         }
-
-        h.update(&(self.portal_count as u64).to_le_bytes());
-        for p in &self.portals[..self.portal_count] {
-            crate::hash_cell_key(p.from, &mut h);
-            crate::hash_cell_key(p.to, &mut h);
-            h.update(&p.weight.to_bits().to_le_bytes());
+        h.update(&(portals.len() as u64).to_le_bytes());
+        for p in portals {
+            p.hash_into(&mut h);
         }
         h.finalize()
     }
@@ -1729,14 +1805,44 @@ impl<'s> ChunkedGridField<'s> {
         self.portals[idx] = portal;
     }
 
-    pub(crate) const fn wire_flags(&self) -> (bool, bool, bool, usize, u64) {
-        (
-            self.dirty,
-            self.slice_in_progress,
-            self.has_staged_commit,
-            self.slice_cursor,
-            self.staged_completed_tick,
-        )
+    pub(crate) fn metadata(&self) -> GridMetadata {
+        GridMetadata {
+            revision: self.revision,
+            origin: (self.origin_chunk_x, self.origin_chunk_y),
+            dirty: self.dirty,
+            slice_in_progress: self.slice_in_progress,
+            slice_cursor: self.slice_cursor,
+            has_staged_commit: self.has_staged_commit,
+            staged_completed_tick: self.staged_completed_tick,
+        }
+    }
+
+    pub(crate) fn wire_page(&self, page: u32) -> &[f32] {
+        let start = page as usize * self.tile_stride;
+        &self.page_data[start..start + self.config.tile_cells()]
+    }
+
+    pub(crate) fn wire_tile_page(&self, ti: usize, back: bool) -> u32 {
+        if back {
+            self.back_pages[ti]
+        } else {
+            self.front_pages[ti]
+        }
+    }
+
+    pub(crate) fn wire_tile_shared(&self, ti: usize, back: bool) -> bool {
+        self.page_refs[self.wire_tile_page(ti, back) as usize] > 1
+    }
+
+    pub(crate) fn wire_tile_mut(&mut self, ti: usize, back: bool) -> &mut [f32] {
+        let page = if back {
+            self.ensure_unique_back_page(ti)
+        } else {
+            self.ensure_unique_front_page(ti)
+        }
+        .expect("wire restore pre-verified CoW page capacity");
+        let start = page as usize * self.tile_stride;
+        &mut self.page_data[start..start + self.config.tile_cells()]
     }
 
     pub(crate) fn open_mask_slice(&self) -> &[u8] {
@@ -1781,34 +1887,29 @@ impl<'s> ChunkedGridField<'s> {
     }
 
     /// Infallibly replace logical state during wire restore (caller MUST pre-validate CoW pages!).
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn install_wire_metadata(
         &mut self,
-        revision: FieldRevision,
-        origin_chunk_x: i32,
-        origin_chunk_y: i32,
-        dirty: bool,
-        slice_in_progress: bool,
-        slice_cursor: usize,
-        has_staged_commit: bool,
-        staged_completed_tick: u64,
-        open_mask: &[u8],
+        meta: GridMetadata,
+        open_mask: Option<&[u8]>,
         portal_count: usize,
     ) {
-        let mlen = self.open_mask.len();
-        self.open_mask.copy_from_slice(&open_mask[..mlen]);
+        if let Some(mask) = open_mask {
+            self.open_mask.copy_from_slice(mask);
+        }
+        let shifted = self.origin_chunk() != meta.origin;
         self.portal_count = portal_count;
-        self.revision = revision;
-        self.origin_chunk_x = origin_chunk_x;
-        self.origin_chunk_y = origin_chunk_y;
-        self.dirty = dirty;
-        self.slice_in_progress = slice_in_progress;
-        self.slice_cursor = slice_cursor;
-        self.has_staged_commit = has_staged_commit;
-        self.staged_completed_tick = staged_completed_tick;
+        self.revision = meta.revision;
+        (self.origin_chunk_x, self.origin_chunk_y) = meta.origin;
+        self.dirty = meta.dirty;
+        self.slice_in_progress = meta.slice_in_progress;
+        self.slice_cursor = meta.slice_cursor;
+        self.has_staged_commit = meta.has_staged_commit;
+        self.staged_completed_tick = meta.staged_completed_tick;
         self.commit_epoch = self.commit_epoch.wrapping_add(1);
         self.pool_epoch = self.pool_epoch.wrapping_add(1);
-        self.rebuild_candidate_keys();
+        if shifted {
+            self.rebuild_candidate_keys();
+        }
     }
 
     pub(crate) fn write_front_wire_cell(

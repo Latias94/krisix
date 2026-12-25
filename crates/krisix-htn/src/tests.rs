@@ -260,3 +260,139 @@ fn restore_tokens_cannot_cross_identical_planners() {
     let token = a.prepare_restore(&snap).unwrap();
     b.publish_restore(&snap, token);
 }
+
+#[test]
+fn planner_set_restores_mixed_agents_and_next_ticks() {
+    let d = domain(&[TaskId(4), TaskId(3)]);
+    let fresh =
+        || [0, 7, 99, u64::MAX].map(|id| HtnPlanner::new_owned(&d, LIMITS, AgentId(id)).unwrap());
+    let mut planners = fresh();
+    for (p, root) in planners.iter_mut().zip([3, 0, 1, 0]) {
+        p.begin_plan(TaskId(root), Tick(0), TickDelta(10), false)
+            .unwrap();
+    }
+    for p in &mut planners[..3] {
+        p.step_plan(Tick(0), 16);
+        p.commit(Tick(1), StepCommitOutcome::None).unwrap();
+    }
+    assert_eq!(planners[0].current_step().unwrap().task, TaskId(3));
+    assert!(planners[1].is_awaiting_pause_continuation());
+    planners[2]
+        .commit(Tick(2), StepCommitOutcome::AcceptedInFlight)
+        .unwrap();
+    planners[2]
+        .set_fact(FactKey(0), FactValue::Bool(false))
+        .unwrap();
+    planners[2]
+        .commit(Tick(3), StepCommitOutcome::None)
+        .unwrap();
+    assert_eq!(
+        planners[3].step_plan(Tick(3), 1).0,
+        PlanOutcome::BudgetExhausted
+    );
+    let snaps = planners.each_ref().map(|p| {
+        let mut snap = p.alloc_snapshot();
+        p.capture(&mut snap).unwrap();
+        snap
+    });
+    assert!(snaps[2].active_invalidated_awaiting_settlement);
+    assert!(snaps[3].search_active);
+    let mut bytes = vec![0; htn_planner_set_len(&snaps.each_ref()).unwrap()];
+    assert_eq!(
+        encode_htn_planner_set(&snaps.each_ref(), &mut bytes),
+        Ok(bytes.len())
+    );
+    assert_eq!(decode_htn_planner_set_count(&bytes), Ok(4));
+    let mut restored = fresh();
+    let mut slots = restored.each_ref().map(|p| p.alloc_snapshot());
+    assert_eq!(
+        decode_htn_planner_set_into(&bytes, &mut slots.each_mut()),
+        Ok(4)
+    );
+    for (p, slot) in restored.iter_mut().zip(&slots) {
+        p.restore(slot).unwrap();
+    }
+    let digests = |ps: &[HtnPlanner<'_, '_>; 4]| ps.each_ref().map(|p| p.canonical_digest());
+    assert_eq!(digests(&planners), digests(&restored));
+    for tick in 4..=6 {
+        for ps in [&mut planners, &mut restored] {
+            for p in ps {
+                if p.is_awaiting_pause_continuation() {
+                    p.begin_resume_pause(Tick(tick), TickDelta(10)).unwrap();
+                }
+                if p.is_search_active() {
+                    p.step_plan(Tick(tick), 16);
+                }
+                let outcome = if p.is_step_in_flight() {
+                    StepCommitOutcome::Cancelled
+                } else if p.current_step().is_some() {
+                    StepCommitOutcome::StepCompleted
+                } else {
+                    StepCommitOutcome::None
+                };
+                p.commit(Tick(tick), outcome).unwrap();
+            }
+        }
+        assert_eq!(digests(&planners), digests(&restored));
+    }
+}
+
+#[test]
+fn planner_set_rejects_noncanonical_order_and_invalidates_every_slot() {
+    use krisix::snapshot::CanonicalHasher;
+    let d = domain(&[TaskId(1)]);
+    let mut slots = [1, 2, 3].map(|id| {
+        let p = HtnPlanner::new_owned(&d, LIMITS, AgentId(id)).unwrap();
+        let mut snap = p.alloc_snapshot();
+        p.capture(&mut snap).unwrap();
+        snap
+    });
+    let mut bytes = vec![0; htn_planner_set_len(&slots.each_ref()).unwrap()];
+    encode_htn_planner_set(&slots.each_ref(), &mut bytes).unwrap();
+    assert_eq!(
+        decode_htn_planner_set_into(&bytes, &mut slots.each_mut()[..2]),
+        Err(HtnError::CapacityExceeded)
+    );
+    let stride = 4 + htn_checkpoint_len(&slots[0]).unwrap();
+    for order in [[1, 0, 2], [0, 0, 2]] {
+        let mut bad = bytes.clone();
+        let snaps = order.map(|i| &slots[i]);
+        assert!(htn_planner_set_len(&snaps).is_err());
+        assert!(encode_htn_planner_set(&snaps, &mut bad).is_err());
+        // Build otherwise intact entries with a matching digest for the invalid order.
+        let mut h = CanonicalHasher::new(b"krisix.htn.planner_set.v1");
+        h.update(&3u64.to_le_bytes());
+        for (entry, snap) in bad[36..].chunks_exact_mut(stride).zip(snaps) {
+            entry[..4].copy_from_slice(&((stride - 4) as u32).to_le_bytes());
+            encode_htn_checkpoint(snap, &mut entry[4..]).unwrap();
+            h.update(&snap.agent.0.to_le_bytes());
+            h.update(&snap.canonical_digest());
+        }
+        bad[4..36].copy_from_slice(&h.finalize());
+        assert!(decode_htn_planner_set_into(&bad, &mut slots.each_mut()).is_err());
+        assert!(slots.iter().all(|s| !s.is_valid()));
+        decode_htn_planner_set_into(&bytes, &mut slots.each_mut()).unwrap();
+    }
+    // Flip a valid boolean fact in the middle planner, leaving both digest headers intact.
+    for offset in [4, 36 + stride, 36 + stride + 4 + 99, bytes.len()] {
+        let mut bad = bytes.clone();
+        if offset == bytes.len() {
+            bad.push(0);
+        } else {
+            bad[offset] ^= 1;
+        }
+        assert!(decode_htn_planner_set_into(&bad, &mut slots.each_mut()).is_err());
+        assert!(slots.iter().all(|s| !s.is_valid()));
+        decode_htn_planner_set_into(&bytes, &mut slots.each_mut()).unwrap();
+    }
+    let mut empty = [0; 36];
+    assert_eq!(encode_htn_planner_set(&[], &mut empty), Ok(36));
+    assert_eq!(
+        decode_htn_planner_set_into(&empty, &mut slots.each_mut()),
+        Ok(0)
+    );
+    assert!(slots.iter().all(|s| s.is_valid()));
+    empty[..4].copy_from_slice(&65536u32.to_le_bytes());
+    assert!(decode_htn_planner_set_count(&empty).is_err());
+    assert!(decode_htn_planner_set_into(&empty, &mut slots.each_mut()).is_err());
+}

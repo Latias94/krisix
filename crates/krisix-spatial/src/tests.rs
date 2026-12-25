@@ -385,3 +385,294 @@ fn revision_changes_are_stale_only_after_restart_allowance_is_spent() {
         Some(EqsStatus::Stale)
     );
 }
+
+const DELTA_FLAGS: usize = 139;
+const DELTA_FRONT: usize = DELTA_FLAGS + 1;
+const TILE_BYTES: usize = 4 + 4 * 4 * 4;
+
+fn delta_cfg() -> GridConfig {
+    GridConfig {
+        chunks_x: 8,
+        chunks_y: 8,
+        chunk_size: 4,
+        tile_pool_pages: 256,
+        ..config()
+    }
+}
+
+fn delta_bytes(base: &GridSnapshot<'_>, src: &ChunkedGridField<'_>) -> alloc::vec::Vec<u8> {
+    let mut bytes = vec![0; grid_delta_len(base, src).unwrap()];
+    assert_eq!(encode_grid_delta(base, src, &mut bytes), Ok(bytes.len()));
+    bytes
+}
+
+fn apply_delta(dst: &mut ChunkedGridField<'_>, bytes: &[u8], src: &ChunkedGridField<'_>) {
+    let prepared = prepare_grid_delta_restore(dst, bytes).unwrap();
+    publish_grid_delta_restore(dst, prepared);
+    assert_eq!(dst.canonical_digest(), src.canonical_digest());
+}
+
+#[test]
+fn grid_delta_two_tiles_cross_layout_and_exact_cow_reservation() {
+    let _guard = DeterministicFpGuard::enter();
+    let mut src = ChunkedGridField::new_owned(delta_cfg()).unwrap();
+    let mut base = src.alloc_snapshot().unwrap();
+    assert_eq!(grid_delta_len(&base, &src), Err(SpatialError::InvalidField));
+    src.capture_with_digest(&mut base).unwrap();
+    for xy in [1, 25] {
+        src.splat_stamp(0, src.local_to_cell(0, xy, xy).unwrap(), 0, value(8.0))
+            .unwrap();
+    }
+    src.step_slice(Tick(0), u32::MAX, SimdMode::Auto).unwrap();
+    src.commit(Tick(1)).unwrap();
+    let bytes = delta_bytes(&base, &src);
+    assert_eq!(bytes.len(), DELTA_FRONT + 8 + 2 * TILE_BYTES);
+    assert_eq!(&bytes[DELTA_FRONT..DELTA_FRONT + 4], &2u32.to_le_bytes());
+    assert!(bytes.len() < grid_checkpoint_len(&src).unwrap() / 4);
+    let receiver = |spare: usize| {
+        ChunkedGridField::new_owned(GridConfig {
+            layout_skew: FieldLayoutSkew(13),
+            tile_pool_pages: 128 + spare,
+            ..delta_cfg()
+        })
+        .unwrap()
+    };
+    let mut dst = receiver(2);
+    assert_eq!(grid_delta_len(&base, &dst), Err(SpatialError::InvalidField));
+    let mut old = dst.alloc_snapshot().unwrap();
+    dst.capture(&mut old).unwrap();
+    apply_delta(&mut dst, &bytes, &src);
+    assert_eq!(dst.cow_copy_count(), 2);
+    assert_eq!(delta_bytes(&old, &dst), bytes);
+    assert!(matches!(
+        prepare_grid_delta_restore(&dst, &bytes),
+        Err(SpatialError::InvalidField)
+    ));
+    dst.recycle(&mut old);
+    src.recycle(&mut base);
+    for tick in 1..=3 {
+        src.step_slice(Tick(tick), u32::MAX, SimdMode::Auto)
+            .unwrap();
+        dst.step_slice(Tick(tick), u32::MAX, SimdMode::Scalar4)
+            .unwrap();
+        assert_eq!(src.canonical_digest(), dst.canonical_digest());
+        src.commit(Tick(tick + 1)).unwrap();
+        dst.commit(Tick(tick + 1)).unwrap();
+        assert_eq!(src.canonical_digest(), dst.canonical_digest());
+    }
+
+    let mut tight = receiver(1);
+    tight.capture(&mut old).unwrap();
+    let before = tight.canonical_digest();
+    let epoch = tight.pool_epoch();
+    assert!(matches!(
+        prepare_grid_delta_restore(&tight, &bytes),
+        Err(SpatialError::CapacityExceeded)
+    ));
+    assert_eq!(tight.canonical_digest(), before);
+    assert_eq!(tight.pool_epoch(), epoch);
+    assert_eq!(tight.cow_copy_count(), 0);
+    tight.recycle(&mut old);
+    let token = prepare_grid_delta_restore(&tight, &bytes).unwrap();
+    publish_grid_delta_restore(&mut tight, token);
+    assert_eq!(&tight.canonical_digest(), &bytes[64..96]);
+}
+
+#[test]
+fn grid_delta_partial_rows_multiple_layers_and_staged_commit() {
+    let _guard = DeterministicFpGuard::enter();
+    let cfg = GridConfig {
+        chunks_x: 3,
+        chunks_y: 2,
+        floors: 2,
+        layers: 2,
+        ..delta_cfg()
+    };
+    let mut src = ChunkedGridField::new_owned(cfg).unwrap();
+    let mut dst = ChunkedGridField::new_owned(GridConfig {
+        layout_skew: FieldLayoutSkew(13),
+        ..cfg
+    })
+    .unwrap();
+    let mut base = src.alloc_snapshot().unwrap();
+    for field in [&mut src, &mut dst] {
+        field.fill_open_layer(0, value(2.0)).unwrap();
+        field.fill_open_layer(1, value(4.0)).unwrap();
+        field
+            .set_cell(1, field.local_to_cell(1, 3, 6).unwrap(), value(8.0))
+            .unwrap();
+    }
+    for budget in [17, 2, 192, 88, u32::MAX] {
+        src.capture(&mut base).unwrap();
+        src.step_slice(Tick(5), budget, SimdMode::Auto).unwrap();
+        let bytes = delta_bytes(&base, &src);
+        let back = DELTA_FRONT + 4;
+        if budget == 17 {
+            // One complete scanline + five cells, with three separately padded tiles.
+            assert_eq!(&bytes[back..back + 4], &3u32.to_le_bytes());
+            for (i, valid) in [8, 5, 4].into_iter().enumerate() {
+                let mut bad = bytes.clone();
+                let padding = back + 8 + TILE_BYTES * i + valid * 4;
+                assert_eq!(bad[padding], 0);
+                bad[padding] = 1;
+                assert!(prepare_grid_delta_restore(&dst, &bad).is_err());
+            }
+        } else if budget == 2 {
+            assert_eq!(bytes.len(), back + 4 + TILE_BYTES);
+            assert_eq!(&bytes[back + 4..back + 8], &1u32.to_le_bytes());
+        }
+        apply_delta(&mut dst, &bytes, &src);
+        if budget == 192 {
+            // Resume independently from a restored partial slice across a layer boundary.
+            src.step_slice(Tick(5), 5, SimdMode::Auto).unwrap();
+            dst.step_slice(Tick(5), 5, SimdMode::Scalar4).unwrap();
+            assert_eq!(src.canonical_digest(), dst.canonical_digest());
+        }
+    }
+    assert!(dst.has_staged_commit());
+    src.capture_with_digest(&mut base).unwrap();
+    src.commit(Tick(6)).unwrap();
+    apply_delta(&mut dst, &delta_bytes(&base, &src), &src);
+    assert!(!dst.has_staged_commit());
+}
+
+#[test]
+fn grid_delta_mask_portals_and_origin_rebase() {
+    let mut src = ChunkedGridField::new_owned(delta_cfg()).unwrap();
+    let mut dst = ChunkedGridField::new_owned(delta_cfg()).unwrap();
+    let mut base = src.alloc_snapshot().unwrap();
+    let wall = src.local_to_cell(0, 2, 10).unwrap();
+    for field in [&mut src, &mut dst] {
+        field.set_cell(0, wall, UtilityValue::ONE).unwrap();
+    }
+    src.capture_with_digest(&mut base).unwrap();
+    src.set_wall(wall, true).unwrap();
+    // An inconsistent target with a matching digest must still fail the wall check
+    // even though the tile itself is identical to the base and thus omitted.
+    src.wire_tile_mut(2, false)[10] = 1.0;
+    let bad = delta_bytes(&base, &src);
+    assert_eq!(bad.len(), DELTA_FRONT + 1024 + 8);
+    assert!(prepare_grid_delta_restore(&dst, &bad).is_err());
+    src.wire_tile_mut(2, false)[10] = 0.0;
+    let bytes = delta_bytes(&base, &src);
+    assert_eq!(bytes[DELTA_FLAGS], 1);
+    apply_delta(&mut dst, &bytes, &src);
+    assert!(!dst.is_open(wall));
+    src.capture(&mut base).unwrap();
+    for x in [20, 12] {
+        src.add_portal(FloorPortal {
+            from: src.local_to_cell(0, 3, x).unwrap(),
+            to: src.local_to_cell(0, 5, 8).unwrap(),
+            weight: NormalizedScore::ONE,
+        })
+        .unwrap();
+    }
+    let bytes = delta_bytes(&base, &src);
+    assert_eq!(bytes[DELTA_FLAGS], 2);
+    let mut duplicate = bytes.clone();
+    duplicate.copy_within(144..176, 176);
+    assert!(prepare_grid_delta_restore(&dst, &duplicate).is_err());
+    apply_delta(&mut dst, &bytes, &src);
+    // An origin-only update cannot retain portals outside the restored grid, even
+    // when the target digest covers exactly that inconsistent state.
+    src.capture(&mut base).unwrap();
+    let mut invalid = src.metadata();
+    invalid.origin = (3, 0);
+    src.install_wire_metadata(invalid, None, 2);
+    let bad = delta_bytes(&base, &src);
+    assert_eq!(bad[DELTA_FLAGS], 0);
+    assert!(prepare_grid_delta_restore(&dst, &bad).is_err());
+    src.restore(&base).unwrap();
+    for (shift, flags) in [(1, 1), (2, 3)] {
+        src.capture(&mut base).unwrap();
+        src.shift_origin(shift, 0).unwrap();
+        let bytes = delta_bytes(&base, &src);
+        assert_eq!(bytes[DELTA_FLAGS], flags);
+        apply_delta(&mut dst, &bytes, &src);
+        assert_eq!(dst.candidates(), src.candidates());
+    }
+    assert!(dst.portals_slice().is_empty());
+}
+
+#[test]
+fn grid_delta_rejects_malformed_header_tiles_and_trailing_bytes() {
+    let mut src = ChunkedGridField::new_owned(delta_cfg()).unwrap();
+    let dst = ChunkedGridField::new_owned(delta_cfg()).unwrap();
+    let mut base = src.alloc_snapshot().unwrap();
+    src.capture(&mut base).unwrap();
+    for x in [4, 8] {
+        src.set_cell(0, src.local_to_cell(0, 0, x).unwrap(), UtilityValue::ONE)
+            .unwrap();
+    }
+    let bytes = delta_bytes(&base, &src);
+    let reject = |bad: &[u8]| assert!(prepare_grid_delta_restore(&dst, bad).is_err());
+    let first = DELTA_FRONT + 4;
+    for offset in [0, 32, 64, 96, 114, 123, 131, first + 4] {
+        let mut bad = bytes.clone();
+        bad[offset] ^= 1;
+        reject(&bad);
+    }
+    for idx in [0u32, 1, 64, u32::MAX] {
+        let mut bad = bytes.clone();
+        bad[first + TILE_BYTES..first + TILE_BYTES + 4].copy_from_slice(&idx.to_le_bytes());
+        reject(&bad);
+    }
+    for v in [-0.0, -1.0, f32::from_bits(1), f32::NAN, f32::INFINITY] {
+        let mut bad = bytes.clone();
+        bad[first + 4..first + 8].copy_from_slice(&v.to_le_bytes());
+        reject(&bad);
+    }
+    let mut bad = bytes.clone();
+    bad[DELTA_FLAGS] = 4;
+    reject(&bad);
+    reject(&bytes[..bytes.len() - 1]);
+    let mut bad = bytes;
+    bad.push(0);
+    reject(&bad);
+    assert_eq!(base.canonical_digest(), None);
+    assert_eq!(dst.cow_copy_count(), 0);
+}
+
+#[test]
+fn grid_delta_new_back_cells_must_be_explicit_even_when_zero() {
+    let _guard = DeterministicFpGuard::enter();
+    let mut src = ChunkedGridField::new_owned(delta_cfg()).unwrap();
+    let mut dst = ChunkedGridField::new_owned(GridConfig {
+        tile_pool_pages: 130,
+        ..delta_cfg()
+    })
+    .unwrap();
+    let mut base = src.alloc_snapshot().unwrap();
+    let mut old = dst.alloc_snapshot().unwrap();
+    src.capture(&mut base).unwrap();
+    dst.capture(&mut old).unwrap();
+    src.step_slice(Tick(0), 5, SimdMode::Auto).unwrap();
+    let bytes = delta_bytes(&base, &src);
+    let count = DELTA_FRONT + 4;
+    assert_eq!(bytes.len(), count + 4 + 2 * TILE_BYTES);
+    let mut missing = bytes[..count + 4 + TILE_BYTES].to_vec();
+    missing[count..count + 4].copy_from_slice(&1u32.to_le_bytes());
+    assert!(prepare_grid_delta_restore(&dst, &missing).is_err());
+    for index in [0u32, 2, 64] {
+        let mut bad = bytes.clone();
+        let second = count + 4 + TILE_BYTES;
+        bad[second..second + 4].copy_from_slice(&index.to_le_bytes());
+        assert!(prepare_grid_delta_restore(&dst, &bad).is_err());
+    }
+    apply_delta(&mut dst, &bytes, &src);
+    assert_eq!(dst.cow_copy_count(), 2);
+    dst.restore(&old).unwrap();
+    assert_eq!(dst.canonical_digest(), src.snapshot_digest(&base));
+}
+
+#[test]
+#[should_panic(expected = "stale grid delta token")]
+fn grid_delta_token_expires_on_metadata_change() {
+    let mut field = ChunkedGridField::new_owned(delta_cfg()).unwrap();
+    let mut base = field.alloc_snapshot().unwrap();
+    field.capture(&mut base).unwrap();
+    let bytes = delta_bytes(&base, &field);
+    let token = prepare_grid_delta_restore(&field, &bytes).unwrap();
+    field.mark_dirty();
+    publish_grid_delta_restore(&mut field, token);
+}
