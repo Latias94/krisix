@@ -691,7 +691,6 @@ impl SquadSession {
 
     fn preview_action(&mut self, action: HostAction) {
         let _guard = DeterministicFpGuard::enter();
-        self.last_rollback_status = 0;
         if self.pending_actions.len() >= MAX_PENDING_ACTIONS {
             self.last_step_ok = false;
             self.trace_utf8 = format!(
@@ -700,6 +699,7 @@ impl SquadSession {
             .into_bytes();
             return;
         }
+        self.last_rollback_status = 0;
         let result = self.apply_action(action);
         self.refresh_unit_perceptions();
         self.refresh_exports();
