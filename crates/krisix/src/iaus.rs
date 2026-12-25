@@ -90,13 +90,23 @@ fn clamp_canonical01_simd<S: Simd>(s: S, x: S::F32s) -> S::F32s {
 
 /// Linear interpolation `y0 + (y1 - y0) * t` with exact endpoints at `t == 0` and `t == 1`.
 #[inline(always)]
-fn lerp_exact_simd<S: Simd>(s: S, y0: S::F32s, y1: S::F32s, t: S::F32s) -> S::F32s {
+fn lerp_endpoints_simd<S: Simd>(
+    s: S,
+    y0: NormalizedScore,
+    y1: NormalizedScore,
+    t: S::F32s,
+) -> S::F32s {
+    if y0 == NormalizedScore::ZERO && y1 == NormalizedScore::ONE {
+        return t;
+    }
+    let y0v = s.splat_f32(y0.get());
+    let y1v = s.splat_f32(y1.get());
     let zero = s.splat_f32(0.0);
     let one = s.splat_f32(1.0);
-    let raw = s.add(y0, s.mul(s.sub(y1, y0), t));
+    let raw = s.add(y0v, s.mul(s.sub(y1v, y0v), t));
     let clamped = clamp_canonical01_simd(s, raw);
-    let with_hi = s.select(s.cmp_eq(t, one), y1, clamped);
-    s.select(s.cmp_eq(t, zero), y0, with_hi)
+    let with_hi = s.select(s.cmp_eq(t, one), y1v, clamped);
+    s.select(s.cmp_eq(t, zero), y0v, with_hi)
 }
 
 /// Map `x in [0, 1]` into normalized domain `[domain_min, domain_max] -> [0, 1]`.
@@ -128,9 +138,7 @@ fn eval_curve_simd<S: Simd>(
     lut_table: &[NormalizedScore],
 ) -> S::F32s {
     match curve {
-        ResponseCurve::Linear { y0, y1 } => {
-            lerp_exact_simd(s, s.splat_f32(y0.get()), s.splat_f32(y1.get()), t)
-        }
+        ResponseCurve::Linear { y0, y1 } => lerp_endpoints_simd(s, y0, y1, t),
         ResponseCurve::Step {
             threshold,
             below,
@@ -146,7 +154,7 @@ fn eval_curve_simd<S: Simd>(
             let shaped = clamp_canonical01_simd(s, s.mul(t2, factor));
             let shaped = s.select(s.cmp_eq(t, s.splat_f32(1.0)), s.splat_f32(1.0), shaped);
             let shaped = s.select(s.cmp_eq(t, s.splat_f32(0.0)), s.splat_f32(0.0), shaped);
-            lerp_exact_simd(s, s.splat_f32(y0.get()), s.splat_f32(y1.get()), shaped)
+            lerp_endpoints_simd(s, y0, y1, shaped)
         }
         ResponseCurve::Polynomial { exponent, y0, y1 } => {
             let mut acc = t;
@@ -155,10 +163,7 @@ fn eval_curve_simd<S: Simd>(
                 acc = flush_subnormal_exact_simd(s, s.mul(acc, t));
                 step += 1;
             }
-            let shaped = clamp_canonical01_simd(s, acc);
-            let shaped = s.select(s.cmp_eq(t, s.splat_f32(1.0)), s.splat_f32(1.0), shaped);
-            let shaped = s.select(s.cmp_eq(t, s.splat_f32(0.0)), s.splat_f32(0.0), shaped);
-            lerp_exact_simd(s, s.splat_f32(y0.get()), s.splat_f32(y1.get()), shaped)
+            lerp_endpoints_simd(s, y0, y1, acc)
         }
         ResponseCurve::RationalSigmoid { k, y0, y1 } => {
             let zero = s.splat_f32(0.0);
@@ -175,7 +180,7 @@ fn eval_curve_simd<S: Simd>(
             let shaped = clamp_canonical01_simd(s, s.mul(half, s.add(g, one)));
             let shaped = s.select(s.cmp_eq(t, one), one, shaped);
             let shaped = s.select(s.cmp_eq(t, zero), zero, shaped);
-            lerp_exact_simd(s, s.splat_f32(y0.get()), s.splat_f32(y1.get()), shaped)
+            lerp_endpoints_simd(s, y0, y1, shaped)
         }
         ResponseCurve::BakedLut { offset, len } => {
             let mut lanes = [0.0_f32; MAX_SIMD_LANES];
@@ -313,9 +318,9 @@ pub(crate) fn apply_weight_and_hysteresis(
 
 /// Read one consideration's frozen input from `WorldView`.
 /// Returns `Ok(None)` when a spatial probe is unavailable under `RejectCandidate`.
-#[inline]
-fn read_consideration_input(
-    world: &dyn WorldView,
+#[inline(always)]
+fn read_consideration_input<W: WorldView + ?Sized>(
+    world: &W,
     agent: AgentId,
     target: TargetKey,
     source: InputSource,
@@ -340,180 +345,194 @@ fn read_consideration_input(
     }
 }
 
-struct ActionBatchScorer<'a, 'b> {
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn score_action_targets_simd<S: Simd, W: WorldView + ?Sized>(
+    s: S,
+    brain: &CompiledBrain<'_>,
+    action: &ActionDef,
+    agent: AgentId,
+    targets: &[TargetKey],
+    incumbent: Option<ChannelIncumbent>,
+    world: &W,
+    scoring_mode: ScoringMode,
+    mut best: Option<ScoredCandidate>,
+) -> Result<Option<ScoredCandidate>, KrisixError> {
+    let considerations = action
+        .considerations
+        .slice(brain.considerations())
+        .ok_or(KrisixError::InvalidBrain)?;
+    let lut_table = brain.lut_table();
+    let c_len = considerations.len();
+    let total = targets.len();
+    let mut offset = 0usize;
+
+    while offset < total {
+        let chunk_len = (total - offset).min(S::LANES);
+        let mut active = [false; MAX_SIMD_LANES];
+        let mut is_inc = [false; MAX_SIMD_LANES];
+        let mut lane_targets = [TargetKey::None; MAX_SIMD_LANES];
+
+        for lane in 0..chunk_len {
+            let target = targets[offset + lane];
+            lane_targets[lane] = target;
+            active[lane] = true;
+            is_inc[lane] =
+                incumbent.is_some_and(|inc| inc.action == action.id && inc.target == target);
+        }
+
+        let mut acc = s.splat_f32(1.0);
+        let mut pruned_all = false;
+
+        // Pre-check zero-axis upper bound (before even reading world inputs) when pruning.
+        if scoring_mode == ScoringMode::Pruned
+            && let Some(ref best_so_far) = best
+        {
+            let mut any_viable = false;
+            for &lane_inc in &is_inc[..chunk_len] {
+                let ub = upper_bound_utility(1.0, action.aggregation, c_len, action, lane_inc);
+                if ub >= best_so_far.utility {
+                    any_viable = true;
+                    break;
+                }
+            }
+            if !any_viable {
+                pruned_all = true;
+            }
+        }
+
+        if !pruned_all {
+            for (c_idx, cons) in considerations.iter().enumerate() {
+                let mut raw_inputs = [0.0_f32; MAX_SIMD_LANES];
+                let mut any_active = false;
+                for lane in 0..chunk_len {
+                    if !active[lane] {
+                        continue;
+                    }
+                    match read_consideration_input(world, agent, lane_targets[lane], cons.source)? {
+                        Some(score) => {
+                            raw_inputs[lane] = score.get();
+                            any_active = true;
+                        }
+                        None => {
+                            active[lane] = false;
+                        }
+                    }
+                }
+                if !any_active {
+                    pruned_all = true;
+                    break;
+                }
+
+                let x = s.load_f32s(&raw_inputs);
+                let t = normalize_domain_simd(s, x, cons.domain_min, cons.domain_max);
+                let y = eval_curve_simd(s, t, cons.curve, lut_table);
+
+                acc = match action.aggregation {
+                    Aggregation::Product | Aggregation::CompensatedProduct => {
+                        flush_subnormal_exact_simd(s, s.mul(acc, y))
+                    }
+                    Aggregation::Minimum => s.min(acc, y),
+                };
+
+                // Skip upper-bound check on the final consideration (no remaining axes to save!).
+                if scoring_mode == ScoringMode::Pruned && c_idx + 1 < c_len {
+                    let min_viable = best.map_or(UtilityValue::ZERO, |b| b.utility);
+                    let mut acc_lanes = [0.0_f32; MAX_SIMD_LANES];
+                    s.store_f32s(acc, &mut acc_lanes);
+                    let mut any_viable = false;
+                    for lane in 0..chunk_len {
+                        if !active[lane] {
+                            continue;
+                        }
+                        let ub = upper_bound_utility(
+                            acc_lanes[lane],
+                            action.aggregation,
+                            c_len,
+                            action,
+                            is_inc[lane],
+                        );
+                        // Zero utility is vetoed; strict `<` retains exact ties.
+                        if ub == UtilityValue::ZERO || ub < min_viable {
+                            active[lane] = false;
+                        } else {
+                            any_viable = true;
+                        }
+                    }
+                    if !any_viable {
+                        pruned_all = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if !pruned_all {
+            let final_scores = finalize_aggregate_simd(s, acc, action.aggregation, c_len);
+            let mut scores_buf = [0.0_f32; MAX_SIMD_LANES];
+            s.store_f32s(final_scores, &mut scores_buf);
+            for lane in 0..chunk_len {
+                if !active[lane] {
+                    continue;
+                }
+                let utility = apply_weight_and_hysteresis(
+                    canonicalize_nonnegative_f32(scores_buf[lane]),
+                    action,
+                    is_inc[lane],
+                );
+                if utility == UtilityValue::ZERO {
+                    continue;
+                }
+                let candidate = ScoredCandidate {
+                    action: action.id,
+                    target: lane_targets[lane],
+                    priority: action.priority,
+                    is_incumbent: is_inc[lane],
+                    utility,
+                };
+                let replace = match best {
+                    None => true,
+                    Some(ref prev) => candidate.cmp_rank(prev) == Ordering::Greater,
+                };
+                if replace {
+                    best = Some(candidate);
+                }
+            }
+        }
+
+        offset += chunk_len;
+    }
+
+    Ok(best)
+}
+
+struct ActionBatchScorer<'a, 'b, W: WorldView + ?Sized> {
     brain: &'a CompiledBrain<'b>,
     action: &'a ActionDef,
     agent: AgentId,
     targets: &'a [TargetKey],
     incumbent: Option<ChannelIncumbent>,
-    world: &'a dyn WorldView,
+    world: &'a W,
     scoring_mode: ScoringMode,
     best: Option<ScoredCandidate>,
 }
 
-impl SimdDispatch for ActionBatchScorer<'_, '_> {
+impl<W: WorldView + ?Sized> SimdDispatch for ActionBatchScorer<'_, '_, W> {
     type Output = Result<Option<ScoredCandidate>, KrisixError>;
 
     #[inline(always)]
-    fn call<S: Simd>(mut self, s: S) -> Self::Output {
-        let considerations = self
-            .action
-            .considerations
-            .slice(self.brain.considerations())
-            .ok_or(KrisixError::InvalidBrain)?;
-        let lut_table = self.brain.lut_table();
-        let c_len = considerations.len();
-        let total = self.targets.len();
-        let mut offset = 0usize;
-
-        while offset < total {
-            let chunk_len = (total - offset).min(S::LANES);
-            let mut active = [false; MAX_SIMD_LANES];
-            let mut is_inc = [false; MAX_SIMD_LANES];
-            let mut lane_targets = [TargetKey::None; MAX_SIMD_LANES];
-
-            for lane in 0..chunk_len {
-                let target = self.targets[offset + lane];
-                lane_targets[lane] = target;
-                active[lane] = true;
-                is_inc[lane] = self
-                    .incumbent
-                    .is_some_and(|inc| inc.action == self.action.id && inc.target == target);
-            }
-
-            let mut acc = s.splat_f32(1.0);
-            let mut pruned_all = false;
-
-            // Pre-check zero-axis upper bound (before even reading world inputs) when pruning.
-            if self.scoring_mode == ScoringMode::Pruned
-                && let Some(ref best_so_far) = self.best
-            {
-                let mut any_viable = false;
-                for &lane_inc in &is_inc[..chunk_len] {
-                    let ub = upper_bound_utility(
-                        1.0,
-                        self.action.aggregation,
-                        c_len,
-                        self.action,
-                        lane_inc,
-                    );
-                    if ub >= best_so_far.utility {
-                        any_viable = true;
-                        break;
-                    }
-                }
-                if !any_viable {
-                    pruned_all = true;
-                }
-            }
-
-            if !pruned_all {
-                for cons in considerations {
-                    let mut raw_inputs = [0.0_f32; MAX_SIMD_LANES];
-                    let mut any_active = false;
-                    for lane in 0..chunk_len {
-                        if !active[lane] {
-                            continue;
-                        }
-                        match read_consideration_input(
-                            self.world,
-                            self.agent,
-                            lane_targets[lane],
-                            cons.source,
-                        )? {
-                            Some(score) => {
-                                raw_inputs[lane] = score.get();
-                                any_active = true;
-                            }
-                            None => {
-                                active[lane] = false;
-                            }
-                        }
-                    }
-                    if !any_active {
-                        pruned_all = true;
-                        break;
-                    }
-
-                    let x = s.load_f32s(&raw_inputs);
-                    let t = normalize_domain_simd(s, x, cons.domain_min, cons.domain_max);
-                    let y = eval_curve_simd(s, t, cons.curve, lut_table);
-
-                    acc = match self.action.aggregation {
-                        Aggregation::Product | Aggregation::CompensatedProduct => {
-                            flush_subnormal_exact_simd(s, s.mul(acc, y))
-                        }
-                        Aggregation::Minimum => s.min(acc, y),
-                    };
-
-                    if self.scoring_mode == ScoringMode::Pruned {
-                        let min_viable = self.best.map_or(UtilityValue::ZERO, |b| b.utility);
-                        let mut acc_lanes = [0.0_f32; MAX_SIMD_LANES];
-                        s.store_f32s(acc, &mut acc_lanes);
-                        let mut any_viable = false;
-                        for lane in 0..chunk_len {
-                            if !active[lane] {
-                                continue;
-                            }
-                            let ub = upper_bound_utility(
-                                acc_lanes[lane],
-                                self.action.aggregation,
-                                c_len,
-                                self.action,
-                                is_inc[lane],
-                            );
-                            // Zero utility is vetoed; strict `<` retains exact ties.
-                            if ub == UtilityValue::ZERO || ub < min_viable {
-                                active[lane] = false;
-                            } else {
-                                any_viable = true;
-                            }
-                        }
-                        if !any_viable {
-                            pruned_all = true;
-                            break;
-                        }
-                    }
-                }
-            }
-
-            if !pruned_all {
-                let final_scores = finalize_aggregate_simd(s, acc, self.action.aggregation, c_len);
-                let mut scores_buf = [0.0_f32; MAX_SIMD_LANES];
-                s.store_f32s(final_scores, &mut scores_buf);
-                for lane in 0..chunk_len {
-                    if !active[lane] {
-                        continue;
-                    }
-                    let utility = apply_weight_and_hysteresis(
-                        canonicalize_nonnegative_f32(scores_buf[lane]),
-                        self.action,
-                        is_inc[lane],
-                    );
-                    if utility == UtilityValue::ZERO {
-                        continue;
-                    }
-                    let candidate = ScoredCandidate {
-                        action: self.action.id,
-                        target: lane_targets[lane],
-                        priority: self.action.priority,
-                        is_incumbent: is_inc[lane],
-                        utility,
-                    };
-                    let replace = match self.best {
-                        None => true,
-                        Some(ref prev) => candidate.cmp_rank(prev) == Ordering::Greater,
-                    };
-                    if replace {
-                        self.best = Some(candidate);
-                    }
-                }
-            }
-
-            offset += chunk_len;
-        }
-
-        Ok(self.best)
+    fn call<S: Simd>(self, s: S) -> Self::Output {
+        score_action_targets_simd(
+            s,
+            self.brain,
+            self.action,
+            self.agent,
+            self.targets,
+            self.incumbent,
+            self.world,
+            self.scoring_mode,
+            self.best,
+        )
     }
 }
 
@@ -521,13 +540,13 @@ impl SimdDispatch for ActionBatchScorer<'_, '_> {
 ///
 /// Updates `best` in place if a higher-ranked `(ActionId, TargetKey)` pair is found.
 #[allow(clippy::too_many_arguments)]
-pub fn score_action_targets(
+pub fn score_action_targets<W: WorldView + ?Sized>(
     brain: &CompiledBrain<'_>,
     action: &ActionDef,
     agent: AgentId,
     targets: &[TargetKey],
     incumbent: Option<ChannelIncumbent>,
-    world: &dyn WorldView,
+    world: &W,
     simd_mode: SimdMode,
     scoring_mode: ScoringMode,
     best: Option<ScoredCandidate>,
@@ -565,13 +584,11 @@ pub struct CommitLock {
     pub priority: u16,
 }
 
-/// Evaluate all eligible actions for an agent on a single channel and return the best pair.
-///
-/// `target_scratch` is a caller-provided buffer used to extract `TargetKey`s from
-/// `WorldView::gather_candidates` without allocating; if a batch exceeds `target_scratch.len()`,
-/// candidates are processed in deterministic chunks of `target_scratch.len()`.
+/// Evaluate all eligible actions for an agent on a single channel using an already-dispatched SIMD token.
 #[allow(clippy::too_many_arguments)]
-pub fn score_channel_actions(
+#[inline(always)]
+pub(crate) fn score_channel_actions_with_simd<S: Simd, W: WorldView + ?Sized>(
+    s: S,
     brain: &CompiledBrain<'_>,
     action_ids: &[ActionId],
     channel: ChannelId,
@@ -579,8 +596,7 @@ pub fn score_channel_actions(
     is_action_ready: impl Fn(ActionId) -> bool,
     incumbent: Option<ChannelIncumbent>,
     commit_lock: Option<CommitLock>,
-    world: &dyn WorldView,
-    simd_mode: SimdMode,
+    world: &W,
     scoring_mode: ScoringMode,
     target_scratch: &mut [TargetKey],
 ) -> Result<Option<ScoredCandidate>, KrisixError> {
@@ -605,14 +621,14 @@ pub fn score_channel_actions(
             {
                 continue;
             }
-            best = score_action_targets(
+            best = score_action_targets_simd(
+                s,
                 brain,
                 action,
                 agent,
                 &untargeted,
                 incumbent,
                 world,
-                simd_mode,
                 scoring_mode,
                 best,
             )?;
@@ -642,14 +658,14 @@ pub fn score_channel_actions(
                     filled += 1;
                 }
                 if filled > 0 {
-                    best = score_action_targets(
+                    best = score_action_targets_simd(
+                        s,
                         brain,
                         action,
                         agent,
                         &target_scratch[..filled],
                         incumbent,
                         world,
-                        simd_mode,
                         scoring_mode,
                         best,
                     )?;
@@ -659,4 +675,71 @@ pub fn score_channel_actions(
     }
 
     Ok(best)
+}
+
+/// Evaluate all eligible actions for an agent on a single channel and return the best pair.
+///
+/// `target_scratch` is a caller-provided buffer used to extract `TargetKey`s from
+/// `WorldView::gather_candidates` without allocating; if a batch exceeds `target_scratch.len()`,
+/// candidates are processed in deterministic chunks of `target_scratch.len()`.
+#[allow(clippy::too_many_arguments)]
+pub fn score_channel_actions<W: WorldView + ?Sized>(
+    brain: &CompiledBrain<'_>,
+    action_ids: &[ActionId],
+    channel: ChannelId,
+    agent: AgentId,
+    is_action_ready: impl Fn(ActionId) -> bool,
+    incumbent: Option<ChannelIncumbent>,
+    commit_lock: Option<CommitLock>,
+    world: &W,
+    simd_mode: SimdMode,
+    scoring_mode: ScoringMode,
+    target_scratch: &mut [TargetKey],
+) -> Result<Option<ScoredCandidate>, KrisixError> {
+    struct ChannelScorer<'a, 'b, F, W: WorldView + ?Sized> {
+        brain: &'a CompiledBrain<'b>,
+        action_ids: &'a [ActionId],
+        channel: ChannelId,
+        agent: AgentId,
+        is_action_ready: F,
+        incumbent: Option<ChannelIncumbent>,
+        commit_lock: Option<CommitLock>,
+        world: &'a W,
+        scoring_mode: ScoringMode,
+        target_scratch: &'a mut [TargetKey],
+    }
+    impl<F: Fn(ActionId) -> bool, W: WorldView + ?Sized> SimdDispatch for ChannelScorer<'_, '_, F, W> {
+        type Output = Result<Option<ScoredCandidate>, KrisixError>;
+        #[inline(always)]
+        fn call<S: Simd>(self, s: S) -> Self::Output {
+            score_channel_actions_with_simd(
+                s,
+                self.brain,
+                self.action_ids,
+                self.channel,
+                self.agent,
+                self.is_action_ready,
+                self.incumbent,
+                self.commit_lock,
+                self.world,
+                self.scoring_mode,
+                self.target_scratch,
+            )
+        }
+    }
+    dispatch_simd(
+        SimdLevel::resolve(simd_mode),
+        ChannelScorer {
+            brain,
+            action_ids,
+            channel,
+            agent,
+            is_action_ready,
+            incumbent,
+            commit_lock,
+            world,
+            scoring_mode,
+            target_scratch,
+        },
+    )
 }

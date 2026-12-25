@@ -143,6 +143,64 @@ pub(crate) fn id_map_find(map: &[IdMapEntry], id: AgentId) -> Option<AgentIdx> {
         .map(|pos| map[pos].idx)
 }
 
+/// Monotonic forward lookup in a sorted `IdMapEntry` slice.
+///
+/// Hits contiguous ascending keys in `O(1)` and falls back to binary search on the remaining tail
+/// so sparse scans keep `O(log N)` complexity while remaining exact even for out-of-order lookups.
+#[inline]
+pub(crate) fn id_map_find_monotonic(
+    map: &[IdMapEntry],
+    cursor: &mut usize,
+    id: AgentId,
+) -> Option<AgentIdx> {
+    let c = *cursor;
+    if c < map.len() {
+        let cur = map[c];
+        if cur.id == id {
+            return Some(cur.idx);
+        }
+        if cur.id < id {
+            let next = c + 1;
+            if next < map.len() {
+                let nxt = map[next];
+                if nxt.id == id {
+                    *cursor = next;
+                    return Some(nxt.idx);
+                }
+                if nxt.id < id {
+                    match map[next + 1..].binary_search_by_key(&id, |e| e.id) {
+                        Ok(rel) => {
+                            let pos = next + 1 + rel;
+                            *cursor = pos;
+                            return Some(map[pos].idx);
+                        }
+                        Err(rel) => {
+                            *cursor = next + 1 + rel;
+                            return None;
+                        }
+                    }
+                } else {
+                    *cursor = next;
+                    return None;
+                }
+            } else {
+                *cursor = map.len();
+                return None;
+            }
+        }
+    }
+    match map.binary_search_by_key(&id, |e| e.id) {
+        Ok(pos) => {
+            *cursor = pos;
+            Some(map[pos].idx)
+        }
+        Err(pos) => {
+            *cursor = pos;
+            None
+        }
+    }
+}
+
 /// Insert `(id, idx)` maintaining strictly increasing `AgentId` order.
 pub(crate) fn id_map_insert(
     map: &mut [IdMapEntry],
@@ -301,8 +359,7 @@ pub(crate) enum TransitionFilter {
 }
 
 /// Context used when matching transitions for a single agent.
-#[derive(Clone, Copy)]
-pub(crate) struct TransitionContext<'a> {
+pub(crate) struct TransitionContext<'a, W: WorldView + ?Sized> {
     pub agent: AgentId,
     pub activation: ActivationId,
     pub completion: Option<(ChannelId, ActionId, TaskStatus)>,
@@ -311,13 +368,13 @@ pub(crate) struct TransitionContext<'a> {
     pub persistent: &'a [SlotValue],
     /// Staged `(transition_index, transition_activation_id)` pairs already applied in Stage 1.
     pub staged_transitions: &'a [(u32, ActivationId)],
-    pub world: &'a dyn WorldView,
+    pub world: &'a W,
 }
 
 /// Evaluate effective slot value overlaying staged Stage 1 transition writes onto committed slots.
-pub(crate) fn read_effective_slot(
+pub(crate) fn read_effective_slot<W: WorldView + ?Sized>(
     brain: &CompiledBrain<'_>,
-    ctx: &TransitionContext<'_>,
+    ctx: &TransitionContext<'_, W>,
     persistent: bool,
     slot_index: u16,
 ) -> Result<SlotValue, KrisixError> {
@@ -360,10 +417,10 @@ pub(crate) fn read_effective_slot(
 }
 
 /// Evaluate whether a single transition trigger is satisfied.
-pub(crate) fn trigger_matches(
+pub(crate) fn trigger_matches<W: WorldView + ?Sized>(
     brain: &CompiledBrain<'_>,
     trigger: TransitionTrigger,
-    ctx: &TransitionContext<'_>,
+    ctx: &TransitionContext<'_, W>,
 ) -> Result<bool, KrisixError> {
     match trigger {
         TransitionTrigger::OnCompletion {
@@ -419,10 +476,10 @@ pub(crate) fn trigger_matches(
 }
 
 /// Select the highest-priority matching transition across the active scope and its ancestors.
-pub(crate) fn select_best_transition(
+pub(crate) fn select_best_transition<W: WorldView + ?Sized>(
     brain: &CompiledBrain<'_>,
     active_scope: ScopeId,
-    ctx: &TransitionContext<'_>,
+    ctx: &TransitionContext<'_, W>,
     filter: TransitionFilter,
 ) -> Result<Option<TransitionDef>, KrisixError> {
     let mut best: Option<(TransitionDef, u16)> = None;

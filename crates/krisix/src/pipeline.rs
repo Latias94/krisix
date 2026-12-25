@@ -2,7 +2,7 @@
 
 use core::ops::Range;
 
-use verim::simd::SimdMode;
+use verim::simd::{Simd, SimdDispatch, SimdLevel, SimdMode, dispatch_simd};
 
 use crate::{
     brain::{
@@ -11,7 +11,7 @@ use crate::{
     },
     buf::MutBuf,
     error::KrisixError,
-    iaus::{ChannelIncumbent, CommitLock, ScoringMode, score_channel_actions},
+    iaus::{ChannelIncumbent, CommitLock, ScoringMode, score_channel_actions_with_simd},
     identity::{
         ActionId, ActivationId, AgentId, AgentIdx, ChannelId, ExecutionId, PhaseSlot, ScopeId,
         TargetKey,
@@ -32,8 +32,8 @@ use crate::{
     state::{
         ActiveExecution, AgentHeader, IdMapEntry, NO_LEASE_SLOT, TransientSlotEntry,
         TransitionContext, TransitionFilter, apply_slot_write, bitset_get, bitset_set, id_map_find,
-        id_map_insert, id_map_remove_and_rebind, read_transient_slot, select_best_transition,
-        sleep_bitset_words,
+        id_map_find_monotonic, id_map_insert, id_map_remove_and_rebind, read_transient_slot,
+        select_best_transition, sleep_bitset_words,
     },
     tick::Tick,
     world::{TraceEvent, TraceSink, WorldView},
@@ -315,6 +315,7 @@ pub struct TickPlan {
     /// Number of stale feedback items rejected during Stage 0.
     pub stale_feedback_count: u32,
     pub(crate) plan_gen: u64,
+    pub(crate) record_digests: bool,
 }
 
 /// Validated, fully prepared Stage 3–5 commit payload ready for infallible Stage 5–6 publication.
@@ -330,6 +331,7 @@ pub struct PreparedCommit {
     pub(crate) quotas_denied: u32,
     pub(crate) quotas_renewed: u32,
     pub(crate) expected_events: usize,
+    pub(crate) has_stage_digests: bool,
     pub(crate) stage2_digest: [u8; 32],
     pub(crate) stage3_digest: [u8; 32],
     pub(crate) stage4_digest: [u8; 32],
@@ -1106,12 +1108,12 @@ impl<'b, 's> Kernel<'b, 's> {
     ///
     /// On any error (`MandatoryOverload`, `UnhandledCompletion`, `InvalidInput`, `CapacityExceeded`),
     /// committed state, pending queues, trace sink, and stage digests remain untouched.
-    pub fn plan_tick(
+    pub fn plan_tick<W: WorldView + ?Sized, T: TraceSink + ?Sized>(
         &mut self,
-        world: &dyn WorldView,
+        world: &W,
         tick: Tick,
         optional_budget: u32,
-        trace: &mut dyn TraceSink,
+        trace: &mut T,
         mut digests: Option<&mut StageDigestBuffer<'_>>,
     ) -> Result<TickPlan, KrisixError> {
         if tick < self.min_next_tick {
@@ -1456,11 +1458,15 @@ impl<'b, 's> Kernel<'b, 's> {
                 }
             }
 
-            // Anti-starvation order: longest wait DESC, tie-break AgentId ASC.
-            self.optional_candidates[..opt_cand_len]
-                .sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-
+            // Anti-starvation order: longest wait DESC, tie-break AgentId ASC (strict total order).
+            // Partition in `O(N)` only when candidates exceed budget; when all fit, take all directly.
             let take = opt_cand_len.min(optional_budget as usize);
+            if opt_cand_len > take && take > 0 {
+                self.optional_candidates[..opt_cand_len]
+                    .select_nth_unstable_by(take - 1, |a, b| {
+                        b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1))
+                    });
+            }
             for i in 0..take {
                 let (_, id, idx) = self.optional_candidates[i];
                 let dense = idx.0 as usize;
@@ -1480,19 +1486,23 @@ impl<'b, 's> Kernel<'b, 's> {
             }
         }
 
-        // Canonical `AgentId ASC` ordering in `O(W log W)` without scanning sleeping agents!
-        self.work_list[..work_len].sort_unstable_by_key(|w| w.agent_id);
+        // Canonical `AgentId ASC` ordering in `O(W)` steady-state or `O(W log W)` without scanning sleepers.
+        if !self.work_list[..work_len].is_sorted_by_key(|w| w.agent_id) {
+            self.work_list[..work_len].sort_unstable_by_key(|w| w.agent_id);
+        }
 
         // Single pass of conditional/slot/Always transitions in canonical `AgentId ASC` order.
-        for i in 0..work_len {
-            let dense = self.work_list[i].agent_idx.0 as usize;
-            self.stage_transitions(
-                dense,
-                stamp,
-                None,
-                TransitionFilter::ConditionAndAlways,
-                world,
-            )?;
+        if !self.brain.transitions().is_empty() {
+            for i in 0..work_len {
+                let dense = self.work_list[i].agent_idx.0 as usize;
+                self.stage_transitions(
+                    dense,
+                    stamp,
+                    None,
+                    TransitionFilter::ConditionAndAlways,
+                    world,
+                )?;
+            }
         }
 
         // All fallible steps in `plan_tick` succeeded — now commit plan metadata, traces & digests.
@@ -1511,6 +1521,7 @@ impl<'b, 's> Kernel<'b, 's> {
             }
         }
 
+        let record_digests = digests.is_some();
         if let Some(ref mut db) = digests {
             db.push(StageDigestEntry {
                 step_index: tick.0,
@@ -1531,6 +1542,7 @@ impl<'b, 's> Kernel<'b, 's> {
             optional_count: optional_selected,
             stale_feedback_count: self.staged_stale_feedback,
             plan_gen: stamp,
+            record_digests,
         })
     }
 
@@ -1538,11 +1550,11 @@ impl<'b, 's> Kernel<'b, 's> {
     ///
     /// Takes `&self` so callers may safely invoke disjoint ranges across `1..=N` worker threads
     /// in any order and write only into private [BatchOutput] slices.
-    pub fn run_batch(
+    pub fn run_batch<W: WorldView + ?Sized>(
         &self,
         plan: &TickPlan,
         range: Range<usize>,
-        world: &dyn WorldView,
+        world: &W,
         simd_mode: SimdMode,
         scoring_mode: ScoringMode,
         out: &mut BatchOutput<'_>,
@@ -1557,117 +1569,148 @@ impl<'b, 's> Kernel<'b, 's> {
         out.proposal_len = 0;
         out.trace_len = 0;
 
-        let mut target_scratch = [TargetKey::None; 64];
-        let num_ch = self.brain.num_channels();
-        let ac_stride = self.brain.actions().len();
+        struct RunBatchKernel<'k, 'brain, 's, 'w, 'o, 'ob, W: WorldView + ?Sized> {
+            kernel: &'k Kernel<'brain, 's>,
+            plan: &'k TickPlan,
+            work: &'k [WorkItem],
+            world: &'w W,
+            scoring_mode: ScoringMode,
+            out: &'o mut BatchOutput<'ob>,
+        }
 
-        for wi in &self.work_list[range] {
-            let dense = wi.agent_idx.0 as usize;
-            let ov = &self.staged_overrides[dense];
-            let eff_scope = if ov.stamp == plan.plan_gen && ov.scope_changed {
-                ov.new_scope
-            } else {
-                self.agents[dense].active_scope
-            };
-            let exited_mask = if ov.stamp == plan.plan_gen {
-                ov.exited_channel_mask
-            } else {
-                0
-            };
+        impl<W: WorldView + ?Sized> SimdDispatch for RunBatchKernel<'_, '_, '_, '_, '_, '_, W> {
+            type Output = Result<(), KrisixError>;
 
-            let scope_def = &self.brain.scopes()[usize::from(eff_scope.0)];
-            let scope_actions = scope_def
-                .actions
-                .slice(self.brain.scope_actions())
-                .ok_or(KrisixError::InvalidBrain)?;
-            let agent_cooldowns = &self.cooldowns[dense * ac_stride..(dense + 1) * ac_stride];
+            #[inline(always)]
+            fn call<S: Simd>(self, s: S) -> Self::Output {
+                let mut target_scratch = [TargetKey::None; 64];
+                let kernel = self.kernel;
+                let plan = self.plan;
+                let num_ch = kernel.brain.num_channels();
+                let ac_stride = kernel.brain.actions().len();
 
-            for c in 0..num_ch {
-                let channel = ChannelId(c);
-                let flat = self.channel_flat_index(dense, channel);
-                let channel_exited = (exited_mask & (1u32 << c)) != 0;
-                let retained = if channel_exited {
-                    None
-                } else {
-                    self.channels[flat]
-                };
-                let incumbent = retained.map(|exec| ChannelIncumbent {
-                    action: exec.action,
-                    target: exec.target,
-                });
-                // Enforce `min_commit_ticks` during Stage 2 so blocked lower/equal-priority
-                // candidates cannot shadow incumbent lease renewals or higher-priority preemptions.
-                let commit_lock = retained.and_then(|exec| {
-                    if plan.tick < exec.commit_until {
-                        Some(CommitLock {
+                for wi in self.work {
+                    let dense = wi.agent_idx.0 as usize;
+                    let ov = &kernel.staged_overrides[dense];
+                    let eff_scope = if ov.stamp == plan.plan_gen && ov.scope_changed {
+                        ov.new_scope
+                    } else {
+                        kernel.agents[dense].active_scope
+                    };
+                    let exited_mask = if ov.stamp == plan.plan_gen {
+                        ov.exited_channel_mask
+                    } else {
+                        0
+                    };
+
+                    let scope_def = &kernel.brain.scopes()[usize::from(eff_scope.0)];
+                    let scope_actions = scope_def
+                        .actions
+                        .slice(kernel.brain.scope_actions())
+                        .ok_or(KrisixError::InvalidBrain)?;
+                    let agent_cooldowns =
+                        &kernel.cooldowns[dense * ac_stride..(dense + 1) * ac_stride];
+
+                    for c in 0..num_ch {
+                        let channel = ChannelId(c);
+                        let flat = kernel.channel_flat_index(dense, channel);
+                        let channel_exited = (exited_mask & (1u32 << c)) != 0;
+                        let retained = if channel_exited {
+                            None
+                        } else {
+                            kernel.channels[flat]
+                        };
+                        let incumbent = retained.map(|exec| ChannelIncumbent {
                             action: exec.action,
                             target: exec.target,
-                            priority: exec.priority,
-                        })
-                    } else {
-                        None
-                    }
-                });
+                        });
+                        // Enforce `min_commit_ticks` during Stage 2 so blocked lower/equal-priority
+                        // candidates cannot shadow incumbent lease renewals or higher-priority preemptions.
+                        let commit_lock = retained.and_then(|exec| {
+                            if plan.tick < exec.commit_until {
+                                Some(CommitLock {
+                                    action: exec.action,
+                                    target: exec.target,
+                                    priority: exec.priority,
+                                })
+                            } else {
+                                None
+                            }
+                        });
 
-                let is_ready = |aid: ActionId| -> bool {
-                    if plan.tick < agent_cooldowns[usize::from(aid.0)] {
-                        return false;
-                    }
-                    if exited_mask != 0 {
-                        let cd = self.brain.actions()[usize::from(aid.0)].cooldown_ticks;
-                        if cd.0 > 0 {
-                            for ec in 0..num_ch {
-                                if (exited_mask & (1u32 << ec)) != 0
-                                    && let Some(ex) =
-                                        self.channels[self.channel_flat_index(dense, ChannelId(ec))]
-                                    && ex.action == aid
-                                {
-                                    return false;
+                        let is_ready = |aid: ActionId| -> bool {
+                            if plan.tick < agent_cooldowns[usize::from(aid.0)] {
+                                return false;
+                            }
+                            if exited_mask != 0 {
+                                let cd = kernel.brain.actions()[usize::from(aid.0)].cooldown_ticks;
+                                if cd.0 > 0 {
+                                    for ec in 0..num_ch {
+                                        if (exited_mask & (1u32 << ec)) != 0
+                                            && let Some(ex) = kernel.channels
+                                                [kernel.channel_flat_index(dense, ChannelId(ec))]
+                                            && ex.action == aid
+                                        {
+                                            return false;
+                                        }
+                                    }
                                 }
                             }
+                            true
+                        };
+
+                        let winner = score_channel_actions_with_simd(
+                            s,
+                            kernel.brain,
+                            scope_actions,
+                            channel,
+                            wi.agent_id,
+                            is_ready,
+                            incumbent,
+                            commit_lock,
+                            self.world,
+                            self.scoring_mode,
+                            &mut target_scratch,
+                        )?;
+
+                        if let Some(cand) = winner {
+                            let action_def = &kernel.brain.actions()[usize::from(cand.action.0)];
+                            self.out.push_proposal(ActionProposal {
+                                agent: wi.agent_id,
+                                channel,
+                                action: cand.action,
+                                target: cand.target,
+                                priority: action_def.priority,
+                                resources: action_def.resources,
+                                utility: cand.utility,
+                                is_incumbent: cand.is_incumbent,
+                                quota_pool: action_def.quota_pool,
+                                quota_lease_ticks: action_def.quota_lease_ticks,
+                            })?;
+                            self.out.push_trace(TraceEvent {
+                                tick: plan.tick,
+                                agent: wi.agent_id,
+                                stage_id: StageId::ReadOnlyProposals,
+                            });
                         }
                     }
-                    true
-                };
-
-                let winner = score_channel_actions(
-                    self.brain,
-                    scope_actions,
-                    channel,
-                    wi.agent_id,
-                    is_ready,
-                    incumbent,
-                    commit_lock,
-                    world,
-                    simd_mode,
-                    scoring_mode,
-                    &mut target_scratch,
-                )?;
-
-                if let Some(cand) = winner {
-                    let action_def = &self.brain.actions()[usize::from(cand.action.0)];
-                    out.push_proposal(ActionProposal {
-                        agent: wi.agent_id,
-                        channel,
-                        action: cand.action,
-                        target: cand.target,
-                        priority: action_def.priority,
-                        resources: action_def.resources,
-                        utility: cand.utility,
-                        is_incumbent: cand.is_incumbent,
-                        quota_pool: action_def.quota_pool,
-                        quota_lease_ticks: action_def.quota_lease_ticks,
-                    })?;
-                    out.push_trace(TraceEvent {
-                        tick: plan.tick,
-                        agent: wi.agent_id,
-                        stage_id: StageId::ReadOnlyProposals,
-                    });
                 }
+
+                Ok(())
             }
         }
 
-        Ok(())
+        dispatch_simd(
+            SimdLevel::resolve(simd_mode),
+            RunBatchKernel {
+                kernel: self,
+                plan,
+                work: &self.work_list[range],
+                world,
+                scoring_mode,
+                out,
+            },
+        )
     }
 
     /// Stages 3 & 4 (Prepare phase of the ADR-0007 joint publication barrier):
@@ -1723,10 +1766,18 @@ impl<'b, 's> Kernel<'b, 's> {
         }
 
         // Strict canonical sort independent of worker count, split boundaries, or completion order.
-        self.merged_proposals[..merged_len]
-            .sort_unstable_by(|a, b| a.agent.cmp(&b.agent).then_with(|| b.cmp_local(a)));
+        let proposals = &mut self.merged_proposals[..merged_len];
+        if !proposals
+            .is_sorted_by(|a, b| a.agent.cmp(&b.agent).then_with(|| b.cmp_local(a)).is_le())
+        {
+            proposals.sort_unstable_by(|a, b| a.agent.cmp(&b.agent).then_with(|| b.cmp_local(a)));
+        }
 
-        let stage2_digest = Self::hash_merged_proposals(tick, &self.merged_proposals[..merged_len]);
+        let stage2_digest = if plan.record_digests {
+            Self::hash_merged_proposals(tick, &self.merged_proposals[..merged_len])
+        } else {
+            [0u8; 32]
+        };
 
         // Stage 3: Per-agent channel occupancy and indivisible `ResourceMask` arbitration.
         // Maintain `finalized_preempted_mask` (only non-quota wins!) separately from provisional
@@ -1734,6 +1785,7 @@ impl<'b, 's> Kernel<'b, 's> {
         let mut winners_len = 0usize;
         let mut quota_req_len = 0usize;
         let mut cursor = 0usize;
+        let mut id_cursor = 0usize;
         let num_ch = self.brain.num_channels();
         let qp_stride = self.brain.quota_pools().len();
 
@@ -1744,7 +1796,9 @@ impl<'b, 's> Kernel<'b, 's> {
                 end += 1;
             }
 
-            if let Some(idx) = id_map_find(&self.id_map[..self.live_agents], agent_id) {
+            if let Some(idx) =
+                id_map_find_monotonic(&self.id_map[..self.live_agents], &mut id_cursor, agent_id)
+            {
                 let dense = idx.0 as usize;
                 let ov = &self.staged_overrides[dense];
                 let exited_mask = if ov.stamp == stamp {
@@ -1939,192 +1993,203 @@ impl<'b, 's> Kernel<'b, 's> {
             cursor = end;
         }
 
-        let stage3_digest = Self::hash_local_winners(tick, &self.local_winners[..winners_len]);
+        let stage3_digest = if plan.record_digests {
+            Self::hash_local_winners(tick, &self.local_winners[..winners_len])
+        } else {
+            [0u8; 32]
+        };
 
         // Stage 4: Global ordered `QuotaPool` arbitration (`O((L + Q) log(L + Q))`).
         // Mark leases released by finalized non-quota Stage 3 preemptions using `prep_gen`.
-        for i in 0..winners_len {
-            let w = self.local_winners[i];
-            if w.accepted && w.preempted_mask != 0 {
-                let dense = w.agent_idx.0 as usize;
-                for c in 0..num_ch {
-                    if (w.preempted_mask & (1u32 << c)) != 0
-                        && let Some(exec) =
-                            self.channels[self.channel_flat_index(dense, ChannelId(c))]
-                        && exec.lease_slot != NO_LEASE_SLOT
-                        && self.leases[exec.lease_slot as usize].active
-                        && self.leases[exec.lease_slot as usize].lease_id == exec.lease_id
-                    {
-                        self.prepare_lease_released_gen[exec.lease_slot as usize] = prep_gen;
+        if self.live_leases > 0 {
+            for i in 0..winners_len {
+                let w = self.local_winners[i];
+                if w.accepted && w.preempted_mask != 0 {
+                    let dense = w.agent_idx.0 as usize;
+                    for c in 0..num_ch {
+                        if (w.preempted_mask & (1u32 << c)) != 0
+                            && let Some(exec) =
+                                self.channels[self.channel_flat_index(dense, ChannelId(c))]
+                            && exec.lease_slot != NO_LEASE_SLOT
+                            && self.leases[exec.lease_slot as usize].active
+                            && self.leases[exec.lease_slot as usize].lease_id == exec.lease_id
+                        {
+                            self.prepare_lease_released_gen[exec.lease_slot as usize] = prep_gen;
+                        }
                     }
                 }
             }
-        }
-
-        // Pre-populate occupancy table with ALL surviving lease keys + ALL quota_request keys,
-        // sort and coalesce ONCE (`O((L + Q) log(L + Q))`) so Stage 4 never uses O(N^2) shifts.
-        let mut occ_len = 0usize;
-        let mut surviving_lease_count = 0usize;
-        for &slot_u32 in &self.active_lease_slots[..self.live_leases] {
-            let slot = slot_u32 as usize;
-            let lease = self.leases[slot];
-            if lease.active
-                && self.stage1_lease_released_gen[slot] != stamp
-                && self.prepare_lease_released_gen[slot] != prep_gen
-            {
-                surviving_lease_count += 1;
-                self.lease_occupancy_scratch[occ_len] = (lease.key, 1);
-                occ_len += 1;
-            }
-        }
-        for i in 0..quota_req_len {
-            self.lease_occupancy_scratch[occ_len] = (self.quota_requests[i].key, 0);
-            occ_len += 1;
-        }
-        if occ_len > 1 {
-            self.lease_occupancy_scratch[..occ_len].sort_unstable_by_key(|&(k, _)| k);
-            let mut write = 0usize;
-            for read in 1..occ_len {
-                if self.lease_occupancy_scratch[read].0 == self.lease_occupancy_scratch[write].0 {
-                    self.lease_occupancy_scratch[write].1 += self.lease_occupancy_scratch[read].1;
-                } else {
-                    write += 1;
-                    self.lease_occupancy_scratch[write] = self.lease_occupancy_scratch[read];
-                }
-            }
-            occ_len = write + 1;
         }
 
         let mut quotas_renewed = 0u32;
         let mut quotas_granted = 0u32;
         let mut quotas_denied = 0u32;
-        let mut staged_lease_id = self.next_lease_id;
-        let mut free_scan_cursor = 0usize;
 
-        // First process idempotent renewals (consume zero extra capacity).
-        for i in 0..quota_req_len {
-            let req = self.quota_requests[i];
-            if let Some(slot) = req.renew_slot {
-                let expires = tick
-                    .checked_add(req.lease_ticks)
-                    .ok_or(KrisixError::InvalidInput)?;
-                let w = &mut self.local_winners[req.proposal_index as usize];
-                w.accepted = true;
-                w.assigned_lease_slot = slot;
-                w.assigned_lease_id = self.leases[slot as usize].lease_id;
-                w.assigned_lease_expires = expires;
-                quotas_renewed += 1;
+        if quota_req_len > 0 {
+            // Pre-populate occupancy table with ALL surviving lease keys + ALL quota_request keys,
+            // sort and coalesce ONCE (`O((L + Q) log(L + Q))`) so Stage 4 never uses O(N^2) shifts.
+            let mut occ_len = 0usize;
+            let mut surviving_lease_count = 0usize;
+            for &slot_u32 in &self.active_lease_slots[..self.live_leases] {
+                let slot = slot_u32 as usize;
+                let lease = self.leases[slot];
+                if lease.active
+                    && self.stage1_lease_released_gen[slot] != stamp
+                    && self.prepare_lease_released_gen[slot] != prep_gen
+                {
+                    surviving_lease_count += 1;
+                    self.lease_occupancy_scratch[occ_len] = (lease.key, 1);
+                    occ_len += 1;
+                }
             }
-        }
-
-        // Sort new quota requests in strict ADR-0005 arbitration order.
-        self.quota_requests[..quota_req_len]
-            .sort_unstable_by(StagedQuotaRequest::cmp_arbitration_order);
-
-        for i in 0..quota_req_len {
-            let req = self.quota_requests[i];
-            if req.renew_slot.is_some() {
-                continue;
+            for i in 0..quota_req_len {
+                self.lease_occupancy_scratch[occ_len] = (self.quota_requests[i].key, 0);
+                occ_len += 1;
             }
-            let win_idx = req.proposal_index as usize;
-            let w_preempted = self.local_winners[win_idx].preempted_mask;
-            let dense = req.agent_idx.0 as usize;
-
-            // Credit any surviving leases on channels this requester itself would preempt (fixes
-            // capacity = 1 / max_leases self-lockout and frees capacity for later requests).
-            let mut self_freed_slots = [NO_LEASE_SLOT; 32];
-            let mut self_freed_len = 0usize;
-            let mut self_freed_same_key = 0u32;
-            if w_preempted != 0 {
-                for c in 0..num_ch {
-                    if (w_preempted & (1u32 << c)) != 0
-                        && let Some(exec) =
-                            self.channels[self.channel_flat_index(dense, ChannelId(c))]
-                        && exec.lease_slot != NO_LEASE_SLOT
+            if occ_len > 1 {
+                self.lease_occupancy_scratch[..occ_len].sort_unstable_by_key(|&(k, _)| k);
+                let mut write = 0usize;
+                for read in 1..occ_len {
+                    if self.lease_occupancy_scratch[read].0 == self.lease_occupancy_scratch[write].0
                     {
-                        let s = exec.lease_slot as usize;
-                        let lease = self.leases[s];
-                        if lease.active
-                            && lease.lease_id == exec.lease_id
-                            && self.stage1_lease_released_gen[s] != stamp
-                            && self.prepare_lease_released_gen[s] != prep_gen
+                        self.lease_occupancy_scratch[write].1 +=
+                            self.lease_occupancy_scratch[read].1;
+                    } else {
+                        write += 1;
+                        self.lease_occupancy_scratch[write] = self.lease_occupancy_scratch[read];
+                    }
+                }
+                occ_len = write + 1;
+            }
+
+            let mut staged_lease_id = self.next_lease_id;
+            let mut free_scan_cursor = 0usize;
+
+            // First process idempotent renewals (consume zero extra capacity).
+            for i in 0..quota_req_len {
+                let req = self.quota_requests[i];
+                if let Some(slot) = req.renew_slot {
+                    let expires = tick
+                        .checked_add(req.lease_ticks)
+                        .ok_or(KrisixError::InvalidInput)?;
+                    let w = &mut self.local_winners[req.proposal_index as usize];
+                    w.accepted = true;
+                    w.assigned_lease_slot = slot;
+                    w.assigned_lease_id = self.leases[slot as usize].lease_id;
+                    w.assigned_lease_expires = expires;
+                    quotas_renewed += 1;
+                }
+            }
+
+            // Sort new quota requests in strict ADR-0005 arbitration order.
+            self.quota_requests[..quota_req_len]
+                .sort_unstable_by(StagedQuotaRequest::cmp_arbitration_order);
+
+            for i in 0..quota_req_len {
+                let req = self.quota_requests[i];
+                if req.renew_slot.is_some() {
+                    continue;
+                }
+                let win_idx = req.proposal_index as usize;
+                let w_preempted = self.local_winners[win_idx].preempted_mask;
+                let dense = req.agent_idx.0 as usize;
+
+                // Credit any surviving leases on channels this requester itself would preempt (fixes
+                // capacity = 1 / max_leases self-lockout and frees capacity for later requests).
+                let mut self_freed_slots = [NO_LEASE_SLOT; 32];
+                let mut self_freed_len = 0usize;
+                let mut self_freed_same_key = 0u32;
+                if w_preempted != 0 {
+                    for c in 0..num_ch {
+                        if (w_preempted & (1u32 << c)) != 0
+                            && let Some(exec) =
+                                self.channels[self.channel_flat_index(dense, ChannelId(c))]
+                            && exec.lease_slot != NO_LEASE_SLOT
                         {
-                            self_freed_slots[self_freed_len] = exec.lease_slot;
-                            self_freed_len += 1;
-                            if lease.key == req.key {
-                                self_freed_same_key += 1;
+                            let s = exec.lease_slot as usize;
+                            let lease = self.leases[s];
+                            if lease.active
+                                && lease.lease_id == exec.lease_id
+                                && self.stage1_lease_released_gen[s] != stamp
+                                && self.prepare_lease_released_gen[s] != prep_gen
+                            {
+                                self_freed_slots[self_freed_len] = exec.lease_slot;
+                                self_freed_len += 1;
+                                if lease.key == req.key {
+                                    self_freed_same_key += 1;
+                                }
                             }
                         }
                     }
                 }
-            }
 
-            let pool_cap = self.brain.quota_pools()[usize::from(req.key.pool.0)].capacity;
-            let occ_pos = self.lease_occupancy_scratch[..occ_len]
-                .binary_search_by_key(&req.key, |e| e.0)
-                .expect("all request keys pre-inserted into occupancy table");
-            let effective_used = self.lease_occupancy_scratch[occ_pos]
-                .1
-                .saturating_sub(self_freed_same_key);
-            let effective_total = surviving_lease_count.saturating_sub(self_freed_len);
+                let pool_cap = self.brain.quota_pools()[usize::from(req.key.pool.0)].capacity;
+                let occ_pos = self.lease_occupancy_scratch[..occ_len]
+                    .binary_search_by_key(&req.key, |e| e.0)
+                    .expect("all request keys pre-inserted into occupancy table");
+                let effective_used = self.lease_occupancy_scratch[occ_pos]
+                    .1
+                    .saturating_sub(self_freed_same_key);
+                let effective_total = surviving_lease_count.saturating_sub(self_freed_len);
 
-            if effective_used < pool_cap && effective_total < self.leases.len() {
-                let expires = tick
-                    .checked_add(req.lease_ticks)
-                    .ok_or(KrisixError::InvalidInput)?;
+                if effective_used < pool_cap && effective_total < self.leases.len() {
+                    let expires = tick
+                        .checked_add(req.lease_ticks)
+                        .ok_or(KrisixError::InvalidInput)?;
 
-                // Release requester's own preempted leases immediately in staged Stage 4 state.
-                for &freed_slot in &self_freed_slots[..self_freed_len] {
-                    let fs = freed_slot as usize;
-                    let fk = self.leases[fs].key;
-                    self.prepare_lease_released_gen[fs] = prep_gen;
-                    if let Ok(fpos) =
-                        self.lease_occupancy_scratch[..occ_len].binary_search_by_key(&fk, |e| e.0)
-                    {
-                        self.lease_occupancy_scratch[fpos].1 =
-                            self.lease_occupancy_scratch[fpos].1.saturating_sub(1);
+                    // Release requester's own preempted leases immediately in staged Stage 4 state.
+                    for &freed_slot in &self_freed_slots[..self_freed_len] {
+                        let fs = freed_slot as usize;
+                        let fk = self.leases[fs].key;
+                        self.prepare_lease_released_gen[fs] = prep_gen;
+                        if let Ok(fpos) = self.lease_occupancy_scratch[..occ_len]
+                            .binary_search_by_key(&fk, |e| e.0)
+                        {
+                            self.lease_occupancy_scratch[fpos].1 =
+                                self.lease_occupancy_scratch[fpos].1.saturating_sub(1);
+                        }
+                        surviving_lease_count = surviving_lease_count.saturating_sub(1);
                     }
-                    surviving_lease_count = surviving_lease_count.saturating_sub(1);
-                }
 
-                // Allocate a free or released lease slot (reusing a self-freed slot if needed).
-                let mut chosen_slot = NO_LEASE_SLOT;
-                while free_scan_cursor < self.leases.len() {
-                    let s = free_scan_cursor;
-                    free_scan_cursor += 1;
-                    if !self.leases[s].active
-                        || self.stage1_lease_released_gen[s] == stamp
-                        || self.prepare_lease_released_gen[s] == prep_gen
-                    {
-                        chosen_slot = s as u32;
-                        break;
+                    // Allocate a free or released lease slot (reusing a self-freed slot if needed).
+                    let mut chosen_slot = NO_LEASE_SLOT;
+                    while free_scan_cursor < self.leases.len() {
+                        let s = free_scan_cursor;
+                        free_scan_cursor += 1;
+                        if !self.leases[s].active
+                            || self.stage1_lease_released_gen[s] == stamp
+                            || self.prepare_lease_released_gen[s] == prep_gen
+                        {
+                            chosen_slot = s as u32;
+                            break;
+                        }
                     }
-                }
-                if chosen_slot == NO_LEASE_SLOT && self_freed_len > 0 {
-                    chosen_slot = self_freed_slots[0];
-                }
-                if chosen_slot == NO_LEASE_SLOT {
-                    return Err(KrisixError::CapacityExceeded);
-                }
-                let next_id = staged_lease_id;
-                staged_lease_id = staged_lease_id
-                    .checked_add(1)
-                    .ok_or(KrisixError::CapacityExceeded)?;
+                    if chosen_slot == NO_LEASE_SLOT && self_freed_len > 0 {
+                        chosen_slot = self_freed_slots[0];
+                    }
+                    if chosen_slot == NO_LEASE_SLOT {
+                        return Err(KrisixError::CapacityExceeded);
+                    }
+                    let next_id = staged_lease_id;
+                    staged_lease_id = staged_lease_id
+                        .checked_add(1)
+                        .ok_or(KrisixError::CapacityExceeded)?;
 
-                self.lease_occupancy_scratch[occ_pos].1 += 1;
-                surviving_lease_count += 1;
+                    self.lease_occupancy_scratch[occ_pos].1 += 1;
+                    surviving_lease_count += 1;
 
-                let w = &mut self.local_winners[win_idx];
-                w.accepted = true;
-                w.assigned_lease_slot = chosen_slot;
-                w.assigned_lease_id = next_id;
-                w.assigned_lease_expires = expires;
-                quotas_granted += 1;
-            } else {
-                // Denied: provisional Stage 3 win does NOT commit (no mask, lease, or preemption).
-                let w = &mut self.local_winners[win_idx];
-                w.accepted = false;
-                quotas_denied += 1;
+                    let w = &mut self.local_winners[win_idx];
+                    w.accepted = true;
+                    w.assigned_lease_slot = chosen_slot;
+                    w.assigned_lease_id = next_id;
+                    w.assigned_lease_expires = expires;
+                    quotas_granted += 1;
+                } else {
+                    // Denied: provisional Stage 3 win does NOT commit (no mask, lease, or preemption).
+                    let w = &mut self.local_winners[win_idx];
+                    w.accepted = false;
+                    quotas_denied += 1;
+                }
             }
         }
 
@@ -2140,12 +2205,10 @@ impl<'b, 's> Kernel<'b, 's> {
         }
         // Sort winners in canonical commit order now so we can compute exact per-agent union of
         // preempted channels without double counting and prepare Stage 4 digest deterministically.
-        self.local_winners[..winners_len].sort_unstable_by(|a, b| {
-            a.proposal
-                .agent
-                .cmp(&b.proposal.agent)
-                .then_with(|| a.proposal.channel.cmp(&b.proposal.channel))
-        });
+        let winners_slice = &mut self.local_winners[..winners_len];
+        if !winners_slice.is_sorted_by_key(|w| (w.proposal.agent, w.proposal.channel)) {
+            winners_slice.sort_unstable_by_key(|w| (w.proposal.agent, w.proposal.channel));
+        }
         let mut wi = 0usize;
         while wi < winners_len {
             let agent = self.local_winners[wi].proposal.agent;
@@ -2177,7 +2240,11 @@ impl<'b, 's> Kernel<'b, 's> {
             return Err(KrisixError::CapacityExceeded);
         }
 
-        let stage4_digest = Self::hash_stage4_verdicts(tick, &self.local_winners[..winners_len]);
+        let stage4_digest = if plan.record_digests {
+            Self::hash_stage4_verdicts(tick, &self.local_winners[..winners_len])
+        } else {
+            [0u8; 32]
+        };
         self.staged_local_winners_len = winners_len;
 
         Ok(PreparedCommit {
@@ -2191,6 +2258,7 @@ impl<'b, 's> Kernel<'b, 's> {
             quotas_denied,
             quotas_renewed,
             expected_events,
+            has_stage_digests: plan.record_digests,
             stage2_digest,
             stage3_digest,
             stage4_digest,
@@ -2200,11 +2268,11 @@ impl<'b, 's> Kernel<'b, 's> {
     /// Stages 5 & 6 (Infallible Publish phase of ADR-0007): installs all prepared state,
     /// updates deadline heaps, consumes pending queues, flushes ordered traces, and exposes
     /// pure-data intents and canonical digest.
-    pub fn publish_commit(
+    pub fn publish_commit<T: TraceSink + ?Sized>(
         &mut self,
         prepared: PreparedCommit,
         batches: &[BatchOutput<'_>],
-        trace: &mut dyn TraceSink,
+        trace: &mut T,
         mut digests: Option<&mut StageDigestBuffer<'_>>,
     ) -> TickCommitReport {
         assert!(
@@ -2223,6 +2291,10 @@ impl<'b, 's> Kernel<'b, 's> {
         let qp_stride = self.brain.quota_pools().len();
 
         if let Some(ref mut db) = digests {
+            assert!(
+                prepared.has_stage_digests,
+                "pass Some(&mut StageDigestBuffer) to plan_tick before requesting stage digests in publish_commit"
+            );
             db.push(StageDigestEntry {
                 step_index: tick.0,
                 stage_id: StageId::ReadOnlyProposals,
@@ -2535,11 +2607,16 @@ impl<'b, 's> Kernel<'b, 's> {
         self.min_next_tick = Tick(tick.0.saturating_add(1));
 
         // 5. Stage 6: Incrementally maintain pure-data active IntentSlots in canonical
-        //    `(AgentId ASC, ChannelId ASC)` in `O(active_slots + W_accepted * log(active_slots))`!
+        //    `(AgentId ASC, ChannelId ASC)` in `O(active_slots + W_accepted)` steady state.
         let mut kept_len = 0usize;
+        let mut id_cursor = 0usize;
         for i in 0..self.committed_slots_len {
             let prev = self.committed_slots[i];
-            if let Some(idx) = id_map_find(&self.id_map[..self.live_agents], prev.key.agent) {
+            if let Some(idx) = id_map_find_monotonic(
+                &self.id_map[..self.live_agents],
+                &mut id_cursor,
+                prev.key.agent,
+            ) {
                 let flat = self.channel_flat_index(idx.0 as usize, prev.key.channel);
                 if let Some(exec) = self.channels[flat] {
                     self.committed_slots[kept_len] =
@@ -2549,16 +2626,53 @@ impl<'b, 's> Kernel<'b, 's> {
             }
         }
         let mut total_slots = kept_len;
+        let mut kept_cursor = 0usize;
         for i in 0..self.staged_local_winners_len {
             let w = self.local_winners[i];
             if !w.accepted || w.is_same_pair_renewal {
                 continue;
             }
             let key = (w.proposal.agent, w.proposal.channel);
-            if self.committed_slots[..kept_len]
-                .binary_search_by_key(&key, |s| (s.key.agent, s.key.channel))
-                .is_err()
-            {
+            let mut found = false;
+            if kept_cursor < kept_len {
+                let ck = (
+                    self.committed_slots[kept_cursor].key.agent,
+                    self.committed_slots[kept_cursor].key.channel,
+                );
+                if ck == key {
+                    found = true;
+                    kept_cursor += 1;
+                } else if ck < key {
+                    let next = kept_cursor + 1;
+                    if next < kept_len {
+                        let nk = (
+                            self.committed_slots[next].key.agent,
+                            self.committed_slots[next].key.channel,
+                        );
+                        if nk == key {
+                            found = true;
+                            kept_cursor = next + 1;
+                        } else if nk < key {
+                            match self.committed_slots[next + 1..kept_len]
+                                .binary_search_by_key(&key, |s| (s.key.agent, s.key.channel))
+                            {
+                                Ok(rel) => {
+                                    found = true;
+                                    kept_cursor = next + 1 + rel + 1;
+                                }
+                                Err(rel) => {
+                                    kept_cursor = next + 1 + rel;
+                                }
+                            }
+                        } else {
+                            kept_cursor = next;
+                        }
+                    } else {
+                        kept_cursor = kept_len;
+                    }
+                }
+            }
+            if !found {
                 let dense = w.agent_idx.0 as usize;
                 let flat = self.channel_flat_index(dense, w.proposal.channel);
                 if let Some(exec) = self.channels[flat] {
@@ -2568,7 +2682,10 @@ impl<'b, 's> Kernel<'b, 's> {
                 }
             }
         }
-        if total_slots > kept_len {
+        if total_slots > kept_len
+            && !self.committed_slots[..total_slots]
+                .is_sorted_by_key(|s| (s.key.agent, s.key.channel))
+        {
             self.committed_slots[..total_slots]
                 .sort_unstable_by_key(|s| (s.key.agent, s.key.channel));
         }
@@ -2634,11 +2751,11 @@ impl<'b, 's> Kernel<'b, 's> {
     }
 
     /// Convenience single-participant commit executing `prepare_commit` then `publish_commit`.
-    pub fn commit_tick(
+    pub fn commit_tick<T: TraceSink + ?Sized>(
         &mut self,
         plan: &TickPlan,
         batches: &[BatchOutput<'_>],
-        trace: &mut dyn TraceSink,
+        trace: &mut T,
         digests: Option<&mut StageDigestBuffer<'_>>,
     ) -> Result<TickCommitReport, KrisixError> {
         let prepared = self.prepare_commit(plan, batches)?;
@@ -2647,15 +2764,15 @@ impl<'b, 's> Kernel<'b, 's> {
 
     /// Convenience serial tick (`plan_tick` -> single `run_batch` -> `commit_tick`).
     #[allow(clippy::too_many_arguments)]
-    pub fn tick_all(
+    pub fn tick_all<W: WorldView + ?Sized, T: TraceSink + ?Sized>(
         &mut self,
-        world: &dyn WorldView,
+        world: &W,
         tick: Tick,
         optional_budget: u32,
         simd_mode: SimdMode,
         scoring_mode: ScoringMode,
         batch_out: &mut BatchOutput<'_>,
-        trace: &mut dyn TraceSink,
+        trace: &mut T,
         mut digests: Option<&mut StageDigestBuffer<'_>>,
     ) -> Result<TickCommitReport, KrisixError> {
         let plan = self.plan_tick(world, tick, optional_budget, trace, digests.as_deref_mut())?;
@@ -3679,13 +3796,21 @@ impl<'b, 's> Kernel<'b, 's> {
         Ok(())
     }
 
+    #[inline]
     fn ensure_override(&mut self, dense: usize, stamp: u64) -> &mut StagedAgentOverride {
         let ov = &mut self.staged_overrides[dense];
         if ov.stamp != stamp {
-            *ov = StagedAgentOverride {
-                stamp,
-                ..StagedAgentOverride::default()
-            };
+            // Only reset header fields (`exit_reasons` and `applied_transitions` are strictly
+            // gated by `exited_channel_mask` and `applied_transition_len`), avoiding ~288 B of
+            // cold array overwrites per active agent per tick.
+            ov.stamp = stamp;
+            ov.woken_mandatory = false;
+            ov.selected_optional = false;
+            ov.scope_changed = false;
+            ov.new_scope = ScopeId(0);
+            ov.new_activation = ActivationId(0);
+            ov.exited_channel_mask = 0;
+            ov.applied_transition_len = 0;
         }
         ov
     }
@@ -3782,7 +3907,7 @@ impl<'b, 's> Kernel<'b, 's> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn stage_completion_routing(
+    fn stage_completion_routing<W: WorldView + ?Sized>(
         &mut self,
         dense: usize,
         stamp: u64,
@@ -3791,7 +3916,7 @@ impl<'b, 's> Kernel<'b, 's> {
         channel: ChannelId,
         action: ActionId,
         status: TaskStatus,
-        world: &dyn WorldView,
+        world: &W,
     ) -> Result<(), KrisixError> {
         let tr_stride = self.brain.transient_slots().len();
         let pe_stride = self.brain.persistent_slots().len();
@@ -3832,13 +3957,13 @@ impl<'b, 's> Kernel<'b, 's> {
         }
     }
 
-    fn stage_transitions(
+    fn stage_transitions<W: WorldView + ?Sized>(
         &mut self,
         dense: usize,
         stamp: u64,
         mut event_code: Option<u32>,
         filter: TransitionFilter,
-        world: &dyn WorldView,
+        world: &W,
     ) -> Result<(), KrisixError> {
         let tr_stride = self.brain.transient_slots().len();
         let pe_stride = self.brain.persistent_slots().len();

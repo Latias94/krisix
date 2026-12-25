@@ -1173,6 +1173,10 @@ impl<'s> ChunkedGridField<'s> {
         let level = SimdLevel::resolve(simd_mode);
         let diffusion = self.config.diffusion;
         let retain = 1.0_f32 - self.config.decay;
+        let cs = usize::from(self.config.chunk_size);
+        let chunks_x = usize::from(self.config.chunks_x);
+        let tpf = self.config.tiles_per_floor();
+        let stride = self.tile_stride;
 
         let mut cursor = start_cursor;
         while cursor < end_cursor {
@@ -1183,76 +1187,184 @@ impl<'s> ChunkedGridField<'s> {
             let gy = rem_f / width;
             let gx_start = rem_f % width;
             let row_rem = width - gx_start;
-            let span = row_rem.min(end_cursor - cursor);
+            let row_span = row_rem.min(end_cursor - cursor);
 
+            let tile_plane = (layer * floors + floor) * tpf;
+            let cy = gy / cs;
+            let ly = gy % cs;
             let y_n = gy.saturating_sub(1);
+            let cy_n = y_n / cs;
+            let ly_n = y_n % cs;
             let y_s = (gy + 1).min(height - 1);
-            for i in 0..span {
-                let gx = gx_start + i;
-                let x_w = gx.saturating_sub(1);
-                let x_e = (gx + 1).min(width - 1);
-                let c_open = self.open_mask[self.mask_index(floor, gy, gx)] != 0;
-                let c_val = if c_open {
-                    self.read_front_cell(layer, floor, gy, gx)
+            let cy_s = y_s / cs;
+            let ly_s = y_s % cs;
+
+            let mask_plane = floor * cells_per_floor;
+            let mask_c_row = mask_plane + gy * width;
+            let mask_n_row = mask_plane + y_n * width;
+            let mask_s_row = mask_plane + y_s * width;
+
+            // Process one chunk segment at a time: ZERO runtime divisions inside the cell loop
+            // and ONE Tile-CoW check + contiguous slice writeback per chunk segment!
+            let mut gx_cur = gx_start;
+            let gx_end_row = gx_start + row_span;
+            while gx_cur < gx_end_row {
+                let cx = gx_cur / cs;
+                let lx_start = gx_cur % cs;
+                let seg_len = (cs - lx_start).min(gx_end_row - gx_cur);
+
+                let tile_c = tile_plane + cy * chunks_x + cx;
+                let fp_c = self.front_pages[tile_c] as usize;
+                let fp_n = self.front_pages[tile_plane + cy_n * chunks_x + cx] as usize;
+                let fp_s = self.front_pages[tile_plane + cy_s * chunks_x + cx] as usize;
+                let row_off_c = fp_c * stride + ly * cs;
+                let row_off_n = fp_n * stride + ly_n * cs;
+                let row_off_s = fp_s * stride + ly_s * cs;
+
+                let west_chunk_val = if lx_start == 0 && cx > 0 {
+                    let fp_w = self.front_pages[tile_c - 1] as usize;
+                    self.page_data[fp_w * stride + ly * cs + (cs - 1)]
                 } else {
                     0.0
                 };
-                self.row_open[i] = if c_open { 1.0 } else { 0.0 };
-                self.row_center[i] = c_val;
-                self.row_north[i] =
-                    if c_open && self.open_mask[self.mask_index(floor, y_n, gx)] != 0 {
-                        self.read_front_cell(layer, floor, y_n, gx)
-                    } else {
-                        c_val
-                    };
-                self.row_south[i] =
-                    if c_open && self.open_mask[self.mask_index(floor, y_s, gx)] != 0 {
-                        self.read_front_cell(layer, floor, y_s, gx)
-                    } else {
-                        c_val
-                    };
-                self.row_west[i] = if c_open && self.open_mask[self.mask_index(floor, gy, x_w)] != 0
-                {
-                    self.read_front_cell(layer, floor, gy, x_w)
+                let east_chunk_val = if lx_start + seg_len == cs && cx + 1 < chunks_x {
+                    let fp_e = self.front_pages[tile_c + 1] as usize;
+                    self.page_data[fp_e * stride + ly * cs]
                 } else {
-                    c_val
+                    0.0
                 };
-                self.row_east[i] = if c_open && self.open_mask[self.mask_index(floor, gy, x_e)] != 0
-                {
-                    self.read_front_cell(layer, floor, gy, x_e)
+
+                let mut fast_open = seg_len == cs && cs.is_multiple_of(MAX_SIMD_LANES);
+                if fast_open {
+                    let gx_lo = gx_cur.saturating_sub(usize::from(cx > 0));
+                    let gx_hi = (gx_cur + cs + usize::from(cx + 1 < chunks_x)).min(width);
+                    fast_open = self.open_mask[mask_c_row + gx_lo..mask_c_row + gx_hi]
+                        .iter()
+                        .all(|&m| m != 0)
+                        && self.open_mask[mask_n_row + gx_cur..mask_n_row + gx_cur + cs]
+                            .iter()
+                            .all(|&m| m != 0)
+                        && self.open_mask[mask_s_row + gx_cur..mask_s_row + gx_cur + cs]
+                            .iter()
+                            .all(|&m| m != 0);
+                }
+
+                if fast_open {
+                    let center_row = &self.page_data[row_off_c..row_off_c + cs];
+                    let north_row = &self.page_data[row_off_n..row_off_n + cs];
+                    let south_row = &self.page_data[row_off_s..row_off_s + cs];
+                    self.row_west[0] = if cx > 0 {
+                        west_chunk_val
+                    } else {
+                        center_row[0]
+                    };
+                    self.row_west[1..cs].copy_from_slice(&center_row[..cs - 1]);
+                    self.row_east[..cs - 1].copy_from_slice(&center_row[1..cs]);
+                    self.row_east[cs - 1] = if cx + 1 < chunks_x {
+                        east_chunk_val
+                    } else {
+                        center_row[cs - 1]
+                    };
+
+                    dispatch_simd(
+                        level,
+                        NeumannOpenRowKernel {
+                            span: cs,
+                            diffusion,
+                            retain,
+                            center: center_row,
+                            north: north_row,
+                            south: south_row,
+                            west: &self.row_west,
+                            east: &self.row_east,
+                            out: &mut self.row_out,
+                        },
+                    );
                 } else {
-                    c_val
-                };
-            }
-            for pad in span..span + MAX_SIMD_LANES {
-                self.row_open[pad] = 0.0;
-                self.row_center[pad] = 0.0;
-                self.row_north[pad] = 0.0;
-                self.row_south[pad] = 0.0;
-                self.row_west[pad] = 0.0;
-                self.row_east[pad] = 0.0;
-            }
+                    {
+                        let center_row = &self.page_data[row_off_c..row_off_c + cs];
+                        let north_row = &self.page_data[row_off_n..row_off_n + cs];
+                        let south_row = &self.page_data[row_off_s..row_off_s + cs];
+                        let mc = &self.open_mask[mask_c_row..mask_c_row + width];
+                        let mn = &self.open_mask[mask_n_row..mask_n_row + width];
+                        let ms = &self.open_mask[mask_s_row..mask_s_row + width];
 
-            dispatch_simd(
-                level,
-                NeumannRowKernel {
-                    span,
-                    diffusion,
-                    retain,
-                    center: &self.row_center,
-                    north: &self.row_north,
-                    south: &self.row_south,
-                    west: &self.row_west,
-                    east: &self.row_east,
-                    open: &self.row_open,
-                    out: &mut self.row_out,
-                },
-            );
+                        for i in 0..seg_len {
+                            let lx = lx_start + i;
+                            let gx = gx_cur + i;
+                            let c_open = mc[gx] != 0;
+                            if c_open {
+                                let c_val = center_row[lx];
+                                self.row_open[i] = 1.0;
+                                self.row_center[i] = c_val;
+                                self.row_north[i] = if mn[gx] != 0 { north_row[lx] } else { c_val };
+                                self.row_south[i] = if ms[gx] != 0 { south_row[lx] } else { c_val };
+                                self.row_west[i] = if lx > 0 {
+                                    if mc[gx - 1] != 0 {
+                                        center_row[lx - 1]
+                                    } else {
+                                        c_val
+                                    }
+                                } else if cx > 0 && mc[gx - 1] != 0 {
+                                    west_chunk_val
+                                } else {
+                                    c_val
+                                };
+                                self.row_east[i] = if lx + 1 < cs {
+                                    if mc[gx + 1] != 0 {
+                                        center_row[lx + 1]
+                                    } else {
+                                        c_val
+                                    }
+                                } else if cx + 1 < chunks_x && mc[gx + 1] != 0 {
+                                    east_chunk_val
+                                } else {
+                                    c_val
+                                };
+                            } else {
+                                self.row_open[i] = 0.0;
+                                self.row_center[i] = 0.0;
+                                self.row_north[i] = 0.0;
+                                self.row_south[i] = 0.0;
+                                self.row_west[i] = 0.0;
+                                self.row_east[i] = 0.0;
+                            }
+                        }
+                    }
+                    for pad in seg_len..seg_len + MAX_SIMD_LANES {
+                        self.row_open[pad] = 0.0;
+                        self.row_center[pad] = 0.0;
+                        self.row_north[pad] = 0.0;
+                        self.row_south[pad] = 0.0;
+                        self.row_west[pad] = 0.0;
+                        self.row_east[pad] = 0.0;
+                    }
 
-            for i in 0..span {
-                self.write_back_cell(layer, floor, gy, gx_start + i, self.row_out[i])?;
+                    dispatch_simd(
+                        level,
+                        NeumannRowKernel {
+                            span: seg_len,
+                            diffusion,
+                            retain,
+                            center: &self.row_center,
+                            north: &self.row_north,
+                            south: &self.row_south,
+                            west: &self.row_west,
+                            east: &self.row_east,
+                            open: &self.row_open,
+                            out: &mut self.row_out,
+                        },
+                    );
+                }
+
+                let bp = self.ensure_unique_back_page(tile_c)? as usize;
+                let dst_off = bp * stride + ly * cs + lx_start;
+                self.page_data[dst_off..dst_off + seg_len]
+                    .copy_from_slice(&self.row_out[..seg_len]);
+                self.pool_epoch = self.pool_epoch.wrapping_add(1);
+                gx_cur += seg_len;
             }
-            cursor += span;
+            cursor += row_span;
         }
 
         self.slice_cursor = end_cursor;
@@ -1939,6 +2051,49 @@ impl CandidateSource for ChunkedGridField<'_> {
     }
 }
 
+struct NeumannOpenRowKernel<'a> {
+    span: usize,
+    diffusion: f32,
+    retain: f32,
+    center: &'a [f32],
+    north: &'a [f32],
+    south: &'a [f32],
+    west: &'a [f32],
+    east: &'a [f32],
+    out: &'a mut [f32],
+}
+
+impl SimdDispatch for NeumannOpenRowKernel<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn call<S: Simd>(self, s: S) {
+        let quarter = s.splat_f32(0.25_f32);
+        let diff = s.splat_f32(self.diffusion);
+        let ret = s.splat_f32(self.retain);
+        let max_val = s.splat_f32(f32::MAX);
+        let mut i = 0usize;
+        while i < self.span {
+            let c = s.load_f32s(&self.center[i..]);
+            let n = s.load_f32s(&self.north[i..]);
+            let so = s.load_f32s(&self.south[i..]);
+            let w = s.load_f32s(&self.west[i..]);
+            let e = s.load_f32s(&self.east[i..]);
+
+            let avg = s.add(
+                s.add(s.mul(n, quarter), s.mul(so, quarter)),
+                s.add(s.mul(e, quarter), s.mul(w, quarter)),
+            );
+            let blended = s.add(c, s.mul(s.sub(avg, c), diff));
+            let decayed = s.mul(blended, ret);
+            let clamped = s.min(s.max_zero(decayed), max_val);
+            let canonical = flush_subnormal_exact_simd(s, clamped);
+            s.store_f32s(canonical, &mut self.out[i..]);
+            i += S::LANES;
+        }
+    }
+}
+
 struct NeumannRowKernel<'a> {
     span: usize,
     diffusion: f32,
@@ -1961,6 +2116,7 @@ impl SimdDispatch for NeumannRowKernel<'_> {
         let diff = s.splat_f32(self.diffusion);
         let ret = s.splat_f32(self.retain);
         let zero = s.splat_f32(0.0_f32);
+        let max_val = s.splat_f32(f32::MAX);
         let mut i = 0usize;
         while i < self.span {
             let c = s.load_f32s(&self.center[i..]);
@@ -1978,7 +2134,7 @@ impl SimdDispatch for NeumannRowKernel<'_> {
             let blended = s.add(c, s.mul(s.sub(avg, c), diff));
             let decayed = s.mul(blended, ret);
             let is_open = s.cmp_gt(op, zero);
-            let masked = s.select(is_open, s.max_zero(decayed), zero);
+            let masked = s.select(is_open, s.min(s.max_zero(decayed), max_val), zero);
             let canonical = flush_subnormal_exact_simd(s, masked);
             s.store_f32s(canonical, &mut self.out[i..]);
             i += S::LANES;
