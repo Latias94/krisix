@@ -1,5 +1,6 @@
 //! Box2D/`baryx`-style hostile input atomic-rejection gauntlet across all four crates +
 //! Cartesian lifecycle/scoring contract matrix (OpenRA #21506, `big-brain` #66, GGRS PR #109).
+#![forbid(unsafe_code)]
 
 use krisix::{
     prelude::*,

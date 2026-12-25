@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use krisix::{
     brain::{Aggregation, InputSource, ResponseCurve},
     iaus::ScoringMode,

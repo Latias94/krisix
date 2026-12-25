@@ -10,21 +10,21 @@ fail-fast = true
 slow-timeout = { period = "30s", terminate-after = 4 }
 
 [[profile.default.overrides]]
-filter = 'test(/10k_agents|rollback_chaos|stateful_tight_capacity|stateful_fuzz|cross_extension_chaos|builders_reject_item_65536/)'
+filter = 'test(/10k_agents|rollback_chaos|stateful_tight_capacity|stateful_fuzz|five_subsystem_stateful_sequence_fuzz|cross_extension_chaos|builders_reject_item_65536/)'
 test-group = 'heavy'
 slow-timeout = { period = "60s", terminate-after = 4 }
 
 [[profile.default.overrides]]
-filter = 'binary(torture) | binary(orthogonal_torture) | test(/worker_parity|multithreaded/)'
+filter = 'binary(torture_suite) | test(/worker_parity|multithreaded/)'
 test-group = 'torture'
 
 [profile.fast]
 retries = 0
-default-filter = 'not test(/10k_agents|rollback_chaos|stateful_tight_capacity|stateful_fuzz|cross_extension_chaos|builders_reject_item_65536/)'
+default-filter = 'not test(/10k_agents|rollback_chaos|stateful_tight_capacity|stateful_fuzz|five_subsystem_stateful_sequence_fuzz|cross_extension_chaos|builders_reject_item_65536/)'
 slow-timeout = { period = "15s", terminate-after = 3 }
 
 [[profile.fast.overrides]]
-filter = 'binary(torture) | binary(orthogonal_torture) | test(/worker_parity|multithreaded/)'
+filter = 'binary(torture_suite) | test(/worker_parity|multithreaded/)'
 test-group = 'torture'
 slow-timeout = { period = "30s", terminate-after = 3 }
 
@@ -34,10 +34,10 @@ fail-fast = false
 slow-timeout = { period = "45s", terminate-after = 4 }
 
 [[profile.ci.overrides]]
-filter = 'test(/10k_agents|rollback_chaos|stateful_tight_capacity|stateful_fuzz|cross_extension_chaos|builders_reject_item_65536/)'
+filter = 'test(/10k_agents|rollback_chaos|stateful_tight_capacity|stateful_fuzz|five_subsystem_stateful_sequence_fuzz|cross_extension_chaos|builders_reject_item_65536/)'
 test-group = 'heavy'
 slow-timeout = { period = "90s", terminate-after = 4 }
 
 [[profile.ci.overrides]]
-filter = 'binary(torture) | binary(orthogonal_torture) | test(/worker_parity|multithreaded/)'
+filter = 'binary(torture_suite) | test(/worker_parity|multithreaded/)'
 test-group = 'torture'

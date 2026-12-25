@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use krisix::{
     error::KrisixError,
     identity::{ActionId, AgentId, CellKey, InputKey, ProbeKind, ScopeId, SlotId, TargetKey},

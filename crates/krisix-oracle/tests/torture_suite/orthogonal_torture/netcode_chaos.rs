@@ -1,6 +1,7 @@
 //! Client vs Server 160-tick rollback chaos, GGRS sparse snapshot ring (`K=4, S=3`, frame-0
 //! rewind), mid-chaos `KRISIXCP v1` late-joiner, `bevy_ggrs` #39 restore non-amplification,
 //! and Photon Quantum 3 `EffectDelivery` + `HostBranchEpoch` ghost-callback isolation.
+#![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
 
