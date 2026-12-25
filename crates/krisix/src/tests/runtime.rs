@@ -566,3 +566,5 @@ fn external_incumbent_claim_is_derived_from_the_live_pair() {
     assert_eq!(tick(&mut k, 1, 0, &EMPTY).event_count, 0);
     assert_eq!(k.active_execution(AGENT, ChannelId(0)), Some(original));
 }
+
+mod delta;
