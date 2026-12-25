@@ -80,9 +80,9 @@ impl Walk<'_, '_, '_> {
         self.field("origin.x", Reader::i32)?;
         self.field("origin.y", Reader::i32)?;
         self.field("dirty", Reader::flag)?;
-        self.field("slice_in_progress", Reader::flag)?;
+        let slice = self.field("slice_in_progress", Reader::flag)?;
         self.field("has_staged_commit", Reader::flag)?;
-        self.field("slice_cursor", Reader::u64)?;
+        let cursor = self.field("slice_cursor", Reader::u64)?;
         self.field("staged_completed_tick", Reader::u64)?;
         let masks = self.count("mask_len")?;
         let per_layer = (masks[0] != 0 && masks[0] == masks[1]).then_some(masks[0]);
@@ -107,6 +107,13 @@ impl Walk<'_, '_, '_> {
         if (0..2).any(|i| back[i] > front[i]) {
             return Err(WireError::InvalidFlags);
         }
+        let in_portals =
+            core::array::from_fn(|i| slice[i] == Some(true) && cursor[i] == Some(front[i] as u64));
+        self.branch(in_portals, |w| {
+            w.field("portal_cursor", Reader::u64)?;
+            w.field("portal_net", Reader::float64)?;
+            Ok(())
+        })?;
         for i in 0..self.extent(front) {
             for (name, counts) in [("front", front), ("back", back)] {
                 self.branch(counts.map(|n| i < n), |w| {

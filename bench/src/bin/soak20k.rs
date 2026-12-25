@@ -414,13 +414,17 @@ mod soak {
             // retention pressure. Each CoW copy detaches exactly one shared page
             // until this sole snapshot is recycled or restored.
             sim.grid.capture(&mut g_snap).unwrap();
-            let copies = sim.grid.cow_copy_count();
             for (offset, target) in targets[..count].iter_mut().enumerate() {
                 let step = anchor + offset;
                 let start = Instant::now();
                 let enters = sim.advance(step);
                 let elapsed = start.elapsed().as_nanos() as u64;
-                let pages = live_pages + (sim.grid.cow_copy_count() - copies) as usize;
+                let pages = sim.grid.allocated_pages();
+                assert_eq!(
+                    pages + sim.grid.free_pages(),
+                    sim.grid.total_pages(),
+                    "page pool accounting mismatch"
+                );
                 max_pages = max_pages.max(pages);
                 max_agents = max_agents.max(sim.k.live_agents());
                 max_leases = max_leases.max(sim.k.live_leases());
@@ -461,6 +465,16 @@ mod soak {
             }
             sim.grid.try_recycle(&mut g_snap).unwrap();
             assert!(!g_snap.is_valid());
+            assert_eq!(
+                sim.grid.retained_snapshot_pages(),
+                0,
+                "recycled snapshot must retain zero pages"
+            );
+            assert_eq!(
+                sim.grid.allocated_pages(),
+                live_pages,
+                "live grid page count drifted after recycle"
+            );
             if rewind {
                 let copies = sim.grid.cow_copy_count();
                 for (offset, target) in targets.iter().enumerate() {

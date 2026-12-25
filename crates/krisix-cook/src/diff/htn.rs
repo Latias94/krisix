@@ -81,6 +81,9 @@ impl<'a> Walk<'a, '_, '_> {
         let search = self.field("search_active", Reader::flag)?;
         self.field("search_expansions_used", Reader::u32)?;
         self.branch(present(search), |w| {
+            w.field("search_phase", |r| {
+                r.label(&["Decompose", "TryMethod", "Backtrack"])
+            })?;
             w.field("search_root", Reader::u16)?;
             w.field("search_strict_mtr", Reader::flag)?;
             w.field("search_is_pause_resume", Reader::flag)?;
