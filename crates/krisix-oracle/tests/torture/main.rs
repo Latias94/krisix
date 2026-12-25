@@ -23,6 +23,7 @@ fn classify(error: WireError) -> RefWireError {
         WireError::DuplicateKind => RefWireError::DuplicateKind,
         WireError::Unsorted => RefWireError::Unsorted,
         WireError::Overlap => RefWireError::Overlap,
+        WireError::MissingSection(_) => panic!("decoder-only error during envelope framing"),
         WireError::UnknownRequired(k) => RefWireError::UnknownRequired(k.0),
         WireError::SectionCount => panic!("writer-only error during parsing"),
     }

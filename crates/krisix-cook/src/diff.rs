@@ -15,8 +15,7 @@ use krisix::{
     identity::{ActionId, CellKey, PoolId, ScopeId, SlotId, TargetKey},
     snapshot::CanonicalHasher,
     wire::{
-        EnvelopeView, KRISIXCP_MAGIC, SectionEntry, SectionKind as Kind, SectionWriter, WireError,
-        WireLimits,
+        EnvelopeView, KRISIXCP_MAGIC, SectionEntry, SectionKind as Kind, WireError, WireLimits,
     },
 };
 
@@ -243,38 +242,12 @@ fn directory(bytes: &[u8], limits: &WireLimits) -> ResultWire<Vec<SectionEntry>>
     if !bytes.starts_with(&KRISIXCP_MAGIC) {
         return Err(WireError::InvalidMagic);
     }
-    let support = |kind, _| section_name(kind).is_some();
-    let entries: Vec<_> = match EnvelopeView::parse_with_support(bytes, limits, support) {
-        Ok(view) => view.entries().collect(),
-        Err(WireError::UnknownRequired(Kind::CORE)) => {
-            // EnvelopeView hard-codes CORE v1 before consulting the callback.
-            // Revalidate framing with just that version normalized, then restore
-            // the real version for reporting. The input is never modified.
-            let mut copy = bytes.to_vec();
-            let index = bytes[SectionWriter::HEADER_BYTES..]
-                .as_chunks::<{ SectionWriter::ENTRY_BYTES }>()
-                .0
-                .iter()
-                .position(|e| e[..4] == Kind::CORE.0.to_le_bytes())
-                .ok_or(WireError::OutOfBounds)?;
-            let offset = SectionWriter::HEADER_BYTES + index * SectionWriter::ENTRY_BYTES + 4;
-            let version = u16::from_le_bytes([copy[offset], copy[offset + 1]]);
-            copy[offset..offset + 2].copy_from_slice(&1u16.to_le_bytes());
-            let view = EnvelopeView::parse_with_support(&copy, limits, support)?;
-            view.entries()
-                .map(|mut e| {
-                    if e.kind == Kind::CORE {
-                        e.schema_version = version;
-                    }
-                    e
-                })
-                .collect()
-        }
-        Err(e) => return Err(e),
-    };
+    let view = EnvelopeView::parse_directory_with_versions(bytes, limits, |kind| {
+        section_name(kind).is_some()
+    })?;
+    let entries: Vec<_> = view.entries().collect();
     if !entries.iter().any(|e| e.kind == Kind::CORE) {
-        // Match the core decoder's error for an absent required section.
-        return Err(WireError::UnknownRequired(Kind::CORE));
+        return Err(WireError::MissingSection(Kind::CORE));
     }
     Ok(entries)
 }
@@ -1006,7 +979,7 @@ mod tests {
             for (a, b) in [(&missing, &valid), (&valid, &missing), (&missing, &missing)] {
                 assert_eq!(
                     diff_checkpoints(a, b, &WireLimits::default(), None, DiffOptions::new()),
-                    Err(CookError::Wire(WireError::UnknownRequired(Kind::CORE)))
+                    Err(CookError::Wire(WireError::MissingSection(Kind::CORE)))
                 );
             }
         }

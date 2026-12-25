@@ -708,7 +708,7 @@ fn steady_state_ticks_snapshots_and_error_paths_allocate_nothing() {
     assert_eq!(cn, snapshot_payload_len(&snap).unwrap());
     decode_snapshot_payload_into(&cp_scratch[..cn], &mut bad_snap).unwrap();
     kernel.restore(&bad_snap).unwrap();
-    let cp_env = encode_core_checkpoint(&snap, &mut cp_scratch, &mut cp_env_buf).unwrap();
+    let cp_env = encode_core_checkpoint(&snap, &mut cp_env_buf).unwrap();
     decode_core_checkpoint_into(cp_env, &WireLimits::default(), &mut bad_snap).unwrap();
     kernel.restore(&bad_snap).unwrap();
 

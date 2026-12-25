@@ -630,7 +630,7 @@ pub fn decode_bundle(
     }
     let (core_entry, core_payload) =
         view.section_entry(SectionKind::CORE)
-            .ok_or(CookError::Wire(WireError::UnknownRequired(
+            .ok_or(CookError::Wire(WireError::MissingSection(
                 SectionKind::CORE,
             )))?;
     if core_entry.schema_version != CORE_SCHEMA_VERSION {

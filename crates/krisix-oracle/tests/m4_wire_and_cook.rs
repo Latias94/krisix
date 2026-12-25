@@ -601,9 +601,8 @@ fn hostile_and_malformed_wire_payloads_never_panic_and_fail_closed() {
     k.capture(&mut k_snap).unwrap();
     let mut k_cp_payload = vec![0u8; snapshot_payload_len(&k_snap).unwrap()];
     encode_snapshot_payload(&k_snap, &mut k_cp_payload).unwrap();
-    let mut k_env_scratch = vec![0u8; k_cp_payload.len()];
     let mut k_env_buf = vec![0u8; 16 + 24 + k_cp_payload.len()];
-    let valid_core_cp_env = encode_core_checkpoint(&k_snap, &mut k_env_scratch, &mut k_env_buf)
+    let valid_core_cp_env = encode_core_checkpoint(&k_snap, &mut k_env_buf)
         .unwrap()
         .to_vec();
 
@@ -954,9 +953,8 @@ fn frozen_checkpoint_with_active_leases_transient_writes_and_logical_limits() {
     let mut snap = live.alloc_snapshot().unwrap();
     live.capture(&mut snap).unwrap();
     let len = snapshot_payload_len(&snap).unwrap();
-    let mut scratch = vec![0; len];
     let mut buf = vec![0; 40 + len];
-    let bytes = encode_core_checkpoint(&snap, &mut scratch, &mut buf).unwrap();
+    let bytes = encode_core_checkpoint(&snap, &mut buf).unwrap();
     let frozen = include_bytes!("m4_wire_and_cook/active-v1.krisixcp");
     assert_eq!(bytes, frozen);
 
@@ -985,7 +983,7 @@ fn frozen_checkpoint_with_active_leases_transient_writes_and_logical_limits() {
     restored.capture(&mut decoded).unwrap();
     let mut roundtrip = vec![0; 40 + len];
     assert_eq!(
-        encode_core_checkpoint(&decoded, &mut scratch, &mut roundtrip).unwrap(),
+        encode_core_checkpoint(&decoded, &mut roundtrip).unwrap(),
         frozen
     );
     for t in 2..12 {

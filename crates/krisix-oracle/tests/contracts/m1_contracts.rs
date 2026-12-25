@@ -148,7 +148,7 @@ fn all_six_response_curves_and_domain_windows_match_independent_reference_bit_fo
             };
             for &x in &sample_inputs {
                 let input = NormalizedScore::try_new(x).unwrap();
-                let actual = eval_consideration_scalar(input, &prod_c, &lut);
+                let actual = eval_consideration_scalar(input, &prod_c, &lut).unwrap();
                 let expected = ref_eval_consideration(x, &ref_c);
                 assert_eq!(
                     actual.to_bits(),
