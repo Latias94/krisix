@@ -31,7 +31,7 @@ use crate::{
         ResourceMask, TaskStatus, UnhandledCompletionPolicy,
     },
     quota::{ActionProposal, LeaseKey, LeaseRecord},
-    scheduler::{AgentEvent, AgentInvalidation, ExtensionMandatoryItem},
+    scheduler::{AgentEvent, AgentInvalidation, ExtensionMandatoryItem, MandatoryLimits},
     score::{NormalizedScore, UtilityValue},
     snapshot::KrisixSnapshot,
     state::{ActiveExecution, AgentHeader, NO_LEASE_SLOT},
@@ -1007,6 +1007,13 @@ fn write_snapshot(snap: &KrisixSnapshot<'_>, w: &mut ByteWriter<'_>) -> Result<(
     }
     w.write_bytes(&snap.brain_hash)?;
     w.write_bytes(&snap.canonical_digest)?;
+    w.u32(snap.max_leases)?;
+    w.u32(snap.mandatory.max_feedback)?;
+    w.u32(snap.mandatory.max_events_and_invalidations)?;
+    w.u32(snap.mandatory.max_due_deadlines)?;
+    w.u32(snap.mandatory.max_expiring_leases)?;
+    w.u32(snap.mandatory.max_extension_mandatory)?;
+
     w.u64(snap.min_next_tick.0)?;
     w.u64(snap.next_activation_id)?;
     w.u64(snap.next_execution_id)?;
@@ -1203,6 +1210,14 @@ pub fn decode_snapshot_payload_into(
 
     let brain_hash = r.take::<32>()?;
     let canonical_digest = r.take::<32>()?;
+    let max_leases = r.u32()?;
+    let mandatory = MandatoryLimits {
+        max_feedback: r.u32()?,
+        max_events_and_invalidations: r.u32()?,
+        max_due_deadlines: r.u32()?,
+        max_expiring_leases: r.u32()?,
+        max_extension_mandatory: r.u32()?,
+    };
     let min_next_tick = Tick(r.u64()?);
     let next_activation_id = r.u64()?;
     let next_execution_id = r.u64()?;
@@ -1424,6 +1439,8 @@ pub fn decode_snapshot_payload_into(
     r.ensure_eof()?;
 
     dst.brain_hash = brain_hash;
+    dst.max_leases = max_leases;
+    dst.mandatory = mandatory;
     dst.canonical_digest = canonical_digest;
     dst.min_next_tick = min_next_tick;
     dst.next_activation_id = next_activation_id;

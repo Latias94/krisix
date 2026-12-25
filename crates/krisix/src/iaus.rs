@@ -19,13 +19,12 @@ use crate::{
 };
 
 /// Toggle between provably conservative upper-bound pruning and full exhaustive evaluation.
-///
-/// `Pruned` assumes `WorldView::read_input` returns valid `NormalizedScore` values for all
-/// gathered candidates (producing bit-identical winners to `Exhaustive` across all SIMD widths);
-/// use `Exhaustive` when every axis of every candidate must be eagerly validated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ScoringMode {
     /// Skip remaining consideration axes only when a proven upper bound cannot tie or beat incumbent.
+    ///
+    /// Requires valid inputs for every eligible pair. Pruning can skip reads and their
+    /// errors. With valid inputs the winner matches exhaustive scoring at every SIMD width.
     #[default]
     Pruned,
     /// Evaluate every consideration axis for every candidate pair.
@@ -640,8 +639,17 @@ pub(crate) fn score_channel_actions_with_simd<S: Simd, W: WorldView + ?Sized>(
             if target_scratch.is_empty() {
                 return Err(KrisixError::CapacityExceeded);
             }
-            let restrict_to_incumbent =
-                commit_lock.is_some_and(|lock| action.priority <= lock.priority);
+            let required_target = commit_lock
+                .filter(|lock| action.priority <= lock.priority)
+                .map(|lock| lock.target)
+                .or_else(|| {
+                    incumbent
+                        .filter(|inc| inc.action == aid && action.cooldown_ticks.0 > 0)
+                        .map(|inc| inc.target)
+                });
+            let pool = action
+                .quota_pool
+                .map(|id| &brain.quota_pools()[usize::from(id.0)]);
             let mut pos = 0usize;
             while pos < batch.0.len() {
                 let mut filled = 0usize;
@@ -651,9 +659,15 @@ pub(crate) fn score_channel_actions_with_simd<S: Simd, W: WorldView + ?Sized>(
                     if target == TargetKey::None {
                         continue;
                     }
-                    if restrict_to_incumbent
-                        && let Some(lock) = commit_lock
-                        && (aid != lock.action || target != lock.target)
+                    if required_target.is_some_and(|required| required != target)
+                        || pool.is_some_and(|pool| {
+                            crate::quota::lease_key_for_proposal(
+                                pool.id,
+                                pool.keyed_by_target_slot,
+                                target,
+                            )
+                            .is_none()
+                        })
                     {
                         continue;
                     }

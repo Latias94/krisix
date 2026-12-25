@@ -1,0 +1,1364 @@
+//! Seven-stage single-commit pipeline: `plan_tick -> run_batch -> prepare_commit / publish_commit`.
+
+mod arbitrate;
+mod commit;
+mod digest;
+mod lifecycle;
+mod plan;
+mod restore;
+
+pub use crate::{scheduler::MandatoryLimits, snapshot::PreparedRestore};
+use core::{
+    ops::Range,
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+use verim::simd::{Simd, SimdDispatch, SimdLevel, SimdMode, dispatch_simd};
+
+use crate::{
+    brain::{ActionDeliveryPolicy, CompiledBrain, SlotValue, TransitionTrigger},
+    buf::MutBuf,
+    error::KrisixError,
+    iaus::{ChannelIncumbent, CommitLock, ScoringMode, score_channel_actions_with_simd},
+    identity::{
+        ActionId, ActivationId, AgentId, AgentIdx, ChannelId, ExecutionId, PhaseSlot, ScopeId,
+        TargetKey,
+    },
+    intent::{
+        ActionFeedback, EffectDelivery, EffectId, ExitReason, IntentEvent, IntentSlot, TaskStatus,
+        UnhandledCompletionPolicy,
+    },
+    quota::{ActionProposal, LeaseKey, LeaseRecord, StagedQuotaRequest, lease_key_for_proposal},
+    scheduler::{
+        AgentEvent, AgentInvalidation, DeadlineEntry, ExtensionMandatoryItem, IndexedDeadlineHeap,
+        NOT_IN_HEAP, WorkItem, phase_matches,
+    },
+    snapshot::{
+        CanonicalHasher, KrisixSnapshot, SnapshotContract, SnapshotRequirements, StageDigestEntry,
+        StageId,
+    },
+    state::{
+        ActiveExecution, AgentHeader, IdMapEntry, NO_LEASE_SLOT, TransientSlotEntry,
+        TransitionContext, TransitionFilter, apply_slot_write, bitset_get, bitset_set, id_map_find,
+        id_map_find_monotonic, id_map_insert, id_map_remove_and_rebind, read_transient_slot,
+        select_best_transition, sleep_bitset_words,
+    },
+    tick::Tick,
+    world::{TraceEvent, TraceSink, WorldView},
+};
+
+// Process-local identity only. Zero denotes an unbound batch buffer.
+fn next_instance_id() -> Result<u64, KrisixError> {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let mut id = NEXT.load(Ordering::Relaxed);
+    loop {
+        let next = id.checked_add(1).ok_or(KrisixError::CapacityExceeded)?;
+        match NEXT.compare_exchange_weak(id, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return Ok(id),
+            Err(current) => id = current,
+        }
+    }
+}
+
+/// Maximum chained scope transitions staged for one agent in a single tick.
+pub(crate) const MAX_STAGED_TRANSITIONS_PER_TICK: usize = 16;
+
+/// Static capacity configuration for one [Kernel] instance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KernelConfig {
+    /// Maximum simultaneous live agents.
+    pub max_agents: usize,
+    /// Maximum simultaneous live global quota leases.
+    pub max_leases: usize,
+    /// Maximum simultaneous external proposals submitted in one tick (e.g. HTN/spatial extensions).
+    pub max_external_proposals: usize,
+    /// Worst-case mandatory admission reservation across all five obligation classes.
+    pub mandatory: MandatoryLimits,
+}
+
+impl KernelConfig {
+    /// Default single-agent or small-scenario helper configuration.
+    ///
+    /// Note: assumes at most 2 active channels per agent for `max_feedback` / `max_due_deadlines`.
+    /// For multi-channel brains (`num_channels > 2`), prefer [KernelConfig::for_brain].
+    pub fn uniform(max_agents: usize, max_leases: usize) -> Self {
+        let ma = u32::try_from(max_agents).unwrap_or(u32::MAX);
+        let ml = u32::try_from(max_leases).unwrap_or(u32::MAX);
+        Self {
+            max_agents,
+            max_leases,
+            max_external_proposals: max_agents,
+            mandatory: MandatoryLimits {
+                max_feedback: ma.saturating_mul(2),
+                max_events_and_invalidations: ma.saturating_mul(2),
+                max_due_deadlines: ma.saturating_mul(2),
+                max_expiring_leases: ml,
+                max_extension_mandatory: ma,
+            },
+        }
+    }
+
+    /// Size mandatory limits directly from `brain.num_channels()` so multi-channel agents cannot
+    /// hit premature `MandatoryOverload` when all channels complete or expire simultaneously.
+    pub fn for_brain(brain: &CompiledBrain<'_>, max_agents: usize, max_leases: usize) -> Self {
+        let ma = u32::try_from(max_agents).unwrap_or(u32::MAX);
+        let ml = u32::try_from(max_leases).unwrap_or(u32::MAX);
+        let ch = u32::from(brain.num_channels()).max(1);
+        Self {
+            max_agents,
+            max_leases,
+            max_external_proposals: max_agents.saturating_mul(usize::from(brain.num_channels())),
+            mandatory: MandatoryLimits {
+                max_feedback: ma.saturating_mul(ch),
+                max_events_and_invalidations: ma.saturating_mul(ch.max(2)),
+                max_due_deadlines: ma.saturating_mul(ch),
+                max_expiring_leases: ml,
+                max_extension_mandatory: ma,
+            },
+        }
+    }
+}
+
+/// Exact slice capacities required to construct a borrowed `#![no_std]` [Kernel].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KernelRequirements {
+    /// Maximum agents.
+    pub max_agents: usize,
+    /// `max_agents * num_channels`.
+    pub channel_slots: usize,
+    /// `max_agents * transient_slots`.
+    pub transient_slots: usize,
+    /// `max_agents * persistent_slots`.
+    pub persistent_slots: usize,
+    /// `max_agents * actions`.
+    pub cooldown_slots: usize,
+    /// `max_agents * quota_pools`.
+    pub waiting_age_slots: usize,
+    /// Sleep bitset words (`ceil(max_agents / 64)`).
+    pub sleep_words: usize,
+    /// Maximum live leases.
+    pub max_leases: usize,
+    /// Maximum pending feedback records.
+    pub max_feedback: usize,
+    /// Maximum pending events/invalidations.
+    pub max_events_and_invalidations: usize,
+    /// Maximum due execution deadlines in one tick.
+    pub max_due_deadlines: usize,
+    /// Maximum expiring leases in one tick.
+    pub max_expiring_leases: usize,
+    /// Maximum extension mandatory items in one tick.
+    pub max_extension_mandatory: usize,
+    /// Maximum external proposals in one tick.
+    pub max_external_proposals: usize,
+    /// Maximum merged proposals (`channel_slots + max_external_proposals`).
+    pub max_merged_proposals: usize,
+    /// Maximum committed events per tick (`channel_slots * 2`).
+    pub max_committed_events: usize,
+    /// Readonly heap walk stack capacity.
+    pub heap_walk_stack: usize,
+    /// Stage 4 lease occupancy scratch capacity (`max_leases + max_merged_proposals`).
+    pub lease_occupancy_scratch: usize,
+    /// Staged trace merge buffer capacity.
+    pub trace_scratch: usize,
+    /// Snapshot requirements matching this kernel configuration.
+    pub snapshot: SnapshotRequirements,
+}
+
+impl KernelRequirements {
+    /// Compute checked storage requirements from `brain` and `config`.
+    pub fn compute(brain: &CompiledBrain<'_>, config: KernelConfig) -> Result<Self, KrisixError> {
+        let _total_mandatory = config.mandatory.total_capacity()?;
+        let ch = usize::from(brain.num_channels());
+        let channel_slots = config
+            .max_agents
+            .checked_mul(ch)
+            .ok_or(KrisixError::CapacityExceeded)?;
+        let max_merged_proposals = channel_slots
+            .checked_add(config.max_external_proposals)
+            .ok_or(KrisixError::CapacityExceeded)?;
+        if channel_slots >= u32::MAX as usize
+            || config.max_leases >= u32::MAX as usize
+            || max_merged_proposals > u32::MAX as usize
+        {
+            return Err(KrisixError::CapacityExceeded);
+        }
+        let max_committed_events = channel_slots
+            .checked_mul(2)
+            .ok_or(KrisixError::CapacityExceeded)?;
+        let max_due_deadlines = config.mandatory.max_due_deadlines as usize;
+        let max_expiring_leases = config.mandatory.max_expiring_leases as usize;
+        let heap_walk_stack = max_due_deadlines
+            .max(max_expiring_leases)
+            .checked_mul(2)
+            .and_then(|v| v.checked_add(4))
+            .ok_or(KrisixError::CapacityExceeded)?;
+        let lease_occupancy_scratch = config
+            .max_leases
+            .checked_add(max_merged_proposals)
+            .ok_or(KrisixError::CapacityExceeded)?
+            .max(1);
+        let trace_scratch = channel_slots
+            .checked_add(
+                config
+                    .max_agents
+                    .checked_mul(2)
+                    .ok_or(KrisixError::CapacityExceeded)?,
+            )
+            .ok_or(KrisixError::CapacityExceeded)?
+            .max(16);
+        let snapshot = SnapshotRequirements::compute(
+            brain,
+            config.max_agents,
+            config.max_leases,
+            config.mandatory,
+            config.max_external_proposals,
+            max_committed_events,
+        )?;
+        let req = Self {
+            max_agents: config.max_agents,
+            channel_slots,
+            transient_slots: snapshot.transient_slots,
+            persistent_slots: snapshot.persistent_slots,
+            cooldown_slots: snapshot.cooldown_slots,
+            waiting_age_slots: snapshot.waiting_age_slots,
+            sleep_words: sleep_bitset_words(config.max_agents),
+            max_leases: config.max_leases,
+            max_feedback: config.mandatory.max_feedback as usize,
+            max_events_and_invalidations: config.mandatory.max_events_and_invalidations as usize,
+            max_due_deadlines,
+            max_expiring_leases,
+            max_extension_mandatory: config.mandatory.max_extension_mandatory as usize,
+            max_external_proposals: config.max_external_proposals,
+            max_merged_proposals,
+            max_committed_events,
+            heap_walk_stack,
+            lease_occupancy_scratch,
+            trace_scratch,
+            snapshot,
+        };
+        req.check_layouts()?;
+        Ok(req)
+    }
+
+    // A length can fit usize while its byte layout exceeds isize::MAX on wasm32.
+    fn check_layouts(&self) -> Result<(), KrisixError> {
+        fn array<T>(len: usize) -> Result<(), KrisixError> {
+            core::alloc::Layout::array::<T>(len)
+                .map(|_| ())
+                .map_err(|_| KrisixError::CapacityExceeded)
+        }
+        array::<AgentHeader>(self.max_agents)?;
+        array::<IdMapEntry>(self.max_agents)?;
+        array::<StagedAgentOverride>(self.max_agents)?;
+        array::<WorkItem>(self.max_agents)?;
+        array::<(u64, AgentId, AgentIdx)>(self.max_agents)?;
+        array::<u64>(self.sleep_words)?;
+        array::<Option<ActiveExecution>>(self.channel_slots)?;
+        array::<IntentSlot>(self.channel_slots)?;
+        array::<TransientSlotEntry>(self.transient_slots)?;
+        array::<SlotValue>(self.persistent_slots.max(self.transient_slots))?;
+        array::<Tick>(self.cooldown_slots)?;
+        array::<u32>(
+            self.waiting_age_slots
+                .max(self.max_leases)
+                .max(self.channel_slots),
+        )?;
+        array::<LeaseRecord>(self.max_leases)?;
+        array::<u64>(self.max_leases)?;
+        array::<DeadlineEntry>(
+            self.channel_slots
+                .max(self.max_leases)
+                .max(self.max_due_deadlines)
+                .max(self.max_expiring_leases),
+        )?;
+        array::<ActionFeedback>(self.max_feedback)?;
+        array::<AgentEvent>(self.max_events_and_invalidations)?;
+        array::<AgentInvalidation>(self.max_events_and_invalidations)?;
+        array::<ExtensionMandatoryItem>(self.max_extension_mandatory)?;
+        array::<IntentEvent>(self.max_committed_events)?;
+        array::<usize>(self.heap_walk_stack)?;
+        array::<ActionProposal>(self.max_merged_proposals)?;
+        array::<LocalWinner>(self.max_merged_proposals)?;
+        array::<StagedQuotaRequest>(self.max_merged_proposals)?;
+        array::<(LeaseKey, u32)>(self.lease_occupancy_scratch)?;
+        array::<(TraceEvent, u32)>(self.trace_scratch)
+    }
+}
+
+/// Optional recorder for per-stage canonical BLAKE3 digests (ADR-0003, ADR-0008).
+#[derive(Debug)]
+pub struct StageDigestBuffer<'a> {
+    entries: &'a mut [StageDigestEntry],
+    len: usize,
+    dropped: usize,
+}
+
+impl<'a> StageDigestBuffer<'a> {
+    /// Number of pipeline stage digests emitted per committed tick (`StageId` `0..=6`).
+    pub const STAGES_PER_TICK: usize = 7;
+
+    /// Wrap a caller-owned slice to record stage digests.
+    pub fn new(entries: &'a mut [StageDigestEntry]) -> Self {
+        Self {
+            entries,
+            len: 0,
+            dropped: 0,
+        }
+    }
+
+    /// Borrow recorded stage digest entries.
+    pub fn as_slice(&self) -> &[StageDigestEntry] {
+        &self.entries[..self.len]
+    }
+
+    /// Number of entries dropped because the backing slice was full.
+    pub const fn dropped(&self) -> usize {
+        self.dropped
+    }
+
+    /// Return `true` if any digest entries were dropped due to insufficient slice capacity.
+    pub const fn is_truncated(&self) -> bool {
+        self.dropped > 0
+    }
+
+    /// Reset recorded and dropped counts without reallocating.
+    pub fn clear(&mut self) {
+        self.len = 0;
+        self.dropped = 0;
+    }
+
+    fn push(&mut self, entry: StageDigestEntry) {
+        if self.len < self.entries.len() {
+            self.entries[self.len] = entry;
+            self.len += 1;
+        } else {
+            self.dropped = self.dropped.saturating_add(1);
+        }
+    }
+}
+
+/// Disjoint per-worker output buffer written exclusively by `Kernel::run_batch`.
+#[derive(Debug)]
+pub struct BatchOutput<'a> {
+    instance_id: u64,
+    pub(crate) tick: Tick,
+    pub(crate) plan_gen: u64,
+    pub(crate) range_start: usize,
+    pub(crate) range_end: usize,
+    pub(crate) completed: bool,
+    pub(crate) proposals: MutBuf<'a, ActionProposal>,
+    pub(crate) proposal_len: usize,
+    pub(crate) traces: MutBuf<'a, (TraceEvent, u32)>,
+    pub(crate) trace_len: usize,
+    pub(crate) trace_enabled: bool,
+}
+
+impl<'a> BatchOutput<'a> {
+    /// Create a worker output buffer over caller-borrowed `#![no_std]` slices.
+    pub fn from_buffers(
+        proposals: &'a mut [ActionProposal],
+        traces: &'a mut [(TraceEvent, u32)],
+        trace_enabled: bool,
+    ) -> Self {
+        Self {
+            instance_id: 0,
+            tick: Tick(0),
+            plan_gen: 0,
+            range_start: 0,
+            range_end: 0,
+            completed: false,
+            proposals: MutBuf::borrowed(proposals),
+            proposal_len: 0,
+            traces: MutBuf::borrowed(traces),
+            trace_len: 0,
+            trace_enabled,
+        }
+    }
+
+    /// Reset lengths and plan binding for reuse in the next tick.
+    pub fn clear(&mut self, trace_enabled: bool) {
+        self.instance_id = 0;
+        self.plan_gen = 0;
+        self.range_start = 0;
+        self.range_end = 0;
+        self.completed = false;
+        self.proposal_len = 0;
+        self.trace_len = 0;
+        self.trace_enabled = trace_enabled;
+    }
+
+    /// Borrow proposals produced in this batch.
+    pub fn proposals(&self) -> &[ActionProposal] {
+        &self.proposals[..self.proposal_len]
+    }
+
+    fn push_proposal(&mut self, proposal: ActionProposal) -> Result<(), KrisixError> {
+        if self.proposal_len >= self.proposals.len() {
+            return Err(KrisixError::CapacityExceeded);
+        }
+        self.proposals[self.proposal_len] = proposal;
+        self.proposal_len += 1;
+        Ok(())
+    }
+
+    fn push_trace(&mut self, event: TraceEvent) {
+        if self.trace_enabled && self.trace_len < self.traces.len() {
+            let seq = self.trace_len as u32;
+            self.traces[self.trace_len] = (event, seq);
+            self.trace_len += 1;
+        }
+    }
+}
+
+#[cfg(feature = "alloc")]
+impl BatchOutput<'static> {
+    /// Allocate a fixed-capacity reusable worker output buffer.
+    pub fn new_owned(max_proposals: usize, max_traces: usize, trace_enabled: bool) -> Self {
+        let dummy_trace = (
+            TraceEvent {
+                tick: Tick(0),
+                agent: AgentId(0),
+                stage_id: StageId::ReadOnlyProposals,
+            },
+            0u32,
+        );
+        Self {
+            instance_id: 0,
+            tick: Tick(0),
+            plan_gen: 0,
+            range_start: 0,
+            range_end: 0,
+            completed: false,
+            proposals: MutBuf::owned_filled(max_proposals, ActionProposal::default()),
+            proposal_len: 0,
+            traces: MutBuf::owned_filled(max_traces, dummy_trace),
+            trace_len: 0,
+            trace_enabled,
+        }
+    }
+}
+
+/// Read-only plan handle produced by `Kernel::plan_tick`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TickPlan {
+    instance_id: u64,
+    /// Tick being evaluated.
+    pub tick: Tick,
+    /// Number of work items in `0..work_count` that may be partitioned across `1..=N` workers.
+    pub work_count: usize,
+    /// Number of admitted mandatory items across all five classes.
+    pub mandatory_count: u32,
+    /// Number of admitted optional agents.
+    pub optional_count: u32,
+    /// Number of stale feedback items rejected during Stage 0.
+    pub stale_feedback_count: u32,
+    pub(crate) plan_gen: u64,
+    pub(crate) record_digests: bool,
+    stage0_digest: [u8; 32],
+    stage1_digest: [u8; 32],
+}
+
+impl TickPlan {
+    /// Compute the deterministic contiguous sub-range of `0..self.work_count` for `worker_idx`
+    /// among `worker_count` workers (`worker_count >= 1`, `worker_idx < worker_count`).
+    ///
+    /// Returns an empty range when `worker_count == 0` or `worker_idx >= worker_count`.
+    pub const fn worker_range(&self, worker_idx: usize, worker_count: usize) -> Range<usize> {
+        if worker_count == 0 || worker_idx >= worker_count {
+            return self.work_count..self.work_count;
+        }
+        let base = self.work_count / worker_count;
+        let rem = self.work_count % worker_count;
+        let start = worker_idx * base + if worker_idx < rem { worker_idx } else { rem };
+        let len = base + if worker_idx < rem { 1 } else { 0 };
+        start..(start + len)
+    }
+}
+
+/// Read-only Stage 3/4 arbitration verdict for one contested or winning proposal before publish.
+///
+/// Hosts coordinating extensions such as `krisix-htn` can inspect verdicts after
+/// [Kernel::prepare_commit] and before [Kernel::publish_commit] to construct exact
+/// extension commit inputs without prematurely publishing Core state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PreparedProposalVerdict {
+    /// Subject agent.
+    pub agent: AgentId,
+    /// Action channel.
+    pub channel: ChannelId,
+    /// Arbitrated action.
+    pub action: ActionId,
+    /// Arbitrated target.
+    pub target: TargetKey,
+    /// Whether this proposal passed Stage 3 and Stage 4 arbitration and will commit on publish.
+    pub accepted: bool,
+    /// Whether this proposal renews the live `(action, target)` execution on `channel`.
+    pub is_same_pair_renewal: bool,
+    /// Bitmask of channels preempted on this agent if accepted.
+    pub preempted_mask: u32,
+}
+
+/// Validated, fully prepared Stage 3–5 commit payload ready for infallible Stage 5–6 publication.
+#[derive(Debug)]
+pub struct PreparedCommit {
+    instance_id: u64,
+    pub(crate) tick: Tick,
+    pub(crate) plan_gen: u64,
+    pub(crate) prepare_gen: u64,
+    pub(crate) mandatory_count: u32,
+    pub(crate) optional_count: u32,
+    pub(crate) stale_feedback_count: u32,
+    pub(crate) quotas_granted: u32,
+    pub(crate) quotas_denied: u32,
+    pub(crate) quotas_renewed: u32,
+    pub(crate) expected_events: usize,
+    pub(crate) has_stage_digests: bool,
+    stage0_digest: [u8; 32],
+    stage1_digest: [u8; 32],
+    pub(crate) stage2_digest: [u8; 32],
+    pub(crate) stage3_digest: [u8; 32],
+    pub(crate) stage4_digest: [u8; 32],
+}
+
+impl PreparedCommit {
+    /// Simulation tick covered by this prepared commit.
+    pub const fn tick(&self) -> Tick {
+        self.tick
+    }
+
+    /// Upper-bound count of intent events validated for this commit.
+    pub const fn expected_events(&self) -> usize {
+        self.expected_events
+    }
+}
+
+/// Summary returned after an atomic tick publication.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TickCommitReport {
+    /// Committed simulation tick.
+    pub tick: Tick,
+    /// Total mandatory items admitted before wake coalescing.
+    pub mandatory_count: u32,
+    /// Optional agents evaluated in this tick.
+    pub optional_count: u32,
+    /// Stale feedback records safely rejected in Stage 0.
+    pub stale_feedback_count: u32,
+    /// Global quota requests granted in Stage 4.
+    pub quotas_granted: u32,
+    /// Global quota requests denied in Stage 4.
+    pub quotas_denied: u32,
+    /// Existing global quota leases renewed idempotently in Stage 4.
+    pub quotas_renewed: u32,
+    /// Number of committed `IntentEvent`s published in Stage 6.
+    pub event_count: usize,
+    /// Canonical BLAKE3 digest of all authoritative state when stage digests are enabled.
+    ///
+    /// Call [Kernel::canonical_digest] directly whenever a full-state digest is needed on demand.
+    pub canonical_digest: Option<[u8; 32]>,
+}
+
+/// Short name for the report returned by a successful tick.
+pub type CommitReport = TickCommitReport;
+
+/// Opaque per-agent Stage 1 scratch entry for caller-owned `#![no_std]` [KernelBuffers].
+#[derive(Debug, Clone, Copy)]
+pub struct StagedAgentOverride {
+    stamp: u64,
+    woken_mandatory: bool,
+    selected_optional: bool,
+    scope_changed: bool,
+    new_scope: ScopeId,
+    new_activation: ActivationId,
+    /// Bitmask of channels exited in Stage 1 (`1 << channel`).
+    exited_channel_mask: u32,
+    /// Exit reason per exited channel (up to 32 channels).
+    exit_reasons: [ExitReason; 32],
+    /// Staged `(transition_index, activation_id)` pairs whose `slot_writes` run on commit.
+    applied_transitions: [(u32, ActivationId); MAX_STAGED_TRANSITIONS_PER_TICK],
+    applied_transition_len: u8,
+}
+
+impl Default for StagedAgentOverride {
+    fn default() -> Self {
+        Self {
+            stamp: 0,
+            woken_mandatory: false,
+            selected_optional: false,
+            scope_changed: false,
+            new_scope: ScopeId(0),
+            new_activation: ActivationId(0),
+            exited_channel_mask: 0,
+            exit_reasons: [ExitReason::Invalidated; 32],
+            applied_transitions: [(u32::MAX, ActivationId(0)); MAX_STAGED_TRANSITIONS_PER_TICK],
+            applied_transition_len: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Decision {
+    #[default]
+    Blocked,
+    Provisional,
+    Accepted,
+    Denied,
+}
+
+impl LocalWinner {
+    fn verdict(&self) -> PreparedProposalVerdict {
+        PreparedProposalVerdict {
+            agent: self.proposal.agent,
+            channel: self.proposal.channel,
+            action: self.proposal.action,
+            target: self.proposal.target,
+            accepted: self.accepted(),
+            is_same_pair_renewal: self.is_same_pair_renewal,
+            preempted_mask: self.preempted_mask,
+        }
+    }
+
+    fn accepted(&self) -> bool {
+        self.decision == Decision::Accepted
+    }
+}
+
+/// Opaque Stage 3 local arbitration scratch entry for caller-owned `#![no_std]` [KernelBuffers].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LocalWinner {
+    proposal: ActionProposal,
+    agent_idx: AgentIdx,
+    /// Bitmask of channels preempted if this proposal is accepted.
+    preempted_mask: u32,
+    /// Whether this proposal renews the exact live execution on `proposal.channel`.
+    is_same_pair_renewal: bool,
+    decision: Decision,
+    /// Granted/renewed lease slot assigned in Stage 4 (`NO_LEASE_SLOT` if none).
+    assigned_lease_slot: u32,
+    /// Assigned lease ID (for newly granted leases).
+    assigned_lease_id: u64,
+    /// Assigned absolute lease expiry tick.
+    assigned_lease_expires: Tick,
+}
+
+/// Borrowed mutable slice bundle for constructing a zero-allocation `#![no_std]` [Kernel].
+///
+/// Use [KernelRequirements::compute] to size every slice before calling [Kernel::from_buffers].
+#[derive(Debug)]
+pub struct KernelBuffers<'s> {
+    /// Active agent headers (`>= max_agents`).
+    pub agents: &'s mut [AgentHeader],
+    /// Sorted `AgentId -> AgentIdx` index (`>= max_agents`).
+    pub id_map: &'s mut [IdMapEntry],
+    /// Exact sleep bitset words (`>= sleep_words`).
+    pub sleep_bits: &'s mut [u64],
+    /// Channel execution slots (`>= channel_slots`).
+    pub channels: &'s mut [Option<ActiveExecution>],
+    /// Generation-stamped transient slots (`>= transient_slots`).
+    pub transient_slots: &'s mut [TransientSlotEntry],
+    /// Persistent slots (`>= persistent_slots`).
+    pub persistent_slots: &'s mut [SlotValue],
+    /// Per-agent action cooldown ticks (`>= cooldown_slots`).
+    pub cooldowns: &'s mut [Tick],
+    /// Per-agent per-pool quota waiting ages (`>= waiting_age_slots`).
+    pub waiting_ages: &'s mut [u32],
+    /// Global quota lease table (`>= max_leases`).
+    pub leases: &'s mut [LeaseRecord],
+    /// Derived active lease slots kept sorted by `lease_id ASC` (`>= max_leases`).
+    pub active_lease_slots: &'s mut [u32],
+    /// Execution deadline min-heap nodes (`>= channel_slots`).
+    pub exec_heap_nodes: &'s mut [DeadlineEntry],
+    /// Execution deadline min-heap back-pointers (`>= channel_slots`).
+    pub exec_heap_pos: &'s mut [u32],
+    /// Lease expiry min-heap nodes (`>= max_leases`).
+    pub lease_heap_nodes: &'s mut [DeadlineEntry],
+    /// Lease expiry min-heap back-pointers (`>= max_leases`).
+    pub lease_heap_pos: &'s mut [u32],
+    /// Pending host feedback queue (`>= max_feedback`).
+    pub pending_feedback: &'s mut [ActionFeedback],
+    /// Sorted feedback scratch (`>= max_feedback`).
+    pub feedback_scratch: &'s mut [ActionFeedback],
+    /// Pending host events queue (`>= max_events_and_invalidations`).
+    pub pending_events: &'s mut [AgentEvent],
+    /// Sorted events scratch (`>= max_events_and_invalidations`).
+    pub event_scratch: &'s mut [AgentEvent],
+    /// Pending host invalidations queue (`>= max_events_and_invalidations`).
+    pub pending_invalidations: &'s mut [AgentInvalidation],
+    /// Sorted invalidations scratch (`>= max_events_and_invalidations`).
+    pub invalidation_scratch: &'s mut [AgentInvalidation],
+    /// Pending extension mandatory queue (`>= max_extension_mandatory`).
+    pub pending_ext_mandatory: &'s mut [ExtensionMandatoryItem],
+    /// Pending external proposals (`>= max_external_proposals`).
+    pub pending_external_proposals: &'s mut [ActionProposal],
+    /// Committed pure-data intent events (`>= max_committed_events`).
+    pub committed_events: &'s mut [IntentEvent],
+    /// Committed pure-data active intent slots (`>= channel_slots`).
+    pub committed_slots: &'s mut [IntentSlot],
+    /// Stage 1 per-agent override scratch (`>= max_agents`).
+    pub staged_overrides: &'s mut [StagedAgentOverride],
+    /// Planned work list (`>= max_agents`).
+    pub work_list: &'s mut [WorkItem],
+    /// Optional selection candidate scratch (`>= max_agents`).
+    pub optional_candidates: &'s mut [(u64, AgentId, AgentIdx)],
+    /// Due execution deadline scratch (`>= max_due_deadlines`).
+    pub due_exec_scratch: &'s mut [DeadlineEntry],
+    /// Expiring lease scratch (`>= max_expiring_leases`).
+    pub due_lease_scratch: &'s mut [DeadlineEntry],
+    /// Readonly heap traversal stack (`>= heap_walk_stack`).
+    pub heap_walk_stack: &'s mut [usize],
+    /// Merged proposals scratch (`>= max_merged_proposals`).
+    pub merged_proposals: &'s mut [ActionProposal],
+    /// Stage 3 local winners scratch (`>= max_merged_proposals`).
+    pub local_winners: &'s mut [LocalWinner],
+    /// Stage 4 quota request scratch (`>= max_merged_proposals`).
+    pub quota_requests: &'s mut [StagedQuotaRequest],
+    /// Stage 4 lease occupancy scratch (`>= lease_occupancy_scratch`).
+    pub lease_occupancy_scratch: &'s mut [(LeaseKey, u32)],
+    /// Stage 1 lease release stamp per lease slot (`>= max_leases`).
+    pub stage1_lease_released_gen: &'s mut [u64],
+    /// Stage 3/4 prepare lease release stamp per lease slot (`>= max_leases`).
+    pub prepare_lease_released_gen: &'s mut [u64],
+    /// Staged trace merge scratch (`>= trace_scratch`).
+    pub trace_scratch: &'s mut [(TraceEvent, u32)],
+}
+
+/// Deterministic game AI decision microkernel (M1).
+///
+/// Owns committed agent lifecycles, scopes, channels, quota leases, deadline heaps,
+/// and staging buffers over fixed-capacity storage with zero hot-path allocation.
+#[derive(Debug)]
+pub struct Kernel<'b, 's> {
+    instance_id: u64,
+    brain: &'b CompiledBrain<'b>,
+    config: KernelConfig,
+    min_next_tick: Tick,
+    next_activation_id: u64,
+    next_execution_id: u64,
+    next_lease_id: u64,
+    live_agents: usize,
+    live_leases: usize,
+    plan_gen: u64,
+    prepare_gen: u64,
+    planned_tick: Option<Tick>,
+    staged_next_activation_id: u64,
+    staged_mandatory_count: u32,
+    staged_optional_count: u32,
+    staged_stale_feedback: u32,
+    staged_work_len: usize,
+    staged_local_winners_len: usize,
+    frozen_feedback_len: usize,
+    frozen_events_len: usize,
+    frozen_invalidations_len: usize,
+    frozen_ext_mandatory_len: usize,
+    frozen_external_proposals_len: usize,
+
+    agents: MutBuf<'s, AgentHeader>,
+    id_map: MutBuf<'s, IdMapEntry>,
+    sleep_bits: MutBuf<'s, u64>,
+    channels: MutBuf<'s, Option<ActiveExecution>>,
+    transient_slots: MutBuf<'s, TransientSlotEntry>,
+    persistent_slots: MutBuf<'s, SlotValue>,
+    cooldowns: MutBuf<'s, Tick>,
+    waiting_ages: MutBuf<'s, u32>,
+    leases: MutBuf<'s, LeaseRecord>,
+    active_lease_slots: MutBuf<'s, u32>,
+
+    exec_heap: IndexedDeadlineHeap,
+    exec_heap_nodes: MutBuf<'s, DeadlineEntry>,
+    exec_heap_pos: MutBuf<'s, u32>,
+    lease_heap: IndexedDeadlineHeap,
+    lease_heap_nodes: MutBuf<'s, DeadlineEntry>,
+    lease_heap_pos: MutBuf<'s, u32>,
+
+    pending_feedback: MutBuf<'s, ActionFeedback>,
+    pending_feedback_len: usize,
+    feedback_scratch: MutBuf<'s, ActionFeedback>,
+    pending_events: MutBuf<'s, AgentEvent>,
+    pending_events_len: usize,
+    event_scratch: MutBuf<'s, AgentEvent>,
+    pending_invalidations: MutBuf<'s, AgentInvalidation>,
+    pending_invalidations_len: usize,
+    invalidation_scratch: MutBuf<'s, AgentInvalidation>,
+    pending_ext_mandatory: MutBuf<'s, ExtensionMandatoryItem>,
+    pending_ext_mandatory_len: usize,
+    pending_external_proposals: MutBuf<'s, ActionProposal>,
+    pending_external_proposals_len: usize,
+
+    committed_events: MutBuf<'s, IntentEvent>,
+    committed_events_len: usize,
+    committed_slots: MutBuf<'s, IntentSlot>,
+    committed_slots_len: usize,
+
+    staged_overrides: MutBuf<'s, StagedAgentOverride>,
+    work_list: MutBuf<'s, WorkItem>,
+    optional_candidates: MutBuf<'s, (u64, AgentId, AgentIdx)>,
+    due_exec_scratch: MutBuf<'s, DeadlineEntry>,
+    due_lease_scratch: MutBuf<'s, DeadlineEntry>,
+    heap_walk_stack: MutBuf<'s, usize>,
+    merged_proposals: MutBuf<'s, ActionProposal>,
+    local_winners: MutBuf<'s, LocalWinner>,
+    quota_requests: MutBuf<'s, StagedQuotaRequest>,
+    lease_occupancy_scratch: MutBuf<'s, (LeaseKey, u32)>,
+    stage1_lease_released_gen: MutBuf<'s, u64>,
+    prepare_lease_released_gen: MutBuf<'s, u64>,
+    trace_scratch: MutBuf<'s, (TraceEvent, u32)>,
+}
+
+#[cfg(feature = "alloc")]
+impl<'b> Kernel<'b, 'static> {
+    /// Preallocate all fixed-capacity kernel buffers once using `alloc`.
+    ///
+    /// After construction, no tick, snapshot, or restore path allocates.
+    pub fn new_owned(
+        brain: &'b CompiledBrain<'b>,
+        config: KernelConfig,
+    ) -> Result<Self, KrisixError> {
+        let req = KernelRequirements::compute(brain, config)?;
+        let default_fb = ActionFeedback {
+            key: crate::intent::FeedbackKey {
+                agent: AgentId(0),
+                activation: ActivationId(0),
+                channel: ChannelId(0),
+                execution: ExecutionId(0),
+            },
+            status: TaskStatus::Running,
+        };
+        let default_ev = IntentEvent::Exit(default_fb.key, ExitReason::Invalidated);
+        let default_slot = IntentSlot {
+            key: default_fb.key,
+            action: ActionId(0),
+            target: TargetKey::None,
+            resources: crate::intent::ResourceMask(0),
+        };
+        let dummy_trace = (
+            TraceEvent {
+                tick: Tick(0),
+                agent: AgentId(0),
+                stage_id: StageId::FreezeValidate,
+            },
+            0u32,
+        );
+        Ok(Self {
+            instance_id: next_instance_id()?,
+            brain,
+            config,
+            min_next_tick: Tick(0),
+            next_activation_id: 1,
+            next_execution_id: 1,
+            next_lease_id: 1,
+            live_agents: 0,
+            live_leases: 0,
+            plan_gen: 0,
+            prepare_gen: 0,
+            planned_tick: None,
+            staged_next_activation_id: 1,
+            staged_mandatory_count: 0,
+            staged_optional_count: 0,
+            staged_stale_feedback: 0,
+            staged_work_len: 0,
+            staged_local_winners_len: 0,
+            frozen_feedback_len: 0,
+            frozen_events_len: 0,
+            frozen_invalidations_len: 0,
+            frozen_ext_mandatory_len: 0,
+            frozen_external_proposals_len: 0,
+            agents: MutBuf::owned_filled(req.max_agents, AgentHeader::default()),
+            id_map: MutBuf::owned_filled(req.max_agents, IdMapEntry::default()),
+            sleep_bits: MutBuf::owned_filled(req.sleep_words, 0u64),
+            channels: MutBuf::owned_filled(req.channel_slots, None),
+            transient_slots: MutBuf::owned_filled(
+                req.transient_slots,
+                TransientSlotEntry::default(),
+            ),
+            persistent_slots: MutBuf::owned_filled(req.persistent_slots, SlotValue::Bool(false)),
+            cooldowns: MutBuf::owned_filled(req.cooldown_slots, Tick(0)),
+            waiting_ages: MutBuf::owned_filled(req.waiting_age_slots, 0u32),
+            leases: MutBuf::owned_filled(req.max_leases, LeaseRecord::default()),
+            active_lease_slots: MutBuf::owned_filled(req.max_leases, 0u32),
+            exec_heap: IndexedDeadlineHeap::new(),
+            exec_heap_nodes: MutBuf::owned_filled(req.channel_slots, DeadlineEntry::default()),
+            exec_heap_pos: MutBuf::owned_filled(req.channel_slots, NOT_IN_HEAP),
+            lease_heap: IndexedDeadlineHeap::new(),
+            lease_heap_nodes: MutBuf::owned_filled(req.max_leases, DeadlineEntry::default()),
+            lease_heap_pos: MutBuf::owned_filled(req.max_leases, NOT_IN_HEAP),
+            pending_feedback: MutBuf::owned_filled(req.max_feedback, default_fb),
+            pending_feedback_len: 0,
+            feedback_scratch: MutBuf::owned_filled(req.max_feedback, default_fb),
+            pending_events: MutBuf::owned_filled(
+                req.max_events_and_invalidations,
+                AgentEvent::default(),
+            ),
+            pending_events_len: 0,
+            event_scratch: MutBuf::owned_filled(
+                req.max_events_and_invalidations,
+                AgentEvent::default(),
+            ),
+            pending_invalidations: MutBuf::owned_filled(
+                req.max_events_and_invalidations,
+                AgentInvalidation::default(),
+            ),
+            pending_invalidations_len: 0,
+            invalidation_scratch: MutBuf::owned_filled(
+                req.max_events_and_invalidations,
+                AgentInvalidation::default(),
+            ),
+            pending_ext_mandatory: MutBuf::owned_filled(
+                req.max_extension_mandatory,
+                ExtensionMandatoryItem::default(),
+            ),
+            pending_ext_mandatory_len: 0,
+            pending_external_proposals: MutBuf::owned_filled(
+                req.max_external_proposals,
+                ActionProposal::default(),
+            ),
+            pending_external_proposals_len: 0,
+            committed_events: MutBuf::owned_filled(req.max_committed_events, default_ev),
+            committed_events_len: 0,
+            committed_slots: MutBuf::owned_filled(req.channel_slots, default_slot),
+            committed_slots_len: 0,
+            staged_overrides: MutBuf::owned_filled(req.max_agents, StagedAgentOverride::default()),
+            work_list: MutBuf::owned_filled(req.max_agents, WorkItem::default()),
+            optional_candidates: MutBuf::owned_filled(
+                req.max_agents,
+                (0u64, AgentId(0), AgentIdx(0)),
+            ),
+            due_exec_scratch: MutBuf::owned_filled(
+                req.max_due_deadlines.max(1),
+                DeadlineEntry::default(),
+            ),
+            due_lease_scratch: MutBuf::owned_filled(
+                req.max_expiring_leases.max(1),
+                DeadlineEntry::default(),
+            ),
+            heap_walk_stack: MutBuf::owned_filled(req.heap_walk_stack, 0usize),
+            merged_proposals: MutBuf::owned_filled(
+                req.max_merged_proposals.max(1),
+                ActionProposal::default(),
+            ),
+            local_winners: MutBuf::owned_filled(
+                req.max_merged_proposals.max(1),
+                LocalWinner::default(),
+            ),
+            quota_requests: MutBuf::owned_filled(
+                req.max_merged_proposals.max(1),
+                StagedQuotaRequest::default(),
+            ),
+            lease_occupancy_scratch: MutBuf::owned_filled(
+                req.lease_occupancy_scratch,
+                (LeaseKey::default(), 0u32),
+            ),
+            stage1_lease_released_gen: MutBuf::owned_filled(req.max_leases.max(1), 0u64),
+            prepare_lease_released_gen: MutBuf::owned_filled(req.max_leases.max(1), 0u64),
+            trace_scratch: MutBuf::owned_filled(req.trace_scratch, dummy_trace),
+        })
+    }
+
+    /// Allocate a matching reusable owned [KrisixSnapshot] for this kernel.
+    pub fn alloc_snapshot(&self) -> Result<KrisixSnapshot<'static>, KrisixError> {
+        let req = KernelRequirements::compute(self.brain, self.config)?;
+        Ok(KrisixSnapshot::new_owned(req.snapshot))
+    }
+}
+
+impl<'b, 's> Kernel<'b, 's> {
+    /// Bound compiled brain.
+    pub const fn brain(&self) -> &'b CompiledBrain<'b> {
+        self.brain
+    }
+
+    /// Kernel capacity configuration.
+    pub const fn config(&self) -> KernelConfig {
+        self.config
+    }
+
+    /// Number of currently live agents.
+    pub const fn live_agents(&self) -> usize {
+        self.live_agents
+    }
+
+    /// Number of currently active global quota leases.
+    pub const fn live_leases(&self) -> usize {
+        self.live_leases
+    }
+
+    /// Minimum next simulation tick accepted by `plan_tick`.
+    pub const fn min_next_tick(&self) -> Tick {
+        self.min_next_tick
+    }
+
+    /// Pure-data intent events published by the most recent committed tick.
+    pub fn committed_events(&self) -> &[IntentEvent] {
+        &self.committed_events[..self.committed_events_len]
+    }
+
+    /// Pure-data active intent slots published by the most recent committed tick.
+    pub fn committed_slots(&self) -> &[IntentSlot] {
+        &self.committed_slots[..self.committed_slots_len]
+    }
+
+    /// Current active execution on `(agent, channel)`, if live.
+    pub fn active_execution(&self, agent: AgentId, channel: ChannelId) -> Option<ActiveExecution> {
+        if channel.0 >= self.brain.num_channels() {
+            return None;
+        }
+        let idx = id_map_find(&self.id_map[..self.live_agents], agent)?;
+        self.channels[self.channel_flat_index(idx.0 as usize, channel)]
+    }
+
+    /// Current active scope and activation generation for `agent`.
+    pub fn agent_scope(&self, agent: AgentId) -> Option<(ScopeId, ActivationId)> {
+        let idx = id_map_find(&self.id_map[..self.live_agents], agent)?;
+        let h = self.agents[idx.0 as usize];
+        Some((h.active_scope, h.activation_id))
+    }
+
+    /// Read a generation-stamped transient slot for `agent`.
+    pub fn agent_transient_slot(&self, agent: AgentId, slot_index: u16) -> Option<SlotValue> {
+        let idx = id_map_find(&self.id_map[..self.live_agents], agent)?.0 as usize;
+        let stride = self.brain.transient_slots().len();
+        let slice = &self.transient_slots[idx * stride..(idx + 1) * stride];
+        read_transient_slot(
+            self.brain,
+            self.agents[idx].activation_id,
+            slice,
+            slot_index,
+        )
+    }
+
+    /// Read a persistent slot for `agent`.
+    pub fn agent_persistent_slot(&self, agent: AgentId, slot_index: u16) -> Option<SlotValue> {
+        let idx = id_map_find(&self.id_map[..self.live_agents], agent)?.0 as usize;
+        let stride = self.brain.persistent_slots().len();
+        if usize::from(slot_index) >= stride {
+            return None;
+        }
+        Some(self.persistent_slots[idx * stride + usize::from(slot_index)])
+    }
+
+    /// Return whether `agent` is currently marked sleeping.
+    pub fn is_agent_sleeping(&self, agent: AgentId) -> Option<bool> {
+        let idx = id_map_find(&self.id_map[..self.live_agents], agent)?.0 as usize;
+        Some(bitset_get(&self.sleep_bits, idx))
+    }
+
+    /// Return an agent's stable `PhaseSlot`.
+    pub fn agent_phase_slot(&self, agent: AgentId) -> Option<PhaseSlot> {
+        let idx = id_map_find(&self.id_map[..self.live_agents], agent)?.0 as usize;
+        Some(self.agents[idx].phase_slot)
+    }
+
+    /// Return an agent's current waiting age for `pool`.
+    pub fn agent_waiting_age(&self, agent: AgentId, pool: crate::identity::PoolId) -> Option<u32> {
+        let idx = id_map_find(&self.id_map[..self.live_agents], agent)?.0 as usize;
+        let stride = self.brain.quota_pools().len();
+        if usize::from(pool.0) >= stride {
+            return None;
+        }
+        Some(self.waiting_ages[idx * stride + usize::from(pool.0)])
+    }
+
+    /// Count active leases held on `key`.
+    pub fn active_lease_count(&self, key: LeaseKey) -> u32 {
+        let mut count = 0u32;
+        for &slot in &self.active_lease_slots[..self.live_leases] {
+            let lease = self.leases[slot as usize];
+            if lease.active && lease.key == key {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Return `true` when `agent` is currently spawned in this kernel.
+    pub fn contains_agent(&self, agent: AgentId) -> bool {
+        id_map_find(&self.id_map[..self.live_agents], agent).is_some()
+    }
+
+    /// Iterate over all live `AgentId`s in canonical ascending order.
+    pub fn live_agent_ids(&self) -> impl ExactSizeIterator<Item = AgentId> + '_ {
+        self.id_map[..self.live_agents].iter().map(|e| e.id)
+    }
+
+    /// Iterate over all active global quota leases in canonical `lease_id ASC` order.
+    pub fn active_leases(&self) -> impl ExactSizeIterator<Item = LeaseRecord> + '_ {
+        self.active_lease_slots[..self.live_leases]
+            .iter()
+            .map(|&s| self.leases[s as usize])
+    }
+
+    /// Return the earliest tick at which `action` is off cooldown for `agent` (`None` if unknown).
+    pub fn agent_cooldown(&self, agent: AgentId, action: ActionId) -> Option<Tick> {
+        let idx = id_map_find(&self.id_map[..self.live_agents], agent)?;
+        let ac_stride = self.brain.actions().len();
+        let aid = usize::from(action.0);
+        if aid >= ac_stride {
+            return None;
+        }
+        Some(self.cooldowns[idx.0 as usize * ac_stride + aid])
+    }
+
+    /// Number of queued host feedback items waiting for commit.
+    pub const fn pending_feedback_len(&self) -> usize {
+        self.pending_feedback_len
+    }
+
+    /// Number of queued mandatory host events waiting for commit.
+    pub const fn pending_events_len(&self) -> usize {
+        self.pending_events_len
+    }
+
+    /// Number of queued mandatory invalidations waiting for commit.
+    pub const fn pending_invalidations_len(&self) -> usize {
+        self.pending_invalidations_len
+    }
+
+    /// Number of queued mandatory extension wakes waiting for commit.
+    pub const fn pending_extension_mandatory_len(&self) -> usize {
+        self.pending_ext_mandatory_len
+    }
+
+    /// Number of queued external action proposals waiting for commit.
+    pub const fn pending_external_proposals_len(&self) -> usize {
+        self.pending_external_proposals_len
+    }
+
+    /// Allocate a [BatchOutput] sized for the worst-case single-worker output of this kernel.
+    #[cfg(feature = "alloc")]
+    pub fn alloc_batch_output(&self, trace_enabled: bool) -> BatchOutput<'static> {
+        let max_slots = self
+            .config
+            .max_agents
+            .saturating_mul(usize::from(self.brain.num_channels()));
+        let mut batch = BatchOutput::new_owned(
+            max_slots,
+            if trace_enabled { max_slots } else { 0 },
+            trace_enabled,
+        );
+        batch.instance_id = self.instance_id;
+        batch
+    }
+
+    fn validate_prepared_commit(&self, prepared: &PreparedCommit) -> Result<(), KrisixError> {
+        if self.instance_id != prepared.instance_id
+            || self.planned_tick != Some(prepared.tick)
+            || self.plan_gen != prepared.plan_gen
+            || self.prepare_gen != prepared.prepare_gen
+        {
+            return Err(KrisixError::InvalidInput);
+        }
+        Ok(())
+    }
+
+    /// Inspect all Stage 3/4 arbitration verdicts staged in `prepared` before calling
+    /// [Kernel::publish_commit].
+    pub fn prepared_verdicts<'a>(
+        &'a self,
+        prepared: &PreparedCommit,
+    ) -> Result<impl ExactSizeIterator<Item = PreparedProposalVerdict> + 'a, KrisixError> {
+        self.validate_prepared_commit(prepared)?;
+        Ok(self.local_winners[..self.staged_local_winners_len]
+            .iter()
+            .map(LocalWinner::verdict))
+    }
+
+    /// Look up the staged Stage 3/4 arbitration verdict for `(agent, channel)` in `O(log W)`
+    /// before calling [Kernel::publish_commit]. Prefer the accepted replacement when a
+    /// channel also has rejected proposals. Otherwise return its highest-ranked denial.
+    pub fn prepared_verdict(
+        &self,
+        prepared: &PreparedCommit,
+        agent: AgentId,
+        channel: ChannelId,
+    ) -> Result<Option<PreparedProposalVerdict>, KrisixError> {
+        self.validate_prepared_commit(prepared)?;
+        let winners = &self.local_winners[..self.staged_local_winners_len];
+        // Accepted replacements precede denials on the same channel.
+        let pos =
+            winners.partition_point(|w| (w.proposal.agent, w.proposal.channel) < (agent, channel));
+        let Some(w) = winners
+            .get(pos)
+            .filter(|w| (w.proposal.agent, w.proposal.channel) == (agent, channel))
+        else {
+            return Ok(None);
+        };
+        Ok(Some(w.verdict()))
+    }
+
+    /// Construct a kernel over caller-provided `#![no_std]` buffers.
+    ///
+    /// Truncates every slice to its exact validated capacity and zeroes internal generation stamps
+    /// so reused or oversized caller slices are completely safe.
+    pub fn from_buffers(
+        brain: &'b CompiledBrain<'b>,
+        config: KernelConfig,
+        buffers: KernelBuffers<'s>,
+    ) -> Result<Self, KrisixError> {
+        let req = KernelRequirements::compute(brain, config)?;
+        if buffers.agents.len() < req.max_agents
+            || buffers.id_map.len() < req.max_agents
+            || buffers.sleep_bits.len() < req.sleep_words
+            || buffers.channels.len() < req.channel_slots
+            || buffers.transient_slots.len() < req.transient_slots
+            || buffers.persistent_slots.len() < req.persistent_slots
+            || buffers.cooldowns.len() < req.cooldown_slots
+            || buffers.waiting_ages.len() < req.waiting_age_slots
+            || buffers.leases.len() < req.max_leases
+            || buffers.active_lease_slots.len() < req.max_leases
+            || buffers.exec_heap_nodes.len() < req.channel_slots
+            || buffers.exec_heap_pos.len() < req.channel_slots
+            || buffers.lease_heap_nodes.len() < req.max_leases
+            || buffers.lease_heap_pos.len() < req.max_leases
+            || buffers.pending_feedback.len() < req.max_feedback
+            || buffers.feedback_scratch.len() < req.max_feedback
+            || buffers.pending_events.len() < req.max_events_and_invalidations
+            || buffers.event_scratch.len() < req.max_events_and_invalidations
+            || buffers.pending_invalidations.len() < req.max_events_and_invalidations
+            || buffers.invalidation_scratch.len() < req.max_events_and_invalidations
+            || buffers.pending_ext_mandatory.len() < req.max_extension_mandatory
+            || buffers.pending_external_proposals.len() < req.max_external_proposals
+            || buffers.committed_events.len() < req.max_committed_events
+            || buffers.committed_slots.len() < req.channel_slots
+            || buffers.staged_overrides.len() < req.max_agents
+            || buffers.work_list.len() < req.max_agents
+            || buffers.optional_candidates.len() < req.max_agents
+            || buffers.due_exec_scratch.len() < req.max_due_deadlines
+            || buffers.due_lease_scratch.len() < req.max_expiring_leases
+            || buffers.heap_walk_stack.len() < req.heap_walk_stack
+            || buffers.merged_proposals.len() < req.max_merged_proposals
+            || buffers.local_winners.len() < req.max_merged_proposals
+            || buffers.quota_requests.len() < req.max_merged_proposals
+            || buffers.lease_occupancy_scratch.len() < req.lease_occupancy_scratch
+            || buffers.stage1_lease_released_gen.len() < req.max_leases
+            || buffers.prepare_lease_released_gen.len() < req.max_leases
+            || buffers.trace_scratch.len() < req.trace_scratch
+        {
+            return Err(KrisixError::CapacityExceeded);
+        }
+
+        let sleep_bits = &mut buffers.sleep_bits[..req.sleep_words];
+        let exec_heap_pos = &mut buffers.exec_heap_pos[..req.channel_slots];
+        let lease_heap_pos = &mut buffers.lease_heap_pos[..req.max_leases];
+        let leases = &mut buffers.leases[..req.max_leases];
+        let staged_overrides = &mut buffers.staged_overrides[..req.max_agents];
+        let stage1_rel = &mut buffers.stage1_lease_released_gen[..req.max_leases];
+        let prep_rel = &mut buffers.prepare_lease_released_gen[..req.max_leases];
+
+        sleep_bits.fill(0);
+        exec_heap_pos.fill(NOT_IN_HEAP);
+        lease_heap_pos.fill(NOT_IN_HEAP);
+        for lease in leases.iter_mut() {
+            lease.active = false;
+        }
+        for ov in staged_overrides.iter_mut() {
+            ov.stamp = 0;
+        }
+        stage1_rel.fill(0);
+        prep_rel.fill(0);
+
+        Ok(Self {
+            instance_id: next_instance_id()?,
+            brain,
+            config,
+            min_next_tick: Tick(0),
+            next_activation_id: 1,
+            next_execution_id: 1,
+            next_lease_id: 1,
+            live_agents: 0,
+            live_leases: 0,
+            plan_gen: 0,
+            prepare_gen: 0,
+            planned_tick: None,
+            staged_next_activation_id: 1,
+            staged_mandatory_count: 0,
+            staged_optional_count: 0,
+            staged_stale_feedback: 0,
+            staged_work_len: 0,
+            staged_local_winners_len: 0,
+            frozen_feedback_len: 0,
+            frozen_events_len: 0,
+            frozen_invalidations_len: 0,
+            frozen_ext_mandatory_len: 0,
+            frozen_external_proposals_len: 0,
+            agents: MutBuf::borrowed(&mut buffers.agents[..req.max_agents]),
+            id_map: MutBuf::borrowed(&mut buffers.id_map[..req.max_agents]),
+            sleep_bits: MutBuf::borrowed(sleep_bits),
+            channels: MutBuf::borrowed(&mut buffers.channels[..req.channel_slots]),
+            transient_slots: MutBuf::borrowed(&mut buffers.transient_slots[..req.transient_slots]),
+            persistent_slots: MutBuf::borrowed(
+                &mut buffers.persistent_slots[..req.persistent_slots],
+            ),
+            cooldowns: MutBuf::borrowed(&mut buffers.cooldowns[..req.cooldown_slots]),
+            waiting_ages: MutBuf::borrowed(&mut buffers.waiting_ages[..req.waiting_age_slots]),
+            leases: MutBuf::borrowed(leases),
+            active_lease_slots: MutBuf::borrowed(&mut buffers.active_lease_slots[..req.max_leases]),
+            exec_heap: IndexedDeadlineHeap::new(),
+            exec_heap_nodes: MutBuf::borrowed(&mut buffers.exec_heap_nodes[..req.channel_slots]),
+            exec_heap_pos: MutBuf::borrowed(exec_heap_pos),
+            lease_heap: IndexedDeadlineHeap::new(),
+            lease_heap_nodes: MutBuf::borrowed(&mut buffers.lease_heap_nodes[..req.max_leases]),
+            lease_heap_pos: MutBuf::borrowed(lease_heap_pos),
+            pending_feedback: MutBuf::borrowed(&mut buffers.pending_feedback[..req.max_feedback]),
+            pending_feedback_len: 0,
+            feedback_scratch: MutBuf::borrowed(&mut buffers.feedback_scratch[..req.max_feedback]),
+            pending_events: MutBuf::borrowed(
+                &mut buffers.pending_events[..req.max_events_and_invalidations],
+            ),
+            pending_events_len: 0,
+            event_scratch: MutBuf::borrowed(
+                &mut buffers.event_scratch[..req.max_events_and_invalidations],
+            ),
+            pending_invalidations: MutBuf::borrowed(
+                &mut buffers.pending_invalidations[..req.max_events_and_invalidations],
+            ),
+            pending_invalidations_len: 0,
+            invalidation_scratch: MutBuf::borrowed(
+                &mut buffers.invalidation_scratch[..req.max_events_and_invalidations],
+            ),
+            pending_ext_mandatory: MutBuf::borrowed(
+                &mut buffers.pending_ext_mandatory[..req.max_extension_mandatory],
+            ),
+            pending_ext_mandatory_len: 0,
+            pending_external_proposals: MutBuf::borrowed(
+                &mut buffers.pending_external_proposals[..req.max_external_proposals],
+            ),
+            pending_external_proposals_len: 0,
+            committed_events: MutBuf::borrowed(
+                &mut buffers.committed_events[..req.max_committed_events],
+            ),
+            committed_events_len: 0,
+            committed_slots: MutBuf::borrowed(&mut buffers.committed_slots[..req.channel_slots]),
+            committed_slots_len: 0,
+            staged_overrides: MutBuf::borrowed(staged_overrides),
+            work_list: MutBuf::borrowed(&mut buffers.work_list[..req.max_agents]),
+            optional_candidates: MutBuf::borrowed(
+                &mut buffers.optional_candidates[..req.max_agents],
+            ),
+            due_exec_scratch: MutBuf::borrowed(
+                &mut buffers.due_exec_scratch[..req.max_due_deadlines],
+            ),
+            due_lease_scratch: MutBuf::borrowed(
+                &mut buffers.due_lease_scratch[..req.max_expiring_leases],
+            ),
+            heap_walk_stack: MutBuf::borrowed(&mut buffers.heap_walk_stack[..req.heap_walk_stack]),
+            merged_proposals: MutBuf::borrowed(
+                &mut buffers.merged_proposals[..req.max_merged_proposals],
+            ),
+            local_winners: MutBuf::borrowed(&mut buffers.local_winners[..req.max_merged_proposals]),
+            quota_requests: MutBuf::borrowed(
+                &mut buffers.quota_requests[..req.max_merged_proposals],
+            ),
+            lease_occupancy_scratch: MutBuf::borrowed(
+                &mut buffers.lease_occupancy_scratch[..req.lease_occupancy_scratch],
+            ),
+            stage1_lease_released_gen: MutBuf::borrowed(stage1_rel),
+            prepare_lease_released_gen: MutBuf::borrowed(prep_rel),
+            trace_scratch: MutBuf::borrowed(&mut buffers.trace_scratch[..req.trace_scratch]),
+        })
+    }
+
+    // ---- Internal helpers ----
+
+    #[inline(always)]
+    fn channel_flat_index(&self, dense_agent: usize, channel: ChannelId) -> usize {
+        dense_agent * usize::from(self.brain.num_channels()) + usize::from(channel.0)
+    }
+}

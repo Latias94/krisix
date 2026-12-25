@@ -10,7 +10,7 @@
 //! # Guarantees
 //!
 //! - `#![no_std]` with empty `default = []` and `#![forbid(unsafe_code)]`.
-//! - Caller-owned slice construction (`Kernel::new_in`) or `alloc`-backed convenience constructors
+//! - Caller-owned slice construction (`Kernel::from_buffers`) or `alloc`-backed convenience constructors
 //!   (`Kernel::new_owned`), with zero hot-loop heap allocations after reservation.
 //! - Mandatory `verim` deterministic arithmetic and five-backend SIMD parity (`Scalar4`, `Sse2`,
 //!   `Avx2`, `Neon`, `Wasm128`). Scope a [`verim::fp_guard::DeterministicFpGuard`] on every thread
@@ -154,6 +154,9 @@ extern crate alloc;
 
 mod buf;
 
+#[cfg(test)]
+mod tests;
+
 pub mod brain;
 pub mod error;
 pub mod iaus;
@@ -174,8 +177,9 @@ pub mod world;
 pub mod prelude {
     pub use crate::{
         brain::{
-            ActionDef, ActionDeliveryPolicy, Aggregation, CompiledBrain, InputSource,
-            ResponseCurve, SlotValue, SlotWrite, TransitionTrigger,
+            ActionDef, ActionDeliveryPolicy, Aggregation, CompareOp, CompiledBrain,
+            CompletionMatch, InputSource, ResponseCurve, SlotValue, SlotWrite, SlotWriteOp,
+            TransitionTrigger, UnavailableProbePolicy,
         },
         error::KrisixError,
         iaus::ScoringMode,
@@ -188,13 +192,16 @@ pub mod prelude {
             IntentSlot, ResourceMask, TaskStatus, UnhandledCompletionPolicy,
         },
         pipeline::{
-            BatchOutput, Kernel, KernelConfig, PreparedCommit, PreparedProposalVerdict,
-            StageDigestBuffer, TickCommitReport, TickPlan,
+            BatchOutput, Kernel, KernelBuffers, KernelConfig, KernelRequirements, PreparedCommit,
+            PreparedProposalVerdict, StageDigestBuffer, TickCommitReport, TickPlan,
         },
         quota::{ActionProposal, LeaseKey, LeaseRecord},
         scheduler::{AgentEvent, AgentInvalidation, ExtensionMandatoryItem, MandatoryLimits},
         score::{NormalizedScore, UtilityValue},
-        snapshot::{KrisixSnapshot, SnapshotContract, StageDigestEntry, StageId},
+        snapshot::{
+            KrisixSnapshot, PreparedRestore, SnapshotBuffers, SnapshotContract,
+            SnapshotRequirements, StageDigestEntry, StageId,
+        },
         tick::{Tick, TickDelta},
         wire::{
             EnvelopeView, KRISIXBN_MAGIC, KRISIXCP_MAGIC, SectionFlags, SectionKind, SectionWriter,
