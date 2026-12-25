@@ -28,6 +28,7 @@ pub const SQUAD_AGENT_COUNT: usize = 12;
 pub const SQUAD_GRID_CELLS: usize = SQUAD_GRID_DIM * SQUAD_GRID_DIM;
 /// Rollback ring depth (supports real 6-tick joint Core + Tile-CoW rewind & replay).
 const ROLLBACK_RING_SLOTS: usize = 8;
+const LAST_CELL: u32 = (SQUAD_GRID_DIM - 1) as u32;
 
 /// Four exclusive cover positions (`SlotId(1..=4)`) in milli-cells (`1000 == 1.0 cell`).
 pub const COVER_COORDS_MILLI: [(i32, i32); 4] = [
@@ -38,9 +39,9 @@ pub const COVER_COORDS_MILLI: [(i32, i32); 4] = [
 ];
 
 /// Locked native canonical digests for the default deterministic 12-tick squad run and 2-tick 10k RTS.
-pub const EXPECTED_SQUAD_CORE_DIGEST: u64 = 0xab30243c_99f2129d;
-pub const EXPECTED_SQUAD_GRID_DIGEST: u64 = 0xeb7e1e7b_8e5a3fb6;
-pub const EXPECTED_RTS2_CORE_DIGEST: u64 = 0xe9deff48_f12a3561;
+pub const EXPECTED_SQUAD_CORE_DIGEST: u64 = 0x99ea10d5_7df767bd;
+pub const EXPECTED_SQUAD_GRID_DIGEST: u64 = 0xe8f061cd_4dca069c;
+pub const EXPECTED_RTS2_CORE_DIGEST: u64 = 0xbd3b1b01_f0b72b0a;
 
 // Action IDs inside the interactive tactical brain:
 // Ch0 (Movement / Position, bit 0b01):
@@ -59,7 +60,8 @@ const ACT_EMERGENCY_MED: u16 = 3;
 const IN_COVER_DESIRABILITY: u16 = 0; // TargetPaired: safety at cover * proximity * need_for_cover
 const IN_LOCAL_DANGER: u16 = 1; // Agent: danger heat sampled at agent's current cell
 const IN_PATROL_DRIVE: u16 = 2; // Agent: inverse danger (patrol when calm)
-const IN_CRITICAL_DANGER: u16 = 3; // Agent: extreme spike (> 0.78) triggers 2-handed EmergencyMed
+const IN_CRITICAL_DANGER: u16 = 3;
+const CRITICAL_DANGER_MILLI: i32 = 720; // EmergencyMed entry threshold (0.72).
 const IN_FIRE_OPPORTUNITY: u16 = 4; // Agent: drone in range + threat pressure -> SuppressFire
 
 /// Deterministic host-side unit kinematics (integer milli-cells for 100% cross-ISA bit-exactness).
@@ -171,8 +173,11 @@ impl WorldView for TacticalWorld<'_> {
             IN_LOCAL_DANGER => local_danger,
             IN_PATROL_DRIVE => (900 - local_danger).clamp(150, 900),
             IN_CRITICAL_DANGER => {
-                // Only fire 2-handed EmergencyMed when danger is truly critical (> 0.72)!
-                if local_danger >= 720 { local_danger } else { 0 }
+                if local_danger >= CRITICAL_DANGER_MILLI {
+                    local_danger
+                } else {
+                    0
+                }
             }
             IN_FIRE_OPPORTUNITY => {
                 let d_drone = (u.x - self.drone.x).abs() + (u.y - self.drone.y).abs();
@@ -349,7 +354,8 @@ pub fn build_demo_brain() -> BuiltBrain {
             .consideration(
                 InputSource::Agent(InputKey(IN_CRITICAL_DANGER)),
                 ResponseCurve::Step {
-                    threshold: NormalizedScore::try_new(0.70).unwrap(),
+                    threshold: NormalizedScore::try_new(CRITICAL_DANGER_MILLI as f32 / 1000.0)
+                        .unwrap(),
                     below: NormalizedScore::ZERO,
                     above: NormalizedScore::ONE,
                 },
@@ -423,8 +429,8 @@ fn build_demo_grid() -> ChunkedGridField<'static> {
         max_portals: 2,
         tile_pool_pages: 1,
     };
-    // Reserve ample Tile-CoW pool headroom for the 8-slot live rollback ring!
-    cfg.tile_pool_pages = cfg.min_tile_pool_pages().unwrap() + 192;
+    // Both front and back may diverge in every retained frame and in the live grid.
+    cfg.tile_pool_pages = cfg.min_tile_pool_pages().unwrap() * (ROLLBACK_RING_SLOTS + 1);
     let mut grid = ChunkedGridField::new_owned(cfg).unwrap();
 
     // Central tactical barricades with a center breach corridor (zero wall leakage!).
@@ -453,7 +459,8 @@ fn build_demo_grid() -> ChunkedGridField<'static> {
     let gx = (drone0.x / 1000) as usize;
     let gy = (drone0.y / 1000) as usize;
     if let Some(cell) = grid.local_to_cell(0, gy, gx) {
-        let _ = grid.splat_stamp(0, cell, 3, UtilityValue::try_new(7.5).unwrap());
+        grid.splat_stamp(0, cell, 3, UtilityValue::try_new(7.5).unwrap())
+            .expect("initial drone stamp fits the empty grid");
     }
     grid
 }
@@ -495,16 +502,16 @@ fn initial_units() -> [UnitKinematics; SQUAD_AGENT_COUNT] {
     out
 }
 
-/// Recorded interactive user action inside a tick so Rollback + Replay reproduces user clicks too!
-#[derive(Debug, Clone, Copy, Default)]
-struct TickHostEvent {
-    flare_cell: Option<(u8, u8)>,
-    toggle_wall_cell: Option<(u8, u8)>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HostAction {
+    DropFlare(u8, u8),
+    ToggleWall(u8, u8),
 }
 
+type SessionResult<T> = Result<T, Box<dyn std::error::Error>>;
+
 struct RollbackSlot {
-    valid: bool,
-    tick: u64,
+    tick: Option<u64>,
     core: KrisixSnapshot<'static>,
     grid: GridSnapshot<'static>,
     units: [UnitKinematics; SQUAD_AGENT_COUNT],
@@ -524,17 +531,16 @@ pub struct SquadSession {
     units: [UnitKinematics; SQUAD_AGENT_COUNT],
     drone: ThreatDrone,
     cover_danger_milli: [i32; 4],
-    pending_event: TickHostEvent,
-    event_history: Vec<(u64, TickHostEvent)>,
+    pending_actions: Vec<HostAction>,
+    event_history: Vec<(u64, Vec<HostAction>)>,
     ring: Vec<RollbackSlot>,
-    ring_cursor: usize,
-    pub last_rollback_matched: u32, // 0=none, 1=match, 2=mismatch
+    pub last_rollback_status: u32, // 0=none, 1=match, 2=mismatch
     pub last_rollback_from: u32,
     pub last_rollback_to: u32,
     pub grid_cells: [f32; SQUAD_GRID_CELLS],
     pub grid_walls: [u8; SQUAD_GRID_CELLS],
-    /// Flat per-unit export (`12` u32s per unit):
-    /// `[id, x_milli, y_milli, ch0_act_plus1, ch0_slot, ch0_lease_rem, ch1_act_plus1, res_mask, local_danger, c1_score, c2_score, c3_score, c4_score]` -> 13 u32s!
+    /// Flat per-unit export (`13` u32s per unit):
+    /// `[id, x_milli, y_milli, ch0_act_plus1, ch0_slot, ch0_lease_rem, ch1_act_plus1, res_mask, local_danger, c1_score, c2_score, c3_score, c4_score]`
     pub units_flat: [u32; SQUAD_AGENT_COUNT * 13],
     /// `[tick, live_agents, live_leases, committed_events, drone_x_milli, drone_y_milli, rb_status, rb_from, rb_to]`
     pub summary: [u32; 9],
@@ -570,8 +576,7 @@ impl SquadSession {
         let mut ring = Vec::with_capacity(ROLLBACK_RING_SLOTS);
         for _ in 0..ROLLBACK_RING_SLOTS {
             ring.push(RollbackSlot {
-                valid: false,
-                tick: 0,
+                tick: None,
                 core: kernel.alloc_snapshot().unwrap(),
                 grid: grid.alloc_snapshot().unwrap(),
                 units,
@@ -593,11 +598,10 @@ impl SquadSession {
             units,
             drone,
             cover_danger_milli: [0; 4],
-            pending_event: TickHostEvent::default(),
+            pending_actions: Vec::new(),
             event_history: Vec::new(),
             ring,
-            ring_cursor: 0,
-            last_rollback_matched: 0,
+            last_rollback_status: 0,
             last_rollback_from: 0,
             last_rollback_to: 0,
             grid_cells: [0.0; SQUAD_GRID_CELLS],
@@ -609,76 +613,94 @@ impl SquadSession {
             trace_utf8: Vec::new(),
         };
         session.refresh_unit_perceptions();
+        session
+            .capture_ring_slot()
+            .expect("preallocated initial snapshot");
         session.refresh_exports();
         session
     }
 
-    /// Queue a user-dropped threat flare at grid cell `(gx, gy)` for the next tick (applied immediately on grid preview too!).
+    /// Preview a flare immediately, retaining the click for the next tick.
     pub fn drop_flare(&mut self, gx: u32, gy: u32) {
-        let gx = (gx as usize).min(SQUAD_GRID_DIM - 1);
-        let gy = (gy as usize).min(SQUAD_GRID_DIM - 1);
-        self.pending_event.flare_cell = Some((gx as u8, gy as u8));
-        // Also splat right away if paused so the user gets immediate tactile feedback on click.
-        if let Some(cell) = self.grid.local_to_cell(0, gy, gx)
-            && self.grid.is_open(cell)
-        {
-            let _ = self
-                .grid
-                .splat_stamp(0, cell, 2, UtilityValue::try_new(8.5).unwrap());
-            self.refresh_unit_perceptions();
-            self.refresh_exports();
-        }
+        self.preview_action(HostAction::DropFlare(
+            gx.min(LAST_CELL) as u8,
+            gy.min(LAST_CELL) as u8,
+        ));
     }
 
-    /// Toggle a wall barricade cell `(gx, gy)` (protecting the 4 cover slot centers).
+    /// Toggle a barricade, leaving the four cover centers open.
     pub fn toggle_wall(&mut self, gx: u32, gy: u32) {
-        let gx = (gx as usize).min(SQUAD_GRID_DIM - 1);
-        let gy = (gy as usize).min(SQUAD_GRID_DIM - 1);
-        // Protect exact cover cells so covers remain reachable.
-        for &(cx, cy) in &COVER_COORDS_MILLI {
-            if (cx / 1000) as usize == gx && (cy / 1000) as usize == gy {
-                return;
-            }
-        }
-        self.pending_event.toggle_wall_cell = Some((gx as u8, gy as u8));
-        if let Some(cell) = self.grid.local_to_cell(0, gy, gx) {
-            let currently_open = self.grid.is_open(cell);
-            let _ = self.grid.set_wall(cell, currently_open);
-            self.refresh_unit_perceptions();
-            self.refresh_exports();
+        self.preview_action(HostAction::ToggleWall(
+            gx.min(LAST_CELL) as u8,
+            gy.min(LAST_CELL) as u8,
+        ));
+    }
+
+    fn preview_action(&mut self, action: HostAction) {
+        let _guard = DeterministicFpGuard::enter();
+        self.last_rollback_status = 0;
+        let result = self.apply_action(action);
+        self.refresh_unit_perceptions();
+        self.refresh_exports();
+        match result {
+            Ok(()) => self.pending_actions.push(action),
+            Err(err) => self.trace_utf8 = format!("Grid edit failed: {err}").into_bytes(),
         }
     }
 
-    fn capture_ring_slot(&mut self) {
-        let slot = &mut self.ring[self.ring_cursor % ROLLBACK_RING_SLOTS];
-        if slot.valid {
-            self.grid.try_recycle(&mut slot.grid).unwrap();
+    fn apply_action(&mut self, action: HostAction) -> SessionResult<()> {
+        let (gx, gy) = match action {
+            HostAction::DropFlare(x, y) | HostAction::ToggleWall(x, y) => (x, y),
+        };
+        let cell = self
+            .grid
+            .local_to_cell(0, usize::from(gy), usize::from(gx))
+            .ok_or(SpatialError::InvalidField)?;
+        match action {
+            HostAction::DropFlare(..) if self.grid.is_open(cell) => {
+                self.grid
+                    .splat_stamp(0, cell, 2, UtilityValue::try_new(8.5)?)?;
+            }
+            HostAction::ToggleWall(..)
+                if !COVER_COORDS_MILLI
+                    .iter()
+                    .any(|&(x, y)| (x / 1000, y / 1000) == (i32::from(gx), i32::from(gy))) =>
+            {
+                self.grid.set_wall(cell, self.grid.is_open(cell))?;
+            }
+            _ => {}
         }
-        self.kernel.capture(&mut slot.core).unwrap();
-        self.grid.capture(&mut slot.grid).unwrap();
-        slot.tick = self.tick;
+        Ok(())
+    }
+
+    fn capture_ring_slot(&mut self) -> SessionResult<()> {
+        let slot = &mut self.ring[self.tick as usize % ROLLBACK_RING_SLOTS];
+        if slot.tick.is_some() {
+            self.grid.try_recycle(&mut slot.grid)?;
+        }
+        self.kernel.capture(&mut slot.core)?;
+        self.grid.capture(&mut slot.grid)?;
+        slot.tick = Some(self.tick);
         slot.units = self.units;
         slot.drone = self.drone;
         slot.last_events = self.last_events;
-        slot.valid = true;
-        self.ring_cursor += 1;
+        Ok(())
     }
 
-    fn apply_host_event(&mut self, ev: TickHostEvent) {
-        if let Some((gx, gy)) = ev.toggle_wall_cell
-            && let Some(cell) = self.grid.local_to_cell(0, usize::from(gy), usize::from(gx))
-        {
-            let open = self.grid.is_open(cell);
-            let _ = self.grid.set_wall(cell, open);
+    fn restore_slot(&mut self, tick: u64) -> SessionResult<()> {
+        let slot = &self.ring[tick as usize % ROLLBACK_RING_SLOTS];
+        if slot.tick != Some(tick) {
+            return Err("rollback anchor expired".into());
         }
-        if let Some((gx, gy)) = ev.flare_cell
-            && let Some(cell) = self.grid.local_to_cell(0, usize::from(gy), usize::from(gx))
-            && self.grid.is_open(cell)
-        {
-            let _ = self
-                .grid
-                .splat_stamp(0, cell, 2, UtilityValue::try_new(8.5).unwrap());
-        }
+        let pk = self.kernel.prepare_restore(&slot.core)?;
+        let pg = self.grid.prepare_restore(&slot.grid)?;
+        self.kernel.publish_restore(&slot.core, pk);
+        self.grid.publish_restore(&slot.grid, pg);
+        self.tick = tick;
+        self.units = slot.units;
+        self.drone = slot.drone;
+        self.last_events = slot.last_events;
+        Ok(())
     }
 
     fn refresh_unit_perceptions(&mut self) {
@@ -698,50 +720,38 @@ impl SquadSession {
         }
     }
 
-    fn step_internal(
-        &mut self,
-        simd: SimdMode,
-        record_history: bool,
-        replay_ev: Option<TickHostEvent>,
-    ) -> u64 {
-        let _guard = DeterministicFpGuard::enter();
-        if record_history {
-            self.capture_ring_slot();
+    fn step_internal(&mut self, simd: SimdMode, actions: &[HostAction]) -> SessionResult<()> {
+        // An immediate preview invalidates staged diffusion. Recover both buffers first.
+        if !actions.is_empty() {
+            self.grid
+                .restore(&self.ring[self.tick as usize % ROLLBACK_RING_SLOTS].grid)?;
         }
+        self.advance_tick(simd, actions)?;
+        self.capture_ring_slot()
+    }
 
+    // Replay shares the simulation path but never writes to the live ring or input history.
+    fn advance_tick(&mut self, simd: SimdMode, actions: &[HostAction]) -> SessionResult<()> {
         let t = self.tick;
         self.trace.events.clear();
-
-        // Advance enemy threat drone and stamp its live danger heat into `ChunkedGridField`!
+        // Front edits invalidate staged work. Publish F+1 before the first edit of this tick.
+        if t > 0 {
+            let pg = self.grid.prepare_commit(Tick(t))?;
+            self.grid.publish_commit(pg);
+        }
+        for &action in actions {
+            self.apply_action(action)?;
+        }
         self.drone = ThreatDrone::at_tick(t);
-        let dgx = (self.drone.x / 1000).clamp(0, (SQUAD_GRID_DIM - 1) as i32) as usize;
-        let dgy = (self.drone.y / 1000).clamp(0, (SQUAD_GRID_DIM - 1) as i32) as usize;
-        if let Some(dcell) = self.grid.local_to_cell(0, dgy, dgx)
-            && self.grid.is_open(dcell)
+        let dgx = (self.drone.x / 1000) as usize;
+        let dgy = (self.drone.y / 1000) as usize;
+        if let Some(cell) = self.grid.local_to_cell(0, dgy, dgx)
+            && self.grid.is_open(cell)
         {
-            let _ = self
-                .grid
-                .splat_stamp(0, dcell, 2, UtilityValue::try_new(6.0).unwrap());
+            self.grid
+                .splat_stamp(0, cell, 2, UtilityValue::try_new(6.0)?)?;
         }
 
-        // Apply recorded/pending interactive user events cleanly for deterministic replay.
-        let ev = if let Some(rep) = replay_ev {
-            self.apply_host_event(rep);
-            rep
-        } else {
-            let taken = core::mem::take(&mut self.pending_event);
-            // Notice immediate preview already applied on click; only record for future replays
-            // if non-empty (and clear so replay applies exact delta from pre-tick snapshot).
-            taken
-        };
-        if record_history && (ev.flare_cell.is_some() || ev.toggle_wall_cell.is_some()) {
-            self.event_history.push((t, ev));
-        }
-
-        // 1. Slice 2.5D SIMD Neumann diffusion on `ChunkedGridField` (results visible at F+1 commit).
-        let _ = self.grid.step_slice(Tick(t), u32::MAX, simd).unwrap();
-
-        // 2. Refresh unit perception samples from committed `ChunkedGridField` (Revision F).
         self.refresh_unit_perceptions();
         let world = TacticalWorld {
             units: &self.units,
@@ -750,33 +760,22 @@ impl SquadSession {
             cover_danger_milli: self.cover_danger_milli,
         };
 
-        // 3. Run full 7-stage Krisix `Kernel` decision pipeline!
-        let rep = self
-            .kernel
-            .tick_all(
-                &world,
-                Tick(t),
-                SQUAD_AGENT_COUNT as u32,
-                simd,
-                ScoringMode::Pruned,
-                &mut self.batch,
-                &mut self.trace,
-                None,
-            )
-            .unwrap();
+        let rep = self.kernel.tick_all(
+            &world,
+            Tick(t),
+            SQUAD_AGENT_COUNT as u32,
+            simd,
+            ScoringMode::Pruned,
+            &mut self.batch,
+            &mut self.trace,
+            None,
+        )?;
         self.last_events = rep.event_count;
-
-        // 4. Commit spatial diffusion (F+1 publication).
-        let pg = self.grid.prepare_commit(Tick(t)).unwrap();
-        self.grid.publish_commit(pg);
-
-        // 5. Host deterministic kinematics driven directly by Krisix committed `ChannelId(0)` intents!
         self.advance_unit_kinematics();
-
+        self.grid.step_slice(Tick(t), u32::MAX, simd)?;
         self.tick = t + 1;
         self.refresh_unit_perceptions();
-        self.refresh_exports();
-        self.tick
+        Ok(())
     }
 
     fn advance_unit_kinematics(&mut self) {
@@ -868,7 +867,24 @@ impl SquadSession {
 
     /// Advance the interactive squad by one deterministic tick with the requested `SimdMode`.
     pub fn step_with_mode(&mut self, simd: SimdMode) -> u64 {
-        self.step_internal(simd, true, None)
+        let _guard = DeterministicFpGuard::enter();
+        self.last_rollback_status = 0;
+        let t = self.tick;
+        let actions = core::mem::take(&mut self.pending_actions);
+        if let Err(err) = self.step_internal(simd, &actions) {
+            let recovery = self.restore_preview(t, &actions);
+            self.pending_actions = actions;
+            self.refresh_exports();
+            self.trace_utf8 = format!("Step failed: {err}. Recovery: {recovery:?}").into_bytes();
+            return self.tick;
+        }
+        if !actions.is_empty() {
+            self.event_history.push((t, actions));
+        }
+        let oldest = self.tick.saturating_sub(ROLLBACK_RING_SLOTS as u64 - 1);
+        self.event_history.retain(|(tick, _)| *tick >= oldest);
+        self.refresh_exports();
+        self.tick
     }
 
     /// Advance by one tick using `SimdMode::Auto`.
@@ -876,77 +892,66 @@ impl SquadSession {
         self.step_with_mode(SimdMode::Auto)
     }
 
-    /// Real joint rollback demonstration: rewind up to `frames` ticks using the preallocated
-    /// `KrisixSnapshot` + `GridSnapshot` (Tile-CoW) ring, replay those exact ticks forward, and
-    /// prove canonical Core + Grid BLAKE3 digests match bit-for-bit! Returns `1` on exact match.
-    pub fn rollback_and_replay(&mut self, frames: u32) -> u32 {
-        let cur_tick = self.tick;
-        if cur_tick == 0 {
-            self.last_rollback_matched = 0;
-            return 0;
-        }
-        let target_tick = cur_tick.saturating_sub(u64::from(frames.clamp(1, 6)));
-        let Some(anchor_idx) = self
-            .ring
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| s.valid && s.tick <= target_tick)
-            .max_by_key(|(_, s)| s.tick)
-            .map(|(idx, _)| idx)
-            .or_else(|| {
-                self.ring
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, s)| s.valid)
-                    .min_by_key(|(_, s)| s.tick)
-                    .map(|(idx, _)| idx)
-            })
-        else {
-            return 0;
-        };
+    fn restore_preview(&mut self, tick: u64, pending: &[HostAction]) -> SessionResult<()> {
+        self.restore_slot(tick)?;
+        self.apply_preview(pending)
+    }
 
+    fn apply_preview(&mut self, pending: &[HostAction]) -> SessionResult<()> {
+        for &action in pending {
+            self.apply_action(action)?;
+        }
+        self.refresh_unit_perceptions();
+        Ok(())
+    }
+
+    /// Verify Core, Grid and host kinematics without overwriting live history or consuming clicks.
+    pub fn rollback_and_replay(&mut self, frames: u32) -> u32 {
+        let _guard = DeterministicFpGuard::enter();
+        let cur_tick = self.tick;
+        let anchor_tick = cur_tick.saturating_sub(u64::from(frames.clamp(1, 6)));
         let before_core = self.kernel.canonical_digest();
         let before_grid = self.grid.canonical_digest();
-        let anchor_tick = self.ring[anchor_idx].tick;
+        let before_units = self.units;
+        let before_pending_actions = self.pending_actions.clone();
+        let before_trace = self.trace.events.clone();
 
-        // Joint atomic `prepare_restore -> publish_restore` across Core + Spatial Tile-CoW!
-        let pk = self
-            .kernel
-            .prepare_restore(&self.ring[anchor_idx].core)
-            .unwrap();
-        let pg = self
-            .grid
-            .prepare_restore(&self.ring[anchor_idx].grid)
-            .unwrap();
-        self.kernel.publish_restore(&self.ring[anchor_idx].core, pk);
-        self.grid.publish_restore(&self.ring[anchor_idx].grid, pg);
-        self.tick = anchor_tick;
-        self.units = self.ring[anchor_idx].units;
-        self.drone = self.ring[anchor_idx].drone;
-        self.last_events = self.ring[anchor_idx].last_events;
+        let history = core::mem::take(&mut self.event_history);
+        let replay = self.replay_ticks(anchor_tick, cur_tick, &history, &before_pending_actions);
+        self.event_history = history;
+        let matched = replay.is_ok()
+            && self.kernel.canonical_digest() == before_core
+            && self.grid.canonical_digest() == before_grid
+            && self.units == before_units;
 
-        // Replay exact historical ticks `anchor_tick .. cur_tick`!
-        let replay_events: Vec<(u64, TickHostEvent)> = self
-            .event_history
-            .iter()
-            .copied()
-            .filter(|&(et, _)| et >= anchor_tick && et < cur_tick)
-            .collect();
-        for rt in anchor_tick..cur_tick {
-            let ev = replay_events
-                .iter()
-                .find(|&&(et, _)| et == rt)
-                .map_or_else(TickHostEvent::default, |&(_, e)| e);
-            self.step_internal(SimdMode::Auto, false, Some(ev));
-        }
-
-        let matched = self.kernel.canonical_digest() == before_core
-            && self.grid.canonical_digest() == before_grid;
-        self.last_rollback_matched = if matched { 1 } else { 2 };
+        let restored = self.restore_preview(cur_tick, &before_pending_actions);
+        self.trace.events = before_trace;
+        self.last_rollback_status = if matched && restored.is_ok() { 1 } else { 2 };
         self.last_rollback_from = cur_tick as u32;
         self.last_rollback_to = anchor_tick as u32;
         self.refresh_exports();
-        self.last_rollback_matched
+        if let Err(err) = replay.and(restored) {
+            self.trace_utf8 = format!("Replay failed: {err}").into_bytes();
+        }
+        self.last_rollback_status
+    }
+
+    fn replay_ticks(
+        &mut self,
+        anchor: u64,
+        end: u64,
+        history: &[(u64, Vec<HostAction>)],
+        pending: &[HostAction],
+    ) -> SessionResult<()> {
+        self.restore_slot(anchor)?;
+        for t in anchor..end {
+            let actions = history
+                .iter()
+                .find(|(tick, _)| *tick == t)
+                .map_or(&[][..], |(_, actions)| actions.as_slice());
+            self.advance_tick(SimdMode::Auto, actions)?;
+        }
+        self.apply_preview(pending)
     }
 
     pub fn core_digest_prefix(&self) -> u64 {
@@ -1040,7 +1045,7 @@ impl SquadSession {
             self.last_events as u32,
             self.drone.x.max(0) as u32,
             self.drone.y.max(0) as u32,
-            self.last_rollback_matched,
+            self.last_rollback_status,
             self.last_rollback_from,
             self.last_rollback_to,
         ];
@@ -1052,12 +1057,8 @@ impl SquadSession {
             self.trace_utf8.push(b'\n');
         }
         for &ev in self.trace.events.iter().take(8) {
-            let scope = self.kernel.agent_scope(ev.agent).map(|(s, _)| s);
-            let act = self
-                .kernel
-                .active_execution(ev.agent, ChannelId(0))
-                .map(|e| e.action);
-            let line = symbols.hydrate_trace(ev, scope, act).summary;
+            // Stage traces carry no channel or action. Intent edges above carry both.
+            let line = symbols.hydrate_trace(ev, None, None).summary;
             self.trace_utf8.extend_from_slice(line.as_bytes());
             self.trace_utf8.push(b'\n');
         }
@@ -1100,7 +1101,9 @@ pub fn run_sandbox_scenario_with_mode(
 
     for t in 0..ticks {
         trace.events.clear();
-        let _ = grid.step_slice(Tick(t), u32::MAX, simd).unwrap();
+        if t > 0 {
+            grid.commit(Tick(t)).unwrap();
+        }
         let rep = k
             .tick_all(
                 &Rts10kWorld { tick: t },
@@ -1114,8 +1117,7 @@ pub fn run_sandbox_scenario_with_mode(
             )
             .unwrap();
         last_events = rep.event_count;
-        let pg = grid.prepare_commit(Tick(t)).unwrap();
-        grid.publish_commit(pg);
+        grid.step_slice(Tick(t), u32::MAX, simd).unwrap();
     }
 
     let core_digest = k.canonical_digest();
@@ -1126,11 +1128,7 @@ pub fn run_sandbox_scenario_with_mode(
         .events
         .iter()
         .take(12)
-        .map(|&ev| {
-            let scope = k.agent_scope(ev.agent).map(|(s, _)| s);
-            let act = k.active_execution(ev.agent, ChannelId(0)).map(|e| e.action);
-            symbols.hydrate_trace(ev, scope, act).summary
-        })
+        .map(|&ev| symbols.hydrate_trace(ev, None, None).summary)
         .collect();
 
     SandboxFrame {
@@ -1153,152 +1151,21 @@ pub fn run_sandbox_scenario(agent_count: usize, ticks: u64, trace_cap: usize) ->
 
 /// Map the resolved `SimdLevel` to a stable numeric code for the browser UI.
 pub fn active_simd_backend_id() -> u32 {
-    match format!("{:?}", SimdLevel::resolve(SimdMode::Auto)).as_str() {
-        "Scalar4" => 0,
-        "Sse2" => 1,
-        "Avx2" => 2,
-        "Neon" => 3,
-        "Wasm128" => 4,
-        _ => 255,
+    match SimdLevel::resolve(SimdMode::Auto) {
+        SimdLevel::Scalar4 => 0,
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        SimdLevel::Sse2 => 1,
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        SimdLevel::Avx2 => 2,
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        SimdLevel::Neon => 3,
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        SimdLevel::Wasm128 => 4,
     }
 }
 
 #[cfg(target_arch = "wasm32")]
-mod wasm_abi {
-    use core::cell::UnsafeCell;
-
-    use super::*;
-
-    struct WasmSlot<T>(UnsafeCell<T>);
-    unsafe impl<T> Sync for WasmSlot<T> {}
-
-    static SESSION: WasmSlot<Option<SquadSession>> = WasmSlot(UnsafeCell::new(None));
-
-    fn with_session_mut<R>(f: impl FnOnce(&mut SquadSession) -> R) -> R {
-        // SAFETY: `wasm32-unknown-unknown` without atomics is single-threaded and non-reentrant.
-        let slot = unsafe { &mut *SESSION.0.get() };
-        let s = slot.get_or_insert_with(SquadSession::new);
-        f(s)
-    }
-
-    fn with_session_ref<R>(f: impl FnOnce(&SquadSession) -> R) -> R {
-        with_session_mut(|s| f(s))
-    }
-
-    #[unsafe(no_mangle)]
-    pub extern "C" fn krisix_wasm_simd_backend_id() -> u32 {
-        active_simd_backend_id()
-    }
-
-    #[unsafe(no_mangle)]
-    pub extern "C" fn krisix_wasm_init_squad() -> u32 {
-        let slot = unsafe { &mut *SESSION.0.get() };
-        *slot = Some(SquadSession::new());
-        0
-    }
-
-    #[unsafe(no_mangle)]
-    pub extern "C" fn krisix_wasm_step_squad() -> u32 {
-        with_session_mut(|s| s.step() as u32)
-    }
-
-    #[unsafe(no_mangle)]
-    pub extern "C" fn krisix_wasm_drop_flare(gx: u32, gy: u32) {
-        with_session_mut(|s| s.drop_flare(gx, gy));
-    }
-
-    #[unsafe(no_mangle)]
-    pub extern "C" fn krisix_wasm_toggle_wall(gx: u32, gy: u32) {
-        with_session_mut(|s| s.toggle_wall(gx, gy));
-    }
-
-    #[unsafe(no_mangle)]
-    pub extern "C" fn krisix_wasm_rollback_replay(frames: u32) -> u32 {
-        with_session_mut(|s| s.rollback_and_replay(frames))
-    }
-
-    #[unsafe(no_mangle)]
-    pub extern "C" fn krisix_wasm_run_squad(ticks: u32) -> u64 {
-        let slot = unsafe { &mut *SESSION.0.get() };
-        let mut s = SquadSession::new();
-        for _ in 0..ticks.max(1) {
-            s.step();
-        }
-        let digest = s.core_digest_prefix();
-        *slot = Some(s);
-        digest
-    }
-
-    #[unsafe(no_mangle)]
-    pub extern "C" fn krisix_wasm_run_rts_10k(ticks: u32) -> u64 {
-        run_sandbox_scenario(10_000, u64::from(ticks.max(1)), 0).core_digest_prefix
-    }
-
-    #[unsafe(no_mangle)]
-    pub extern "C" fn krisix_wasm_grid_dim() -> u32 {
-        SQUAD_GRID_DIM as u32
-    }
-
-    #[unsafe(no_mangle)]
-    pub extern "C" fn krisix_wasm_grid_cells_ptr() -> *const f32 {
-        with_session_ref(|s| s.grid_cells.as_ptr())
-    }
-
-    #[unsafe(no_mangle)]
-    pub extern "C" fn krisix_wasm_grid_walls_ptr() -> *const u8 {
-        with_session_ref(|s| s.grid_walls.as_ptr())
-    }
-
-    #[unsafe(no_mangle)]
-    pub extern "C" fn krisix_wasm_unit_count() -> u32 {
-        SQUAD_AGENT_COUNT as u32
-    }
-
-    #[unsafe(no_mangle)]
-    pub extern "C" fn krisix_wasm_units_ptr() -> *const u32 {
-        with_session_ref(|s| s.units_flat.as_ptr())
-    }
-
-    #[unsafe(no_mangle)]
-    pub extern "C" fn krisix_wasm_summary_ptr() -> *const u32 {
-        with_session_ref(|s| s.summary.as_ptr())
-    }
-
-    #[unsafe(no_mangle)]
-    pub extern "C" fn krisix_wasm_core_digest_ptr() -> *const u8 {
-        with_session_ref(|s| s.core_digest.as_ptr())
-    }
-
-    #[unsafe(no_mangle)]
-    pub extern "C" fn krisix_wasm_grid_digest_ptr() -> *const u8 {
-        with_session_ref(|s| s.grid_digest.as_ptr())
-    }
-
-    #[unsafe(no_mangle)]
-    pub extern "C" fn krisix_wasm_trace_ptr() -> *const u8 {
-        with_session_ref(|s| s.trace_utf8.as_ptr())
-    }
-
-    #[unsafe(no_mangle)]
-    pub extern "C" fn krisix_wasm_trace_len() -> u32 {
-        with_session_ref(|s| s.trace_utf8.len() as u32)
-    }
-
-    #[unsafe(no_mangle)]
-    pub extern "C" fn krisix_wasm_expected_squad_core_digest() -> u64 {
-        EXPECTED_SQUAD_CORE_DIGEST
-    }
-
-    #[unsafe(no_mangle)]
-    pub extern "C" fn krisix_wasm_expected_squad_grid_digest() -> u64 {
-        EXPECTED_SQUAD_GRID_DIGEST
-    }
-
-    #[unsafe(no_mangle)]
-    pub extern "C" fn krisix_wasm_expected_rts2_core_digest() -> u64 {
-        EXPECTED_RTS2_CORE_DIGEST
-    }
-}
+mod wasm_abi;
 
 #[cfg(test)]
 mod tests {
@@ -1334,14 +1201,134 @@ mod tests {
         assert_eq!(rts_scalar.core_digest, rts_auto.core_digest);
         assert_eq!(rts_scalar.grid_digest, rts_auto.grid_digest);
 
-        eprintln!(
-            "SQUAD12_CORE=0x{:016x} SQUAD12_GRID=0x{:016x} RTS2_CORE=0x{:016x}",
-            sq_auto.core_digest_prefix, sq_auto.grid_digest_prefix, rts_auto.core_digest_prefix
+        assert_eq!(sq_auto.core_digest_prefix, EXPECTED_SQUAD_CORE_DIGEST);
+        assert_eq!(sq_auto.grid_digest_prefix, EXPECTED_SQUAD_GRID_DIGEST);
+        assert_eq!(rts_auto.core_digest_prefix, EXPECTED_RTS2_CORE_DIGEST);
+    }
+
+    #[test]
+    fn flare_diffuses_at_f_plus_one_and_decays_without_crossing_walls() {
+        let mut s = SquadSession::new();
+        // Enclose an open cell just beyond the radius-two stamp on the north side.
+        for (x, y) in [(0, 12), (1, 11), (0, 10)] {
+            s.toggle_wall(x, y);
+        }
+        s.drop_flare(0, 15);
+        let origin = 15 * SQUAD_GRID_DIM;
+        let stamped = s.grid_cells[origin];
+        assert!(stamped > 0.0);
+        assert_eq!(s.step(), 1);
+        assert_eq!(s.grid_cells[origin], stamped);
+        assert_eq!(s.grid_cells[origin + 3], 0.0);
+        let mut previous = stamped;
+        for tick in 2..=12 {
+            assert_eq!(s.step(), tick);
+            assert!(s.grid.has_staged_commit());
+            assert!(
+                s.grid_cells[origin + 3] > 0.0,
+                "outside stamp at tick {tick}"
+            );
+            let heat = s.grid_cells[origin];
+            assert!(
+                heat > 0.0 && heat < previous,
+                "tick {tick}: {heat} vs {previous}"
+            );
+            previous = heat;
+            assert_eq!(s.grid_cells[12 * SQUAD_GRID_DIM], 0.0);
+            assert_eq!(s.grid_cells[11 * SQUAD_GRID_DIM].to_bits(), 0);
+        }
+    }
+
+    #[test]
+    fn ordered_clicks_replay_from_clean_anchors_and_preserve_paused_preview() {
+        let mut s = SquadSession::new();
+        let drone_neighbor = 2 * SQUAD_GRID_DIM + 8;
+        let initial_heat = s.grid_cells[drone_neighbor];
+        for t in 0..12 {
+            let drone = ThreatDrone::at_tick(t);
+            let (x, y) = ((drone.x / 1000) as u32, (drone.y / 1000) as u32);
+            if s.grid_walls[y as usize * SQUAD_GRID_DIM + x as usize] != 0 {
+                s.toggle_wall(x, y);
+            }
+            s.drop_flare(x, y); // Blocked by the preceding click, as is this tick's drone.
+            s.drop_flare(0, 15);
+            s.toggle_wall(1, 15);
+            s.toggle_wall(1, 15);
+            s.drop_flare(2, 15);
+            if t == 0 {
+                assert_eq!(s.rollback_and_replay(6), 1);
+            }
+            assert_eq!(s.step(), t + 1);
+            if t == 0 {
+                // Neither the blocked flare nor the drone may stamp adjacent open cells.
+                assert_eq!(s.grid_cells[drone_neighbor], initial_heat);
+            }
+            assert_eq!(s.summary[6], 0);
+            assert_eq!(s.grid_walls[y as usize * SQUAD_GRID_DIM + x as usize], 0);
+            assert_eq!(s.rollback_and_replay(6), 1);
+            assert_eq!(s.last_rollback_to, (t + 1).saturating_sub(6) as u32);
+        }
+        assert_eq!(s.event_history.len(), ROLLBACK_RING_SLOTS - 1);
+        s.drop_flare(0, 15);
+        assert_eq!(s.summary[6], 0);
+        assert_eq!(s.rollback_and_replay(6), 1);
+        s.toggle_wall(0, 15);
+        assert_eq!(s.summary[6], 0);
+        s.toggle_wall(0, 15);
+        s.drop_flare(0, 15);
+        let pending = s.pending_actions.clone();
+        let before = (s.core_digest, s.grid_digest, s.units);
+        assert_eq!(s.rollback_and_replay(6), 1);
+        assert_eq!(before, (s.core_digest, s.grid_digest, s.units));
+        assert_eq!(pending, s.pending_actions);
+        assert_eq!(s.step(), 13);
+        assert!(s.pending_actions.is_empty());
+        assert_eq!(s.rollback_and_replay(6), 1);
+    }
+
+    #[test]
+    fn replay_detects_host_only_divergence_without_replacing_the_live_branch() {
+        let mut s = SquadSession::new();
+        for _ in 0..6 {
+            s.step();
+        }
+        s.drop_flare(0, 15);
+        let before = (
+            s.core_digest,
+            s.grid_digest,
+            s.units,
+            s.pending_actions.clone(),
         );
-        if EXPECTED_SQUAD_CORE_DIGEST != 0 {
-            assert_eq!(sq_auto.core_digest_prefix, EXPECTED_SQUAD_CORE_DIGEST);
-            assert_eq!(sq_auto.grid_digest_prefix, EXPECTED_SQUAD_GRID_DIGEST);
-            assert_eq!(rts_auto.core_digest_prefix, EXPECTED_RTS2_CORE_DIGEST);
+        // Perturb only a host field that does not affect decisions in this window.
+        s.ring[0].units[0].home_y += 1;
+        assert_eq!(s.rollback_and_replay(6), 2);
+        assert_eq!(
+            before,
+            (
+                s.core_digest,
+                s.grid_digest,
+                s.units,
+                s.pending_actions.clone()
+            )
+        );
+        s.ring[0].units[0].home_y -= 1;
+        assert_eq!(s.rollback_and_replay(6), 1);
+    }
+
+    #[test]
+    fn all_tiles_can_diverge_in_every_ring_slot() {
+        let mut s = SquadSession::new();
+        assert_eq!(s.grid.config().tile_pool_pages, 288);
+        for tick in 1..=12 {
+            for y in (1..16).step_by(4) {
+                for x in (1..16).step_by(4) {
+                    s.drop_flare(x, y);
+                }
+            }
+            assert_eq!(s.pending_actions.len(), 16);
+            assert_eq!(s.step(), tick);
+            assert!(s.grid.has_staged_commit());
+            assert_eq!(s.rollback_and_replay(6), 1);
         }
     }
 }

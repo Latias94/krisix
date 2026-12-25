@@ -491,7 +491,7 @@
         modeInspect: "Inspect Unit",
         modeFlare: "Drop Threat Flare",
         modeWall: "Toggle Wall",
-        hintInspect: "Click any unit (#1–#12) on the map to see its real-time IAUS scores and why it chose its action.",
+        hintInspect: "Click any unit (#1–#12) on the map to see its committed actions and live cover desirability before weighting and hysteresis.",
         hintFlare: "Click any open tile to drop a danger flare — watch heat flow around walls and units scramble or pop 2-handed Medkit!",
         hintWall: "Click any non-cover tile to toggle a zero-leakage Neumann wall barricade live.",
         legDrone: "Threat Drone",
@@ -521,31 +521,24 @@
         },
         ch0CoverLabel: (slot, rem) => `Take Cover C${slot} (lease ${rem}t left)`,
         ch1Preempted: "Preempted by 2-Handed 0b11",
-        coverBarLabel: (s) => `Cover C${s} IAUS Score`,
+        coverBarLabel: (s) => `C${s} Live Desirability`,
         tagOwnedBySelf: "LEASED BY THIS UNIT ✓",
         tagHeldByOther: (owner) => `QUOTA FULL (Held by #${owner})`,
         tagOpen: "Available",
-        whyCover: (id, slot, rem, danger) => `Unit #${id} sampled local danger ${danger} and won exclusive QuotaPool lease on Cover C${slot} (${rem} ticks left) with hysteresis protection against thrashing.`,
-        whyMed: (id, danger) => `CRITICAL DANGER (${danger} ≥ 0.70)! Unit #${id} triggered priority-14 EmergencyMed with indivisible ResourceMask(0b11), atomically preempting BOTH movement (Ch0) and weapon (Ch1).`,
-        whyRetreat: (id, danger, occupied) =>
-          Number(danger) < 0.05
-            ? `Unit #${id} just stepped downhill into a calm cell (local danger ${danger}); hysteresis keeps Retreat active so it does not thrash back into the heat zone.`
-            : occupied >= 4
-              ? `Unit #${id} is under danger (${danger}) while all 4 exclusive cover slots (C1–C4) are held by higher-scoring teammates — retreating downhill along the negative ChunkedGridField gradient.`
-              : `Unit #${id} is under danger (${danger}): the safest cover slots are held by higher-scoring teammates and remaining open cover scores lower than retreating downhill along the negative ChunkedGridField gradient.`,
-        whyPatrol: (id, danger, occupied) =>
-          occupied >= 4
-            ? `Local danger is calm (${danger}) and all 4 cover slots are defended by teammates closer to the threat — Unit #${id} patrols its assigned flank sector.`
-            : `Local danger is calm (${danger}) and nearby safe cover is already defended — Unit #${id} patrols its assigned flank sector.`,
+        whyIdle: (id) => `Unit #${id} has no committed movement action this tick.`,
+        whyCover: (id, slot, rem, danger) => `Unit #${id} holds the exclusive lease on C${slot} for ${rem} more ticks. Current danger is ${danger}. Cover selection also accounts for weight and hysteresis.`,
+        whyMed: (id, danger) => `Unit #${id} is using both channels for EmergencyMed. Entry requires danger of at least 0.72. The two-tick minimum commitment can keep it active as danger falls. Current danger is ${danger}.`,
+        whyRetreat: (id, danger) => `Unit #${id} tries to move toward a safer open neighbor. Danger is sampled again after movement, so it can already be low (${danger}).`,
+        whyPatrol: (id, danger) => `Unit #${id} patrols near its home waypoint. Patrol drive rises as danger falls. Current danger is ${danger}.`,
         detHeading: "Rollback Proof, Cross-ISA Parity & 10k Stress",
         statTick: "Tick",
         statUnits: "Units",
         statLeases: "Cover Leases",
         statEvents: "Intent Edges",
-        parityIdle: "Click \"Rollback 6 Ticks & Replay\" to test real Tile-CoW joint restore, or click \"Verify Tick 12 Cross-ISA Parity\" to compare WASM128 vs native AVX2/NEON.",
-        parityRbOk: (from, to) => `LIVE TILE-COW ROLLBACK & REPLAY BIT-EXACT ✓\nRewound Tick ${from} → ${to} (KrisixSnapshot + GridSnapshot) and replayed cleanly: Core & Grid BLAKE3 100% identical!`,
+        parityIdle: "Click \"Rollback 6 Ticks & Replay\" to test real Tile-CoW joint restore, or click \"Verify Tick 12 Cross-ISA Parity\" to compare Wasm128 with the native reference.",
+        parityRbOk: (from, to) => `LIVE TILE-COW ROLLBACK & REPLAY BIT-EXACT ✓\nRewound Tick ${from} → ${to} (KrisixSnapshot + GridSnapshot) and replayed cleanly: Core and Grid digests and all unit kinematics match.`,
         parityRbErr: (from, to) => `ROLLBACK MISMATCH ✗ (${from} → ${to})`,
-        parityTick12Ok: (c, g) => `CROSS-ISA PARITY MATCH ✓ (Tick 12)\nBrowser Wasm128 == Native AVX2 / NEON | Core=${c} | Grid=${g}`,
+        parityTick12Ok: (c, g) => `CROSS-ISA PARITY MATCH ✓ (Tick 12)\nBrowser Wasm128 == Native reference | Core=${c} | Grid=${g}`,
         parityTick12Err: (gc, ec, gg, eg) => `CROSS-ISA MISMATCH ✗\nCore got=${gc} exp=${ec} | Grid got=${gg} exp=${eg}`,
         rtsIdle: "Click \"Run 10,000-Unit RTS (2 ticks)\" to benchmark 10,000 agents in-browser and verify bit-exact parity.",
         rtsDone: (ms, got, exp, ok) => `[10,000-Unit RTS · 2 ticks] ${ms} ms (${(ms / 2).toFixed(2)} ms/tick)\ncore_digest = ${got} | native_ref = ${exp} → ${ok ? "MATCH ✓" : "MISMATCH ✗"}`,
@@ -580,7 +573,7 @@
         modeInspect: "点击选中单位",
         modeFlare: "点击空投威胁热斑",
         modeWall: "点击开关掩体墙",
-        hintInspect: "点击地图上任意单位（#1–#12），右侧实时拆解它的 IAUS 评分与决策原因。",
+        hintInspect: "点击地图上任意单位（#1–#12），查看已提交动作和实时掩体吸引力。条形图显示加权和迟滞调整前的采样值。",
         hintFlare: "点击任意空地空投威胁热点：亲眼看热力绕墙扩散（绝不穿墙），附近单位立即抢掩体、撤离或触发双手急救！",
         hintWall: "点击任意非掩体格即可实时修建/拆除零穿透 Neumann 掩体墙。",
         legDrone: "敌方威胁无人机",
@@ -610,31 +603,24 @@
         },
         ch0CoverLabel: (slot, rem) => `占领掩体 C${slot}（独占租约剩 ${rem} 帧）`,
         ch1Preempted: "被双手动作 0b11 原子抢占",
-        coverBarLabel: (s) => `掩体 C${s} 综合效用分`,
+        coverBarLabel: (s) => `C${s} 实时吸引力`,
         tagOwnedBySelf: "已由本单位独占租用 ✓",
         tagHeldByOther: (owner) => `配额已满（#${owner} 独占中）`,
         tagOpen: "空闲可抢",
-        whyCover: (id, slot, rem, danger) => `单位 #${id} 采样脚下危险度 ${danger}，在独占配额池 QuotaPool 中赢得掩体 C${slot} 租约（剩余 ${rem} 帧），并受迟滞（Hysteresis）保护防止来回抖动。`,
-        whyMed: (id, danger) => `极高危险警报（${danger} ≥ 0.70）！单位 #${id} 触发优先级 14 的双手急救（ResourceMask 0b11），原子同时抢占通道 0 走位与通道 1 武器。`,
-        whyRetreat: (id, danger, occupied) =>
-          Number(danger) < 0.05
-            ? `单位 #${id} 刚沿危险场负梯度脱离热区（当前格危险度 ${danger}），迟滞保护（Hysteresis）维持撤离状态防止在边界来回抖动。`
-            : occupied >= 4
-              ? `单位 #${id} 处于高危区（${danger}），且 4 个独占掩体均已被更高分队友占满——正沿 ChunkedGridField 危险场负梯度向安全区撤离。`
-              : `单位 #${id} 处于高危区（${danger}）：高分安全掩体已被队友占满，剩余空掩体因靠近威胁或距离过远导致效用分低于直接撤离——正沿 ChunkedGridField 危险场负梯度向安全区撤离。`,
-        whyPatrol: (id, danger, occupied) =>
-          occupied >= 4
-            ? `脚下环境安全（危险度 ${danger}），4 个掩体正由更靠近威胁的队友防守——单位 #${id} 在责任侧翼巡逻警戒。`
-            : `脚下环境安全（危险度 ${danger}），周围更优掩体已有队友防守——单位 #${id} 在责任侧翼巡逻警戒。`,
+        whyIdle: (id) => `单位 #${id} 本帧待命，移动通道没有已提交的动作。`,
+        whyCover: (id, slot, rem, danger) => `单位 #${id} 独占掩体 C${slot}，租约剩余 ${rem} 帧。当前危险度为 ${danger}。选择掩体时还会考虑权重和迟滞。`,
+        whyMed: (id, danger) => `单位 #${id} 正占用两个通道进行紧急急救。启动阈值为 0.72，最短承诺期为 2 帧，危险度下降后仍可能继续。当前危险度为 ${danger}。`,
+        whyRetreat: (id, danger) => `单位 #${id} 尝试朝危险度更低的相邻空地撤离。移动后会重新采样，当前格的危险度（${danger}）可能已经降低。`,
+        whyPatrol: (id, danger) => `单位 #${id} 在初始位置附近巡逻。危险度越低，巡逻意愿越强。当前危险度为 ${danger}。`,
         detHeading: "真实回滚验证、跨指令集一致性与 10k 压测",
         statTick: "当前帧",
         statUnits: "存活单位",
         statLeases: "掩体租约",
         statEvents: "意图事件",
-        parityIdle: "点击「回滚 6 帧并重演」亲测真实 Tile-CoW 联合快照恢复，或点击「校验第 12 帧跨平台一致性」比对浏览器与原生 AVX2/NEON 摘要。",
-        parityRbOk: (from, to) => `真实 Tile-CoW 回滚并重演逐比特一致 ✓\n已从第 ${from} 帧联合回退至第 ${to} 帧（KrisixSnapshot + GridSnapshot）并完整重演：Core 与 Grid 的 BLAKE3 摘要 100% 一致！`,
+        parityIdle: "点击「回滚 6 帧并重演」亲测真实 Tile-CoW 联合快照恢复，或点击「校验第 12 帧跨平台一致性」比对浏览器与原生参考摘要。",
+        parityRbOk: (from, to) => `真实 Tile-CoW 回滚并重演逐比特一致 ✓\n已从第 ${from} 帧联合回退至第 ${to} 帧（KrisixSnapshot + GridSnapshot）并完整重演：Core 和 Grid 摘要、所有单位的运动状态均逐比特一致。`,
         parityRbErr: (from, to) => `回滚重演不匹配 ✗（${from} → ${to}）`,
-        parityTick12Ok: (c, g) => `跨指令集逐比特一致性通过 ✓（第 12 帧）\n浏览器 Wasm128 == 原生 AVX2 / NEON | Core=${c} | Grid=${g}`,
+        parityTick12Ok: (c, g) => `跨指令集逐比特一致性通过 ✓（第 12 帧）\n浏览器 Wasm128 == 原生参考摘要 | Core=${c} | Grid=${g}`,
         parityTick12Err: (gc, ec, gg, eg) => `跨指令集不一致 ✗\nCore 实际=${gc} 期望=${ec} | Grid 实际=${gg} 期望=${eg}`,
         rtsIdle: "点击「运行 10,000 单位 RTS（2 帧）」实测浏览器内 1 万单位决策吞吐与原生一致性。",
         rtsDone: (ms, got, exp, ok) => `[10,000 单位 RTS · 2 帧] 耗时 ${ms} ms（约 ${(ms / 2).toFixed(2)} ms/帧）\ncore_digest = ${got} | 原生参考 = ${exp} → ${ok ? "一致 ✓" : "不匹配 ✗"}`,
@@ -740,17 +726,25 @@
     el("lang-zh").onclick = () => { lang = "zh"; try { localStorage.setItem("krisix_lang", "zh"); } catch (_) {} applyI18n(); };
 
     function readState() {
-      const mem = wasm.memory.buffer;
+      // Resolve every export before borrowing views. A WASM call can grow memory.
       const dim = wasm.krisix_wasm_grid_dim();
-      const cells = new Float32Array(mem, wasm.krisix_wasm_grid_cells_ptr(), dim * dim);
-      const walls = new Uint8Array(mem, wasm.krisix_wasm_grid_walls_ptr(), dim * dim);
       const nUnits = wasm.krisix_wasm_unit_count();
-      const units = new Uint32Array(mem, wasm.krisix_wasm_units_ptr(), nUnits * UNIT_STRIDE);
-      const summary = new Uint32Array(mem, wasm.krisix_wasm_summary_ptr(), 9);
-      const coreBytes = new Uint8Array(mem, wasm.krisix_wasm_core_digest_ptr(), 32);
-      const gridBytes = new Uint8Array(mem, wasm.krisix_wasm_grid_digest_ptr(), 32);
+      const cellsPtr = wasm.krisix_wasm_grid_cells_ptr();
+      const wallsPtr = wasm.krisix_wasm_grid_walls_ptr();
+      const unitsPtr = wasm.krisix_wasm_units_ptr();
+      const summaryPtr = wasm.krisix_wasm_summary_ptr();
+      const corePtr = wasm.krisix_wasm_core_digest_ptr();
+      const gridPtr = wasm.krisix_wasm_grid_digest_ptr();
+      const tracePtr = wasm.krisix_wasm_trace_ptr();
       const traceLen = wasm.krisix_wasm_trace_len();
-      const traceStr = new TextDecoder().decode(new Uint8Array(mem, wasm.krisix_wasm_trace_ptr(), traceLen)).trim();
+      const mem = wasm.memory.buffer;
+      const cells = new Float32Array(mem, cellsPtr, dim * dim);
+      const walls = new Uint8Array(mem, wallsPtr, dim * dim);
+      const units = new Uint32Array(mem, unitsPtr, nUnits * UNIT_STRIDE);
+      const summary = new Uint32Array(mem, summaryPtr, 9);
+      const coreBytes = new Uint8Array(mem, corePtr, 32);
+      const gridBytes = new Uint8Array(mem, gridPtr, 32);
+      const traceStr = new TextDecoder().decode(new Uint8Array(mem, tracePtr, traceLen)).trim();
       return { dim, cells, walls, nUnits, units, summary, coreBytes, gridBytes, traceStr };
     }
 
@@ -966,7 +960,7 @@
       const ch0Rem = st.units[base + 5];
       const ch1Act = st.units[base + 6];
       const mask = st.units[base + 7];
-      const danger = (st.units[base + 8] / 1000).toFixed(2);
+      const danger = (st.units[base + 8] / 1000).toFixed(3);
       const cScores = [st.units[base + 9], st.units[base + 10], st.units[base + 11], st.units[base + 12]];
 
       const slotOwners = new Map();
@@ -1023,12 +1017,12 @@
         list.appendChild(row);
       }
 
-      const occupiedCount = slotOwners.size;
       el("u-why").textContent =
+        ch0Act === 0 ? t.whyIdle(id) :
         ch0Act === 4 ? t.whyMed(id, danger) :
         ch0Act === 1 ? t.whyCover(id, ch0Slot, ch0Rem, danger) :
-        ch0Act === 2 ? t.whyRetreat(id, danger, occupiedCount) :
-        t.whyPatrol(id, danger, occupiedCount);
+        ch0Act === 2 ? t.whyRetreat(id, danger) :
+        t.whyPatrol(id, danger);
     }
 
     function renderAll() {
@@ -1073,7 +1067,7 @@
         el("rts-box").textContent = t.rtsDone(lastRts.ms, lastRts.got, lastRts.exp, lastRts.ok);
       }
       if (lastTiming) {
-        el("step-ms").textContent = lastTiming.batch
+        el("step-ms").textContent = lastTiming.batch !== null
           ? t.fmtBatchMs(lastTiming.batch, lastTiming.ms)
           : t.fmtStepMs(lastTiming.ms);
       } else {
@@ -1155,7 +1149,9 @@
       stopPlay();
       const t0 = performance.now();
       wasm.krisix_wasm_rollback_replay(6);
-      lastTiming = { batch: 6, ms: (performance.now() - t0).toFixed(2) };
+      const ms = (performance.now() - t0).toFixed(2);
+      const { summary: { 7: rbFrom, 8: rbTo } } = readState();
+      lastTiming = { batch: rbFrom - rbTo, ms };
       renderAll();
     };
 
