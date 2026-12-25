@@ -12,10 +12,11 @@ use alloc::{
 };
 use core::fmt::{self, Write};
 use krisix::{
-    identity::{ActionId, CellKey, PoolId, ScopeId, SlotId, TargetKey},
+    identity::{ActionId, PoolId, ScopeId, TargetKey},
     snapshot::CanonicalHasher,
     wire::{
         EnvelopeView, KRISIXCP_MAGIC, SectionEntry, SectionKind as Kind, WireError, WireLimits,
+        WireReader as Reader,
     },
 };
 
@@ -298,7 +299,7 @@ pub fn diff_checkpoints(
             truncated_count: 0,
         };
         let mut w = Walk {
-            readers: payloads.map(Reader),
+            inputs: payloads,
             enabled: [true; 2],
             report: &mut section,
             prefix: String::new(),
@@ -323,9 +324,9 @@ pub fn diff_checkpoints(
             // Walk only the supported side. The mismatch already counts as one change.
             w.silent = true;
             w.enabled = versions.map(|v| v == Some(1));
-            for (reader, enabled) in w.readers.iter_mut().zip(w.enabled) {
+            for (input, enabled) in w.inputs.iter_mut().zip(w.enabled) {
                 if !enabled {
-                    *reader = Reader(&[]);
+                    *input = &[];
                 }
             }
         }
@@ -344,7 +345,7 @@ pub fn diff_checkpoints(
             (Kind::HTN_PLANNER, true) => w.planner()?,
             #[cfg(feature = "htn")]
             (Kind::HTN_PLANNER_SET, true) => w.planner_set()?,
-            _ if w.silent => w.readers = [Reader(&[]); 2],
+            _ if w.silent => w.inputs = [&[]; 2],
             _ => {
                 w.report.comparison = SectionComparison::RawBytes;
                 w.raw();
@@ -396,85 +397,37 @@ enum Value {
     Target(TargetKey),
 }
 
-#[derive(Clone, Copy)]
-struct Reader<'a>(&'a [u8]);
-impl<'a> Reader<'a> {
-    fn take(&mut self, n: usize) -> ResultWire<&'a [u8]> {
-        let (bytes, rest) = self.0.split_at_checked(n).ok_or(WireError::OutOfBounds)?;
-        self.0 = rest;
-        Ok(bytes)
-    }
-    fn bytes<const N: usize>(&mut self) -> ResultWire<[u8; N]> {
-        self.take(N)?.try_into().map_err(|_| WireError::OutOfBounds)
-    }
-    fn u8(&mut self) -> ResultWire<u8> {
-        Ok(self.bytes::<1>()?[0])
-    }
-    fn u16(&mut self) -> ResultWire<u16> {
-        Ok(u16::from_le_bytes(self.bytes()?))
-    }
-    fn u32(&mut self) -> ResultWire<u32> {
-        Ok(u32::from_le_bytes(self.bytes()?))
-    }
-    fn i32(&mut self) -> ResultWire<i32> {
-        Ok(i32::from_le_bytes(self.bytes()?))
-    }
-    fn u64(&mut self) -> ResultWire<u64> {
-        Ok(u64::from_le_bytes(self.bytes()?))
-    }
-    fn digest(&mut self) -> ResultWire<Digest> {
-        Ok(Digest(self.bytes()?))
-    }
-    fn float(&mut self) -> ResultWire<Float> {
-        Ok(Float(self.u32()?))
-    }
-    #[cfg(feature = "spatial")]
-    fn float64(&mut self) -> ResultWire<Float64> {
-        Ok(Float64(self.u64()?))
-    }
-    fn flag(&mut self) -> ResultWire<bool> {
-        match self.u8()? {
-            0 => Ok(false),
-            1 => Ok(true),
-            _ => Err(WireError::InvalidFlags),
-        }
-    }
-    fn optional<T>(&mut self, read: fn(&mut Self) -> ResultWire<T>) -> ResultWire<Option<T>> {
-        self.flag()?.then(|| read(self)).transpose()
-    }
-    fn cell(&mut self) -> ResultWire<CellKey> {
-        Ok(CellKey {
-            chunk_x: self.i32()?,
-            chunk_y: self.i32()?,
-            floor: self.u16()?,
-            local_x: self.u16()?,
-            local_y: self.u16()?,
-        })
-    }
-    fn target(&mut self) -> ResultWire<TargetKey> {
-        Ok(match self.u8()? {
-            0 => TargetKey::None,
-            1 => TargetKey::Entity(self.u64()?),
-            2 => TargetKey::Cell(self.cell()?),
-            3 => TargetKey::Slot(SlotId(self.u32()?)),
-            _ => return Err(WireError::InvalidFlags),
-        })
-    }
-    fn value(&mut self) -> ResultWire<Value> {
-        Ok(match self.u8()? {
-            0 => Value::Bool(self.flag()?),
-            1 => Value::Int(self.i32()?),
-            2 => Value::Score(self.float()?),
-            3 => Value::Target(self.target()?),
-            _ => return Err(WireError::InvalidFlags),
-        })
-    }
-    fn label(&mut self, labels: &[&'static str]) -> ResultWire<&'static str> {
-        labels
-            .get(self.u8()? as usize)
-            .copied()
-            .ok_or(WireError::InvalidFlags)
-    }
+fn digest(r: &mut Reader<'_>) -> ResultWire<Digest> {
+    r.hash32().map(Digest)
+}
+
+// Compare the exact wire bits, including noncanonical values in damaged checkpoints.
+fn float(r: &mut Reader<'_>) -> ResultWire<Float> {
+    r.u32().map(Float)
+}
+
+fn optional<'a, T>(
+    r: &mut Reader<'a>,
+    read: fn(&mut Reader<'a>) -> ResultWire<T>,
+) -> ResultWire<Option<T>> {
+    r.bool()?.then(|| read(r)).transpose()
+}
+
+fn value(r: &mut Reader<'_>) -> ResultWire<Value> {
+    Ok(match r.u8()? {
+        0 => Value::Bool(r.bool()?),
+        1 => Value::Int(r.i32()?),
+        2 => Value::Score(float(r)?),
+        3 => Value::Target(r.target()?),
+        _ => return Err(WireError::InvalidFlags),
+    })
+}
+
+fn label(r: &mut Reader<'_>, labels: &[&'static str]) -> ResultWire<&'static str> {
+    labels
+        .get(r.u8()? as usize)
+        .copied()
+        .ok_or(WireError::InvalidFlags)
 }
 
 struct Budget {
@@ -519,7 +472,8 @@ fn char_boundary(s: &str, mut end: usize) -> usize {
 // A disabled reader stays exactly where it is until its peer finishes the
 // optional field or unmatched record. Only retained differences own strings.
 struct Walk<'a, 'b, 'sym> {
-    readers: [Reader<'a>; 2],
+    // Keep unread slices so keyed records can be peeked without consuming either side.
+    inputs: [&'a [u8]; 2],
     enabled: [bool; 2],
     report: &'b mut SectionDiff,
     prefix: String,
@@ -536,13 +490,13 @@ fn present(pair: [Option<bool>; 2]) -> [bool; 2] {
 
 impl<'a> Walk<'a, '_, '_> {
     fn eof(&self) -> ResultWire {
-        if self.readers.iter().any(|r| !r.0.is_empty()) {
+        if self.inputs.iter().any(|r| !r.is_empty()) {
             return Err(WireError::OutOfBounds);
         }
         Ok(())
     }
     fn raw(&mut self) {
-        let payloads = self.readers.map(|r| Some(r.0));
+        let payloads = self.inputs.map(Some);
         self.compare(
             "length",
             payloads.map(|p| p.map(<[u8]>::len)),
@@ -553,7 +507,7 @@ impl<'a> Walk<'a, '_, '_> {
             hash.update(p);
             write!(out, "{:?}", Digest(hash.finalize()))
         });
-        self.readers = [Reader(&[]); 2];
+        self.inputs = [&[]; 2];
     }
     fn compare<T: PartialEq>(
         &mut self,
@@ -603,11 +557,15 @@ impl<'a> Walk<'a, '_, '_> {
         &mut self,
         decode: impl Fn(&mut Reader<'a>) -> ResultWire<T>,
     ) -> ResultWire<[Option<T>; 2]> {
-        let [l, r] = &mut self.readers;
-        Ok([
-            self.enabled[0].then(|| decode(l)).transpose()?,
-            self.enabled[1].then(|| decode(r)).transpose()?,
-        ])
+        let mut pair = [None, None];
+        for (i, input) in self.inputs.iter_mut().enumerate() {
+            if self.enabled[i] {
+                let mut reader = Reader::new(input);
+                pair[i] = Some(decode(&mut reader)?);
+                *input = &input[reader.pos()..];
+            }
+        }
+        Ok(pair)
     }
     fn field<T: Copy + fmt::Debug + Eq>(
         &mut self,
@@ -620,8 +578,8 @@ impl<'a> Walk<'a, '_, '_> {
     }
     fn count(&mut self, path: &str) -> ResultWire<Counts> {
         Ok(self
-            .field(path, Reader::u32)?
-            .map(|v| v.unwrap_or_default() as usize))
+            .field(path, Reader::count)?
+            .map(Option::unwrap_or_default))
     }
     fn action(&mut self) -> ResultWire {
         let symbols = self.symbols;
@@ -680,8 +638,7 @@ impl<'a> Walk<'a, '_, '_> {
             let mut ids = [None; 2];
             for i in 0..2 {
                 if remaining[i] > 0 {
-                    let mut reader = self.readers[i];
-                    ids[i] = Some(peek(&mut reader)?);
+                    ids[i] = Some(peek(&mut Reader::new(self.inputs[i]))?);
                 }
             }
             let id = ids

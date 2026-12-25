@@ -1,6 +1,21 @@
 //! Spatial v1 uses interleaved grid values and separate graph value arrays.
 use super::*;
+use krisix::identity::CellKey;
 use krisix_spatial::{FieldLayoutSkew, grid::GridConfig, wire_section};
+
+fn float64(r: &mut Reader<'_>) -> ResultWire<Float64> {
+    r.u64().map(Float64)
+}
+
+fn cell(r: &mut Reader<'_>) -> ResultWire<CellKey> {
+    Ok(CellKey {
+        chunk_x: r.i32()?,
+        chunk_y: r.i32()?,
+        floor: r.u16()?,
+        local_x: r.u16()?,
+        local_y: r.u16()?,
+    })
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Geometry {
@@ -74,14 +89,14 @@ impl fmt::Display for Position {
 
 impl Walk<'_, '_, '_> {
     pub(super) fn grid(&mut self) -> ResultWire {
-        let hashes = self.field("config_hash", Reader::digest)?;
-        self.field("canonical_digest", Reader::digest)?;
+        let hashes = self.field("config_hash", digest)?;
+        self.field("canonical_digest", digest)?;
         self.field("revision", Reader::u64)?;
         self.field("origin.x", Reader::i32)?;
         self.field("origin.y", Reader::i32)?;
-        self.field("dirty", Reader::flag)?;
-        let slice = self.field("slice_in_progress", Reader::flag)?;
-        self.field("has_staged_commit", Reader::flag)?;
+        self.field("dirty", Reader::bool)?;
+        let slice = self.field("slice_in_progress", Reader::bool)?;
+        self.field("has_staged_commit", Reader::bool)?;
         let cursor = self.field("slice_cursor", Reader::u64)?;
         self.field("staged_completed_tick", Reader::u64)?;
         let masks = self.count("mask_len")?;
@@ -98,7 +113,7 @@ impl Walk<'_, '_, '_> {
         };
         for i in 0..self.extent(masks) {
             self.branch(masks.map(|n| i < n), |w| {
-                w.field(format_args!("wall[{}]", pos(i, true)), |r| Ok(!r.flag()?))?;
+                w.field(format_args!("wall[{}]", pos(i, true)), |r| Ok(!r.bool()?))?;
                 Ok(())
             })?;
         }
@@ -111,47 +126,47 @@ impl Walk<'_, '_, '_> {
             core::array::from_fn(|i| slice[i] == Some(true) && cursor[i] == Some(front[i] as u64));
         self.branch(in_portals, |w| {
             w.field("portal_cursor", Reader::u64)?;
-            w.field("portal_net", Reader::float64)?;
+            w.field("portal_net", float64)?;
             Ok(())
         })?;
         for i in 0..self.extent(front) {
             for (name, counts) in [("front", front), ("back", back)] {
                 self.branch(counts.map(|n| i < n), |w| {
-                    w.field(format_args!("{name}[{}]", pos(i, false)), Reader::float)?;
+                    w.field(format_args!("{name}[{}]", pos(i, false)), float)?;
                     Ok(())
                 })?;
             }
         }
         let portals = self.count("portal_count")?;
         self.indexed("portal", portals, |w| {
-            w.field("from", Reader::cell)?;
-            w.field("to", Reader::cell)?;
-            w.field("weight", Reader::float)?;
+            w.field("from", cell)?;
+            w.field("to", cell)?;
+            w.field("weight", float)?;
             Ok(())
         })
     }
     pub(super) fn graph(&mut self) -> ResultWire {
-        self.field("topology_hash", Reader::digest)?;
-        self.field("canonical_digest", Reader::digest)?;
+        self.field("topology_hash", digest)?;
+        self.field("canonical_digest", digest)?;
         self.field("revision", Reader::u64)?;
-        self.field("dirty", Reader::flag)?;
-        self.field("slice_in_progress", Reader::flag)?;
+        self.field("dirty", Reader::bool)?;
+        self.field("slice_in_progress", Reader::bool)?;
         self.field("slice_cursor", Reader::u64)?;
         self.field("slice_edge_cursor", Reader::u64)?;
-        self.field("slice_w_sum", Reader::float64)?;
-        self.field("slice_val_sum", Reader::float64)?;
-        self.field("slice_any_diff", Reader::flag)?;
-        self.field("has_staged_commit", Reader::flag)?;
+        self.field("slice_w_sum", float64)?;
+        self.field("slice_val_sum", float64)?;
+        self.field("slice_any_diff", Reader::bool)?;
+        self.field("has_staged_commit", Reader::bool)?;
         self.field("staged_completed_tick", Reader::u64)?;
         let nodes = self.count("node_count")?;
-        self.sequence("open_nodes", nodes, Reader::flag)?;
+        self.sequence("open_nodes", nodes, Reader::bool)?;
         let front = self.count("val_count")?;
         let back = self.count("back_count")?;
-        self.sequence("front", front, Reader::float)?;
-        self.sequence("back", back, Reader::float)
+        self.sequence("front", front, float)?;
+        self.sequence("back", back, float)
     }
     pub(super) fn eqs(&mut self) -> ResultWire {
-        self.field("canonical_digest", Reader::digest)?;
+        self.field("canonical_digest", digest)?;
         self.field("max_queries", Reader::u32)?;
         self.field("max_top_k", Reader::u32)?;
         self.field("next_query_id", Reader::u64)?;
@@ -161,7 +176,7 @@ impl Walk<'_, '_, '_> {
             w.read(Reader::u64)?;
             w.field("agent", Reader::u64)?;
             let status = w.field("status", |r| {
-                r.label(&["InProgress", "Ready", "Stale", "Failed"])
+                label(r, &["InProgress", "Ready", "Stale", "Failed"])
             })?;
             w.field("source_id", Reader::u64)?;
             w.field("source_revision", Reader::u64)?;
@@ -172,7 +187,7 @@ impl Walk<'_, '_, '_> {
                 .map(|v| usize::from(v.unwrap_or_default()));
             w.field("restarts_used", Reader::u16)?;
             let policy = w.field("restart_policy", |r| {
-                r.label(&["RestartOnChange", "FailOnChange"])
+                label(r, &["RestartOnChange", "FailOnChange"])
             })?;
             w.branch(policy.map(|p| p == Some("RestartOnChange")), |w| {
                 w.field("max_restarts", Reader::u16)?;
@@ -181,12 +196,12 @@ impl Walk<'_, '_, '_> {
             w.field("deadline", Reader::u64)?;
             w.field("completed_at_tick", Reader::u64)?;
             w.branch(status.map(|s| s == Some("Ready")), |w| {
-                w.field("visible", Reader::flag)?;
+                w.field("visible", Reader::bool)?;
                 Ok(())
             })?;
             w.indexed("top_k", k, |w| {
                 w.field("target", Reader::target)?;
-                w.field("score", Reader::float)?;
+                w.field("score", float)?;
                 Ok(())
             })
         })

@@ -7,14 +7,12 @@
 use alloc::vec::Vec;
 
 use krisix::{
-    identity::{
-        ActionId, ActivationId, AgentId, CellKey, ChannelId, ExecutionId, SlotId, TargetKey,
-    },
+    identity::{ActionId, ActivationId, AgentId, ChannelId, ExecutionId},
     intent::FeedbackKey,
     score::NormalizedScore,
     snapshot::CanonicalHasher,
     tick::Tick,
-    wire::WireError,
+    wire::{WireError, WireReader, WireWriter},
 };
 
 #[cfg(feature = "alloc")]
@@ -34,267 +32,141 @@ use crate::{
 /// Frozen HTN wire schema version for `HTN_DOMAIN`, `HTN_PLANNER` and `HTN_PLANNER_SET`.
 pub const HTN_SCHEMA_VERSION: u16 = 1;
 
-struct ByteWriter<'a> {
-    dst: Option<&'a mut [u8]>,
-    pos: usize,
-}
-
-impl<'a> ByteWriter<'a> {
-    fn sizing() -> Self {
-        Self { dst: None, pos: 0 }
-    }
-    fn writing(dst: &'a mut [u8]) -> Self {
-        Self {
-            dst: Some(dst),
-            pos: 0,
+fn write_fact_value(w: &mut WireWriter<'_>, v: FactValue) -> Result<(), WireError> {
+    match v {
+        FactValue::Bool(b) => {
+            w.u8(0)?;
+            w.bool(b)
         }
-    }
-    fn bytes(&mut self, src: &[u8]) -> Result<(), HtnError> {
-        let end = self
-            .pos
-            .checked_add(src.len())
-            .ok_or(HtnError::Wire(WireError::Overflow))?;
-        if let Some(dst) = self.dst.as_deref_mut() {
-            let s = dst
-                .get_mut(self.pos..end)
-                .ok_or(HtnError::Wire(WireError::OutOfBounds))?;
-            s.copy_from_slice(src);
+        FactValue::Integer(i) => {
+            w.u8(1)?;
+            w.i32(i)
         }
-        self.pos = end;
-        Ok(())
-    }
-    fn u8(&mut self, v: u8) -> Result<(), HtnError> {
-        self.bytes(&[v])
-    }
-    fn bool(&mut self, v: bool) -> Result<(), HtnError> {
-        self.u8(u8::from(v))
-    }
-    fn u16(&mut self, v: u16) -> Result<(), HtnError> {
-        self.bytes(&v.to_le_bytes())
-    }
-    fn u32(&mut self, v: u32) -> Result<(), HtnError> {
-        self.bytes(&v.to_le_bytes())
-    }
-    fn i32(&mut self, v: i32) -> Result<(), HtnError> {
-        self.bytes(&v.to_le_bytes())
-    }
-    fn u64(&mut self, v: u64) -> Result<(), HtnError> {
-        self.bytes(&v.to_le_bytes())
-    }
-    fn target(&mut self, tk: TargetKey) -> Result<(), HtnError> {
-        match tk {
-            TargetKey::None => self.u8(0),
-            TargetKey::Entity(id) => {
-                self.u8(1)?;
-                self.u64(id)
-            }
-            TargetKey::Cell(c) => {
-                self.u8(2)?;
-                self.i32(c.chunk_x)?;
-                self.i32(c.chunk_y)?;
-                self.u16(c.floor)?;
-                self.u16(c.local_x)?;
-                self.u16(c.local_y)
-            }
-            TargetKey::Slot(s) => {
-                self.u8(3)?;
-                self.u32(s.0)
-            }
+        FactValue::Score(s) => {
+            w.u8(2)?;
+            w.u32(s.to_bits())
         }
-    }
-    fn fact_value(&mut self, v: FactValue) -> Result<(), HtnError> {
-        match v {
-            FactValue::Bool(b) => {
-                self.u8(0)?;
-                self.bool(b)
-            }
-            FactValue::Integer(i) => {
-                self.u8(1)?;
-                self.i32(i)
-            }
-            FactValue::Score(s) => {
-                self.u8(2)?;
-                self.u32(s.to_bits())
-            }
-            FactValue::Target(t) => {
-                self.u8(3)?;
-                self.target(t)
-            }
+        FactValue::Target(t) => {
+            w.u8(3)?;
+            w.target(t)
         }
-    }
-    fn plan_step(&mut self, s: PlanStep) -> Result<(), HtnError> {
-        self.u16(s.task.0)?;
-        self.u16(s.action.0)?;
-        self.target(s.target)
-    }
-    fn stack_task(&mut self, st: StackTask) -> Result<(), HtnError> {
-        self.u16(st.task.0)?;
-        self.u16(st.depth)
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-struct ByteReader<'a> {
-    src: &'a [u8],
-    pos: usize,
+fn write_plan_step(w: &mut WireWriter<'_>, s: PlanStep) -> Result<(), WireError> {
+    w.u16(s.task.0)?;
+    w.u16(s.action.0)?;
+    w.target(s.target)
 }
 
-impl<'a> ByteReader<'a> {
-    fn new(src: &'a [u8]) -> Self {
-        Self { src, pos: 0 }
-    }
-    fn bytes(&mut self, len: usize) -> Result<&'a [u8], HtnError> {
-        let end = self
-            .pos
-            .checked_add(len)
-            .ok_or(HtnError::Wire(WireError::Overflow))?;
-        let slice = self
-            .src
-            .get(self.pos..end)
-            .ok_or(HtnError::Wire(WireError::OutOfBounds))?;
-        self.pos = end;
-        Ok(slice)
-    }
-    fn take<const N: usize>(&mut self) -> Result<[u8; N], HtnError> {
-        let mut out = [0u8; N];
-        out.copy_from_slice(self.bytes(N)?);
-        Ok(out)
-    }
-    fn hashed_count(&mut self, h: &mut CanonicalHasher) -> Result<usize, HtnError> {
-        let n = self.u32()?;
-        h.update(&u64::from(n).to_le_bytes());
-        Ok(n as usize)
-    }
-    fn hashed_u16(&mut self, h: &mut CanonicalHasher) -> Result<u16, HtnError> {
-        let v = self.u16()?;
-        h.update(&v.to_le_bytes());
-        Ok(v)
-    }
-    fn hashed_fact_value(&mut self, h: &mut CanonicalHasher) -> Result<FactValue, HtnError> {
-        let v = self.fact_value()?;
-        hash_fact_value(v, h);
-        Ok(v)
-    }
-    fn hashed_plan_step(&mut self, h: &mut CanonicalHasher) -> Result<PlanStep, HtnError> {
-        let v = self.plan_step()?;
-        hash_plan_step(v, h);
-        Ok(v)
-    }
-    fn hashed_stack_task(&mut self, h: &mut CanonicalHasher) -> Result<StackTask, HtnError> {
-        let v = self.stack_task()?;
-        h.update(&v.task.0.to_le_bytes());
-        h.update(&v.depth.to_le_bytes());
-        Ok(v)
-    }
-    fn items<T>(
-        &mut self,
-        len: usize,
-        dst: Option<&mut [T]>,
-        mut read: impl FnMut(&mut Self) -> Result<T, HtnError>,
-    ) -> Result<(), HtnError> {
-        if let Some(dst) = dst {
-            for item in dst.get_mut(..len).ok_or(HtnError::InvalidLimits)? {
-                *item = read(self)?;
-            }
-        } else {
-            for _ in 0..len {
-                read(self)?;
-            }
+fn write_stack_task(w: &mut WireWriter<'_>, st: StackTask) -> Result<(), WireError> {
+    w.u16(st.task.0)?;
+    w.u16(st.depth)
+}
+
+fn hashed_count(r: &mut WireReader<'_>, h: &mut CanonicalHasher) -> Result<usize, HtnError> {
+    let n = r.count()?;
+    h.update(&(n as u64).to_le_bytes());
+    Ok(n)
+}
+
+fn hashed_u16(r: &mut WireReader<'_>, h: &mut CanonicalHasher) -> Result<u16, HtnError> {
+    let v = r.u16()?;
+    h.update(&v.to_le_bytes());
+    Ok(v)
+}
+
+fn hashed_fact_value(
+    r: &mut WireReader<'_>,
+    h: &mut CanonicalHasher,
+) -> Result<FactValue, HtnError> {
+    let v = read_fact_value(r)?;
+    hash_fact_value(v, h);
+    Ok(v)
+}
+
+fn hashed_plan_step(r: &mut WireReader<'_>, h: &mut CanonicalHasher) -> Result<PlanStep, HtnError> {
+    let v = read_plan_step(r)?;
+    hash_plan_step(v, h);
+    Ok(v)
+}
+
+fn hashed_stack_task(
+    r: &mut WireReader<'_>,
+    h: &mut CanonicalHasher,
+) -> Result<StackTask, HtnError> {
+    let v = read_stack_task(r)?;
+    h.update(&v.task.0.to_le_bytes());
+    h.update(&v.depth.to_le_bytes());
+    Ok(v)
+}
+
+fn read_items<T>(
+    r: &mut WireReader<'_>,
+    len: usize,
+    dst: Option<&mut [T]>,
+    mut read: impl FnMut(&mut WireReader<'_>) -> Result<T, HtnError>,
+) -> Result<(), HtnError> {
+    if let Some(dst) = dst {
+        for item in dst.get_mut(..len).ok_or(HtnError::InvalidLimits)? {
+            *item = read(r)?;
         }
-        Ok(())
-    }
-    fn ensure_eof(&self) -> Result<(), HtnError> {
-        if self.pos == self.src.len() {
-            Ok(())
-        } else {
-            Err(HtnError::Wire(WireError::OutOfBounds))
+    } else {
+        for _ in 0..len {
+            read(r)?;
         }
     }
-    fn u8(&mut self) -> Result<u8, HtnError> {
-        Ok(self.take::<1>()?[0])
+    Ok(())
+}
+
+fn read_score(r: &mut WireReader<'_>) -> Result<NormalizedScore, HtnError> {
+    let value = r.canon_nonneg_f32().map_err(|err| match err {
+        WireError::InvalidFlags => HtnError::InvalidFact,
+        other => HtnError::Wire(other),
+    })?;
+    NormalizedScore::try_new(value).map_err(|_| HtnError::InvalidFact)
+}
+
+fn read_fact_value(r: &mut WireReader<'_>) -> Result<FactValue, HtnError> {
+    match r.u8()? {
+        0 => Ok(FactValue::Bool(r.bool()?)),
+        1 => Ok(FactValue::Integer(r.i32()?)),
+        2 => Ok(FactValue::Score(read_score(r)?)),
+        3 => Ok(FactValue::Target(r.target()?)),
+        _ => Err(HtnError::Wire(WireError::InvalidFlags)),
     }
-    fn bool(&mut self) -> Result<bool, HtnError> {
-        match self.u8()? {
-            0 => Ok(false),
-            1 => Ok(true),
-            _ => Err(HtnError::Wire(WireError::InvalidFlags)),
-        }
-    }
-    fn u16(&mut self) -> Result<u16, HtnError> {
-        Ok(u16::from_le_bytes(self.take::<2>()?))
-    }
-    fn u32(&mut self) -> Result<u32, HtnError> {
-        Ok(u32::from_le_bytes(self.take::<4>()?))
-    }
-    fn i32(&mut self) -> Result<i32, HtnError> {
-        Ok(i32::from_le_bytes(self.take::<4>()?))
-    }
-    fn u64(&mut self) -> Result<u64, HtnError> {
-        Ok(u64::from_le_bytes(self.take::<8>()?))
-    }
-    fn score(&mut self) -> Result<NormalizedScore, HtnError> {
-        let bits = self.u32()?;
-        let s =
-            NormalizedScore::try_new(f32::from_bits(bits)).map_err(|_| HtnError::InvalidFact)?;
-        if s.to_bits() != bits {
-            return Err(HtnError::InvalidFact);
-        }
-        Ok(s)
-    }
-    fn target(&mut self) -> Result<TargetKey, HtnError> {
-        match self.u8()? {
-            0 => Ok(TargetKey::None),
-            1 => Ok(TargetKey::Entity(self.u64()?)),
-            2 => Ok(TargetKey::Cell(CellKey {
-                chunk_x: self.i32()?,
-                chunk_y: self.i32()?,
-                floor: self.u16()?,
-                local_x: self.u16()?,
-                local_y: self.u16()?,
-            })),
-            3 => Ok(TargetKey::Slot(SlotId(self.u32()?))),
-            _ => Err(HtnError::Wire(WireError::InvalidFlags)),
-        }
-    }
-    fn fact_value(&mut self) -> Result<FactValue, HtnError> {
-        match self.u8()? {
-            0 => Ok(FactValue::Bool(self.bool()?)),
-            1 => Ok(FactValue::Integer(self.i32()?)),
-            2 => Ok(FactValue::Score(self.score()?)),
-            3 => Ok(FactValue::Target(self.target()?)),
-            _ => Err(HtnError::Wire(WireError::InvalidFlags)),
-        }
-    }
-    fn plan_step(&mut self) -> Result<PlanStep, HtnError> {
-        Ok(PlanStep {
-            task: TaskId(self.u16()?),
-            action: ActionId(self.u16()?),
-            target: self.target()?,
-        })
-    }
-    fn stack_task(&mut self) -> Result<StackTask, HtnError> {
-        Ok(StackTask {
-            task: TaskId(self.u16()?),
-            depth: self.u16()?,
-        })
-    }
+}
+
+fn read_plan_step(r: &mut WireReader<'_>) -> Result<PlanStep, HtnError> {
+    Ok(PlanStep {
+        task: TaskId(r.u16()?),
+        action: ActionId(r.u16()?),
+        target: r.target()?,
+    })
+}
+
+fn read_stack_task(r: &mut WireReader<'_>) -> Result<StackTask, HtnError> {
+    Ok(StackTask {
+        task: TaskId(r.u16()?),
+        depth: r.u16()?,
+    })
 }
 
 // =========================================================================
 // KRISIXBN v1 — CompiledDomain payload codec
 // =========================================================================
 
-fn write_domain(domain: &CompiledDomain<'_>, w: &mut ByteWriter<'_>) -> Result<(), HtnError> {
-    w.bytes(&domain.hash())?;
+fn write_domain(domain: &CompiledDomain<'_>, w: &mut WireWriter<'_>) -> Result<(), HtnError> {
+    w.hash32(&domain.hash())?;
     let facts = domain.facts();
-    w.u32(u32::try_from(facts.len()).map_err(|_| HtnError::Wire(WireError::Overflow))?)?;
+    w.count(facts.len())?;
     for f in facts {
         w.u8(f.kind as u8)?;
-        w.fact_value(f.default)?;
+        write_fact_value(w, f.default)?;
     }
 
     let tasks = domain.tasks();
-    w.u32(u32::try_from(tasks.len()).map_err(|_| HtnError::Wire(WireError::Overflow))?)?;
+    w.count(tasks.len())?;
     for t in tasks {
         match *t {
             TaskDef::Compound {
@@ -338,7 +210,7 @@ fn write_domain(domain: &CompiledDomain<'_>, w: &mut ByteWriter<'_>) -> Result<(
     }
 
     let methods = domain.methods();
-    w.u32(u32::try_from(methods.len()).map_err(|_| HtnError::Wire(WireError::Overflow))?)?;
+    w.count(methods.len())?;
     for m in methods {
         w.u16(m.method_index)?;
         w.u32(m.precond_start)?;
@@ -348,24 +220,24 @@ fn write_domain(domain: &CompiledDomain<'_>, w: &mut ByteWriter<'_>) -> Result<(
     }
 
     let subtasks = domain.subtasks();
-    w.u32(u32::try_from(subtasks.len()).map_err(|_| HtnError::Wire(WireError::Overflow))?)?;
+    w.count(subtasks.len())?;
     for s in subtasks {
         w.u16(s.0)?;
     }
 
     let conds = domain.conditions();
-    w.u32(u32::try_from(conds.len()).map_err(|_| HtnError::Wire(WireError::Overflow))?)?;
+    w.count(conds.len())?;
     for c in conds {
         match *c {
             FactCondition::Eq { key, value } => {
                 w.u8(0)?;
                 w.u16(key.0)?;
-                w.fact_value(value)?;
+                write_fact_value(w, value)?;
             }
             FactCondition::Ne { key, value } => {
                 w.u8(1)?;
                 w.u16(key.0)?;
-                w.fact_value(value)?;
+                write_fact_value(w, value)?;
             }
             FactCondition::IntGte { key, min } => {
                 w.u8(2)?;
@@ -391,14 +263,14 @@ fn write_domain(domain: &CompiledDomain<'_>, w: &mut ByteWriter<'_>) -> Result<(
     }
 
     let effects = domain.effects();
-    w.u32(u32::try_from(effects.len()).map_err(|_| HtnError::Wire(WireError::Overflow))?)?;
+    w.count(effects.len())?;
     for e in effects {
         w.u16(e.key.0)?;
         w.u8(e.effect_type as u8)?;
         match e.op {
             FactEffectOp::Set(v) => {
                 w.u8(0)?;
-                w.fact_value(v)?;
+                write_fact_value(w, v)?;
             }
             FactEffectOp::AddInt(d) => {
                 w.u8(1)?;
@@ -411,9 +283,9 @@ fn write_domain(domain: &CompiledDomain<'_>, w: &mut ByteWriter<'_>) -> Result<(
 
 /// Exact encoded byte length of a `SectionKind::HTN_DOMAIN` payload.
 pub fn domain_payload_len(domain: &CompiledDomain<'_>) -> Result<usize, HtnError> {
-    let mut w = ByteWriter::sizing();
+    let mut w = WireWriter::sizing();
     write_domain(domain, &mut w)?;
-    Ok(w.pos)
+    Ok(w.finish())
 }
 
 /// Encode [CompiledDomain] into `dst` (zero-alloc).
@@ -421,20 +293,20 @@ pub fn encode_domain_payload(
     domain: &CompiledDomain<'_>,
     dst: &mut [u8],
 ) -> Result<usize, HtnError> {
-    let mut w = ByteWriter::writing(dst);
+    let mut w = WireWriter::writing(dst);
     write_domain(domain, &mut w)?;
-    Ok(w.pos)
+    Ok(w.finish())
 }
 
 /// Decode, validate, and bind an owned [CompiledDomain] from a `SectionKind::HTN_DOMAIN` payload.
 #[cfg(feature = "alloc")]
 pub fn decode_domain_payload_owned(payload: &[u8]) -> Result<CompiledDomain<'static>, HtnError> {
-    let mut r = ByteReader::new(payload);
-    let expected_hash = r.take::<32>()?;
+    let mut r = WireReader::new(payload);
+    let expected_hash = r.hash32()?;
 
-    let read_len = |r: &mut ByteReader<'_>, min_elem: usize| -> Result<usize, HtnError> {
-        let count = usize::try_from(r.u32()?).map_err(|_| HtnError::Wire(WireError::Overflow))?;
-        let rem = r.src.len().saturating_sub(r.pos);
+    let read_len = |r: &mut WireReader<'_>, min_elem: usize| -> Result<usize, HtnError> {
+        let count = r.count()?;
+        let rem = r.remaining();
         if count.saturating_mul(min_elem) > rem {
             return Err(HtnError::Wire(WireError::OutOfBounds));
         }
@@ -457,7 +329,7 @@ pub fn decode_domain_payload_owned(payload: &[u8]) -> Result<CompiledDomain<'sta
             3 => FactKind::Target,
             _ => return Err(HtnError::Wire(WireError::InvalidFlags)),
         };
-        let default = r.fact_value()?;
+        let default = read_fact_value(&mut r)?;
         facts.push(FactDef { kind, default });
     }
 
@@ -522,11 +394,11 @@ pub fn decode_domain_payload_owned(payload: &[u8]) -> Result<CompiledDomain<'sta
         let c = match r.u8()? {
             0 => FactCondition::Eq {
                 key: FactKey(r.u16()?),
-                value: r.fact_value()?,
+                value: read_fact_value(&mut r)?,
             },
             1 => FactCondition::Ne {
                 key: FactKey(r.u16()?),
-                value: r.fact_value()?,
+                value: read_fact_value(&mut r)?,
             },
             2 => FactCondition::IntGte {
                 key: FactKey(r.u16()?),
@@ -538,11 +410,11 @@ pub fn decode_domain_payload_owned(payload: &[u8]) -> Result<CompiledDomain<'sta
             },
             4 => FactCondition::ScoreGte {
                 key: FactKey(r.u16()?),
-                min: r.score()?,
+                min: read_score(&mut r)?,
             },
             5 => FactCondition::ScoreLte {
                 key: FactKey(r.u16()?),
-                max: r.score()?,
+                max: read_score(&mut r)?,
             },
             _ => return Err(HtnError::Wire(WireError::InvalidFlags)),
         };
@@ -559,7 +431,7 @@ pub fn decode_domain_payload_owned(payload: &[u8]) -> Result<CompiledDomain<'sta
             _ => return Err(HtnError::Wire(WireError::InvalidFlags)),
         };
         let op = match r.u8()? {
-            0 => FactEffectOp::Set(r.fact_value()?),
+            0 => FactEffectOp::Set(read_fact_value(&mut r)?),
             1 => FactEffectOp::AddInt(r.i32()?),
             _ => return Err(HtnError::Wire(WireError::InvalidFlags)),
         };
@@ -570,7 +442,7 @@ pub fn decode_domain_payload_owned(payload: &[u8]) -> Result<CompiledDomain<'sta
         });
     }
 
-    r.ensure_eof()?;
+    r.finish()?;
     let domain = CompiledDomain::bind_owned(DomainSpec {
         facts: &facts,
         tasks: &tasks,
@@ -589,12 +461,12 @@ pub fn decode_domain_payload_owned(payload: &[u8]) -> Result<CompiledDomain<'sta
 // KRISIXCP v1 — HtnPlanner portable checkpoint codec (via HtnSnapshot, zero-alloc!)
 // =========================================================================
 
-fn write_htn_checkpoint(snap: &HtnSnapshot<'_>, w: &mut ByteWriter<'_>) -> Result<(), HtnError> {
+fn write_htn_checkpoint(snap: &HtnSnapshot<'_>, w: &mut WireWriter<'_>) -> Result<(), HtnError> {
     if !snap.valid {
         return Err(HtnError::InvalidDomain);
     }
-    w.bytes(&snap.domain_hash)?;
-    w.bytes(&snap.canonical_digest)?;
+    w.hash32(&snap.domain_hash)?;
+    w.hash32(&snap.canonical_digest)?;
     w.u64(snap.agent.0)?;
     w.u16(snap.limits.max_depth)?;
     w.u32(snap.limits.max_frames)?;
@@ -604,19 +476,17 @@ fn write_htn_checkpoint(snap: &HtnSnapshot<'_>, w: &mut ByteWriter<'_>) -> Resul
     w.u32(snap.limits.max_undo_entries)?;
 
     let fact_count = snap.committed_facts.len();
-    w.u32(u32::try_from(fact_count).map_err(|_| HtnError::Wire(WireError::Overflow))?)?;
+    w.count(fact_count)?;
     for &v in snap.committed_facts.iter() {
-        w.fact_value(v)?;
+        write_fact_value(w, v)?;
     }
-
-    let to_u32 = |v: usize| u32::try_from(v).map_err(|_| HtnError::Wire(WireError::Overflow));
 
     // Active plan
     w.bool(snap.has_active_plan)?;
     if snap.has_active_plan {
         w.u16(snap.active_root.0)?;
-        w.u32(to_u32(snap.active_plan_len)?)?;
-        w.u32(to_u32(snap.active_cursor)?)?;
+        w.count(snap.active_plan_len)?;
+        w.count(snap.active_cursor)?;
         w.bool(snap.active_is_paused)?;
         w.bool(snap.active_step_key.is_some())?;
         if let Some(key) = snap.active_step_key {
@@ -627,16 +497,16 @@ fn write_htn_checkpoint(snap: &HtnSnapshot<'_>, w: &mut ByteWriter<'_>) -> Resul
         }
         w.bool(snap.active_invalidated_awaiting_settlement)?;
         for s in &snap.active_plan[..snap.active_plan_len] {
-            w.plan_step(*s)?;
+            write_plan_step(w, *s)?;
         }
-        w.u32(to_u32(snap.active_mtr_len)?)?;
+        w.count(snap.active_mtr_len)?;
         for &m in &snap.active_mtr[..snap.active_mtr_len] {
             w.u16(m)?;
         }
         if snap.active_is_paused {
-            w.u32(to_u32(snap.active_pause_tail_len)?)?;
+            w.count(snap.active_pause_tail_len)?;
             for st in &snap.active_pause_tail[..snap.active_pause_tail_len] {
-                w.stack_task(*st)?;
+                write_stack_task(w, *st)?;
             }
         }
     }
@@ -646,20 +516,20 @@ fn write_htn_checkpoint(snap: &HtnSnapshot<'_>, w: &mut ByteWriter<'_>) -> Resul
     if snap.has_staged_plan {
         w.u16(snap.staged_root.0)?;
         w.u64(snap.staged_completed_tick)?;
-        w.u32(to_u32(snap.staged_plan_len)?)?;
+        w.count(snap.staged_plan_len)?;
         w.bool(snap.staged_preserves_active_mtr)?;
         w.bool(snap.staged_is_paused)?;
         for s in &snap.staged_plan[..snap.staged_plan_len] {
-            w.plan_step(*s)?;
+            write_plan_step(w, *s)?;
         }
-        w.u32(to_u32(snap.staged_mtr_len)?)?;
+        w.count(snap.staged_mtr_len)?;
         for &m in &snap.staged_mtr[..snap.staged_mtr_len] {
             w.u16(m)?;
         }
         if snap.staged_is_paused {
-            w.u32(to_u32(snap.staged_pause_tail_len)?)?;
+            w.count(snap.staged_pause_tail_len)?;
             for st in &snap.staged_pause_tail[..snap.staged_pause_tail_len] {
-                w.stack_task(*st)?;
+                write_stack_task(w, *st)?;
             }
         }
     }
@@ -674,15 +544,15 @@ fn write_htn_checkpoint(snap: &HtnSnapshot<'_>, w: &mut ByteWriter<'_>) -> Resul
         w.bool(snap.search_is_pause_resume)?;
         w.u64(snap.search_deadline.0)?;
         for &v in snap.shadow_facts.iter() {
-            w.fact_value(v)?;
+            write_fact_value(w, v)?;
         }
-        w.u32(to_u32(snap.undo_len)?)?;
+        w.count(snap.undo_len)?;
         for u in &snap.undo_stack[..snap.undo_len] {
             w.u16(u.key.0)?;
-            w.fact_value(u.prev)?;
+            write_fact_value(w, u.prev)?;
         }
         let task_cap = snap.task_stack.len();
-        w.u32(to_u32(snap.frame_len)?)?;
+        w.count(snap.frame_len)?;
         for (fi, f) in snap.frames[..snap.frame_len].iter().enumerate() {
             w.u16(f.compound_task.0)?;
             w.u16(f.next_method_offset)?;
@@ -693,18 +563,18 @@ fn write_htn_checkpoint(snap: &HtnSnapshot<'_>, w: &mut ByteWriter<'_>) -> Resul
             w.u32(f.saved_tail_len)?;
             let base = fi * task_cap;
             for st in &snap.frame_task_pool[base..base + (f.saved_tail_len as usize)] {
-                w.stack_task(*st)?;
+                write_stack_task(w, *st)?;
             }
         }
-        w.u32(to_u32(snap.task_stack_len)?)?;
+        w.count(snap.task_stack_len)?;
         for st in &snap.task_stack[..snap.task_stack_len] {
-            w.stack_task(*st)?;
+            write_stack_task(w, *st)?;
         }
-        w.u32(to_u32(snap.working_plan_len)?)?;
+        w.count(snap.working_plan_len)?;
         for s in &snap.working_plan[..snap.working_plan_len] {
-            w.plan_step(*s)?;
+            write_plan_step(w, *s)?;
         }
-        w.u32(to_u32(snap.working_mtr_len)?)?;
+        w.count(snap.working_mtr_len)?;
         for &m in &snap.working_mtr[..snap.working_mtr_len] {
             w.u16(m)?;
         }
@@ -722,16 +592,16 @@ fn write_htn_checkpoint(snap: &HtnSnapshot<'_>, w: &mut ByteWriter<'_>) -> Resul
 
 /// Exact encoded byte length of a `SectionKind::HTN_PLANNER` checkpoint payload.
 pub fn htn_checkpoint_len(snap: &HtnSnapshot<'_>) -> Result<usize, HtnError> {
-    let mut w = ByteWriter::sizing();
+    let mut w = WireWriter::sizing();
     write_htn_checkpoint(snap, &mut w)?;
-    Ok(w.pos)
+    Ok(w.finish())
 }
 
 /// Encode a captured [HtnSnapshot] into `dst` (zero-alloc).
 pub fn encode_htn_checkpoint(snap: &HtnSnapshot<'_>, dst: &mut [u8]) -> Result<usize, HtnError> {
-    let mut w = ByteWriter::writing(dst);
+    let mut w = WireWriter::writing(dst);
     write_htn_checkpoint(snap, &mut w)?;
-    Ok(w.pos)
+    Ok(w.finish())
 }
 
 /// Decode a `SectionKind::HTN_PLANNER` checkpoint payload into `dst` (zero-alloc).
@@ -746,14 +616,14 @@ pub fn decode_htn_checkpoint_into(
     read_checkpoint(payload, Some(dst))
 }
 
-fn checkpoint_header(r: &mut ByteReader<'_>) -> Result<([u8; 32], [u8; 32], AgentId), HtnError> {
-    Ok((r.take()?, r.take()?, AgentId(r.u64()?)))
+fn checkpoint_header(r: &mut WireReader<'_>) -> Result<([u8; 32], [u8; 32], AgentId), HtnError> {
+    Ok((r.hash32()?, r.hash32()?, AgentId(r.u64()?)))
 }
 
 // A set view has no domain or destination buffers yet. Walk the same fields in
 // both cases so a routing header is bound to its complete checkpoint digest.
 fn read_checkpoint(payload: &[u8], mut dst: Option<&mut HtnSnapshot<'_>>) -> Result<(), HtnError> {
-    let mut r = ByteReader::new(payload);
+    let mut r = WireReader::new(payload);
     let (domain_hash, canonical_digest, agent) = checkpoint_header(&mut r)?;
     let limits = PlannerLimits {
         max_depth: r.u16()?,
@@ -765,7 +635,7 @@ fn read_checkpoint(payload: &[u8], mut dst: Option<&mut HtnSnapshot<'_>>) -> Res
     };
     limits.validate()?;
     let mut h = planner_hasher(&domain_hash, agent, limits);
-    let fact_count = r.u32()? as usize;
+    let fact_count = r.count()?;
     if let Some(slot) = dst.as_deref_mut() {
         if domain_hash != slot.domain_hash {
             return Err(HtnError::InvalidDomain);
@@ -777,10 +647,11 @@ fn read_checkpoint(payload: &[u8], mut dst: Option<&mut HtnSnapshot<'_>>) -> Res
             return Err(HtnError::InvalidFact);
         }
     }
-    r.items(
+    read_items(
+        &mut r,
         fact_count,
         dst.as_deref_mut().map(|d| &mut d.committed_facts[..]),
-        |r| r.hashed_fact_value(&mut h),
+        |r| hashed_fact_value(r, &mut h),
     )?;
 
     // Active plan
@@ -797,8 +668,8 @@ fn read_checkpoint(payload: &[u8], mut dst: Option<&mut HtnSnapshot<'_>>) -> Res
     if has_active_plan {
         active_root = TaskId(r.u16()?);
         h.update(&active_root.0.to_le_bytes());
-        active_plan_len = r.hashed_count(&mut h)?;
-        active_cursor = r.hashed_count(&mut h)?;
+        active_plan_len = hashed_count(&mut r, &mut h)?;
+        active_cursor = hashed_count(&mut r, &mut h)?;
         active_is_paused = r.bool()?;
         if r.bool()? {
             active_step_key = Some(FeedbackKey {
@@ -812,23 +683,26 @@ fn read_checkpoint(payload: &[u8], mut dst: Option<&mut HtnSnapshot<'_>>) -> Res
         h.update(&[u8::from(active_is_paused)]);
         hash_step_key(active_step_key, &mut h);
         h.update(&[u8::from(active_invalidated_awaiting_settlement)]);
-        r.items(
+        read_items(
+            &mut r,
             active_plan_len,
             dst.as_deref_mut().map(|d| &mut d.active_plan[..]),
-            |r| r.hashed_plan_step(&mut h),
+            |r| hashed_plan_step(r, &mut h),
         )?;
-        active_mtr_len = r.hashed_count(&mut h)?;
-        r.items(
+        active_mtr_len = hashed_count(&mut r, &mut h)?;
+        read_items(
+            &mut r,
             active_mtr_len,
             dst.as_deref_mut().map(|d| &mut d.active_mtr[..]),
-            |r| r.hashed_u16(&mut h),
+            |r| hashed_u16(r, &mut h),
         )?;
         if active_is_paused {
-            active_pause_tail_len = r.hashed_count(&mut h)?;
-            r.items(
+            active_pause_tail_len = hashed_count(&mut r, &mut h)?;
+            read_items(
+                &mut r,
                 active_pause_tail_len,
                 dst.as_deref_mut().map(|d| &mut d.active_pause_tail[..]),
-                |r| r.hashed_stack_task(&mut h),
+                |r| hashed_stack_task(r, &mut h),
             )?;
         }
     }
@@ -848,30 +722,33 @@ fn read_checkpoint(payload: &[u8], mut dst: Option<&mut HtnSnapshot<'_>>) -> Res
         h.update(&staged_root.0.to_le_bytes());
         staged_completed_tick = r.u64()?;
         h.update(&staged_completed_tick.to_le_bytes());
-        staged_plan_len = r.hashed_count(&mut h)?;
+        staged_plan_len = hashed_count(&mut r, &mut h)?;
         staged_preserves_active_mtr = r.bool()?;
         staged_is_paused = r.bool()?;
         h.update(&[
             u8::from(staged_preserves_active_mtr),
             u8::from(staged_is_paused),
         ]);
-        r.items(
+        read_items(
+            &mut r,
             staged_plan_len,
             dst.as_deref_mut().map(|d| &mut d.staged_plan[..]),
-            |r| r.hashed_plan_step(&mut h),
+            |r| hashed_plan_step(r, &mut h),
         )?;
-        staged_mtr_len = r.hashed_count(&mut h)?;
-        r.items(
+        staged_mtr_len = hashed_count(&mut r, &mut h)?;
+        read_items(
+            &mut r,
             staged_mtr_len,
             dst.as_deref_mut().map(|d| &mut d.staged_mtr[..]),
-            |r| r.hashed_u16(&mut h),
+            |r| hashed_u16(r, &mut h),
         )?;
         if staged_is_paused {
-            staged_pause_tail_len = r.hashed_count(&mut h)?;
-            r.items(
+            staged_pause_tail_len = hashed_count(&mut r, &mut h)?;
+            read_items(
+                &mut r,
                 staged_pause_tail_len,
                 dst.as_deref_mut().map(|d| &mut d.staged_pause_tail[..]),
-                |r| r.hashed_stack_task(&mut h),
+                |r| hashed_stack_task(r, &mut h),
             )?;
         }
     }
@@ -909,24 +786,26 @@ fn read_checkpoint(payload: &[u8], mut dst: Option<&mut HtnSnapshot<'_>>) -> Res
             u8::from(search_is_pause_resume),
         ]);
         h.update(&search_deadline.0.to_le_bytes());
-        r.items(
+        read_items(
+            &mut r,
             fact_count,
             dst.as_deref_mut().map(|d| &mut d.shadow_facts[..]),
-            |r| r.hashed_fact_value(&mut h),
+            |r| hashed_fact_value(r, &mut h),
         )?;
-        undo_len = r.hashed_count(&mut h)?;
-        r.items(
+        undo_len = hashed_count(&mut r, &mut h)?;
+        read_items(
+            &mut r,
             undo_len,
             dst.as_deref_mut().map(|d| &mut d.undo_stack[..]),
             |r| {
                 let key = FactKey(r.u16()?);
-                let prev = r.fact_value()?;
+                let prev = read_fact_value(r)?;
                 h.update(&key.0.to_le_bytes());
                 hash_fact_value(prev, &mut h);
                 Ok(UndoEntry { key, prev })
             },
         )?;
-        frame_len = r.hashed_count(&mut h)?;
+        frame_len = hashed_count(&mut r, &mut h)?;
         if dst.as_ref().is_some_and(|d| frame_len > d.frames.len()) {
             return Err(HtnError::InvalidLimits);
         }
@@ -949,25 +828,28 @@ fn read_checkpoint(payload: &[u8], mut dst: Option<&mut HtnSnapshot<'_>>) -> Res
             } else {
                 None
             };
-            r.items(tlen, tail, |r| r.hashed_stack_task(&mut h))?;
+            read_items(&mut r, tlen, tail, |r| hashed_stack_task(r, &mut h))?;
         }
-        task_stack_len = r.hashed_count(&mut h)?;
-        r.items(
+        task_stack_len = hashed_count(&mut r, &mut h)?;
+        read_items(
+            &mut r,
             task_stack_len,
             dst.as_deref_mut().map(|d| &mut d.task_stack[..]),
-            |r| r.hashed_stack_task(&mut h),
+            |r| hashed_stack_task(r, &mut h),
         )?;
-        working_plan_len = r.hashed_count(&mut h)?;
-        r.items(
+        working_plan_len = hashed_count(&mut r, &mut h)?;
+        read_items(
+            &mut r,
             working_plan_len,
             dst.as_deref_mut().map(|d| &mut d.working_plan[..]),
-            |r| r.hashed_plan_step(&mut h),
+            |r| hashed_plan_step(r, &mut h),
         )?;
-        working_mtr_len = r.hashed_count(&mut h)?;
-        r.items(
+        working_mtr_len = hashed_count(&mut r, &mut h)?;
+        read_items(
+            &mut r,
             working_mtr_len,
             dst.as_deref_mut().map(|d| &mut d.working_mtr[..]),
-            |r| r.hashed_u16(&mut h),
+            |r| hashed_u16(r, &mut h),
         )?;
     }
 
@@ -987,7 +869,7 @@ fn read_checkpoint(payload: &[u8], mut dst: Option<&mut HtnSnapshot<'_>>) -> Res
         _ => return Err(HtnError::Wire(WireError::InvalidFlags)),
     };
 
-    r.ensure_eof()?;
+    r.finish()?;
 
     match last_outcome {
         None => h.update(&[0]),
@@ -1066,32 +948,41 @@ fn hash_planner_entry(
 
 fn write_planner_set(
     snaps: &[&HtnSnapshot<'_>],
-    w: &mut ByteWriter<'_>,
+    mut out: Option<&mut [u8]>,
 ) -> Result<usize, HtnError> {
     let count = planner_set_count(snaps.len())?;
     let mut h = planner_set_hasher(snaps.len());
     let mut previous = None;
-    w.u32(u32::from(count))?;
-    w.bytes(&[0; 32])?;
+    let mut header = out
+        .as_deref_mut()
+        .map_or_else(WireWriter::sizing, WireWriter::writing);
+    header.u32(u32::from(count))?;
+    header.hash32(&[0; 32])?;
+    let mut offset = header.finish();
     for snap in snaps {
         hash_planner_entry(&mut h, &mut previous, snap.agent, &snap.canonical_digest)?;
-        let offset = w.pos;
-        w.u32(0)?;
-        write_htn_checkpoint(snap, w)?;
-        let len = u32::try_from(w.pos - offset - 4).map_err(|_| WireError::Overflow)?;
-        if let Some(dst) = w.dst.as_deref_mut() {
-            dst[offset..offset + 4].copy_from_slice(&len.to_le_bytes());
+        // Reserve the length, then backfill it after encoding the checkpoint once.
+        let mut entry = out.as_deref_mut().map_or_else(WireWriter::sizing, |dst| {
+            WireWriter::writing(&mut dst[offset..])
+        });
+        entry.u32(0)?;
+        write_htn_checkpoint(snap, &mut entry)?;
+        let written = entry.finish();
+        let len = u32::try_from(written - 4).map_err(|_| WireError::Overflow)?;
+        if let Some(dst) = out.as_deref_mut() {
+            WireWriter::writing(&mut dst[offset..]).u32(len)?;
         }
+        offset = offset.checked_add(written).ok_or(WireError::Overflow)?;
     }
-    if let Some(dst) = w.dst.as_deref_mut() {
-        dst[4..36].copy_from_slice(&h.finalize());
+    if let Some(dst) = out {
+        WireWriter::writing(&mut dst[4..]).hash32(&h.finalize())?;
     }
-    Ok(w.pos)
+    Ok(offset)
 }
 
 /// Exact payload size for up to 65,535 snapshots ordered by strictly increasing agent ID.
 pub fn htn_planner_set_len(snaps: &[&HtnSnapshot<'_>]) -> Result<usize, HtnError> {
-    write_planner_set(snaps, &mut ByteWriter::sizing())
+    write_planner_set(snaps, None)
 }
 
 /// Encode a canonical HTN_PLANNER_SET without sorting or allocating scratch space.
@@ -1099,18 +990,18 @@ pub fn encode_htn_planner_set(
     snaps: &[&HtnSnapshot<'_>],
     out: &mut [u8],
 ) -> Result<usize, HtnError> {
-    write_planner_set(snaps, &mut ByteWriter::writing(out))
+    write_planner_set(snaps, Some(out))
 }
 
-fn read_set_count(r: &mut ByteReader<'_>) -> Result<usize, HtnError> {
-    Ok(usize::from(planner_set_count(r.u32()? as usize)?))
+fn read_set_count(r: &mut WireReader<'_>) -> Result<usize, HtnError> {
+    Ok(usize::from(planner_set_count(r.count()?)?))
 }
 
 /// Read the bounded planner count from the header. Entries are verified during decode.
 pub fn decode_htn_planner_set_count(payload: &[u8]) -> Result<usize, HtnError> {
-    let mut r = ByteReader::new(payload);
+    let mut r = WireReader::new(payload);
     let count = read_set_count(&mut r)?;
-    r.take::<32>()?;
+    r.hash32()?;
     Ok(count)
 }
 
@@ -1125,10 +1016,10 @@ pub struct HtnPlannerSetEntry<'a> {
     pub payload: &'a [u8],
 }
 
-fn read_entry<'a>(r: &mut ByteReader<'a>) -> Result<(HtnPlannerSetEntry<'a>, [u8; 32]), HtnError> {
-    let len = r.u32()? as usize;
+fn read_entry<'a>(r: &mut WireReader<'a>) -> Result<(HtnPlannerSetEntry<'a>, [u8; 32]), HtnError> {
+    let len = r.count()?;
     let payload = r.bytes(len)?;
-    let (domain_hash, digest, agent) = checkpoint_header(&mut ByteReader::new(payload))?;
+    let (domain_hash, digest, agent) = checkpoint_header(&mut WireReader::new(payload))?;
     Ok((
         HtnPlannerSetEntry {
             agent,
@@ -1151,10 +1042,10 @@ impl<'a> HtnPlannerSetView<'a> {
     /// Route entries to matching slots with [decode_htn_checkpoint_into] for domain
     /// and capacity checks before preparing a restore.
     pub fn parse(payload: &'a [u8]) -> Result<Self, HtnError> {
-        let mut r = ByteReader::new(payload);
+        let mut r = WireReader::new(payload);
         let count = read_set_count(&mut r)?;
-        let expected = r.take::<32>()?;
-        let entries = &payload[r.pos..];
+        let expected = r.hash32()?;
+        let entries = &payload[r.pos()..];
         let mut h = planner_set_hasher(count);
         let mut previous = None;
         for _ in 0..count {
@@ -1162,7 +1053,7 @@ impl<'a> HtnPlannerSetView<'a> {
             hash_planner_entry(&mut h, &mut previous, entry.agent, &digest)?;
             read_checkpoint(entry.payload, None)?;
         }
-        r.ensure_eof()?;
+        r.finish()?;
         if h.finalize() != expected {
             return Err(HtnError::InvalidDomain);
         }
@@ -1182,7 +1073,7 @@ impl<'a> HtnPlannerSetView<'a> {
     /// Walk borrowed records in ascending agent order.
     pub fn iter(&self) -> HtnPlannerSetIter<'a> {
         HtnPlannerSetIter {
-            reader: ByteReader::new(self.entries),
+            entries: self.entries,
             remaining: self.count,
         }
     }
@@ -1191,7 +1082,7 @@ impl<'a> HtnPlannerSetView<'a> {
 /// Iterator over a validated [HtnPlannerSetView].
 #[derive(Debug, Clone)]
 pub struct HtnPlannerSetIter<'a> {
-    reader: ByteReader<'a>,
+    entries: &'a [u8],
     remaining: usize,
 }
 
@@ -1202,7 +1093,9 @@ impl<'a> Iterator for HtnPlannerSetIter<'a> {
         if self.remaining == 0 {
             return None;
         }
-        let (entry, _) = read_entry(&mut self.reader).expect("immutable validated planner set");
+        let mut reader = WireReader::new(self.entries);
+        let (entry, _) = read_entry(&mut reader).expect("immutable validated planner set");
+        self.entries = &self.entries[reader.pos()..];
         self.remaining -= 1;
         Some(entry)
     }
@@ -1222,7 +1115,7 @@ pub fn decode_htn_planner_set_into(
     dsts: &mut [&mut HtnSnapshot<'_>],
 ) -> Result<usize, HtnError> {
     // Identify slots even when the digest or subsequent framing is malformed.
-    let count = read_set_count(&mut ByteReader::new(payload))?;
+    let count = read_set_count(&mut WireReader::new(payload))?;
     let slots = dsts.get_mut(..count).ok_or(HtnError::CapacityExceeded)?;
     let result = HtnPlannerSetView::parse(payload).and_then(|view| {
         for (entry, slot) in view.iter().zip(slots.iter_mut()) {
@@ -1236,4 +1129,22 @@ pub fn decode_htn_planner_set_into(
         }
     }
     result
+}
+
+#[test]
+fn fact_errors_distinguish_invalid_scores_from_bad_framing() {
+    for value in [-0.0, f32::from_bits(1), 2.0, f32::INFINITY, f32::NAN] {
+        assert_eq!(
+            read_score(&mut WireReader::new(&value.to_le_bytes())),
+            Err(HtnError::InvalidFact)
+        );
+    }
+    assert_eq!(
+        read_fact_value(&mut WireReader::new(&[2, 0, 0, 0])),
+        Err(HtnError::Wire(WireError::OutOfBounds))
+    );
+    assert_eq!(
+        read_fact_value(&mut WireReader::new(&[0, 2])),
+        Err(HtnError::Wire(WireError::InvalidFlags))
+    );
 }

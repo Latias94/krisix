@@ -53,30 +53,62 @@ enum TaskDraft {
     PausePlan,
 }
 
-/// Owned flattened HTN domain backing slices (self-validated via `CompiledDomain::bind`).
+/// Owned HTN domain validated by [HtnDomainBuilder::build].
 #[cfg(all(feature = "alloc", feature = "htn"))]
 #[derive(Debug, Clone)]
 pub struct BuiltHtnDomain {
-    /// Fact definitions.
-    pub facts: Vec<FactDef>,
-    /// Flattened task definitions.
-    pub tasks: Vec<TaskDef>,
-    /// Flattened method definitions.
-    pub methods: Vec<MethodDef>,
-    /// Flattened subtask pool.
-    pub subtasks: Vec<TaskId>,
-    /// Flattened condition pool.
-    pub conditions: Vec<FactCondition>,
-    /// Flattened effect pool.
-    pub effects: Vec<FactEffect>,
-    /// Authored fact names (offline metadata).
-    pub fact_names: BTreeMap<FactKey, String>,
-    /// Authored task names (offline metadata).
-    pub task_names: BTreeMap<TaskId, String>,
+    pub(crate) facts: Vec<FactDef>,
+    pub(crate) tasks: Vec<TaskDef>,
+    pub(crate) methods: Vec<MethodDef>,
+    pub(crate) subtasks: Vec<TaskId>,
+    pub(crate) conditions: Vec<FactCondition>,
+    pub(crate) effects: Vec<FactEffect>,
+    pub(crate) fact_names: BTreeMap<FactKey, String>,
+    pub(crate) task_names: BTreeMap<TaskId, String>,
 }
 
 #[cfg(all(feature = "alloc", feature = "htn"))]
 impl BuiltHtnDomain {
+    /// Fact definitions.
+    pub fn facts(&self) -> &[FactDef] {
+        &self.facts
+    }
+
+    /// Flattened task definitions.
+    pub fn tasks(&self) -> &[TaskDef] {
+        &self.tasks
+    }
+
+    /// Flattened method definitions.
+    pub fn methods(&self) -> &[MethodDef] {
+        &self.methods
+    }
+
+    /// Flattened subtask pool.
+    pub fn subtasks(&self) -> &[TaskId] {
+        &self.subtasks
+    }
+
+    /// Flattened condition pool.
+    pub fn conditions(&self) -> &[FactCondition] {
+        &self.conditions
+    }
+
+    /// Flattened effect pool.
+    pub fn effects(&self) -> &[FactEffect] {
+        &self.effects
+    }
+
+    /// Authored fact names (offline metadata).
+    pub fn fact_names(&self) -> &BTreeMap<FactKey, String> {
+        &self.fact_names
+    }
+
+    /// Authored task names (offline metadata).
+    pub fn task_names(&self) -> &BTreeMap<TaskId, String> {
+        &self.task_names
+    }
+
     /// Borrow as a validated runtime [CompiledDomain].
     pub fn bind(&self) -> Result<CompiledDomain<'_>, CookError> {
         CompiledDomain::bind(DomainSpec {
@@ -402,4 +434,34 @@ impl HtnDomainBuilder {
         let _ = built.bind()?;
         Ok(built)
     }
+}
+
+#[test]
+fn built_domain_exposes_lowered_tables_and_names() {
+    use krisix_htn::{EffectType, domain::FactEffectOp};
+
+    let mut builder = HtnDomainBuilder::new();
+    let ammo = builder.add_int_fact("ammo", 1);
+    let root = builder.add_compound("root");
+    let condition = FactCondition::IntGte {
+        key: ammo.0,
+        min: 1,
+    };
+    let effect = FactEffect {
+        key: ammo.0,
+        op: FactEffectOp::AddInt(-1),
+        effect_type: EffectType::PlanAndExecute,
+    };
+    let fire = builder.add_primitive("fire", PrimitiveDraft::new(ActionId(0)).effect(effect));
+    builder.add_method(root, [condition], [fire]).unwrap();
+    let built = builder.build().unwrap();
+
+    assert_eq!(built.facts()[0].default, FactValue::Integer(1));
+    assert_eq!(built.tasks().len(), 2);
+    assert_eq!(built.methods()[0].subtask_len, 1);
+    assert_eq!(built.subtasks(), &[fire.0]);
+    assert_eq!(built.conditions(), &[condition]);
+    assert_eq!(built.effects(), &[effect]);
+    assert_eq!(built.fact_names()[&ammo.0], "ammo");
+    assert_eq!(built.task_names()[&fire.0], "fire");
 }

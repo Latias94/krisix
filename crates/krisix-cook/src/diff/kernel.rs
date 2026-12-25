@@ -3,13 +3,13 @@ use super::*;
 
 impl<'a, 'sym> Walk<'a, '_, 'sym> {
     pub(super) fn core(&mut self, symbols: Option<&'sym DebugSymbolTable>) -> ResultWire {
-        let hashes = self.field("brain_hash", Reader::digest)?;
+        let hashes = self.field("brain_hash", digest)?;
         self.symbols = match self.options.symbols_brain_hash {
             Some(expected) => hashes.map(|hash| symbols.filter(|_| hash == Some(Digest(expected)))),
             None if hashes[0] == hashes[1] => [symbols; 2],
             None => [None; 2],
         };
-        self.field("canonical_digest", Reader::digest)?;
+        self.field("canonical_digest", digest)?;
         for path in [
             "max_leases",
             "mandatory.max_feedback",
@@ -47,18 +47,18 @@ impl<'a, 'sym> Walk<'a, '_, 'sym> {
             });
             w.field("activation_id", Reader::u64)?;
             w.field("last_optional_tick", Reader::u64)?;
-            w.field("sleeping", Reader::flag)?;
+            w.field("sleeping", Reader::bool)?;
             w.indexed("channel", channels, Self::execution)?;
             w.slots(
                 "transient",
                 transient,
-                Reader::value,
+                value,
                 DebugSymbolTable::transient_slot_name,
             )?;
             w.slots(
                 "persistent",
                 persistent,
-                Reader::value,
+                value,
                 DebugSymbolTable::persistent_slot_name,
             )?;
             w.slots("cooldown", cooldown, Reader::u64, |s, i| {
@@ -76,14 +76,14 @@ impl<'a, 'sym> Walk<'a, '_, 'sym> {
             w.compare("pool", pools, |out, side, v| {
                 named(out, v, symbols[side].and_then(|s| s.pool_name(v)))
             });
-            w.field("slot", |r| r.optional(Reader::u32))?;
+            w.field("slot", |r| optional(r, Reader::u32))?;
             w.feedback_key("owner.")?;
             w.field("expires_at", Reader::u64)?;
             Ok(())
         })?;
         self.queue("pending_feedback", |w| {
             w.feedback_key("key.")?;
-            w.field("status", |r| r.label(&["Running", "Success", "Failure"]))?;
+            w.field("status", |r| label(r, &["Running", "Success", "Failure"]))?;
             Ok(())
         })?;
         self.queue("pending_events", |w| {
@@ -93,7 +93,7 @@ impl<'a, 'sym> Walk<'a, '_, 'sym> {
         })?;
         self.queue("pending_invalidations", |w| {
             w.field("agent", Reader::u64)?;
-            w.field("channel", |r| r.optional(Reader::u8))?;
+            w.field("channel", |r| optional(r, Reader::u8))?;
             Ok(())
         })?;
         self.queue("pending_ext_mandatory", |w| {
@@ -129,7 +129,7 @@ impl<'a, 'sym> Walk<'a, '_, 'sym> {
         Ok(())
     }
     fn execution(&mut self) -> ResultWire {
-        let active = self.field("active", Reader::flag)?;
+        let active = self.field("active", Reader::bool)?;
         self.branch(present(active), |w| {
             w.field("execution_id", Reader::u64)?;
             w.field("activation_id", Reader::u64)?;
@@ -139,7 +139,7 @@ impl<'a, 'sym> Walk<'a, '_, 'sym> {
             w.field("priority", Reader::u16)?;
             w.field("started_tick", Reader::u64)?;
             w.field("commit_until", Reader::u64)?;
-            w.field("deadline", |r| r.optional(Reader::u64))?;
+            w.field("deadline", |r| optional(r, Reader::u64))?;
             w.field("lease_id", Reader::u64)?;
             Ok(())
         })
@@ -162,21 +162,24 @@ impl<'a, 'sym> Walk<'a, '_, 'sym> {
         self.field("target", Reader::target)?;
         self.field("priority", Reader::u16)?;
         self.field("resources", Reader::u32)?;
-        self.field("utility", Reader::float)?;
-        self.field("is_incumbent", Reader::flag)?;
-        self.field("quota_pool", |r| r.optional(Reader::u16))?;
+        self.field("utility", float)?;
+        self.field("is_incumbent", Reader::bool)?;
+        self.field("quota_pool", |r| optional(r, Reader::u16))?;
         self.field("quota_lease_ticks", Reader::u32)?;
         Ok(())
     }
     fn event(&mut self) -> ResultWire {
-        let tags = self.field("kind", |r| r.label(&["Enter", "Exit"]))?;
+        let tags = self.field("kind", |r| label(r, &["Enter", "Exit"]))?;
         self.feedback_key("key.")?;
         self.branch(tags.map(|v| v == Some("Enter")), |w| {
             w.action()?;
             w.field("target", Reader::target)?;
             w.field("resources", Reader::u32)?;
             let delivery = w.field("delivery", |r| {
-                r.label(&["Continuous", "DeduplicatedEdge", "DeferredUntilSettlement"])
+                label(
+                    r,
+                    &["Continuous", "DeduplicatedEdge", "DeferredUntilSettlement"],
+                )
             })?;
             w.branch(delivery.map(|v| v == Some("DeduplicatedEdge")), |w| {
                 w.field("effect_id", Reader::u64)?;
@@ -185,7 +188,7 @@ impl<'a, 'sym> Walk<'a, '_, 'sym> {
         })?;
         self.branch(tags.map(|v| v == Some("Exit")), |w| {
             w.field("reason", |r| {
-                r.label(&["Success", "Failure", "Preempted", "Invalidated"])
+                label(r, &["Success", "Failure", "Preempted", "Invalidated"])
             })?;
             Ok(())
         })

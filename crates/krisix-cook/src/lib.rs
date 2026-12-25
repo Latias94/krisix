@@ -506,7 +506,7 @@ pub fn cook_bundle(
 ) -> Result<CookedBrain, CookError> {
     #[cfg(feature = "htn")]
     if let Some(dom) = extras.htn_domain {
-        validate_htn_against_brain(&built.brain, &dom.facts, &dom.tasks, &dom.effects)?;
+        validate_htn_against_brain(&built.brain, dom.facts(), dom.tasks(), dom.effects())?;
     }
 
     let core_len = brain_payload_len(&built.brain).map_err(CookError::Wire)?;

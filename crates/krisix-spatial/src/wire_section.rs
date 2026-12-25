@@ -7,11 +7,11 @@
 //! memory layouts and ISAs.
 
 use krisix::{
-    identity::{AgentId, CellKey, SlotId, TargetKey},
+    identity::{AgentId, CellKey},
     score::{NormalizedScore, UtilityValue},
     snapshot::CanonicalHasher,
     tick::Tick,
-    wire::WireError,
+    wire::{WireError, WireReader, WireWriter},
 };
 
 use crate::{
@@ -25,195 +25,44 @@ use crate::{
 /// Frozen spatial wire schema version for `SPATIAL_GRID`, `SPATIAL_GRAPH`, and `SPATIAL_EQS`.
 pub const SPATIAL_SCHEMA_VERSION: u16 = 1;
 
-struct ByteWriter<'a> {
-    dst: Option<&'a mut [u8]>,
-    pos: usize,
+fn write_cell(w: &mut WireWriter<'_>, c: CellKey) -> Result<(), WireError> {
+    w.i32(c.chunk_x)?;
+    w.i32(c.chunk_y)?;
+    w.u16(c.floor)?;
+    w.u16(c.local_x)?;
+    w.u16(c.local_y)
 }
 
-impl<'a> ByteWriter<'a> {
-    fn sizing() -> Self {
-        Self { dst: None, pos: 0 }
-    }
-    fn writing(dst: &'a mut [u8]) -> Self {
-        Self {
-            dst: Some(dst),
-            pos: 0,
-        }
-    }
-    fn bytes(&mut self, src: &[u8]) -> Result<(), SpatialError> {
-        let end = self
-            .pos
-            .checked_add(src.len())
-            .ok_or(SpatialError::Wire(WireError::Overflow))?;
-        if let Some(dst) = self.dst.as_deref_mut() {
-            let s = dst
-                .get_mut(self.pos..end)
-                .ok_or(SpatialError::Wire(WireError::OutOfBounds))?;
-            s.copy_from_slice(src);
-        }
-        self.pos = end;
-        Ok(())
-    }
-    fn u8(&mut self, v: u8) -> Result<(), SpatialError> {
-        self.bytes(&[v])
-    }
-    fn bool(&mut self, v: bool) -> Result<(), SpatialError> {
-        self.u8(u8::from(v))
-    }
-    fn u16(&mut self, v: u16) -> Result<(), SpatialError> {
-        self.bytes(&v.to_le_bytes())
-    }
-    fn u32(&mut self, v: u32) -> Result<(), SpatialError> {
-        self.bytes(&v.to_le_bytes())
-    }
-    fn i32(&mut self, v: i32) -> Result<(), SpatialError> {
-        self.bytes(&v.to_le_bytes())
-    }
-    fn u64(&mut self, v: u64) -> Result<(), SpatialError> {
-        self.bytes(&v.to_le_bytes())
-    }
-    fn cell(&mut self, c: CellKey) -> Result<(), SpatialError> {
-        self.i32(c.chunk_x)?;
-        self.i32(c.chunk_y)?;
-        self.u16(c.floor)?;
-        self.u16(c.local_x)?;
-        self.u16(c.local_y)
-    }
-    fn target(&mut self, tk: TargetKey) -> Result<(), SpatialError> {
-        match tk {
-            TargetKey::None => self.u8(0),
-            TargetKey::Entity(id) => {
-                self.u8(1)?;
-                self.u64(id)
-            }
-            TargetKey::Cell(c) => {
-                self.u8(2)?;
-                self.cell(c)
-            }
-            TargetKey::Slot(s) => {
-                self.u8(3)?;
-                self.u32(s.0)
-            }
-        }
-    }
+fn read_cell(r: &mut WireReader<'_>) -> Result<CellKey, WireError> {
+    Ok(CellKey {
+        chunk_x: r.i32()?,
+        chunk_y: r.i32()?,
+        floor: r.u16()?,
+        local_x: r.u16()?,
+        local_y: r.u16()?,
+    })
 }
 
-struct ByteReader<'a> {
-    src: &'a [u8],
-    pos: usize,
+fn read_nonnegative(r: &mut WireReader<'_>) -> Result<f32, SpatialError> {
+    r.canon_nonneg_f32().map_err(|err| match err {
+        WireError::InvalidFlags => SpatialError::InvalidField,
+        other => SpatialError::Wire(other),
+    })
 }
 
-impl<'a> ByteReader<'a> {
-    fn new(src: &'a [u8]) -> Self {
-        Self { src, pos: 0 }
-    }
-    fn take<const N: usize>(&mut self) -> Result<[u8; N], SpatialError> {
-        let end = self
-            .pos
-            .checked_add(N)
-            .ok_or(SpatialError::Wire(WireError::Overflow))?;
-        let slice = self
-            .src
-            .get(self.pos..end)
-            .ok_or(SpatialError::Wire(WireError::OutOfBounds))?;
-        let mut out = [0u8; N];
-        out.copy_from_slice(slice);
-        self.pos = end;
-        Ok(out)
-    }
-    fn take_slice(&mut self, len: usize) -> Result<&'a [u8], SpatialError> {
-        let end = self
-            .pos
-            .checked_add(len)
-            .ok_or(SpatialError::Wire(WireError::Overflow))?;
-        let slice = self
-            .src
-            .get(self.pos..end)
-            .ok_or(SpatialError::Wire(WireError::OutOfBounds))?;
-        self.pos = end;
-        Ok(slice)
-    }
-    fn ensure_eof(&self) -> Result<(), SpatialError> {
-        if self.pos == self.src.len() {
-            Ok(())
-        } else {
-            Err(SpatialError::Wire(WireError::OutOfBounds))
-        }
-    }
-    fn u8(&mut self) -> Result<u8, SpatialError> {
-        Ok(self.take::<1>()?[0])
-    }
-    fn bool(&mut self) -> Result<bool, SpatialError> {
-        match self.u8()? {
-            0 => Ok(false),
-            1 => Ok(true),
-            _ => Err(SpatialError::Wire(WireError::InvalidFlags)),
-        }
-    }
-    fn u16(&mut self) -> Result<u16, SpatialError> {
-        Ok(u16::from_le_bytes(self.take::<2>()?))
-    }
-    fn u32(&mut self) -> Result<u32, SpatialError> {
-        Ok(u32::from_le_bytes(self.take::<4>()?))
-    }
-    fn i32(&mut self) -> Result<i32, SpatialError> {
-        Ok(i32::from_le_bytes(self.take::<4>()?))
-    }
-    fn u64(&mut self) -> Result<u64, SpatialError> {
-        Ok(u64::from_le_bytes(self.take::<8>()?))
-    }
-    fn canon_nonneg_f32(&mut self) -> Result<f32, SpatialError> {
-        let bits = self.u32()?;
-        let uv =
-            UtilityValue::try_new(f32::from_bits(bits)).map_err(|_| SpatialError::InvalidField)?;
-        if uv.to_bits() != bits {
-            return Err(SpatialError::InvalidField);
-        }
-        Ok(uv.get())
-    }
-    fn score(&mut self) -> Result<NormalizedScore, SpatialError> {
-        let bits = self.u32()?;
-        let s = NormalizedScore::try_new(f32::from_bits(bits))
-            .map_err(|_| SpatialError::InvalidField)?;
-        if s.to_bits() != bits {
-            return Err(SpatialError::InvalidField);
-        }
-        Ok(s)
-    }
-    fn utility(&mut self) -> Result<UtilityValue, SpatialError> {
-        let bits = self.u32()?;
-        let u =
-            UtilityValue::try_new(f32::from_bits(bits)).map_err(|_| SpatialError::InvalidField)?;
-        if u.to_bits() != bits {
-            return Err(SpatialError::InvalidField);
-        }
-        Ok(u)
-    }
-    fn cell(&mut self) -> Result<CellKey, SpatialError> {
-        Ok(CellKey {
-            chunk_x: self.i32()?,
-            chunk_y: self.i32()?,
-            floor: self.u16()?,
-            local_x: self.u16()?,
-            local_y: self.u16()?,
-        })
-    }
-    fn target(&mut self) -> Result<TargetKey, SpatialError> {
-        match self.u8()? {
-            0 => Ok(TargetKey::None),
-            1 => Ok(TargetKey::Entity(self.u64()?)),
-            2 => Ok(TargetKey::Cell(self.cell()?)),
-            3 => Ok(TargetKey::Slot(SlotId(self.u32()?))),
-            _ => Err(SpatialError::Wire(WireError::InvalidFlags)),
-        }
-    }
+fn read_score(r: &mut WireReader<'_>) -> Result<NormalizedScore, SpatialError> {
+    NormalizedScore::try_new(read_nonnegative(r)?).map_err(|_| SpatialError::InvalidField)
+}
+
+fn read_utility(r: &mut WireReader<'_>) -> Result<UtilityValue, SpatialError> {
+    UtilityValue::try_new(read_nonnegative(r)?).map_err(|_| SpatialError::InvalidField)
 }
 
 // =========================================================================
 // KRISIXBN v1 — Portable GridConfig (excludes FieldLayoutSkew & tile_pool_pages!)
 // =========================================================================
 
-fn write_grid_config(cfg: &GridConfig, w: &mut ByteWriter<'_>) -> Result<(), SpatialError> {
+fn write_grid_config(cfg: &GridConfig, w: &mut WireWriter<'_>) -> Result<(), SpatialError> {
     cfg.validate_logical()?;
     w.u16(cfg.chunk_size)?;
     w.u16(cfg.chunks_x)?;
@@ -234,22 +83,22 @@ fn write_grid_config(cfg: &GridConfig, w: &mut ByteWriter<'_>) -> Result<(), Spa
     let dec = NormalizedScore::try_new(cfg.decay).map_err(|_| SpatialError::InvalidField)?;
     w.u32(diff.to_bits())?;
     w.u32(dec.to_bits())?;
-    w.u32(u32::try_from(cfg.max_portals).map_err(|_| SpatialError::Wire(WireError::Overflow))?)?;
+    w.count(cfg.max_portals)?;
     Ok(())
 }
 
 /// Exact encoded byte length of a `SectionKind::SPATIAL_GRID` config payload.
 pub fn grid_config_payload_len(cfg: &GridConfig) -> Result<usize, SpatialError> {
-    let mut w = ByteWriter::sizing();
+    let mut w = WireWriter::sizing();
     write_grid_config(cfg, &mut w)?;
-    Ok(w.pos)
+    Ok(w.finish())
 }
 
 /// Encode logical [GridConfig] into a `KRISIXBN v1` section payload (excludes `FieldLayoutSkew`).
 pub fn encode_grid_config(cfg: &GridConfig, dst: &mut [u8]) -> Result<usize, SpatialError> {
-    let mut w = ByteWriter::writing(dst);
+    let mut w = WireWriter::writing(dst);
     write_grid_config(cfg, &mut w)?;
-    Ok(w.pos)
+    Ok(w.finish())
 }
 
 /// Decode a `KRISIXBN v1` grid config payload and bind caller's local `layout_skew` & `tile_pool_pages`.
@@ -258,7 +107,7 @@ pub fn decode_grid_config(
     layout_skew: FieldLayoutSkew,
     tile_pool_pages: usize,
 ) -> Result<GridConfig, SpatialError> {
-    let mut r = ByteReader::new(payload);
+    let mut r = WireReader::new(payload);
     let chunk_size = r.u16()?;
     let chunks_x = r.u16()?;
     let chunks_y = r.u16()?;
@@ -272,11 +121,10 @@ pub fn decode_grid_config(
         2 => UpdatePolicy::DirtyEvent,
         _ => return Err(SpatialError::Wire(WireError::InvalidFlags)),
     };
-    let diffusion = r.score()?.get();
-    let decay = r.score()?.get();
-    let max_portals =
-        usize::try_from(r.u32()?).map_err(|_| SpatialError::Wire(WireError::Overflow))?;
-    r.ensure_eof()?;
+    let diffusion = read_score(&mut r)?.get();
+    let decay = read_score(&mut r)?.get();
+    let max_portals = r.count()?;
+    r.finish()?;
 
     let cfg = GridConfig {
         chunk_size,
@@ -304,25 +152,25 @@ pub fn decode_grid_config(
 // In both v1 payloads a full in-progress back prefix uniquely identifies the
 // portal pass. Only that state adds two little-endian words after back_count.
 fn write_portal_progress(
-    w: &mut ByteWriter<'_>,
+    w: &mut WireWriter<'_>,
     meta: GridMetadata,
     total: usize,
 ) -> Result<(), SpatialError> {
     if meta.in_portal_pass(total) {
         w.u64(meta.portal_cursor as u64)?;
-        w.u64(meta.portal_net.to_bits())?;
+        w.f64_bits(meta.portal_net)?;
     }
     Ok(())
 }
 
 fn write_grid_checkpoint(
     field: &ChunkedGridField<'_>,
-    w: &mut ByteWriter<'_>,
+    w: &mut WireWriter<'_>,
 ) -> Result<(), SpatialError> {
     let cfg = field.config();
     let meta = field.metadata();
-    w.bytes(&field.config_hash())?;
-    w.bytes(&field.canonical_digest())?;
+    w.hash32(&field.config_hash())?;
+    w.hash32(&field.canonical_digest())?;
     w.u64(meta.revision.0)?;
     w.i32(meta.origin.0)?;
     w.i32(meta.origin.1)?;
@@ -333,7 +181,7 @@ fn write_grid_checkpoint(
     w.u64(meta.staged_completed_tick)?;
 
     let mask = field.open_mask_slice();
-    w.u32(u32::try_from(mask.len()).map_err(|_| SpatialError::Wire(WireError::Overflow))?)?;
+    w.count(mask.len())?;
     w.bytes(mask)?;
 
     let layers = usize::from(cfg.layers);
@@ -342,8 +190,8 @@ fn write_grid_checkpoint(
     let height = cfg.height();
     let total_cells = layers * floors * width * height;
     let back_count = meta.back_count(total_cells);
-    w.u32(u32::try_from(total_cells).map_err(|_| SpatialError::Wire(WireError::Overflow))?)?;
-    w.u32(u32::try_from(back_count).map_err(|_| SpatialError::Wire(WireError::Overflow))?)?;
+    w.count(total_cells)?;
+    w.count(back_count)?;
     write_portal_progress(w, meta, total_cells)?;
 
     let mut linear = 0usize;
@@ -351,9 +199,9 @@ fn write_grid_checkpoint(
         for f in 0..floors {
             for gy in 0..height {
                 for gx in 0..width {
-                    w.u32(field.read_front_canonical(l, f, gy, gx).to_bits())?;
+                    w.f32_bits(field.read_front_canonical(l, f, gy, gx))?;
                     if linear < back_count {
-                        w.u32(field.read_back_canonical(l, f, gy, gx).to_bits())?;
+                        w.f32_bits(field.read_back_canonical(l, f, gy, gx))?;
                     }
                     linear += 1;
                 }
@@ -364,11 +212,11 @@ fn write_grid_checkpoint(
     write_portals(field.portals_slice(), w)
 }
 
-fn write_portals(portals: &[FloorPortal], w: &mut ByteWriter<'_>) -> Result<(), SpatialError> {
-    w.u32(u32::try_from(portals.len()).map_err(|_| SpatialError::Wire(WireError::Overflow))?)?;
+fn write_portals(portals: &[FloorPortal], w: &mut WireWriter<'_>) -> Result<(), SpatialError> {
+    w.count(portals.len())?;
     for p in portals {
-        w.cell(p.from)?;
-        w.cell(p.to)?;
+        write_cell(w, p.from)?;
+        write_cell(w, p.to)?;
         w.u32(p.weight.to_bits())?;
     }
     Ok(())
@@ -376,9 +224,9 @@ fn write_portals(portals: &[FloorPortal], w: &mut ByteWriter<'_>) -> Result<(), 
 
 /// Exact encoded byte length of a `SectionKind::SPATIAL_GRID` checkpoint payload.
 pub fn grid_checkpoint_len(field: &ChunkedGridField<'_>) -> Result<usize, SpatialError> {
-    let mut w = ByteWriter::sizing();
+    let mut w = WireWriter::sizing();
     write_grid_checkpoint(field, &mut w)?;
-    Ok(w.pos)
+    Ok(w.finish())
 }
 
 /// Encode logical [ChunkedGridField] state into `dst` (zero-alloc, layout-skew independent).
@@ -386,9 +234,9 @@ pub fn encode_grid_checkpoint(
     field: &ChunkedGridField<'_>,
     dst: &mut [u8],
 ) -> Result<usize, SpatialError> {
-    let mut w = ByteWriter::writing(dst);
+    let mut w = WireWriter::writing(dst);
     write_grid_checkpoint(field, &mut w)?;
-    Ok(w.pos)
+    Ok(w.finish())
 }
 
 /// Validated zero-allocation prepare token for portable `ChunkedGridField` wire restore (ADR-0007).
@@ -428,7 +276,7 @@ fn cell_in_restored_grid(
 }
 
 fn read_grid_progress(
-    r: &mut ByteReader<'_>,
+    r: &mut WireReader<'_>,
     cfg: &GridConfig,
     meta: &mut GridMetadata,
     back_count: usize,
@@ -451,12 +299,12 @@ fn read_grid_progress(
     }
     if meta.in_portal_pass(total) {
         meta.portal_cursor = usize::try_from(r.u64()?).map_err(|_| WireError::Overflow)?;
-        meta.portal_net = f64::from_bits(r.u64()?);
+        meta.portal_net = r.f64_bits()?;
     }
     Ok(())
 }
 
-fn read_mask<'a>(r: &mut ByteReader<'a>, len: usize) -> Result<&'a [u8], SpatialError> {
+fn read_mask<'a>(r: &mut WireReader<'a>, len: usize) -> Result<&'a [u8], SpatialError> {
     let mask = r.take_slice(len)?;
     if mask.iter().any(|&m| m > 1) {
         return Err(WireError::InvalidFlags.into());
@@ -471,8 +319,8 @@ struct WirePortals<'a> {
 }
 
 impl<'a> WirePortals<'a> {
-    fn read(r: &mut ByteReader<'a>, cfg: &GridConfig) -> Result<Self, SpatialError> {
-        let count = r.u32()? as usize;
+    fn read(r: &mut WireReader<'a>, cfg: &GridConfig) -> Result<Self, SpatialError> {
+        let count = r.count()?;
         if count > cfg.max_portals {
             return Err(SpatialError::CapacityExceeded);
         }
@@ -483,11 +331,11 @@ impl<'a> WirePortals<'a> {
 
     fn entries(self) -> impl Iterator<Item = Result<FloorPortal, SpatialError>> + 'a {
         self.bytes.as_chunks::<32>().0.iter().map(|bytes| {
-            let mut r = ByteReader::new(bytes);
+            let mut r = WireReader::new(bytes);
             Ok(FloorPortal {
-                from: r.cell()?,
-                to: r.cell()?,
-                weight: r.score()?,
+                from: read_cell(&mut r)?,
+                to: read_cell(&mut r)?,
+                weight: read_score(&mut r)?,
             })
         })
     }
@@ -542,9 +390,9 @@ pub fn prepare_grid_wire_restore<'a>(
     payload: &'a [u8],
 ) -> Result<PreparedGridWireRestore<'a>, SpatialError> {
     let cfg = field.config();
-    let mut r = ByteReader::new(payload);
-    let config_hash = r.take::<32>()?;
-    let expected_digest = r.take::<32>()?;
+    let mut r = WireReader::new(payload);
+    let config_hash = r.hash32()?;
+    let expected_digest = r.hash32()?;
     if config_hash != field.config_hash() {
         return Err(SpatialError::InvalidField);
     }
@@ -560,18 +408,15 @@ pub fn prepare_grid_wire_restore<'a>(
         staged_completed_tick: r.u64()?,
     };
 
-    let mask_len =
-        usize::try_from(r.u32()?).map_err(|_| SpatialError::Wire(WireError::Overflow))?;
+    let mask_len = r.count()?;
     if mask_len != field.open_mask_slice().len() {
         return Err(SpatialError::InvalidField);
     }
     let open_mask = read_mask(&mut r, mask_len)?;
     let cells_per_layer = usize::from(cfg.floors) * cfg.width() * cfg.height();
     let total_cells = usize::from(cfg.layers) * cells_per_layer;
-    let wire_total =
-        usize::try_from(r.u32()?).map_err(|_| SpatialError::Wire(WireError::Overflow))?;
-    let back_count =
-        usize::try_from(r.u32()?).map_err(|_| SpatialError::Wire(WireError::Overflow))?;
+    let wire_total = r.count()?;
+    let back_count = r.count()?;
     if wire_total != total_cells {
         return Err(SpatialError::InvalidField);
     }
@@ -579,23 +424,23 @@ pub fn prepare_grid_wire_restore<'a>(
     let mut h = meta.hasher(&config_hash, open_mask, total_cells);
 
     // Validate EVERY cell float bit pattern + zero-on-wall invariant before publishing!
-    let vals_start = r.pos;
+    let vals_start = r.pos();
     for i in 0..total_cells {
-        let fv = r.canon_nonneg_f32()?;
+        let fv = read_nonnegative(&mut r)?;
         let is_wall = open_mask[i % cells_per_layer] == 0;
         if is_wall && fv.to_bits() != 0 {
             return Err(SpatialError::InvalidField);
         }
         h.update(&fv.to_bits().to_le_bytes());
         if i < back_count {
-            let bv = r.canon_nonneg_f32()?;
+            let bv = read_nonnegative(&mut r)?;
             if is_wall && bv.to_bits() != 0 {
                 return Err(SpatialError::InvalidField);
             }
             h.update(&bv.to_bits().to_le_bytes());
         }
     }
-    let values_bytes = &payload[vals_start..r.pos];
+    let values_bytes = &payload[vals_start..r.pos()];
 
     let portals = WirePortals::read(&mut r, &cfg)?;
     hash_grid_portals(
@@ -606,7 +451,7 @@ pub fn prepare_grid_wire_restore<'a>(
         portals.count,
         portals.entries(),
     )?;
-    r.ensure_eof()?;
+    r.finish()?;
 
     if h.finalize() != expected_digest {
         return Err(SpatialError::InvalidField);
@@ -656,7 +501,7 @@ pub fn publish_grid_wire_restore(
     let width = cfg.width();
     let height = cfg.height();
 
-    let mut vr = ByteReader::new(prepared.values_bytes);
+    let mut vr = WireReader::new(prepared.values_bytes);
     let mut linear = 0usize;
     for l in 0..layers {
         for f in 0..floors {
@@ -693,20 +538,20 @@ pub fn publish_grid_wire_restore(
 
 fn write_graph_checkpoint(
     snap: &GraphSnapshot<'_>,
-    w: &mut ByteWriter<'_>,
+    w: &mut WireWriter<'_>,
 ) -> Result<(), SpatialError> {
     if !snap.valid {
         return Err(SpatialError::InvalidField);
     }
-    w.bytes(&snap.topology_hash)?;
-    w.bytes(&snap.canonical_digest)?;
+    w.hash32(&snap.topology_hash)?;
+    w.hash32(&snap.canonical_digest)?;
     w.u64(snap.revision.0)?;
     w.bool(snap.dirty)?;
     w.bool(snap.slice_in_progress)?;
     w.u64(snap.slice_cursor as u64)?;
     w.u64(snap.slice_edge_cursor as u64)?;
-    w.u64(canon_nonneg_f64(snap.slice_w_sum).to_bits())?;
-    w.u64(canon_nonneg_f64(snap.slice_val_sum).to_bits())?;
+    w.f64_bits(canon_nonneg_f64(snap.slice_w_sum))?;
+    w.f64_bits(canon_nonneg_f64(snap.slice_val_sum))?;
     w.bool(snap.slice_any_diff)?;
     w.bool(snap.has_staged_commit)?;
     w.u64(if snap.has_staged_commit {
@@ -715,10 +560,7 @@ fn write_graph_checkpoint(
         u64::MAX
     })?;
 
-    w.u32(
-        u32::try_from(snap.open_nodes.len())
-            .map_err(|_| SpatialError::Wire(WireError::Overflow))?,
-    )?;
+    w.count(snap.open_nodes.len())?;
     w.bytes(&snap.open_nodes)?;
     let val_count = snap.front_values.len();
     let back_count = if snap.has_staged_commit {
@@ -728,8 +570,8 @@ fn write_graph_checkpoint(
     } else {
         0
     };
-    w.u32(u32::try_from(val_count).map_err(|_| SpatialError::Wire(WireError::Overflow))?)?;
-    w.u32(u32::try_from(back_count).map_err(|_| SpatialError::Wire(WireError::Overflow))?)?;
+    w.count(val_count)?;
+    w.count(back_count)?;
     for &v in snap.front_values.iter() {
         let uv = UtilityValue::try_new(v).map_err(|_| SpatialError::InvalidField)?;
         w.u32(uv.to_bits())?;
@@ -743,9 +585,9 @@ fn write_graph_checkpoint(
 
 /// Exact encoded byte length of a `SectionKind::SPATIAL_GRAPH` checkpoint payload.
 pub fn graph_checkpoint_len(snap: &GraphSnapshot<'_>) -> Result<usize, SpatialError> {
-    let mut w = ByteWriter::sizing();
+    let mut w = WireWriter::sizing();
     write_graph_checkpoint(snap, &mut w)?;
-    Ok(w.pos)
+    Ok(w.finish())
 }
 
 /// Encode a captured [GraphSnapshot] into `dst` (zero-alloc).
@@ -753,9 +595,9 @@ pub fn encode_graph_checkpoint(
     snap: &GraphSnapshot<'_>,
     dst: &mut [u8],
 ) -> Result<usize, SpatialError> {
-    let mut w = ByteWriter::writing(dst);
+    let mut w = WireWriter::writing(dst);
     write_graph_checkpoint(snap, &mut w)?;
-    Ok(w.pos)
+    Ok(w.finish())
 }
 
 /// Decode a `SectionKind::SPATIAL_GRAPH` payload into `dst` (caller then runs `prepare_restore` + `publish_restore`).
@@ -764,9 +606,9 @@ pub fn decode_graph_checkpoint_into(
     dst: &mut GraphSnapshot<'_>,
 ) -> Result<(), SpatialError> {
     dst.valid = false;
-    let mut r = ByteReader::new(payload);
-    let topology_hash = r.take::<32>()?;
-    let canonical_digest = r.take::<32>()?;
+    let mut r = WireReader::new(payload);
+    let topology_hash = r.hash32()?;
+    let canonical_digest = r.hash32()?;
     let revision = FieldRevision(r.u64()?);
     let dirty = r.bool()?;
     let slice_in_progress = r.bool()?;
@@ -774,8 +616,8 @@ pub fn decode_graph_checkpoint_into(
         usize::try_from(r.u64()?).map_err(|_| SpatialError::Wire(WireError::Overflow))?;
     let slice_edge_cursor =
         usize::try_from(r.u64()?).map_err(|_| SpatialError::Wire(WireError::Overflow))?;
-    let slice_w_sum = f64::from_bits(r.u64()?);
-    let slice_val_sum = f64::from_bits(r.u64()?);
+    let slice_w_sum = r.f64_bits()?;
+    let slice_val_sum = r.f64_bits()?;
     let slice_any_diff = r.bool()?;
     validate_edge_state(
         slice_edge_cursor,
@@ -792,8 +634,7 @@ pub fn decode_graph_checkpoint_into(
         return Err(SpatialError::InvalidField);
     }
 
-    let node_count =
-        usize::try_from(r.u32()?).map_err(|_| SpatialError::Wire(WireError::Overflow))?;
+    let node_count = r.count()?;
     if node_count != dst.open_nodes.len() {
         return Err(SpatialError::CapacityExceeded);
     }
@@ -803,10 +644,8 @@ pub fn decode_graph_checkpoint_into(
             return Err(SpatialError::Wire(WireError::InvalidFlags));
         }
     }
-    let val_count =
-        usize::try_from(r.u32()?).map_err(|_| SpatialError::Wire(WireError::Overflow))?;
-    let back_count =
-        usize::try_from(r.u32()?).map_err(|_| SpatialError::Wire(WireError::Overflow))?;
+    let val_count = r.count()?;
+    let back_count = r.count()?;
     if val_count != dst.front_values.len() || val_count != dst.back_values.len() {
         return Err(SpatialError::CapacityExceeded);
     }
@@ -830,7 +669,7 @@ pub fn decode_graph_checkpoint_into(
         &mut dst.back_values[..back_count],
     ] {
         for (i, out) in values.iter_mut().enumerate() {
-            let value = r.canon_nonneg_f32()?;
+            let value = read_nonnegative(&mut r)?;
             if open_slice[i % node_count] == 0 && value != 0.0 {
                 return Err(SpatialError::InvalidField);
             }
@@ -838,7 +677,7 @@ pub fn decode_graph_checkpoint_into(
         }
     }
     dst.back_values[back_count..].fill(0.0);
-    r.ensure_eof()?;
+    r.finish()?;
 
     dst.topology_hash = topology_hash;
     dst.canonical_digest = canonical_digest;
@@ -862,18 +701,18 @@ pub fn decode_graph_checkpoint_into(
 
 fn write_eqs_checkpoint(
     snap: &EqsSnapshot<'_>,
-    w: &mut ByteWriter<'_>,
+    w: &mut WireWriter<'_>,
 ) -> Result<(), SpatialError> {
     if !snap.valid {
         return Err(SpatialError::InvalidField);
     }
-    w.bytes(&snap.canonical_digest)?;
-    w.u32(u32::try_from(snap.max_queries).map_err(|_| SpatialError::Wire(WireError::Overflow))?)?;
-    w.u32(u32::try_from(snap.max_top_k).map_err(|_| SpatialError::Wire(WireError::Overflow))?)?;
+    w.hash32(&snap.canonical_digest)?;
+    w.count(snap.max_queries)?;
+    w.count(snap.max_top_k)?;
     w.u64(snap.next_query_id)?;
     w.u64(snap.round_robin_after_id)?;
     let active_count = snap.active_count();
-    w.u32(u32::try_from(active_count).map_err(|_| SpatialError::Wire(WireError::Overflow))?)?;
+    w.count(active_count)?;
     snap.for_each_ordered(active_count, |idx| {
         let s = &snap.slots[idx];
         w.u64(s.id.0)?;
@@ -908,9 +747,9 @@ fn write_eqs_checkpoint(
 
 /// Exact encoded byte length of a `SectionKind::SPATIAL_EQS` checkpoint payload.
 pub fn eqs_checkpoint_len(snap: &EqsSnapshot<'_>) -> Result<usize, SpatialError> {
-    let mut w = ByteWriter::sizing();
+    let mut w = WireWriter::sizing();
     write_eqs_checkpoint(snap, &mut w)?;
-    Ok(w.pos)
+    Ok(w.finish())
 }
 
 /// Encode a captured [EqsSnapshot] into `dst` (zero-alloc).
@@ -918,9 +757,9 @@ pub fn encode_eqs_checkpoint(
     snap: &EqsSnapshot<'_>,
     dst: &mut [u8],
 ) -> Result<usize, SpatialError> {
-    let mut w = ByteWriter::writing(dst);
+    let mut w = WireWriter::writing(dst);
     write_eqs_checkpoint(snap, &mut w)?;
-    Ok(w.pos)
+    Ok(w.finish())
 }
 
 /// Decode a `SectionKind::SPATIAL_EQS` payload into `dst` (caller then runs `prepare_restore` + `publish_restore`).
@@ -929,16 +768,13 @@ pub fn decode_eqs_checkpoint_into(
     dst: &mut EqsSnapshot<'_>,
 ) -> Result<(), SpatialError> {
     dst.valid = false;
-    let mut r = ByteReader::new(payload);
-    let canonical_digest = r.take::<32>()?;
-    let max_queries =
-        usize::try_from(r.u32()?).map_err(|_| SpatialError::Wire(WireError::Overflow))?;
-    let max_top_k =
-        usize::try_from(r.u32()?).map_err(|_| SpatialError::Wire(WireError::Overflow))?;
+    let mut r = WireReader::new(payload);
+    let canonical_digest = r.hash32()?;
+    let max_queries = r.count()?;
+    let max_top_k = r.count()?;
     let next_query_id = r.u64()?;
     let round_robin_after_id = r.u64()?;
-    let active_count =
-        usize::try_from(r.u32()?).map_err(|_| SpatialError::Wire(WireError::Overflow))?;
+    let active_count = r.count()?;
 
     if max_queries != dst.max_queries
         || max_top_k != dst.max_top_k
@@ -1005,12 +841,12 @@ pub fn decode_eqs_checkpoint_into(
         for item in &mut *items {
             *item = EqsResult {
                 target: r.target()?,
-                score: r.utility()?,
+                score: read_utility(&mut r)?,
             };
         }
         validate_finalists(items)?;
     }
-    r.ensure_eof()?;
+    r.finish()?;
 
     dst.next_query_id = next_query_id;
     dst.round_robin_after_id = round_robin_after_id;
@@ -1030,8 +866,9 @@ fn write_dirty_tiles(
     base: &GridSnapshot<'_>,
     target: &ChunkedGridField<'_>,
     back: bool,
-    w: &mut ByteWriter<'_>,
-) -> Result<(), SpatialError> {
+    w: &mut WireWriter<'_>,
+    sizing: bool,
+) -> Result<u32, SpatialError> {
     let cfg = target.config();
     let tiles = cfg.total_tiles()?;
     let total = tiles * cfg.tile_cells();
@@ -1043,7 +880,6 @@ fn write_dirty_tiles(
     } else {
         &base.front_pages
     };
-    let offset = w.pos;
     w.u32(0)?;
     // GridConfig requires at least two pages per tile and fewer than u32::MAX pages.
     let mut dirty = 0u32;
@@ -1072,30 +908,23 @@ fn write_dirty_tiles(
         }
         dirty += 1;
         w.u32(ti as u32)?;
-        if w.dst.is_none() {
-            w.pos = w
-                .pos
-                .checked_add(cfg.tile_cells() * 4)
-                .ok_or(WireError::Overflow)?;
+        if sizing {
             continue;
         }
         for &v in &current[..len] {
-            w.u32(grid::canon_nonneg_f32(v).to_bits())?;
+            w.f32_bits(grid::canon_nonneg_f32(v))?;
         }
         for _ in len..cfg.tile_cells() {
             w.u32(0)?;
         }
     }
-    if let Some(dst) = w.dst.as_deref_mut() {
-        dst[offset..offset + 4].copy_from_slice(&dirty.to_le_bytes());
-    }
-    Ok(())
+    Ok(dirty)
 }
 
 fn write_grid_delta(
     base: &GridSnapshot<'_>,
     target: &ChunkedGridField<'_>,
-    w: &mut ByteWriter<'_>,
+    mut out: Option<&mut [u8]>,
 ) -> Result<usize, SpatialError> {
     if !base.valid
         || base.owner_pool_id != Some(target.pool_id())
@@ -1105,10 +934,14 @@ fn write_grid_delta(
     }
     let cfg = target.config();
     let meta = target.metadata();
-    w.bytes(&target.config_hash())?;
-    if w.dst.is_some() {
-        w.bytes(&target.snapshot_digest(base))?;
-        w.bytes(&target.canonical_digest())?;
+    let sizing = out.is_none();
+    let mut w = out
+        .as_deref_mut()
+        .map_or_else(WireWriter::sizing, WireWriter::writing);
+    w.hash32(&target.config_hash())?;
+    if !sizing {
+        w.hash32(&target.snapshot_digest(base))?;
+        w.hash32(&target.canonical_digest())?;
     } else {
         w.bytes(&[0; 64])?;
     }
@@ -1122,7 +955,7 @@ fn write_grid_delta(
     w.u64(meta.staged_completed_tick)?;
     let total = cfg.total_tiles()? * cfg.tile_cells();
     w.u64(meta.back_count(total) as u64)?;
-    write_portal_progress(w, meta, total)?;
+    write_portal_progress(&mut w, meta, total)?;
     let mask = target.open_mask_slice();
     let portals = target.portals_slice();
     let mask_changed = &base.open_mask[..mask.len()] != mask;
@@ -1132,11 +965,25 @@ fn write_grid_delta(
         w.bytes(mask)?;
     }
     if portals_changed {
-        write_portals(portals, w)?;
+        write_portals(portals, &mut w)?;
     }
-    write_dirty_tiles(base, target, false, w)?;
-    write_dirty_tiles(base, target, true, w)?;
-    Ok(w.pos)
+    let front_offset = w.pos();
+    let front = write_dirty_tiles(base, target, false, &mut w, sizing)?;
+    let back_offset = w.pos();
+    let back = write_dirty_tiles(base, target, true, &mut w, sizing)?;
+    let len = w.finish();
+    if let Some(dst) = out {
+        // Backfill the reserved counts without scanning either tile set again.
+        WireWriter::writing(&mut dst[front_offset..]).u32(front)?;
+        WireWriter::writing(&mut dst[back_offset..]).u32(back)?;
+        Ok(len)
+    } else {
+        // Sizing counted the tile indices but skipped the fixed-width cell data.
+        (front as usize + back as usize)
+            .checked_mul(cfg.tile_cells() * 4)
+            .and_then(|bytes| len.checked_add(bytes))
+            .ok_or(WireError::Overflow.into())
+    }
 }
 
 /// Exact SPATIAL_GRID delta size. The base must be a live snapshot of the target pool.
@@ -1144,7 +991,7 @@ pub fn grid_delta_len(
     base: &GridSnapshot<'_>,
     target: &ChunkedGridField<'_>,
 ) -> Result<usize, SpatialError> {
-    write_grid_delta(base, target, &mut ByteWriter::sizing())
+    write_grid_delta(base, target, None)
 }
 
 /// Encode a portable KRISIXDL v1 grid payload. A cached snapshot digest avoids rehashing the base.
@@ -1153,7 +1000,7 @@ pub fn encode_grid_delta(
     target: &ChunkedGridField<'_>,
     out: &mut [u8],
 ) -> Result<usize, SpatialError> {
-    write_grid_delta(base, target, &mut ByteWriter::writing(out))
+    write_grid_delta(base, target, Some(out))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1164,7 +1011,7 @@ struct DirtyTiles<'a> {
 
 impl<'a> DirtyTiles<'a> {
     fn read(
-        r: &mut ByteReader<'a>,
+        r: &mut WireReader<'a>,
         field: &ChunkedGridField<'_>,
         back: bool,
         valid_cells: usize,
@@ -1173,7 +1020,7 @@ impl<'a> DirtyTiles<'a> {
         let cfg = field.config();
         let tiles = cfg.total_tiles()?;
         let old_count = field.metadata().back_count(tiles * cfg.tile_cells());
-        let count = r.u32()? as usize;
+        let count = r.count()?;
         if count > tiles {
             return Err(SpatialError::InvalidField);
         }
@@ -1194,9 +1041,9 @@ impl<'a> DirtyTiles<'a> {
             // bytes happen to match. They must be sent explicitly.
             let mut changed = back && len > cfg.tile_prefix(ti, old_count);
             let base = field.wire_page(field.wire_tile_page(ti, back));
-            let mut cells = ByteReader::new(values);
+            let mut cells = WireReader::new(values);
             for &old in &base[..len] {
-                let new = cells.canon_nonneg_f32()?;
+                let new = read_nonnegative(&mut cells)?;
                 changed |= new.to_bits() != grid::canon_nonneg_f32(old).to_bits();
             }
             if !changed {
@@ -1209,18 +1056,17 @@ impl<'a> DirtyTiles<'a> {
 
     fn entries(self) -> impl Iterator<Item = (usize, &'a [u8])> + Clone {
         self.bytes.chunks_exact(self.stride).map(|entry| {
-            let (idx, values) = entry
-                .split_first_chunk::<4>()
-                .expect("fixed-width tile header");
-            (u32::from_le_bytes(*idx) as usize, values)
+            let mut r = WireReader::new(entry);
+            let index = r.u32().expect("fixed-width tile header");
+            (index as usize, &entry[r.pos()..])
         })
     }
 
     fn publish(self, field: &mut ChunkedGridField<'_>, back: bool) {
         for (ti, bytes) in self.entries() {
-            let tile = field.wire_tile_mut(ti, back);
-            for (v, &cell) in tile.iter_mut().zip(bytes.as_chunks::<4>().0) {
-                *v = f32::from_le_bytes(cell);
+            let mut cells = WireReader::new(bytes);
+            for v in field.wire_tile_mut(ti, back) {
+                *v = cells.f32_bits().expect("pre-validated tile cell");
             }
         }
     }
@@ -1332,11 +1178,11 @@ pub fn prepare_grid_delta_restore<'a>(
     field: &ChunkedGridField<'_>,
     payload: &'a [u8],
 ) -> Result<PreparedGridDeltaRestore<'a>, SpatialError> {
-    let mut r = ByteReader::new(payload);
+    let mut r = WireReader::new(payload);
     let cfg = field.config();
-    let config_hash = r.take::<32>()?;
-    let base_digest = r.take::<32>()?;
-    let target_digest = r.take::<32>()?;
+    let config_hash = r.hash32()?;
+    let base_digest = r.hash32()?;
+    let target_digest = r.hash32()?;
     if config_hash != field.config_hash() || base_digest != field.canonical_digest() {
         return Err(SpatialError::InvalidField);
     }
@@ -1367,7 +1213,7 @@ pub fn prepare_grid_delta_restore<'a>(
     let total = cfg.total_tiles()? * cfg.tile_cells();
     let front = DirtyTiles::read(&mut r, field, false, total, &mut needed)?;
     let back = DirtyTiles::read(&mut r, field, true, back_count, &mut needed)?;
-    r.ensure_eof()?;
+    r.finish()?;
     let prepared = PreparedGridDeltaRestore {
         pool_id: field.pool_id(),
         pool_epoch: field.pool_epoch(),
@@ -1415,4 +1261,28 @@ pub fn publish_grid_delta_restore(
     };
     field.install_wire_metadata(prepared.meta, prepared.mask, portal_count);
     debug_assert_eq!(field.canonical_digest(), prepared.target_digest);
+}
+
+#[test]
+fn spatial_floats_distinguish_invalid_values_from_truncation() {
+    for value in [-0.0, f32::from_bits(1), -1.0, f32::INFINITY, f32::NAN] {
+        let bytes = value.to_le_bytes();
+        assert_eq!(
+            read_utility(&mut WireReader::new(&bytes)),
+            Err(SpatialError::InvalidField)
+        );
+    }
+    let bytes = 2.0f32.to_le_bytes();
+    assert_eq!(
+        read_score(&mut WireReader::new(&bytes)),
+        Err(SpatialError::InvalidField)
+    );
+    assert_eq!(
+        read_utility(&mut WireReader::new(&bytes)).unwrap().get(),
+        2.0
+    );
+    assert_eq!(
+        read_score(&mut WireReader::new(&bytes[..3])),
+        Err(SpatialError::Wire(WireError::OutOfBounds))
+    );
 }
