@@ -2,6 +2,11 @@
 //! `PausePlan` continuations, strict MTR comparison, F+1 publication, and zero speculative
 //! poisoning on Core arbitration rejection (ADR-0007, ADR-0008, ADR-0009).
 
+use core::{
+    alloc::Layout,
+    sync::atomic::{AtomicU64, Ordering},
+};
+
 use krisix::{
     brain::ActionDef,
     identity::{AgentId, TargetKey},
@@ -14,10 +19,12 @@ use krisix::{
 
 use crate::{
     EffectType, FactKey, FactValue, HtnError, PlanOutcome, PlannerLimits,
-    buf::MutBuf,
+    buf::{MutBuf, RoBuf},
     domain::{CompiledDomain, TaskDef, TaskId, hash_fact_value},
     mtr::{is_strictly_better_mtr, is_strictly_better_mtr_for_pause, mtr_prefix_cannot_beat},
 };
+
+static NEXT_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 
 /// One executable primitive step emitted into a committed or staged plan.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -130,6 +137,16 @@ impl PlannerRequirements {
         let frame_task_pool = frames
             .checked_mul(task_stack)
             .ok_or(HtnError::InvalidLimits)?;
+        if Layout::array::<FactValue>(facts).is_err()
+            || Layout::array::<PlanStep>(limits.max_plan_steps as usize).is_err()
+            || Layout::array::<u16>(frames).is_err()
+            || Layout::array::<StackTask>(task_stack).is_err()
+            || Layout::array::<StackTask>(frame_task_pool).is_err()
+            || Layout::array::<SearchFrame>(frames).is_err()
+            || Layout::array::<UndoEntry>(limits.max_undo_entries as usize).is_err()
+        {
+            return Err(HtnError::InvalidLimits);
+        }
         Ok(Self {
             facts,
             plan_steps: limits.max_plan_steps as usize,
@@ -178,6 +195,8 @@ pub struct PlannerBuffers<'s> {
 /// Reusable fixed-capacity snapshot slot for [HtnPlanner].
 #[derive(Debug)]
 pub struct HtnSnapshot<'s> {
+    // Local schema for checking decoded primitive bindings.
+    tasks: RoBuf<'s, TaskDef>,
     pub(crate) valid: bool,
     pub(crate) capture_gen: u64,
     pub(crate) domain_hash: [u8; 32],
@@ -215,6 +234,7 @@ pub struct HtnSnapshot<'s> {
     pub(crate) active_is_paused: bool,
     pub(crate) active_pause_tail_len: usize,
     pub(crate) active_step_in_flight: bool,
+    pub(crate) active_invalidated_awaiting_settlement: bool,
     pub(crate) last_outcome: Option<PlanOutcome>,
 
     // Fixed-capacity array buffers:
@@ -235,9 +255,131 @@ pub struct HtnSnapshot<'s> {
 }
 
 impl<'s> HtnSnapshot<'s> {
-    /// Construct a `#![no_std]` reusable [HtnSnapshot] from caller-owned slices.
+    pub(crate) fn validate_structure(&self) -> Result<(), HtnError> {
+        let task_count = self.tasks.len();
+        // Cross-flag & inactive-length invariants:
+        if self.search_expansions_used > self.limits.max_expansions
+            || usize::from(self.search_root.0) >= task_count
+            || usize::from(self.staged_root.0) >= task_count
+            || usize::from(self.active_root.0) >= task_count
+            || self.undo_len > self.limits.max_undo_entries as usize
+            || self.frame_len > self.limits.max_frames as usize
+            || self.active_mtr_len > self.limits.max_frames as usize
+            || self.staged_mtr_len > self.limits.max_frames as usize
+            || self.working_plan_len > self.limits.max_plan_steps as usize
+            || self.staged_plan_len > self.limits.max_plan_steps as usize
+            || self.active_plan_len > self.limits.max_plan_steps as usize
+            || self.active_cursor > self.active_plan_len
+            || (self.active_invalidated_awaiting_settlement && !self.active_step_in_flight)
+            || (self.staged_preserves_active_mtr
+                && !(self.has_staged_plan
+                    && self.has_active_plan
+                    && self.active_is_paused
+                    && self.active_cursor == self.active_plan_len))
+            || (self.search_active && self.has_staged_plan)
+            || (self.search_strict_mtr && !self.has_active_plan)
+            || (self.search_is_pause_resume
+                && (!self.search_active
+                    || self.search_strict_mtr
+                    || !self.has_active_plan
+                    || !self.active_is_paused
+                    || self.active_cursor < self.active_plan_len))
+            || (!self.search_active
+                && (self.undo_len != 0
+                    || self.frame_len != 0
+                    || self.task_stack_len != 0
+                    || self.working_plan_len != 0
+                    || self.working_mtr_len != 0))
+            || (self.search_active && self.working_mtr_len != self.frame_len)
+            || (!self.has_staged_plan
+                && (self.staged_plan_len != 0
+                    || self.staged_mtr_len != 0
+                    || self.staged_is_paused
+                    || self.staged_pause_tail_len != 0))
+            || (!self.staged_is_paused && self.staged_pause_tail_len != 0)
+            || (!self.has_active_plan
+                && (self.active_plan_len != 0
+                    || self.active_cursor != 0
+                    || self.active_mtr_len != 0
+                    || self.active_is_paused
+                    || self.active_pause_tail_len != 0
+                    || self.active_step_in_flight))
+            || (!self.active_is_paused && self.active_pause_tail_len != 0)
+            || (self.has_active_plan
+                && ((self.active_cursor >= self.active_plan_len && !self.active_is_paused)
+                    || (self.active_step_in_flight && self.active_cursor >= self.active_plan_len)))
+        {
+            return Err(HtnError::InvalidDomain);
+        }
+
+        // Validate task stack, pause tails, and frame saved tails (task bounds & depth <= max_depth).
+        let check_stack = |items: &[StackTask]| -> Result<(), HtnError> {
+            for st in items {
+                if usize::from(st.task.0) >= task_count || st.depth > self.limits.max_depth {
+                    return Err(HtnError::InvalidDomain);
+                }
+            }
+            Ok(())
+        };
+        check_stack(&self.task_stack[..self.task_stack_len])?;
+        check_stack(&self.staged_pause_tail[..self.staged_pause_tail_len])?;
+        check_stack(&self.active_pause_tail[..self.active_pause_tail_len])?;
+
+        // Validate search frames: compound task, method offset, depth, monotonic marks, `mtr_mark == fi`.
+        let mut prev_undo = 0u32;
+        let mut prev_plan = 0u32;
+        for (fi, f) in self.frames[..self.frame_len].iter().enumerate() {
+            let Some(TaskDef::Compound { method_len, .. }) =
+                self.tasks.get(usize::from(f.compound_task.0)).copied()
+            else {
+                return Err(HtnError::InvalidDomain);
+            };
+            if f.next_method_offset == 0
+                || f.next_method_offset > method_len
+                || f.depth >= self.limits.max_depth
+                || (f.saved_tail_len as usize) > self.task_stack.len()
+                || (f.undo_mark as usize) > self.undo_len
+                || (f.plan_mark as usize) > self.working_plan_len
+                || (f.mtr_mark as usize) != fi
+                || self.working_mtr[fi].checked_add(1) != Some(f.next_method_offset)
+                || f.undo_mark < prev_undo
+                || f.plan_mark < prev_plan
+            {
+                return Err(HtnError::InvalidDomain);
+            }
+            prev_undo = f.undo_mark;
+            prev_plan = f.plan_mark;
+            let base = fi * self.task_stack.len();
+            check_stack(&self.frame_task_pool[base..base + (f.saved_tail_len as usize)])?;
+        }
+
+        // Validate PlanSteps bind to valid Primitive tasks with matching ActionIds.
+        let check_steps = |steps: &[PlanStep]| -> Result<(), HtnError> {
+            for s in steps {
+                match self.tasks.get(usize::from(s.task.0)).copied() {
+                    Some(TaskDef::Primitive {
+                        action,
+                        target_fact,
+                        default_target,
+                        ..
+                    }) if action == s.action
+                        && (target_fact.is_some() || s.target == default_target) => {}
+                    _ => return Err(HtnError::InvalidDomain),
+                }
+            }
+            Ok(())
+        };
+        check_steps(&self.working_plan[..self.working_plan_len])?;
+        check_steps(&self.staged_plan[..self.staged_plan_len])?;
+        check_steps(&self.active_plan[..self.active_plan_len])?;
+
+        Ok(())
+    }
+
+    /// Construct a reusable [HtnSnapshot] using caller buffers and borrowing the
+    /// domain's task table for allocation-free checkpoint validation.
     pub fn from_buffers(
-        domain: &CompiledDomain<'_>,
+        domain: &'s CompiledDomain<'_>,
         limits: PlannerLimits,
         buffers: PlannerBuffers<'s>,
     ) -> Result<Self, HtnError> {
@@ -291,7 +433,8 @@ impl<'s> HtnSnapshot<'s> {
         Ok(Self {
             valid: false,
             capture_gen: 0,
-            domain_hash: [0; 32],
+            tasks: RoBuf::borrowed(domain.tasks()),
+            domain_hash: domain.hash(),
             limits,
             agent: AgentId(0),
             canonical_digest: [0; 32],
@@ -322,6 +465,7 @@ impl<'s> HtnSnapshot<'s> {
             active_is_paused: false,
             active_pause_tail_len: 0,
             active_step_in_flight: false,
+            active_invalidated_awaiting_settlement: false,
             last_outcome: None,
             committed_facts: MutBuf::borrowed(cf),
             shadow_facts: MutBuf::borrowed(sf),
@@ -356,10 +500,19 @@ impl HtnSnapshot<'static> {
     /// Allocate a fixed-capacity owned [HtnSnapshot] matching `domain` and `limits`.
     pub fn new_owned(domain: &CompiledDomain<'_>, limits: PlannerLimits) -> Result<Self, HtnError> {
         let req = PlannerRequirements::compute(domain, limits)?;
-        Ok(Self {
+        Ok(Self::with_requirements(domain, limits, req))
+    }
+
+    fn with_requirements(
+        domain: &CompiledDomain<'_>,
+        limits: PlannerLimits,
+        req: PlannerRequirements,
+    ) -> Self {
+        Self {
             valid: false,
             capture_gen: 0,
-            domain_hash: [0; 32],
+            tasks: domain.snapshot_tasks(),
+            domain_hash: domain.hash(),
             limits,
             agent: AgentId(0),
             search_active: false,
@@ -389,6 +542,7 @@ impl HtnSnapshot<'static> {
             active_is_paused: false,
             active_pause_tail_len: 0,
             active_step_in_flight: false,
+            active_invalidated_awaiting_settlement: false,
             last_outcome: None,
             canonical_digest: [0; 32],
             committed_facts: MutBuf::owned_filled(req.facts, FactValue::Bool(false)),
@@ -405,13 +559,15 @@ impl HtnSnapshot<'static> {
             active_plan: MutBuf::owned_filled(req.plan_steps, PlanStep::default()),
             active_mtr: MutBuf::owned_filled(req.mtr_len, 0u16),
             active_pause_tail: MutBuf::owned_filled(req.task_stack, StackTask::default()),
-        })
+        }
     }
 }
 
 /// Validated prepare token for infallible Stage 5 HTN commit publication (ADR-0007).
 #[derive(Debug)]
 pub struct PreparedHtnCommit {
+    instance_id: u64,
+    agent: AgentId,
     pub(crate) commit_epoch: u64,
     pub(crate) step_outcome: StepCommitOutcome,
     pub(crate) publish_staged: bool,
@@ -421,6 +577,8 @@ pub struct PreparedHtnCommit {
 /// Validated restore token for infallible joint HTN restore (ADR-0007).
 #[derive(Debug)]
 pub struct PreparedHtnRestore {
+    instance_id: u64,
+    limits: PlannerLimits,
     pub(crate) capture_gen: u64,
     pub(crate) domain_hash: [u8; 32],
     pub(crate) agent: AgentId,
@@ -467,9 +625,11 @@ pub struct HtnPlanner<'d, 's> {
     active_is_paused: bool,
     active_pause_tail_len: usize,
     active_step_in_flight: bool,
+    active_invalidated_awaiting_settlement: bool,
     last_outcome: Option<PlanOutcome>,
 
     // Non-digest transaction tokens:
+    instance_id: u64,
     commit_epoch: u64,
 
     // Fixed-capacity preallocated buffers:
@@ -536,7 +696,9 @@ impl<'d> HtnPlanner<'d, 'static> {
             active_is_paused: false,
             active_pause_tail_len: 0,
             active_step_in_flight: false,
+            active_invalidated_awaiting_settlement: false,
             last_outcome: None,
+            instance_id: NEXT_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
             commit_epoch: 1,
             committed_facts,
             shadow_facts,
@@ -557,56 +719,7 @@ impl<'d> HtnPlanner<'d, 'static> {
 
     /// Allocate a matching reusable [HtnSnapshot].
     pub fn alloc_snapshot(&self) -> HtnSnapshot<'static> {
-        HtnSnapshot {
-            valid: false,
-            capture_gen: 0,
-            domain_hash: [0; 32],
-            limits: self.limits,
-            agent: self.agent,
-            canonical_digest: [0; 32],
-            search_active: false,
-            search_root: TaskId(0),
-            search_strict_mtr: false,
-            search_is_pause_resume: false,
-            search_deadline: Tick(0),
-            search_expansions_used: 0,
-            undo_len: 0,
-            frame_len: 0,
-            task_stack_len: 0,
-            working_plan_len: 0,
-            working_mtr_len: 0,
-            has_staged_plan: false,
-            staged_root: TaskId(0),
-            staged_completed_tick: u64::MAX,
-            staged_plan_len: 0,
-            staged_mtr_len: 0,
-            staged_preserves_active_mtr: false,
-            staged_is_paused: false,
-            staged_pause_tail_len: 0,
-            has_active_plan: false,
-            active_root: TaskId(0),
-            active_plan_len: 0,
-            active_cursor: 0,
-            active_mtr_len: 0,
-            active_is_paused: false,
-            active_pause_tail_len: 0,
-            active_step_in_flight: false,
-            last_outcome: None,
-            committed_facts: MutBuf::owned_filled(self.req.facts, FactValue::default()),
-            shadow_facts: MutBuf::owned_filled(self.req.facts, FactValue::default()),
-            undo_stack: MutBuf::owned_filled(self.req.undo_entries, UndoEntry::default()),
-            frames: MutBuf::owned_filled(self.req.frames, SearchFrame::default()),
-            frame_task_pool: MutBuf::owned_filled(self.req.frame_task_pool, StackTask::default()),
-            task_stack: MutBuf::owned_filled(self.req.task_stack, StackTask::default()),
-            working_plan: MutBuf::owned_filled(self.req.plan_steps, PlanStep::default()),
-            working_mtr: MutBuf::owned_filled(self.req.mtr_len, 0),
-            staged_plan: MutBuf::owned_filled(self.req.plan_steps, PlanStep::default()),
-            staged_mtr: MutBuf::owned_filled(self.req.mtr_len, 0),
-            staged_pause_tail: MutBuf::owned_filled(self.req.task_stack, StackTask::default()),
-            active_plan: MutBuf::owned_filled(self.req.plan_steps, PlanStep::default()),
-            active_mtr: MutBuf::owned_filled(self.req.mtr_len, 0),
-            active_pause_tail: MutBuf::owned_filled(self.req.task_stack, StackTask::default()),
-        }
+        HtnSnapshot::with_requirements(self.domain, self.limits, self.req)
     }
 }
 
@@ -699,7 +812,9 @@ impl<'d, 's> HtnPlanner<'d, 's> {
             active_is_paused: false,
             active_pause_tail_len: 0,
             active_step_in_flight: false,
+            active_invalidated_awaiting_settlement: false,
             last_outcome: None,
+            instance_id: NEXT_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
             commit_epoch: 1,
             committed_facts: MutBuf::borrowed(cf),
             shadow_facts: MutBuf::borrowed(sf),
@@ -821,20 +936,8 @@ impl<'d, 's> HtnPlanner<'d, 's> {
     /// committed facts.
     pub fn cancel_plan(&mut self) {
         self.clear_active_plan();
-        self.search_active = false;
-        self.undo_len = 0;
-        self.frame_len = 0;
-        self.task_stack_len = 0;
-        self.working_plan_len = 0;
-        self.working_mtr_len = 0;
-        self.has_staged_plan = false;
-        self.staged_root = TaskId(0);
-        self.staged_completed_tick = u64::MAX;
-        self.staged_plan_len = 0;
-        self.staged_mtr_len = 0;
-        self.staged_preserves_active_mtr = false;
-        self.staged_is_paused = false;
-        self.staged_pause_tail_len = 0;
+        self.clear_search_scratch();
+        self.clear_staged_plan();
         self.commit_epoch = self.commit_epoch.wrapping_add(1);
     }
 
@@ -849,7 +952,8 @@ impl<'d, 's> HtnPlanner<'d, 's> {
             && !self.has_staged_plan
     }
 
-    /// Return the current executable step if an active plan exists and `cursor < len`.
+    /// Return the current step, including an invalidated step still awaiting Core
+    /// settlement. Use [Self::propose_current_step] to check proposal eligibility.
     pub fn current_step(&self) -> Option<PlanStep> {
         if !self.has_active_plan || self.active_cursor >= self.active_plan_len {
             return None;
@@ -878,7 +982,7 @@ impl<'d, 's> HtnPlanner<'d, 's> {
 
     /// Convert the current active plan step into an ordinary Core [ActionProposal] (ADR-0007).
     ///
-    /// Returns `Ok(None)` if no step is executable or if `ExecutingConditions` fail to hold.
+    /// Returns no proposal for a missing or invalidated step, even if its conditions recover.
     pub fn propose_current_step(
         &self,
         action_def: &ActionDef,
@@ -888,7 +992,7 @@ impl<'d, 's> HtnPlanner<'d, 's> {
         let Some(step) = self.current_step() else {
             return Ok(None);
         };
-        if !self.executing_conditions_hold() {
+        if self.active_invalidated_awaiting_settlement || !self.executing_conditions_hold() {
             return Ok(None);
         }
         if action_def.id != step.action
@@ -949,13 +1053,7 @@ impl<'d, 's> HtnPlanner<'d, 's> {
             depth: 0,
         };
         self.task_stack_len = 1;
-        self.has_staged_plan = false;
-        self.staged_completed_tick = u64::MAX;
-        self.staged_plan_len = 0;
-        self.staged_mtr_len = 0;
-        self.staged_preserves_active_mtr = false;
-        self.staged_is_paused = false;
-        self.staged_pause_tail_len = 0;
+        self.clear_staged_plan();
         self.commit_epoch = self.commit_epoch.wrapping_add(1);
         Ok(())
     }
@@ -986,13 +1084,7 @@ impl<'d, 's> HtnPlanner<'d, 's> {
         let tlen = self.active_pause_tail_len;
         self.task_stack[..tlen].copy_from_slice(&self.active_pause_tail[..tlen]);
         self.task_stack_len = tlen;
-        self.has_staged_plan = false;
-        self.staged_completed_tick = u64::MAX;
-        self.staged_plan_len = 0;
-        self.staged_mtr_len = 0;
-        self.staged_preserves_active_mtr = false;
-        self.staged_is_paused = false;
-        self.staged_pause_tail_len = 0;
+        self.clear_staged_plan();
         self.commit_epoch = self.commit_epoch.wrapping_add(1);
         Ok(())
     }
@@ -1269,6 +1361,8 @@ impl<'d, 's> HtnPlanner<'d, 's> {
             && !matches!(step_outcome, StepCommitOutcome::StepCompleted)
             && !self.executing_conditions_hold();
         Ok(PreparedHtnCommit {
+            instance_id: self.instance_id,
+            agent: self.agent,
             commit_epoch: self.commit_epoch,
             step_outcome,
             publish_staged,
@@ -1296,6 +1390,8 @@ impl<'d, 's> HtnPlanner<'d, 's> {
     ///
     /// Panics if `prepared` is stale.
     pub fn publish_commit(&mut self, prepared: PreparedHtnCommit) {
+        assert_eq!(prepared.instance_id, self.instance_id, "foreign HTN token");
+        assert_eq!(prepared.agent, self.agent);
         assert_eq!(
             prepared.commit_epoch, self.commit_epoch,
             "stale PreparedHtnCommit token"
@@ -1330,9 +1426,20 @@ impl<'d, 's> HtnPlanner<'d, 's> {
             }
         }
 
-        // 2. Check executing-condition invalidation of the active plan.
-        if prepared.invalidate_active && self.has_active_plan {
-            self.clear_active_plan();
+        // Invalidation is sticky until Core settles. Committed effects can also
+        // invalidate the successor immediately.
+        if self.has_active_plan
+            && (self.active_invalidated_awaiting_settlement
+                || prepared.invalidate_active
+                || (prepared.step_outcome == StepCommitOutcome::StepCompleted
+                    && !prepared.publish_staged
+                    && !self.executing_conditions_hold()))
+        {
+            if self.active_step_in_flight {
+                self.active_invalidated_awaiting_settlement = true;
+            } else {
+                self.clear_active_plan();
+            }
             self.last_outcome = Some(PlanOutcome::Invalidated);
         }
 
@@ -1361,14 +1468,7 @@ impl<'d, 's> HtnPlanner<'d, 's> {
                 self.clear_active_plan();
             }
 
-            self.has_staged_plan = false;
-            self.staged_root = TaskId(0);
-            self.staged_completed_tick = u64::MAX;
-            self.staged_plan_len = 0;
-            self.staged_mtr_len = 0;
-            self.staged_preserves_active_mtr = false;
-            self.staged_is_paused = false;
-            self.staged_pause_tail_len = 0;
+            self.clear_staged_plan();
         }
 
         self.commit_epoch = self.commit_epoch.wrapping_add(1);
@@ -1376,6 +1476,9 @@ impl<'d, 's> HtnPlanner<'d, 's> {
 
     /// Capture complete authoritative planner state into a matching-dimension `slot` (zero heap allocation).
     pub fn capture(&self, slot: &mut HtnSnapshot<'_>) -> Result<(), HtnError> {
+        if slot.domain_hash != self.domain.hash() {
+            return Err(HtnError::InvalidDomain);
+        }
         if slot.committed_facts.len() != self.req.facts
             || slot.shadow_facts.len() != self.req.facts
             || slot.undo_stack.len() < self.req.undo_entries
@@ -1419,7 +1522,6 @@ impl<'d, 's> HtnPlanner<'d, 's> {
             .copy_from_slice(&self.active_pause_tail[..self.active_pause_tail_len]);
 
         slot.capture_gen = slot.capture_gen.wrapping_add(1).max(1);
-        slot.domain_hash = self.domain.hash();
         slot.limits = self.limits;
         slot.agent = self.agent;
         slot.search_active = self.search_active;
@@ -1449,6 +1551,7 @@ impl<'d, 's> HtnPlanner<'d, 's> {
         slot.active_is_paused = self.active_is_paused;
         slot.active_pause_tail_len = self.active_pause_tail_len;
         slot.active_step_in_flight = self.active_step_in_flight;
+        slot.active_invalidated_awaiting_settlement = self.active_invalidated_awaiting_settlement;
         slot.last_outcome = self.last_outcome;
         slot.canonical_digest = self.canonical_digest();
         slot.valid = true;
@@ -1457,7 +1560,6 @@ impl<'d, 's> HtnPlanner<'d, 's> {
 
     /// Strict validation phase of joint atomic restore (guards against corrupt/wire snapshots).
     pub fn prepare_restore(&self, slot: &HtnSnapshot<'_>) -> Result<PreparedHtnRestore, HtnError> {
-        let task_count = self.domain.tasks().len();
         if !slot.valid
             || slot.domain_hash != self.domain.hash()
             || slot.limits != self.limits
@@ -1467,7 +1569,7 @@ impl<'d, 's> HtnPlanner<'d, 's> {
             || slot.undo_stack.len() < self.req.undo_entries
             || slot.frames.len() < self.req.frames
             || slot.frame_task_pool.len() < self.req.frame_task_pool
-            || slot.task_stack.len() < self.req.task_stack
+            || slot.task_stack.len() != self.req.task_stack
             || slot.working_plan.len() < self.req.plan_steps
             || slot.working_mtr.len() < self.req.mtr_len
             || slot.staged_plan.len() < self.req.plan_steps
@@ -1485,53 +1587,12 @@ impl<'d, 's> HtnPlanner<'d, 's> {
             || slot.staged_mtr_len > self.req.mtr_len
             || slot.staged_pause_tail_len > self.req.task_stack
             || slot.active_plan_len > self.req.plan_steps
-            || slot.active_cursor > slot.active_plan_len
             || slot.active_mtr_len > self.req.mtr_len
             || slot.active_pause_tail_len > self.req.task_stack
-            || slot.search_expansions_used > self.limits.max_expansions
-            || usize::from(slot.search_root.0) >= task_count
-            || usize::from(slot.staged_root.0) >= task_count
-            || usize::from(slot.active_root.0) >= task_count
         {
             return Err(HtnError::InvalidDomain);
         }
-        // Cross-flag & inactive-length invariants:
-        if (slot.search_active && slot.has_staged_plan)
-            || (slot.search_strict_mtr && !slot.has_active_plan)
-            || (slot.search_is_pause_resume
-                && (!slot.search_active
-                    || slot.search_strict_mtr
-                    || !slot.has_active_plan
-                    || !slot.active_is_paused
-                    || slot.active_cursor < slot.active_plan_len))
-            || (!slot.search_active
-                && (slot.undo_len != 0
-                    || slot.frame_len != 0
-                    || slot.task_stack_len != 0
-                    || slot.working_plan_len != 0
-                    || slot.working_mtr_len != 0))
-            || (slot.search_active && slot.working_mtr_len != slot.frame_len)
-            || (!slot.has_staged_plan
-                && (slot.staged_plan_len != 0
-                    || slot.staged_mtr_len != 0
-                    || slot.staged_is_paused
-                    || slot.staged_pause_tail_len != 0))
-            || (!slot.staged_is_paused && slot.staged_pause_tail_len != 0)
-            || (!slot.has_active_plan
-                && (slot.active_plan_len != 0
-                    || slot.active_cursor != 0
-                    || slot.active_mtr_len != 0
-                    || slot.active_is_paused
-                    || slot.active_pause_tail_len != 0
-                    || slot.active_step_in_flight))
-            || (!slot.active_is_paused && slot.active_pause_tail_len != 0)
-            || (slot.has_active_plan
-                && ((slot.active_cursor >= slot.active_plan_len && !slot.active_is_paused)
-                    || (slot.active_step_in_flight && slot.active_cursor >= slot.active_plan_len)))
-        {
-            return Err(HtnError::InvalidDomain);
-        }
-
+        slot.validate_structure()?;
         // Validate fact types match bound schema.
         for (i, fdef) in self.domain.facts().iter().enumerate() {
             if slot.committed_facts[i].kind() != fdef.kind
@@ -1550,60 +1611,6 @@ impl<'d, 's> HtnPlanner<'d, 's> {
                 return Err(HtnError::InvalidFact);
             }
         }
-
-        // Validate task stack, pause tails, and frame saved tails (task bounds & depth <= max_depth).
-        let check_stack = |items: &[StackTask]| -> Result<(), HtnError> {
-            for st in items {
-                if usize::from(st.task.0) >= task_count || st.depth > self.limits.max_depth {
-                    return Err(HtnError::InvalidDomain);
-                }
-            }
-            Ok(())
-        };
-        check_stack(&slot.task_stack[..slot.task_stack_len])?;
-        check_stack(&slot.staged_pause_tail[..slot.staged_pause_tail_len])?;
-        check_stack(&slot.active_pause_tail[..slot.active_pause_tail_len])?;
-
-        // Validate search frames: compound task, method offset, depth, monotonic marks, `mtr_mark == fi`.
-        let mut prev_undo = 0u32;
-        let mut prev_plan = 0u32;
-        for (fi, f) in slot.frames[..slot.frame_len].iter().enumerate() {
-            let Some(TaskDef::Compound { method_len, .. }) = self.domain.task(f.compound_task)
-            else {
-                return Err(HtnError::InvalidDomain);
-            };
-            if f.next_method_offset == 0
-                || f.next_method_offset > method_len
-                || f.depth >= self.limits.max_depth
-                || (f.saved_tail_len as usize) > self.req.task_stack
-                || (f.undo_mark as usize) > slot.undo_len
-                || (f.plan_mark as usize) > slot.working_plan_len
-                || (f.mtr_mark as usize) != fi
-                || slot.working_mtr[fi] >= method_len
-                || f.undo_mark < prev_undo
-                || f.plan_mark < prev_plan
-            {
-                return Err(HtnError::InvalidDomain);
-            }
-            prev_undo = f.undo_mark;
-            prev_plan = f.plan_mark;
-            let base = fi * self.req.task_stack;
-            check_stack(&slot.frame_task_pool[base..base + (f.saved_tail_len as usize)])?;
-        }
-
-        // Validate PlanSteps bind to valid Primitive tasks with matching ActionIds.
-        let check_steps = |steps: &[PlanStep]| -> Result<(), HtnError> {
-            for s in steps {
-                match self.domain.task(s.task) {
-                    Some(TaskDef::Primitive { action, .. }) if action == s.action => {}
-                    _ => return Err(HtnError::InvalidDomain),
-                }
-            }
-            Ok(())
-        };
-        check_steps(&slot.working_plan[..slot.working_plan_len])?;
-        check_steps(&slot.staged_plan[..slot.staged_plan_len])?;
-        check_steps(&slot.active_plan[..slot.active_plan_len])?;
 
         // Recompute exact streaming `htn.planner.v1` canonical BLAKE3 digest with zero allocation!
         let mut h = CanonicalHasher::new(b"htn.planner.v1");
@@ -1628,6 +1635,7 @@ impl<'d, 's> HtnPlanner<'d, 's> {
             h.update(&[
                 u8::from(slot.active_is_paused),
                 u8::from(slot.active_step_in_flight),
+                u8::from(slot.active_invalidated_awaiting_settlement),
             ]);
             for s in &slot.active_plan[..slot.active_plan_len] {
                 hash_plan_step(*s, &mut h);
@@ -1726,6 +1734,8 @@ impl<'d, 's> HtnPlanner<'d, 's> {
         }
 
         Ok(PreparedHtnRestore {
+            instance_id: self.instance_id,
+            limits: self.limits,
             capture_gen: slot.capture_gen,
             domain_hash: slot.domain_hash,
             agent: slot.agent,
@@ -1736,6 +1746,11 @@ impl<'d, 's> HtnPlanner<'d, 's> {
     /// Infallible publish phase of joint atomic restore (ADR-0007).
     pub fn publish_restore(&mut self, slot: &HtnSnapshot<'_>, prepared: PreparedHtnRestore) {
         assert!(slot.valid, "invalid HtnSnapshot");
+        assert_eq!(prepared.instance_id, self.instance_id, "foreign HTN token");
+        assert_eq!(prepared.limits, self.limits);
+        assert_eq!(prepared.limits, slot.limits);
+        assert_eq!(prepared.domain_hash, slot.domain_hash);
+        assert_eq!(prepared.agent, slot.agent);
         assert_eq!(
             prepared.capture_gen, slot.capture_gen,
             "HtnSnapshot mutated after prepare_restore"
@@ -1798,6 +1813,7 @@ impl<'d, 's> HtnPlanner<'d, 's> {
         self.active_is_paused = slot.active_is_paused;
         self.active_pause_tail_len = slot.active_pause_tail_len;
         self.active_step_in_flight = slot.active_step_in_flight;
+        self.active_invalidated_awaiting_settlement = slot.active_invalidated_awaiting_settlement;
         self.last_outcome = slot.last_outcome;
         self.commit_epoch = self.commit_epoch.wrapping_add(1);
     }
@@ -1826,6 +1842,7 @@ impl<'d, 's> HtnPlanner<'d, 's> {
             h.update(&[
                 u8::from(self.active_is_paused),
                 u8::from(self.active_step_in_flight),
+                u8::from(self.active_invalidated_awaiting_settlement),
             ]);
             for s in &self.active_plan[..self.active_plan_len] {
                 hash_plan_step(*s, &mut h);
@@ -1934,9 +1951,20 @@ impl<'d, 's> HtnPlanner<'d, 's> {
         self.active_is_paused = false;
         self.active_pause_tail_len = 0;
         self.active_step_in_flight = false;
-        // P0-1 fix: if an active plan ends mid-replan, lift strict-MTR guard so in-flight
-        // search never compares against `&[]`!
+        self.active_invalidated_awaiting_settlement = false;
+        // A mid-search completion removes the incumbent used for strict MTR comparison.
         self.search_strict_mtr = false;
+    }
+
+    fn clear_staged_plan(&mut self) {
+        self.has_staged_plan = false;
+        self.staged_root = TaskId(0);
+        self.staged_completed_tick = u64::MAX;
+        self.staged_plan_len = 0;
+        self.staged_mtr_len = 0;
+        self.staged_preserves_active_mtr = false;
+        self.staged_is_paused = false;
+        self.staged_pause_tail_len = 0;
     }
 
     fn clear_search_scratch(&mut self) {

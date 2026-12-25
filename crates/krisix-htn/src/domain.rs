@@ -248,6 +248,14 @@ impl<'a> CompiledDomain<'a> {
         &self.tasks
     }
 
+    #[cfg(feature = "alloc")]
+    pub(crate) fn snapshot_tasks(&self) -> RoBuf<'static, TaskDef> {
+        match &self.tasks {
+            RoBuf::Owned(tasks) => RoBuf::Owned(tasks.clone()),
+            RoBuf::Borrowed(tasks) => RoBuf::owned_from_slice(tasks),
+        }
+    }
+
     /// Borrow method definitions.
     pub fn methods(&self) -> &[MethodDef] {
         &self.methods
@@ -296,7 +304,6 @@ impl<'a> CompiledDomain<'a> {
     }
 }
 
-#[cfg(feature = "alloc")]
 impl CompiledDomain<'static> {
     /// Validate and allocate an owned [CompiledDomain].
     pub fn bind_owned(spec: DomainSpec<'_>) -> Result<Self, HtnError> {
@@ -391,12 +398,18 @@ fn validate_spec(spec: &DomainSpec<'_>) -> Result<usize, HtnError> {
             return Err(HtnError::InvalidDomain);
         }
     }
-    for m in spec.methods {
+    let mut max_subtasks = 1usize;
+    for (i, m) in spec.methods.iter().enumerate() {
+        if m.method_index != 0
+            && (i == 0 || spec.methods[i - 1].method_index.checked_add(1) != Some(m.method_index))
+        {
+            return Err(HtnError::InvalidDomain);
+        }
+        max_subtasks = max_subtasks.max(usize::from(m.subtask_len));
         check_range(m.precond_start, m.precond_len, spec.conditions.len())?;
         check_range(m.subtask_start, m.subtask_len, spec.subtasks.len())?;
     }
 
-    let mut max_subtasks = 1usize;
     for &t in spec.tasks {
         match t {
             TaskDef::Compound {
@@ -406,20 +419,12 @@ fn validate_spec(spec: &DomainSpec<'_>) -> Result<usize, HtnError> {
                 check_range(method_start, method_len, spec.methods.len())?;
                 let ms = method_start as usize;
                 let ml = usize::from(method_len);
-                for (offset, m) in spec.methods[ms..ms + ml].iter().enumerate() {
-                    if usize::from(m.method_index) != offset {
-                        return Err(HtnError::InvalidDomain);
-                    }
-                    check_range(m.precond_start, m.precond_len, spec.conditions.len())?;
-                    check_range(m.subtask_start, m.subtask_len, spec.subtasks.len())?;
-                    let ss = m.subtask_start as usize;
-                    let sl = usize::from(m.subtask_len);
-                    max_subtasks = max_subtasks.max(sl);
-                    for &sub in &spec.subtasks[ss..ss + sl] {
-                        if usize::from(sub.0) >= spec.tasks.len() {
-                            return Err(HtnError::InvalidDomain);
-                        }
-                    }
+                // Runs only increment or reset. An interior reset makes the last index too small.
+                if ml != 0
+                    && (spec.methods[ms].method_index != 0
+                        || usize::from(spec.methods[ms + ml - 1].method_index) != ml - 1)
+                {
+                    return Err(HtnError::InvalidDomain);
                 }
             }
             TaskDef::Primitive {

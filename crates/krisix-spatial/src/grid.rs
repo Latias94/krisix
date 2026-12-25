@@ -1,8 +1,6 @@
 //! 2.5D `ChunkedGridField` with zero-flux Neumann `verim` SIMD stencil, portals, `OriginRebase`,
 //! configurable stride skew (excluded from wire/digests), and `#![no_std]` Tile-CoW snapshots.
 
-use core::sync::atomic::{AtomicU64, Ordering};
-
 use krisix::{
     identity::{CellKey, TargetKey},
     score::{NormalizedScore, UtilityValue},
@@ -21,9 +19,6 @@ use crate::{
 
 /// Sentinel page index for unallocated tiles.
 const NO_PAGE: u32 = u32::MAX;
-
-/// Monotonic non-digest instance identity guarding Tile-CoW snapshot ownership.
-static NEXT_POOL_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Flush true IEEE-754 binary32 subnormals and `-0.0` to `+0.0` (matching `krisix::score`).
 #[inline(always)]
@@ -173,7 +168,7 @@ pub struct GridSnapshotBuffers<'s> {
 
 impl GridConfig {
     /// Validate geometry, numerical parameters, origin range, and update cadence.
-    pub fn validate(&self) -> Result<(), SpatialError> {
+    pub fn validate_logical(&self) -> Result<(), SpatialError> {
         if self.chunk_size < 2
             || self.chunk_size > 256
             || self.chunks_x == 0
@@ -207,14 +202,27 @@ impl GridConfig {
         {
             return Err(SpatialError::InvalidField);
         }
-        let total_tiles = self.total_tiles()?;
-        let min_pages = total_tiles
-            .checked_mul(2)
+        let cells = self.total_cells_per_layer()?;
+        cells
+            .checked_mul(usize::from(self.layers))
             .ok_or(SpatialError::CapacityExceeded)?;
-        if self.tile_pool_pages < min_pages || self.tile_pool_pages >= NO_PAGE as usize {
+        // Each directed pair is unique. Keep the logical portal table portable to wasm32.
+        if self.max_portals > cells.saturating_mul(cells.saturating_sub(1))
+            || self.max_portals > i32::MAX as usize / core::mem::size_of::<FloorPortal>()
+        {
+            return Err(SpatialError::InvalidField);
+        }
+        crate::buf::check_layout::<FloorPortal>(self.max_portals.max(1))
+    }
+
+    /// Validate the logical configuration and local Tile-CoW storage.
+    pub fn validate(&self) -> Result<(), SpatialError> {
+        self.validate_logical()?;
+        if self.tile_pool_pages < self.min_tile_pool_pages()?
+            || self.tile_pool_pages >= NO_PAGE as usize
+        {
             return Err(SpatialError::CapacityExceeded);
         }
-        let _ = self.total_cells_per_layer()?;
         let _ = self.tile_stride_f32()?;
         Ok(())
     }
@@ -249,6 +257,12 @@ impl GridConfig {
             .width()
             .checked_add(MAX_SIMD_LANES)
             .ok_or(SpatialError::CapacityExceeded)?;
+        crate::buf::check_layout::<f32>(page_data)?;
+        crate::buf::check_layout::<u32>(self.tile_pool_pages)?;
+        crate::buf::check_layout::<u32>(total_tiles)?;
+        crate::buf::check_layout::<u8>(cells_per_layer)?;
+        crate::buf::check_layout::<TargetKey>(cells_per_layer)?;
+        crate::buf::check_layout::<f32>(row_scratch)?;
         Ok(GridRequirements {
             page_data,
             page_refs: self.tile_pool_pages,
@@ -521,7 +535,7 @@ impl ChunkedGridField<'static> {
             staged_completed_tick: u64::MAX,
             has_staged_commit: false,
             portal_count: 0,
-            pool_id: NEXT_POOL_ID.fetch_add(1, Ordering::Relaxed),
+            pool_id: crate::next_instance_id(),
             pool_epoch: 1,
             commit_epoch: 1,
             next_capture_gen: 1,
@@ -631,7 +645,7 @@ impl<'s> ChunkedGridField<'s> {
             staged_completed_tick: u64::MAX,
             has_staged_commit: false,
             portal_count: 0,
-            pool_id: NEXT_POOL_ID.fetch_add(1, Ordering::Relaxed),
+            pool_id: crate::next_instance_id(),
             pool_epoch: 1,
             commit_epoch: 1,
             next_capture_gen: 1,
@@ -1690,8 +1704,8 @@ impl<'s> ChunkedGridField<'s> {
 
         h.update(&(self.portal_count as u64).to_le_bytes());
         for p in &self.portals[..self.portal_count] {
-            hash_cell_key(p.from, &mut h);
-            hash_cell_key(p.to, &mut h);
+            crate::hash_cell_key(p.from, &mut h);
+            crate::hash_cell_key(p.to, &mut h);
             h.update(&p.weight.to_bits().to_le_bytes());
         }
         h.finalize()
@@ -1753,17 +1767,13 @@ impl<'s> ChunkedGridField<'s> {
         canon_nonneg_f32(self.read_back_cell(layer, floor, gy, gx))
     }
 
-    pub(crate) fn wire_cow_needed(&self, writes_back: bool) -> usize {
-        let mut needed = 0usize;
-        for t in 0..self.total_tiles {
-            if self.page_refs[self.front_pages[t] as usize] > 1 {
-                needed += 1;
-            }
-            if writes_back && self.page_refs[self.back_pages[t] as usize] > 1 {
-                needed += 1;
-            }
-        }
-        needed
+    pub(crate) fn wire_cow_needed(&self, back_count: usize) -> usize {
+        let front = self
+            .front_pages
+            .iter()
+            .filter(|&&page| self.page_refs[page as usize] > 1)
+            .count();
+        front + self.count_slice_cow_pages(0, back_count, false)
     }
 
     pub(crate) fn has_free_cow_pages(&self, needed: usize) -> bool {
@@ -2029,25 +2039,41 @@ impl<'s> ChunkedGridField<'s> {
         }
         let layers = usize::from(self.config.layers);
         for layer in 0..layers {
-            for pi in 0..self.portal_count {
-                let portal = self.portals[pi];
-                let Some((ff, fy, fx)) = self.cell_to_local(portal.from) else {
+            let mut start = 0;
+            while start < self.portal_count {
+                let to = self.portals[start].to;
+                let first = start;
+                while start < self.portal_count && self.portals[start].to == to {
+                    start += 1;
+                }
+                let Some((tf, ty, tx)) = self.cell_to_local(to) else {
                     continue;
                 };
-                let Some((tf, ty, tx)) = self.cell_to_local(portal.to) else {
-                    continue;
-                };
-                if self.open_mask[self.mask_index(ff, fy, fx)] == 0
-                    || self.open_mask[self.mask_index(tf, ty, tx)] == 0
-                {
+                if self.open_mask[self.mask_index(tf, ty, tx)] == 0 {
                     continue;
                 }
-                let src_v = self.read_front_cell(layer, ff, fy, fx);
                 let dst_v = self.read_front_cell(layer, tf, ty, tx);
-                let delta = ((src_v - dst_v) * (portal.weight.get() * diffusion)) * 0.25_f32;
-                let cur_back = self.read_back_cell(layer, tf, ty, tx);
-                let updated = canon_nonneg_f32(cur_back + (delta * retain));
-                self.write_back_cell(layer, tf, ty, tx, updated)?;
+                // Widen the sum so opposing binary32 fluxes can cancel even after
+                // an intermediate total larger than f32::MAX.
+                let mut net = 0.0_f64;
+                let mut touched = false;
+                for portal in &self.portals[first..start] {
+                    let Some((ff, fy, fx)) = self.cell_to_local(portal.from) else {
+                        continue;
+                    };
+                    if self.open_mask[self.mask_index(ff, fy, fx)] == 0 {
+                        continue;
+                    }
+                    let src_v = self.read_front_cell(layer, ff, fy, fx);
+                    let delta = ((src_v - dst_v) * (portal.weight.get() * diffusion)) * 0.25_f32;
+                    net += f64::from(delta * retain);
+                    touched = true;
+                }
+                if touched {
+                    let base = self.read_back_cell(layer, tf, ty, tx);
+                    let updated = canon_nonneg_f32((f64::from(base) + net) as f32);
+                    self.write_back_cell(layer, tf, ty, tx, updated)?;
+                }
             }
         }
         Ok(())
@@ -2075,6 +2101,30 @@ impl CandidateSource for ChunkedGridField<'_> {
     }
 }
 
+#[inline(always)]
+fn diffuse_lane_values<S: Simd>(
+    s: S,
+    c: S::F32s,
+    [n, so, e, w]: [S::F32s; 4],
+    diff: S::F32s,
+    retain: S::F32s,
+) -> S::F32s {
+    // Scale before summing to avoid overflow. Bypass the rounded average on
+    // uniform lanes because quartering near MIN_POSITIVE can discard bits.
+    let quarter = s.splat_f32(0.25);
+    let avg = s.add(
+        s.add(s.mul(n, quarter), s.mul(so, quarter)),
+        s.add(s.mul(e, quarter), s.mul(w, quarter)),
+    );
+    let uniform = s.mask_and(
+        s.mask_and(s.cmp_eq(n, c), s.cmp_eq(so, c)),
+        s.mask_and(s.cmp_eq(e, c), s.cmp_eq(w, c)),
+    );
+    let blended = s.select(uniform, c, s.add(c, s.mul(s.sub(avg, c), diff)));
+    // The rounded difference can overflow when added back to c.
+    s.mul(s.min(s.max_zero(blended), s.splat_f32(f32::MAX)), retain)
+}
+
 struct NeumannOpenRowKernel<'a> {
     span: usize,
     diffusion: f32,
@@ -2092,10 +2142,8 @@ impl SimdDispatch for NeumannOpenRowKernel<'_> {
 
     #[inline(always)]
     fn call<S: Simd>(self, s: S) {
-        let quarter = s.splat_f32(0.25_f32);
         let diff = s.splat_f32(self.diffusion);
         let ret = s.splat_f32(self.retain);
-        let max_val = s.splat_f32(f32::MAX);
         let mut i = 0usize;
         while i < self.span {
             let c = s.load_f32s(&self.center[i..]);
@@ -2104,14 +2152,8 @@ impl SimdDispatch for NeumannOpenRowKernel<'_> {
             let w = s.load_f32s(&self.west[i..]);
             let e = s.load_f32s(&self.east[i..]);
 
-            let avg = s.add(
-                s.add(s.mul(n, quarter), s.mul(so, quarter)),
-                s.add(s.mul(e, quarter), s.mul(w, quarter)),
-            );
-            let blended = s.add(c, s.mul(s.sub(avg, c), diff));
-            let decayed = s.mul(blended, ret);
-            let clamped = s.min(s.max_zero(decayed), max_val);
-            let canonical = flush_subnormal_exact_simd(s, clamped);
+            let decayed = diffuse_lane_values(s, c, [n, so, e, w], diff, ret);
+            let canonical = flush_subnormal_exact_simd(s, decayed);
             s.store_f32s(canonical, &mut self.out[i..]);
             i += S::LANES;
         }
@@ -2136,11 +2178,9 @@ impl SimdDispatch for NeumannRowKernel<'_> {
 
     #[inline(always)]
     fn call<S: Simd>(self, s: S) {
-        let quarter = s.splat_f32(0.25_f32);
         let diff = s.splat_f32(self.diffusion);
         let ret = s.splat_f32(self.retain);
         let zero = s.splat_f32(0.0_f32);
-        let max_val = s.splat_f32(f32::MAX);
         let mut i = 0usize;
         while i < self.span {
             let c = s.load_f32s(&self.center[i..]);
@@ -2150,28 +2190,13 @@ impl SimdDispatch for NeumannRowKernel<'_> {
             let e = s.load_f32s(&self.east[i..]);
             let op = s.load_f32s(&self.open[i..]);
 
-            // Distribute `0.25` BEFORE summing: overflow-free up to `f32::MAX` (prevents `+inf * 0 = NaN`).
-            let avg = s.add(
-                s.add(s.mul(n, quarter), s.mul(so, quarter)),
-                s.add(s.mul(e, quarter), s.mul(w, quarter)),
-            );
-            let blended = s.add(c, s.mul(s.sub(avg, c), diff));
-            let decayed = s.mul(blended, ret);
-            let is_open = s.cmp_gt(op, zero);
-            let masked = s.select(is_open, s.min(s.max_zero(decayed), max_val), zero);
+            let decayed = diffuse_lane_values(s, c, [n, so, e, w], diff, ret);
+            let masked = s.select(s.cmp_gt(op, zero), decayed, zero);
             let canonical = flush_subnormal_exact_simd(s, masked);
             s.store_f32s(canonical, &mut self.out[i..]);
             i += S::LANES;
         }
     }
-}
-
-fn hash_cell_key(c: CellKey, h: &mut CanonicalHasher) {
-    h.update(&c.chunk_x.to_le_bytes());
-    h.update(&c.chunk_y.to_le_bytes());
-    h.update(&c.floor.to_le_bytes());
-    h.update(&c.local_x.to_le_bytes());
-    h.update(&c.local_y.to_le_bytes());
 }
 
 /// Hash logical grid geometry and physics parameters ONLY (strictly excludes `layout_skew`!).
@@ -2182,6 +2207,7 @@ fn compute_grid_config_hash(c: &GridConfig) -> [u8; 32] {
     h.update(&c.chunks_y.to_le_bytes());
     h.update(&c.floors.to_le_bytes());
     h.update(&[c.layers]);
+    h.update(&(c.max_portals as u64).to_le_bytes());
     match c.update_policy {
         UpdatePolicy::EveryTick => h.update(&[0]),
         UpdatePolicy::Periodic { period } => {

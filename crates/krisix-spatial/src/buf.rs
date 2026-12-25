@@ -49,3 +49,10 @@ impl<T> DerefMut for MutBuf<'_, T> {
         }
     }
 }
+
+/// Reject byte lengths that exceed the target's addressable allocation size.
+pub(crate) fn check_layout<T>(len: usize) -> Result<(), crate::SpatialError> {
+    core::alloc::Layout::array::<T>(len)
+        .map(|_| ())
+        .map_err(|_| crate::SpatialError::CapacityExceeded)
+}

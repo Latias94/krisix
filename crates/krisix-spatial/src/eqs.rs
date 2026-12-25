@@ -92,8 +92,36 @@ pub struct EqsSlotState {
     /// Absolute deadline preserved across restarts (`InProgress` expires at `now >= deadline`;
     /// `Ready` expires at `now > deadline`).
     pub deadline: Tick,
-    /// Tick on which a `Ready` query completed (visible iff `now > completed_at_tick`, strict F+1).
+    /// Tick on which scoring completed successfully or failed (visible iff `now > completed_at_tick`, strict F+1).
     pub completed_at_tick: Tick,
+}
+
+impl EqsSlotState {
+    fn can_restart(&self) -> bool {
+        matches!(self.restart_policy, EqsRestartPolicy::RestartOnChange { max_restarts } if self.restarts_used < max_restarts)
+    }
+
+    pub(crate) fn validate(&self, max_top_k: usize) -> Result<(), SpatialError> {
+        let valid_status = match self.status {
+            EqsStatus::Ready => self.top_k_len > 0 && self.completed_at_tick < self.deadline,
+            EqsStatus::Failed => self.top_k_len == 0 && self.completed_at_tick < self.deadline,
+            EqsStatus::InProgress => self.completed_at_tick == Tick(u64::MAX),
+            EqsStatus::Stale => self.top_k_len == 0 && self.completed_at_tick == Tick(u64::MAX),
+        };
+        let allowed = match self.restart_policy {
+            EqsRestartPolicy::RestartOnChange { max_restarts } => max_restarts,
+            EqsRestartPolicy::FailOnChange => 0,
+        };
+        if !valid_status
+            || self.restarts_used > allowed
+            || self.top_k_cap == 0
+            || usize::from(self.top_k_cap) > max_top_k
+            || self.top_k_len > self.top_k_cap
+        {
+            return Err(SpatialError::InvalidField);
+        }
+        Ok(())
+    }
 }
 
 impl Default for EqsSlotState {
@@ -157,6 +185,9 @@ impl EqsRequirements {
         let results = max_queries
             .checked_mul(max_top_k)
             .ok_or(SpatialError::CapacityExceeded)?;
+        crate::buf::check_layout::<EqsSlotState>(max_queries)?;
+        crate::buf::check_layout::<u32>(max_queries)?;
+        crate::buf::check_layout::<EqsResult>(results)?;
         Ok(Self {
             slots: max_queries,
             results,
@@ -172,12 +203,46 @@ pub struct EqsSnapshot<'s> {
     pub(crate) max_queries: usize,
     pub(crate) max_top_k: usize,
     pub(crate) next_query_id: u64,
+    pub(crate) round_robin_after_id: u64,
     pub(crate) canonical_digest: [u8; 32],
     pub(crate) slots: MutBuf<'s, EqsSlotState>,
     pub(crate) results: MutBuf<'s, EqsResult>,
 }
 
 impl<'s> EqsSnapshot<'s> {
+    pub(crate) fn active_count(&self) -> usize {
+        self.slots.iter().filter(|s| s.active).count()
+    }
+
+    // Captures and decoded checkpoints are already packed in ascending ID order.
+    // Fall back to repeated selection for physically reordered snapshot buffers.
+    pub(crate) fn for_each_ordered(
+        &self,
+        count: usize,
+        mut visit: impl FnMut(usize) -> Result<(), SpatialError>,
+    ) -> Result<(), SpatialError> {
+        let prefix = &self.slots[..count];
+        if prefix.iter().all(|s| s.active) && prefix.windows(2).all(|w| w[0].id.0 < w[1].id.0) {
+            for idx in 0..count {
+                visit(idx)?;
+            }
+        } else {
+            let mut prev = 0;
+            for _ in 0..count {
+                let (idx, s) = self
+                    .slots
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| s.active && s.id.0 > prev)
+                    .min_by_key(|(_, s)| s.id.0)
+                    .ok_or(SpatialError::InvalidField)?;
+                prev = s.id.0;
+                visit(idx)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Construct a `#![no_std]` reusable [EqsSnapshot] from caller-owned slices.
     pub fn from_buffers(
         max_queries: usize,
@@ -198,6 +263,7 @@ impl<'s> EqsSnapshot<'s> {
             max_queries,
             max_top_k,
             next_query_id: 1,
+            round_robin_after_id: 0,
             canonical_digest: [0; 32],
             slots: MutBuf::borrowed(slots),
             results: MutBuf::borrowed(results),
@@ -226,6 +292,7 @@ impl EqsSnapshot<'static> {
             max_queries,
             max_top_k,
             next_query_id: 1,
+            round_robin_after_id: 0,
             canonical_digest: [0; 32],
             slots: MutBuf::owned_filled(req.slots, EqsSlotState::default()),
             results: MutBuf::owned_filled(req.results, EqsResult::default()),
@@ -236,6 +303,8 @@ impl EqsSnapshot<'static> {
 /// Validated restore token for [EqsPool] (ADR-0007).
 #[derive(Debug)]
 pub struct PreparedEqsRestore {
+    instance_id: u64,
+    snapshot_digest: [u8; 32],
     pub(crate) capture_gen: u64,
     pub(crate) max_queries: usize,
     pub(crate) max_top_k: usize,
@@ -244,9 +313,11 @@ pub struct PreparedEqsRestore {
 /// Bounded fixed-capacity pool of deterministic time-sliced environment queries.
 #[derive(Debug)]
 pub struct EqsPool<'s> {
+    instance_id: u64,
     max_queries: usize,
     max_top_k: usize,
     next_query_id: u64,
+    round_robin_after_id: u64,
     slots: MutBuf<'s, EqsSlotState>,
     results: MutBuf<'s, EqsResult>,
     /// Active slot indices maintained strictly sorted by `slots[idx].id ASC` (`O(active)` scans).
@@ -263,9 +334,11 @@ impl EqsPool<'static> {
             max_queries,
             max_top_k,
             next_query_id: 1,
+            round_robin_after_id: 0,
             slots: MutBuf::owned_filled(req.slots, EqsSlotState::default()),
             results: MutBuf::owned_filled(req.results, EqsResult::default()),
             active_order: MutBuf::owned_filled(req.slots, 0u32),
+            instance_id: crate::next_instance_id(),
             active_len: 0,
         })
     }
@@ -278,6 +351,7 @@ impl EqsPool<'static> {
             max_queries: self.max_queries,
             max_top_k: self.max_top_k,
             next_query_id: 1,
+            round_robin_after_id: 0,
             canonical_digest: [0; 32],
             slots: MutBuf::owned_filled(self.max_queries, EqsSlotState::default()),
             results: MutBuf::owned_filled(self.results.len(), EqsResult::default()),
@@ -309,9 +383,11 @@ impl<'s> EqsPool<'s> {
             max_queries,
             max_top_k,
             next_query_id: 1,
+            round_robin_after_id: 0,
             slots: MutBuf::borrowed(slots),
             results: MutBuf::borrowed(results),
             active_order: MutBuf::borrowed(active_order),
+            instance_id: crate::next_instance_id(),
             active_len: 0,
         })
     }
@@ -374,6 +450,25 @@ impl<'s> EqsPool<'s> {
         }
         self.active_len -= 1;
         true
+    }
+
+    /// Release all queries owned by a despawning agent, including completed queries.
+    /// The rotation cursor remains a logical ID even when its query is removed.
+    pub fn cancel_agent_queries(&mut self, agent: AgentId) -> usize {
+        let mut kept = 0;
+        for pos in 0..self.active_len {
+            let idx = self.active_order[pos];
+            let slot = &mut self.slots[idx as usize];
+            if slot.agent == agent {
+                slot.active = false;
+            } else {
+                self.active_order[kept] = idx;
+                kept += 1;
+            }
+        }
+        let removed = self.active_len - kept;
+        self.active_len = kept;
+        removed
     }
 
     /// Inspect current status of `id` at `now` (respecting strict F+1 visibility and deadline expiry).
@@ -442,7 +537,7 @@ impl<'s> EqsPool<'s> {
         results.iter().copied().find(|r| is_still_valid(r.target))
     }
 
-    /// Step active queries in canonical `EqsQueryId ASC` order under a fair deterministic budget.
+    /// Step active queries in rotating query ID order under a fair deterministic budget.
     ///
     /// 1. Mandatory deadline checks run FIRST even when `candidate_budget == 0`, pushing one
     ///    `ExtensionMandatoryItem` into `mandatory_wakes` per expired `InProgress` query (failing
@@ -451,8 +546,8 @@ impl<'s> EqsPool<'s> {
     /// 3. Revision changes on `InProgress` queries apply `RestartOnChange` (preserving original
     ///    deadline) or transition to `Stale`.
     /// 4. Optional `candidate_budget` is distributed fairly across eligible `InProgress` queries
-    ///    (eliminating head-of-line starvation) in canonical `EqsQueryId ASC` order.
-    /// 5. Completed queries become `Ready` with strict `F+1` visibility (`now > completed_at_tick`).
+    ///    (eliminating head-of-line starvation) in rotating query ID order.
+    /// 5. Successful and failed scores both have strict `F+1` visibility (`now > completed_at_tick`).
     ///
     /// Returns `(candidates_scored, mandatory_wakes_written)`.
     pub fn step_queries(
@@ -504,25 +599,15 @@ impl<'s> EqsPool<'s> {
                         continue;
                     }
                     if source_rev != s.source_revision {
-                        match s.restart_policy {
-                            EqsRestartPolicy::FailOnChange => {
-                                s.status = EqsStatus::Stale;
-                                s.top_k_len = 0;
-                                continue;
-                            }
-                            EqsRestartPolicy::RestartOnChange { max_restarts } => {
-                                if s.restarts_used >= max_restarts {
-                                    s.status = EqsStatus::Stale;
-                                    s.top_k_len = 0;
-                                    continue;
-                                }
-                                s.restarts_used += 1;
-                                s.source_revision = source_rev;
-                                s.cursor = 0;
-                                s.top_k_len = 0;
-                                // Original `s.deadline` is strictly preserved.
-                            }
+                        if !s.can_restart() {
+                            s.status = EqsStatus::Stale;
+                            s.top_k_len = 0;
+                            continue;
                         }
+                        s.restarts_used += 1;
+                        s.source_revision = source_rev;
+                        s.cursor = 0;
+                        s.top_k_len = 0;
                     }
                     eligible_count += 1;
                 }
@@ -530,48 +615,44 @@ impl<'s> EqsPool<'s> {
             }
         }
 
-        // Pass 2: Fair deterministic budget slicing across eligible `InProgress` queries (no HOL starvation).
-        let mut total_scored = 0u32;
-        if candidate_budget > 0 && eligible_count > 0 {
+        // Rotate only optional scoring. Deadline wakes remain ordered by ID.
+        let initial_budget = candidate_budget;
+        if eligible_count > 0 && candidate_budget > 0 {
             let fair_share = (candidate_budget / eligible_count).max(1);
-            // Round 1: give every eligible query up to `fair_share` candidates in `EqsQueryId ASC`.
-            for oi in 0..self.active_len {
-                if candidate_budget == 0 {
+            let mut remaining = eligible_count;
+            for round in 0..2 {
+                if candidate_budget == 0 || remaining == 0 {
                     break;
                 }
-                let slot_idx = self.active_order[oi] as usize;
-                if self.slots[slot_idx].status != EqsStatus::InProgress {
-                    continue;
-                }
-                let grant = candidate_budget.min(fair_share);
-                let used =
-                    self.advance_slot(slot_idx, now, grant, candidates, &mut score_candidate);
-                candidate_budget -= used;
-                total_scored += used;
-            }
-            // Round 2: distribute any leftover budget (from queries that finished early) in `EqsQueryId ASC`.
-            if candidate_budget > 0 {
-                for oi in 0..self.active_len {
+                let start = self.active_order[..self.active_len].partition_point(|&idx| {
+                    self.slots[idx as usize].id.0 <= self.round_robin_after_id
+                });
+                // The first round makes progress even when the budget cannot cover
+                // every query. Redistribute unused shares among surviving queries.
+                for pos in (start..self.active_len).chain(0..start) {
                     if candidate_budget == 0 {
                         break;
                     }
-                    let slot_idx = self.active_order[oi] as usize;
-                    if self.slots[slot_idx].status != EqsStatus::InProgress {
+                    let idx = self.active_order[pos] as usize;
+                    if self.slots[idx].status != EqsStatus::InProgress {
                         continue;
                     }
-                    let used = self.advance_slot(
-                        slot_idx,
-                        now,
-                        candidate_budget,
-                        candidates,
-                        &mut score_candidate,
-                    );
-                    candidate_budget -= used;
-                    total_scored += used;
+                    let share = if round == 0 {
+                        self.round_robin_after_id = self.slots[idx].id.0;
+                        fair_share
+                    } else {
+                        (candidate_budget / remaining).max(1)
+                    };
+                    let grant = candidate_budget.min(share);
+                    candidate_budget -=
+                        self.advance_slot(idx, now, grant, candidates, &mut score_candidate);
+                    if round == 1 || self.slots[idx].status != EqsStatus::InProgress {
+                        remaining -= 1;
+                    }
                 }
             }
         }
-
+        let total_scored = initial_budget - candidate_budget;
         Ok((total_scored, wakes_written))
     }
 
@@ -601,10 +682,7 @@ impl<'s> EqsPool<'s> {
         slot.results.fill(EqsResult::default());
         for oi in 0..self.active_len {
             let src_idx = self.active_order[oi] as usize;
-            let mut s = self.slots[src_idx];
-            if s.status != EqsStatus::Ready {
-                s.completed_at_tick = Tick(u64::MAX);
-            }
+            let s = self.slots[src_idx];
             slot.slots[oi] = s;
             let klen = usize::from(s.top_k_len);
             let src_base = src_idx * self.max_top_k;
@@ -616,6 +694,7 @@ impl<'s> EqsPool<'s> {
         slot.max_queries = self.max_queries;
         slot.max_top_k = self.max_top_k;
         slot.next_query_id = self.next_query_id;
+        slot.round_robin_after_id = self.round_robin_after_id;
         slot.canonical_digest = self.canonical_digest();
         slot.valid = true;
         Ok(())
@@ -630,67 +709,21 @@ impl<'s> EqsPool<'s> {
         if !slot.valid
             || slot.max_queries != self.max_queries
             || slot.max_top_k != self.max_top_k
-            || slot.slots.len() < self.max_queries
-            || slot.results.len() < self.results.len()
-            || slot.next_query_id == 0
+            || slot.slots.len() != self.max_queries
+            || slot.results.len() != self.results.len()
+            || slot.round_robin_after_id >= slot.next_query_id
         {
             return Err(SpatialError::InvalidField);
         }
 
-        let mut active_count = 0usize;
-        let mut is_compacted_sorted = true;
-        let mut seen_inactive = false;
-        let mut last_id = 0u64;
-
-        for i in 0..self.max_queries {
-            let s = &slot.slots[i];
+        for (i, s) in slot.slots.iter().enumerate() {
             if !s.active {
-                seen_inactive = true;
                 continue;
             }
-            if seen_inactive || s.id.0 <= last_id {
-                is_compacted_sorted = false;
-            }
-            last_id = s.id.0;
-            active_count += 1;
-
-            if s.id.0 == 0
-                || s.id.0 >= slot.next_query_id
-                || s.top_k_cap == 0
-                || usize::from(s.top_k_cap) > self.max_top_k
-                || s.top_k_len > s.top_k_cap
-            {
+            if s.id.0 == 0 || s.id.0 >= slot.next_query_id {
                 return Err(SpatialError::InvalidField);
             }
-            match s.status {
-                EqsStatus::Ready => {
-                    if s.top_k_len == 0 {
-                        return Err(SpatialError::InvalidField);
-                    }
-                }
-                EqsStatus::InProgress => {
-                    if s.completed_at_tick != Tick(u64::MAX) {
-                        return Err(SpatialError::InvalidField);
-                    }
-                }
-                EqsStatus::Stale | EqsStatus::Failed => {
-                    if s.top_k_len != 0 || s.completed_at_tick != Tick(u64::MAX) {
-                        return Err(SpatialError::InvalidField);
-                    }
-                }
-            }
-            match s.restart_policy {
-                EqsRestartPolicy::RestartOnChange { max_restarts } => {
-                    if s.restarts_used > max_restarts {
-                        return Err(SpatialError::InvalidField);
-                    }
-                }
-                EqsRestartPolicy::FailOnChange => {
-                    if s.restarts_used != 0 {
-                        return Err(SpatialError::InvalidField);
-                    }
-                }
-            }
+            s.validate(self.max_top_k)?;
             let base = i * self.max_top_k;
             let klen = usize::from(s.top_k_len);
             for k in 0..klen {
@@ -707,71 +740,28 @@ impl<'s> EqsPool<'s> {
                     }
                 }
             }
-            if !is_compacted_sorted {
-                for j in (i + 1)..self.max_queries {
-                    if slot.slots[j].active && slot.slots[j].id == s.id {
-                        return Err(SpatialError::InvalidField);
-                    }
-                }
-            }
         }
-
-        // Recompute canonical BLAKE3 digest in `EqsQueryId ASC` order with zero allocation!
-        let mut h = CanonicalHasher::new(b"spatial.eqs.v1");
-        h.update(&slot.next_query_id.to_le_bytes());
-        let hash_slot = |idx: usize, h: &mut CanonicalHasher| {
-            let s = &slot.slots[idx];
-            h.update(&s.id.0.to_le_bytes());
-            h.update(&s.agent.0.to_le_bytes());
-            h.update(&[s.status as u8]);
-            h.update(&s.source_revision.0.to_le_bytes());
-            h.update(&(s.cursor as u64).to_le_bytes());
-            h.update(&s.top_k_cap.to_le_bytes());
-            h.update(&s.top_k_len.to_le_bytes());
-            h.update(&s.restarts_used.to_le_bytes());
-            match s.restart_policy {
-                EqsRestartPolicy::RestartOnChange { max_restarts } => {
-                    h.update(&[0]);
-                    h.update(&max_restarts.to_le_bytes());
-                }
-                EqsRestartPolicy::FailOnChange => {
-                    h.update(&[1]);
-                }
-            }
-            h.update(&s.deadline.0.to_le_bytes());
-            if s.status == EqsStatus::Ready {
-                h.update(&s.completed_at_tick.0.to_le_bytes());
-            }
-            let base = idx * self.max_top_k;
-            for r in &slot.results[base..base + usize::from(s.top_k_len)] {
-                hash_target_key(r.target, h);
-                h.update(&r.score.to_bits().to_le_bytes());
-            }
-        };
-        if is_compacted_sorted {
-            for idx in 0..active_count {
-                hash_slot(idx, &mut h);
-            }
-        } else {
-            let mut min_prev = 0u64;
-            for _ in 0..active_count {
-                let mut best: Option<(u64, usize)> = None;
-                for idx in 0..self.max_queries {
-                    let s = &slot.slots[idx];
-                    if s.active && s.id.0 > min_prev && best.is_none_or(|(bid, _)| s.id.0 < bid) {
-                        best = Some((s.id.0, idx));
-                    }
-                }
-                let (id, idx) = best.ok_or(SpatialError::InvalidField)?;
-                min_prev = id;
-                hash_slot(idx, &mut h);
-            }
-        }
+        let mut h = eqs_hasher(
+            slot.max_queries,
+            slot.max_top_k,
+            slot.next_query_id,
+            slot.round_robin_after_id,
+        );
+        slot.for_each_ordered(slot.active_count(), |idx| {
+            hash_slot(
+                &slot.slots[idx],
+                &slot.results[idx * slot.max_top_k..],
+                &mut h,
+            );
+            Ok(())
+        })?;
         if h.finalize() != slot.canonical_digest {
             return Err(SpatialError::InvalidField);
         }
 
         Ok(PreparedEqsRestore {
+            instance_id: self.instance_id,
+            snapshot_digest: slot.canonical_digest,
             capture_gen: slot.capture_gen,
             max_queries: slot.max_queries,
             max_top_k: slot.max_top_k,
@@ -781,6 +771,13 @@ impl<'s> EqsPool<'s> {
     /// Infallible publish phase of joint atomic restore.
     pub fn publish_restore(&mut self, slot: &EqsSnapshot<'_>, prepared: PreparedEqsRestore) {
         assert!(slot.valid, "invalid EqsSnapshot");
+        assert_eq!(prepared.instance_id, self.instance_id, "foreign eqs token");
+        assert_eq!(
+            prepared.snapshot_digest, slot.canonical_digest,
+            "snapshot digest changed"
+        );
+        assert_eq!(prepared.max_queries, slot.max_queries);
+        assert_eq!(prepared.max_top_k, slot.max_top_k);
         assert_eq!(
             prepared.capture_gen, slot.capture_gen,
             "EqsSnapshot mutated after prepare_restore"
@@ -789,6 +786,7 @@ impl<'s> EqsPool<'s> {
         assert_eq!(prepared.max_top_k, self.max_top_k);
 
         self.next_query_id = slot.next_query_id;
+        self.round_robin_after_id = slot.round_robin_after_id;
         self.slots.copy_from_slice(&slot.slots[..self.max_queries]);
         let results_len = self.results.len();
         self.results.copy_from_slice(&slot.results[..results_len]);
@@ -797,37 +795,19 @@ impl<'s> EqsPool<'s> {
 
     /// Canonical BLAKE3 digest over all active queries in `EqsQueryId ASC` order (`O(active)`).
     pub fn canonical_digest(&self) -> [u8; 32] {
-        let mut h = CanonicalHasher::new(b"spatial.eqs.v1");
-        h.update(&self.next_query_id.to_le_bytes());
-        for oi in 0..self.active_len {
-            let idx = self.active_order[oi] as usize;
-            let s = &self.slots[idx];
-            h.update(&s.id.0.to_le_bytes());
-            h.update(&s.agent.0.to_le_bytes());
-            h.update(&[s.status as u8]);
-            h.update(&s.source_revision.0.to_le_bytes());
-            h.update(&(s.cursor as u64).to_le_bytes());
-            h.update(&s.top_k_cap.to_le_bytes());
-            h.update(&s.top_k_len.to_le_bytes());
-            h.update(&s.restarts_used.to_le_bytes());
-            match s.restart_policy {
-                EqsRestartPolicy::RestartOnChange { max_restarts } => {
-                    h.update(&[0]);
-                    h.update(&max_restarts.to_le_bytes());
-                }
-                EqsRestartPolicy::FailOnChange => {
-                    h.update(&[1]);
-                }
-            }
-            h.update(&s.deadline.0.to_le_bytes());
-            if s.status == EqsStatus::Ready {
-                h.update(&s.completed_at_tick.0.to_le_bytes());
-            }
-            let base = idx * self.max_top_k;
-            for r in &self.results[base..base + usize::from(s.top_k_len)] {
-                hash_target_key(r.target, &mut h);
-                h.update(&r.score.to_bits().to_le_bytes());
-            }
+        let mut h = eqs_hasher(
+            self.max_queries,
+            self.max_top_k,
+            self.next_query_id,
+            self.round_robin_after_id,
+        );
+        for &idx in &self.active_order[..self.active_len] {
+            let idx = idx as usize;
+            hash_slot(
+                &self.slots[idx],
+                &self.results[idx * self.max_top_k..],
+                &mut h,
+            );
         }
         h.finalize()
     }
@@ -914,8 +894,8 @@ impl<'s> EqsPool<'s> {
                 s.status = EqsStatus::Failed;
             } else {
                 s.status = EqsStatus::Ready;
-                s.completed_at_tick = now;
             }
+            s.completed_at_tick = now;
         }
         scored
     }
@@ -927,10 +907,14 @@ fn effective_status(
     now: Tick,
     current_revision: Option<FieldRevision>,
 ) -> EqsStatus {
+    let changed = current_revision.is_some_and(|rev| rev != s.source_revision);
     match s.status {
+        EqsStatus::InProgress if s.deadline.is_due(now) || (changed && !s.can_restart()) => {
+            EqsStatus::Stale
+        }
+        EqsStatus::Failed if now.0 <= s.completed_at_tick.0 => EqsStatus::InProgress,
         EqsStatus::Ready => {
-            if now.0 > s.deadline.0 || current_revision.is_some_and(|rev| rev != s.source_revision)
-            {
+            if now.0 > s.deadline.0 || changed {
                 EqsStatus::Stale
             } else if now.0 <= s.completed_at_tick.0 {
                 EqsStatus::InProgress
@@ -942,24 +926,45 @@ fn effective_status(
     }
 }
 
-fn hash_target_key(tk: TargetKey, h: &mut CanonicalHasher) {
-    match tk {
-        TargetKey::None => h.update(&[0]),
-        TargetKey::Entity(id) => {
+fn eqs_hasher(
+    max_queries: usize,
+    max_top_k: usize,
+    next_id: u64,
+    after_id: u64,
+) -> CanonicalHasher {
+    let mut h = CanonicalHasher::new(b"spatial.eqs.v1");
+    h.update(&(max_queries as u64).to_le_bytes());
+    h.update(&(max_top_k as u64).to_le_bytes());
+    h.update(&next_id.to_le_bytes());
+    h.update(&after_id.to_le_bytes());
+    h
+}
+
+fn hash_slot(s: &EqsSlotState, results: &[EqsResult], h: &mut CanonicalHasher) {
+    h.update(&s.id.0.to_le_bytes());
+    h.update(&s.agent.0.to_le_bytes());
+    h.update(&[s.status as u8]);
+    h.update(&s.source_revision.0.to_le_bytes());
+    h.update(&(s.cursor as u64).to_le_bytes());
+    h.update(&s.top_k_cap.to_le_bytes());
+    h.update(&s.top_k_len.to_le_bytes());
+    h.update(&s.restarts_used.to_le_bytes());
+    match s.restart_policy {
+        EqsRestartPolicy::RestartOnChange { max_restarts } => {
+            h.update(&[0]);
+            h.update(&max_restarts.to_le_bytes());
+        }
+        EqsRestartPolicy::FailOnChange => {
             h.update(&[1]);
-            h.update(&id.to_le_bytes());
         }
-        TargetKey::Cell(c) => {
-            h.update(&[2]);
-            h.update(&c.chunk_x.to_le_bytes());
-            h.update(&c.chunk_y.to_le_bytes());
-            h.update(&c.floor.to_le_bytes());
-            h.update(&c.local_x.to_le_bytes());
-            h.update(&c.local_y.to_le_bytes());
-        }
-        TargetKey::Slot(s) => {
-            h.update(&[3]);
-            h.update(&s.0.to_le_bytes());
-        }
+    }
+    h.update(&s.deadline.0.to_le_bytes());
+    if matches!(s.status, EqsStatus::Ready | EqsStatus::Failed) {
+        h.update(&s.completed_at_tick.0.to_le_bytes());
+    }
+
+    for r in &results[..usize::from(s.top_k_len)] {
+        crate::hash_target_key(r.target, h);
+        h.update(&r.score.to_bits().to_le_bytes());
     }
 }

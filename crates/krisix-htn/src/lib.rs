@@ -17,11 +17,14 @@
 //!   the active cursor does not advance and `PlanAndExecute` effects are never applied.
 //! - **Wire v1**: [`wire_section`] encodes and decodes `HTN_DOMAIN` and `HTN_PLANNER` sections.
 //!
+//! Owned domain decoding uses the host allocator even with empty default features.
+//! Borrowed binding, checkpoint decoding, and planning with caller buffers allocate nothing.
+//!
 //! # Feature Flags
 //!
 //! | Feature | Default | Effect |
 //! | --- | --- | --- |
-//! | `alloc` | off | Enables `new_owned` domain, planner, and snapshot constructors plus owned Wire v1 decode helpers. |
+//! | `alloc` | off | Enables `new_owned` planner and snapshot constructors. |
 //! | `std` | off | Implies `alloc` (runtime remains `#![no_std]`). |
 //!
 //! # Quick Example (Bounded Plan, F+1 Commit & Rejection Isolation)
@@ -91,7 +94,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-#[cfg(feature = "alloc")]
+// Cook consumes the owned domain codec independently of planner storage features.
 extern crate alloc;
 
 mod buf;
@@ -285,3 +288,6 @@ pub mod prelude {
         planner::{HtnPlanner, HtnSnapshot, PlanStep, StepCommitOutcome},
     };
 }
+
+#[cfg(all(test, feature = "alloc"))]
+mod tests;

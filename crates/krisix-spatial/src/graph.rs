@@ -138,6 +138,13 @@ impl GraphConfig {
         let row_offsets = node_count
             .checked_add(1)
             .ok_or(SpatialError::CapacityExceeded)?;
+        crate::buf::check_layout::<TargetKey>(node_count)?;
+        crate::buf::check_layout::<u32>(node_count)?;
+        crate::buf::check_layout::<u8>(node_count)?;
+        crate::buf::check_layout::<u32>(row_offsets)?;
+        crate::buf::check_layout::<u32>(edge_count)?;
+        crate::buf::check_layout::<NormalizedScore>(edge_count)?;
+        crate::buf::check_layout::<f32>(values)?;
         Ok(GraphRequirements {
             nodes: node_count,
             row_offsets,
@@ -248,6 +255,7 @@ impl GraphSnapshot<'static> {
 /// Validated prepare token for infallible graph commit publication (ADR-0007).
 #[derive(Debug)]
 pub struct PreparedGraphCommit {
+    instance_id: u64,
     pub(crate) commit_epoch: u64,
     pub(crate) publish_staged: bool,
     pub(crate) next_revision: FieldRevision,
@@ -256,6 +264,8 @@ pub struct PreparedGraphCommit {
 /// Validated restore token for infallible graph restore (ADR-0007).
 #[derive(Debug)]
 pub struct PreparedGraphRestore {
+    instance_id: u64,
+    snapshot_digest: [u8; 32],
     pub(crate) capture_gen: u64,
     pub(crate) topology_hash: [u8; 32],
     pub(crate) revision: FieldRevision,
@@ -264,6 +274,7 @@ pub struct PreparedGraphRestore {
 /// Sparse CSR tactical influence graph for nav-nodes, rooms, lanes, and chokepoints.
 #[derive(Debug)]
 pub struct TacticalGraphField<'s> {
+    instance_id: u64,
     config: GraphConfig,
     topology_hash: [u8; 32],
     node_count: usize,
@@ -374,6 +385,7 @@ impl TacticalGraphField<'static> {
             slice_diff_acc: 0.0,
             has_staged_commit: false,
             staged_completed_tick: u64::MAX,
+            instance_id: crate::next_instance_id(),
             commit_epoch: 1,
             nodes: nodes_buf,
             node_order,
@@ -467,6 +479,7 @@ impl<'s> TacticalGraphField<'s> {
             slice_diff_acc: 0.0,
             has_staged_commit: false,
             staged_completed_tick: u64::MAX,
+            instance_id: crate::next_instance_id(),
             commit_epoch: 1,
             nodes: MutBuf::borrowed(nodes_s),
             node_order: MutBuf::borrowed(no_s),
@@ -654,7 +667,7 @@ impl<'s> TacticalGraphField<'s> {
                 } else {
                     c
                 };
-                self.back_values[base + u] = canon_nonneg_f32(blended * retain);
+                self.back_values[base + u] = canon_nonneg_f32(canon_nonneg_f32(blended) * retain);
                 self.slice_cursor += 1;
                 self.slice_edge_cursor = 0;
                 self.slice_w_sum = 0.0;
@@ -685,6 +698,7 @@ impl<'s> TacticalGraphField<'s> {
             self.revision
         };
         Ok(PreparedGraphCommit {
+            instance_id: self.instance_id,
             commit_epoch: self.commit_epoch,
             publish_staged,
             next_revision,
@@ -697,6 +711,10 @@ impl<'s> TacticalGraphField<'s> {
     ///
     /// Panics if `prepared` is stale.
     pub fn publish_commit(&mut self, prepared: PreparedGraphCommit) {
+        assert_eq!(
+            prepared.instance_id, self.instance_id,
+            "foreign graph token"
+        );
         assert_eq!(
             prepared.commit_epoch, self.commit_epoch,
             "stale PreparedGraphCommit token"
@@ -870,6 +888,8 @@ impl<'s> TacticalGraphField<'s> {
         }
 
         Ok(PreparedGraphRestore {
+            instance_id: self.instance_id,
+            snapshot_digest: slot.canonical_digest,
             capture_gen: slot.capture_gen,
             topology_hash: slot.topology_hash,
             revision: slot.revision,
@@ -879,6 +899,15 @@ impl<'s> TacticalGraphField<'s> {
     /// Infallible publish phase of joint atomic restore.
     pub fn publish_restore(&mut self, slot: &GraphSnapshot<'_>, prepared: PreparedGraphRestore) {
         assert!(slot.valid, "invalid GraphSnapshot");
+        assert_eq!(
+            prepared.instance_id, self.instance_id,
+            "foreign graph token"
+        );
+        assert_eq!(
+            prepared.snapshot_digest, slot.canonical_digest,
+            "snapshot digest changed"
+        );
+        assert_eq!(prepared.topology_hash, slot.topology_hash);
         assert_eq!(
             prepared.capture_gen, slot.capture_gen,
             "GraphSnapshot mutated after prepare_restore"
@@ -987,25 +1016,7 @@ fn compute_topology_hash(
     h.update(&canon_nonneg_f32(cfg.decay).to_bits().to_le_bytes());
     h.update(&(nodes.len() as u64).to_le_bytes());
     for &tk in nodes {
-        match tk {
-            TargetKey::None => h.update(&[0]),
-            TargetKey::Entity(id) => {
-                h.update(&[1]);
-                h.update(&id.to_le_bytes());
-            }
-            TargetKey::Cell(c) => {
-                h.update(&[2]);
-                h.update(&c.chunk_x.to_le_bytes());
-                h.update(&c.chunk_y.to_le_bytes());
-                h.update(&c.floor.to_le_bytes());
-                h.update(&c.local_x.to_le_bytes());
-                h.update(&c.local_y.to_le_bytes());
-            }
-            TargetKey::Slot(s) => {
-                h.update(&[3]);
-                h.update(&s.0.to_le_bytes());
-            }
-        }
+        crate::hash_target_key(tk, &mut h);
     }
     for &ro in row_offsets {
         h.update(&ro.to_le_bytes());
