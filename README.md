@@ -131,21 +131,26 @@ All numbers below were measured in `--release` on a single core of an Apple M4 (
 
 | Target | Executed Backends | Frozen `KRISIXCP v1` Wire Prefix | Core State Digest Prefix | Grid State Digest Prefix |
 | --- | --- | --- | --- | --- |
-| macOS `aarch64` | `Scalar4`, `Neon` | `50ae28379a375839` | `f702cd415c468e27` | `01f4aa71bf1cc905` |
-| Windows `x86_64` | `Scalar4`, `Sse2`, `Avx2` | `50ae28379a375839` | `f702cd415c468e27` | `01f4aa71bf1cc905` |
-| `wasm32-wasip1` (`wasmtime -W simd=y`) | `Scalar4`, `Wasm128` | `50ae28379a375839` | `f702cd415c468e27` | `01f4aa71bf1cc905` |
+| macOS `aarch64` | `Scalar4`, `Neon` | `50ae28379a375839` | `f702cd415c468e27` | `2f0721a47d717258` |
+| Windows `x86_64` | `Scalar4`, `Sse2`, `Avx2` | `50ae28379a375839` | `f702cd415c468e27` | `2f0721a47d717258` |
+| `wasm32-wasip1` (`wasmtime -W simd=y`) | `Scalar4`, `Wasm128` | `50ae28379a375839` | `f702cd415c468e27` | `2f0721a47d717258` |
 
 ### Selected Benchmarks & Qualification Gates (Apple M4, 1 Worker, `--release`)
 
 | Workload | Result (p50 / p99) | Hot-Loop Allocs | Baseline / Gate |
 | --- | --- | --- | --- |
-| Shootout Task A: 10,000 agents × 4 actions × 4 targets × 4 axes (full 7-stage kernel) | `5.44 ms` / `7.65 ms` | `0` | 10,000/10,000 exact winners vs scalar judge |
-| Shootout Task B: 256×256×4 masked influence diffusion + snapshot | `318 µs` sweep / `2.17 µs` capture | `0` | Capture 7.3× faster than `Vec::clone` (`15.8 µs`, 8 allocs); exact peak `3.04364` |
-| Shootout Task C: 200× backtracking HTN decompositions | `0.08 µs` / `0.17 µs` | `0` | 1.5× faster p50, 3.2× tighter p99 vs recursive `Vec`-cloning baseline (1,800 allocs) |
-| B3/B4 Sleep scalability (`active = 200`, `sleepers = 0 / 1,000 / 5,000`, `--quick`) | `308 µs` / `301 µs` / `288 µs` | `0` | Flat `O(active)` scaling (`<= 1.00×` ratio) |
-| B5 Mandatory-only overload (`1,000` agents, `optional = 0`, `128` mandatory, `--quick`) | `17.0 µs` | `0` | Atomic fail-closed overload preservation |
-| L5 Synthetic Playtester (`playtester`) | 4/4 controls PASS, 4/4 mutants DETECTED | — | Plus 3/3 starvation, livelock, and HTN fault-rewind gates |
-| 20,000-tick churn soak (`soak20k --ticks 20000`) | `2.79 µs` early -> `1.96 µs` late | `0` | Zero latency creep, zero storage watermark drift (`24/32` agents, `6/6` leases) |
+| B1/B2 Full: 10,000 awake agents × 8 actions × 4 targets × 4 axes (full 7-stage kernel) | `12.33 ms` / `12.58 ms` | `0` | `Pruned == Exhaustive` exact across all ticks (`~1.23 µs / agent·tick`) |
+| B3/B4 Full sleep scalability (`active = 200`, `sleepers = 0 / 5k / 20k / 50k`) | `243` / `240` / `240` / `240 µs` | `0` | Flat `O(active)` scaling across 50,000 sleepers |
+| B5 Full mandatory-only overload (`10,000` agents, `optional = 0`, `224` mandatory) | `21.75 µs` | `0` | Atomic fail-closed overload preservation |
+| B7 Full quota contention (`10,000` workers competing for `16`-capacity pool) | `1.09 ms` / `1.15 ms` | `0` | Frozen occupancy cache + batched denials with aging fairness |
+| B8 Full `256 × 256 × 4` open grid diffusion | `295 µs` / `297 µs` | `0` | `Auto (Neon) == Scalar4` bit-exact (`~888 M cells/s`) |
+| B11 Full HTN (`32` planners × `64` work units/tick) | `11.6 µs` / `11.7 µs` | `0` | Slice-invariant fine-grained work budgeting, F+1 visibility |
+| B12/D5 Full `256`-agent 5-subsystem 8-frame rollback burst (1 restore + 8 ticks + 8 captures) | `5.88 ms` / `5.99 ms` | `0` | Joint capture `p99 = 380 µs`, joint restore `p99 = 392 µs`, bit-exact |
+| Shootout Task A: 10,000 agents × 4 actions × 4 targets × 4 axes (full 7-stage kernel) | `5.25 ms` / `6.54 ms` | `0` | 10,000/10,000 exact winners vs handwritten scalar eval-only baseline (`343 µs`, no lifecycle/leases) |
+| Shootout Task B: `256 × 256 × 4` masked influence diffusion + snapshot | `322 µs` sweep / `2.21 µs` capture | `0` | Capture 7.2× faster than `Vec::clone` (`16.0 µs`, 8 allocs); exact peak `3.04364` |
+| Shootout Task C: 200× backtracking HTN decompositions | `0.08 µs` / `0.12 µs` | `0` | 1.5× faster p50, 8.3× tighter p99 vs recursive `Vec`-cloning baseline (1,800 allocs) |
+| L5 Synthetic Playtester (`playtester`) | 4/4 controls PASS, 4/4 mutants DETECTED | — | Plus 3/3 starvation, livelock, and independent HTN fault-rewind oracle gates |
+| 20,000-tick churn soak (`soak20k --ticks 20000`, 100 joint 8-frame rollbacks) | `3.25 µs` early -> `2.21 µs` late | `0` | Zero latency creep, zero page leaks (`max_pages = 16/16`, `retained_snapshot_pages = 0`), bit-exact |
 
 ## Excluded Verification & Demo Workspaces
 
@@ -153,7 +158,7 @@ Four standalone workspaces live outside the root Cargo lockfile so their dev/ben
 
 - [`bench/`](bench): B1–B12 qualification runner (`krisix_bench`), L5 synthetic playtester (`playtester`), long-horizon zero-alloc soak (`soak20k`), and cache-topology benchmark (`cache_topology`).
 - [`shootout/`](shootout): common-judge comparisons against handwritten scalar baselines (external ecosystem crate adapters remain `Uncovered` until pinned in a future milestone).
-- [`fuzz/`](fuzz): deterministic corpus & mutation harnesses for `KRISIXBN v1`, `KRISIXCP v1`, and stateful kernel lifecycles.
+- [`fuzz/`](fuzz): deterministic 5-harness corpus & mutation fuzzer for `KRISIXBN v1`, `KRISIXCP v1` (with `HTN_PLANNER_SET`), `KRISIXDL v1`, checkpoint diff, and stateful kernel lifecycles.
 - [`sandbox/`](sandbox): bilingual (`EN / 简体中文`) interactive WASM32 SIMD128 browser sandbox (12-unit causal tactical squad with live IAUS score inspector, interactive threat flares/walls, real 6-tick Tile-CoW rollback & replay proof, and 10,000-agent RTS burst) plus native `ecs_integration` example with live canonical BLAKE3 parity.
 
 ## Known Boundaries (`v0.1.0`)
