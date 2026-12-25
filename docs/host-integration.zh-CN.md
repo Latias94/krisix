@@ -34,7 +34,7 @@ Krisix 是纯 Rust 的**决策微内核（Decision Microkernel）**，而不是�
 跨指令集逐比特一致（`Scalar4`、`Sse2`、`Avx2`、`Neon`、`Wasm128`）依赖两条铁律：
 
 1. **所有参与仿真的线程都必须持有 `DeterministicFpGuard`。**
-   任何调用 `Kernel::{plan_tick, run_batch, prepare_commit, publish_commit, tick_all, capture, restore}`、`ChunkedGridField::{step_slice, commit, capture, restore}` 或 `TacticalGraphField::step_slice` 的线程，都必须进入 `verim::fp_guard::DeterministicFpGuard` 作用域：
+   任何调用 `Kernel::{plan_tick, run_batch, prepare_commit, publish_commit, tick_all, capture_snapshot, restore_snapshot}`、`ChunkedGridField::{step_slice, commit, capture, restore}` 或 `TacticalGraphField::step_slice` 的线程，都必须进入 `verim::fp_guard::DeterministicFpGuard` 作用域：
 
    ```rust
    use verim::fp_guard::DeterministicFpGuard;
@@ -103,7 +103,7 @@ let decoded = decode_bundle(
 
 ### 资产实践要点
 
-- **跨资产 HTN 校验**：`cook_bundle` 会自动校验每个 HTN 原子任务的 `ActionId` 必须存在于 `BuiltBrain` 中，且 `targeted` 动作必须提供合法的 `TargetKey` 或 `FactKind::Target` 事实槽位，避免运行时才暴露配置错配。
+- **跨资产 HTN 校验**：`cook_bundle` 和 `decode_bundle` 都会校验每个 HTN 原子任务的 `ActionId` 必须存在于 `BuiltBrain` 中，且 `targeted` 动作必须提供合法的 `TargetKey` 或 `FactKind::Target` 事实槽位。若配额池按目标槽位分配，动态目标事实的默认值和所有 `Set` 写入只能是 `TargetKey::Slot(_)` 或未设置标记 `TargetKey::None`。宿主应在规划前填入槽位，目标仍为空时 `propose_current_step` 会拒绝提案。
 - **资产解码**需要为 `krisix::wire_codec::decode_brain_*_owned` 和 `krisix_cook::decode_bundle(bytes, limits, options)` 启用 `alloc`。仅加载 Core 资产时可直接调用 `decode_brain_envelope_owned`，无需依赖烘焙器。上例需为 `krisix-cook` 启用 `alloc`、`spatial` 和 `htn`。`DecodeOptions` 指定本地布局偏移和页池容量，两者均不进入摘要。
 - **检查点零分配加载**可在 `#![no_std]` 下使用调用方提供的缓冲区。`EnvelopeView::parse_with_limits` 支持必需的 Core schema 1。若还有必需的扩展段，用 `EnvelopeView::parse_with_support` 明确声明宿主支持的段类型和版本。各段解码见第 8 节。
 - **调试符号水合（Hydration）**：开发与测试构建保留 `DEBUG_SYMBOLS`，配合 `DebugSymbolTable::{hydrate_trace, hydrate_intent_slot, hydrate_intent_event}` 可将纯数值 ID 还原为可读的动作/状态/输入名，便于日志排障与不同步对比。
@@ -162,13 +162,13 @@ cfg.tile_pool_pages = cfg.min_tile_pool_pages()? * (rollback_ring_slots + 1);
    ```
 
 2. **按序修改并冻结观测。** 先按原顺序执行本帧用户操作，再写入无人机等自主产生的热源。通过 `grid.sample(layer, cell)`、`graph.sample_node(layer, index)` 或 `graph.sample_target(layer, target)` 构建只读世界视图，用 `planner.set_fact` 更新事实，并将反馈、事件和失效信号入队。
-3. **推进 EQS 与 HTN。** 调用 `eqs.step_queries(tick, candidate_budget, &graph, score_candidate, &mut wakes)?` 和 `planner.step_plan(tick, expansion_budget)`。按返回数量取出唤醒数组的有效前缀，连同规划器返回的可选唤醒项，在规划前交给 `kernel.push_extension_mandatory`。EQS 的读取接口保证 F+1 可见性。通过 `propose_reservation_from_eqs` 按当前数据源修订号复核可见结果，用 `kernel.push_external_proposal` 提交合格提案。
+3. **推进 EQS 与 HTN。** 调用 `eqs.step_queries(tick, candidate_budget, &graph, score_candidate, &mut wakes)?` 和 `planner.step_plan(tick, expansion_budget)`。按返回数量取出唤醒数组的有效前缀，连同规划器返回的可选唤醒项，在规划前交给 `kernel.push_extension_mandatory`。EQS 的读取接口保证 F+1 可见性。用 `eqs.status_at_stamp(query_id, tick, graph.source_stamp())` 确认结果为 `Some(EqsStatus::Ready)`。将同一份实时数据源标记（来源 ID 和修订号）传给 `propose_reservation_from_eqs`，用 `kernel.push_external_proposal` 提交合格提案。
 4. **记录本帧实际提交的 HTN 步骤。** 仅在提案成功进入 Core 队列后记录。
 
    ```rust
    let mut proposed_step = None;
    if let Some(step) = planner.current_step()
-       && !planner.is_step_in_flight()
+       && !planner.is_active_step_in_flight()
        && let Some(proposal) = planner.propose_current_step(
            &brain.actions()[usize::from(step.action.0)], UtilityValue::ONE, false,
        )?
@@ -178,20 +178,28 @@ cfg.tile_pool_pages = cfg.min_tile_pool_pages()? * (rollback_ring_slots + 1);
    }
    ```
 
-5. **评估 Core 并准备联合决策。** 调用一次 `kernel.plan_tick`，对每个工作区间执行 `kernel.run_batch`。发布前按所提动作的通道查询裁决，同时核对动作和目标。已提案却没有裁决时返回 `Rejected`。仅当没有提案且没有在途步骤结算时使用 `None`。若宿主反馈确认步骤完成或取消，分别传入 `StepCompleted` 或 `Cancelled`。
+5. **评估 Core 并准备联合决策。** 调用一次 `kernel.plan_tick`，对每个工作区间执行 `kernel.run_batch`。发布前按所提动作的通道查询裁决，同时核对动作和目标。已提案却没有裁决时返回 `Rejected`。仅当没有提案且没有在途步骤结算时使用 `None`。下例的 `settlement: Option<ActionFeedback>` 只包含通过第 6 节检查、已入队且匹配 `planner.active_step_key()` 的反馈。若步骤被抢占，取消时也要使用同一个键。
 
    ```rust
    let prepared_k = kernel.prepare_commit(&plan, &batches)?;
    let outcome = if let Some(step) = proposed_step {
        let action = &brain.actions()[usize::from(step.action.0)];
        match kernel.prepared_verdict(&prepared_k, planner.agent(), action.channel)? {
-           Some(v) if v.accepted && v.action == step.action && v.target == step.target => {
-               StepCommitOutcome::AcceptedInFlight
+           Some(verdict) if verdict.accepted
+               && verdict.action == step.action && verdict.target == step.target => {
+               let key = verdict.feedback_key.ok_or("accepted winner missing key")?;
+               StepCommitOutcome::AcceptedInFlight(key)
            }
            _ => StepCommitOutcome::Rejected,
        }
    } else {
-       StepCommitOutcome::None
+       match settlement {
+           Some(ActionFeedback { key, status: TaskStatus::Success }) =>
+               StepCommitOutcome::StepCompleted(key),
+           Some(ActionFeedback { key, status: TaskStatus::Failure }) =>
+               StepCommitOutcome::Cancelled(key),
+           _ => StepCommitOutcome::None,
+       }
    };
    let prepared_h = planner.prepare_commit(tick, outcome)?;
    let report = kernel.publish_commit(prepared_k, &batches, &mut trace, digests.as_mut());
@@ -224,25 +232,22 @@ let graph_restore = graph.prepare_restore(&slot.graph)?;
 let pe = eqs.prepare_restore(&slot.eqs)?;
 let ph = planner.prepare_restore(&slot.htn)?;
 
-// 2. 全部就绪后一次性发布：
-kernel.publish_restore(&slot.core, pk);
-grid.publish_restore(&slot.grid, pg);
-graph.publish_restore(&slot.graph, graph_restore);
-eqs.publish_restore(&slot.eqs, pe);
-planner.publish_restore(&slot.htn, ph);
-
-// 3. 递增宿主自持的回滚分支纪元（不进入仿真摘要）：
-host_branch_epoch = host_branch_epoch.wrapping_add(1);
+// 2. 联合恢复完成前暂停投递回调，推进宿主纪元使废弃分支的注册立即失效。
+host_branch_epoch = host_branch_epoch.checked_add(1).ok_or("epoch exhausted")?;
+kernel.publish_restore(pk);
+grid.publish_restore(pg);
+graph.publish_restore(graph_restore);
+eqs.publish_restore(pe);
+planner.publish_restore(ph);
 ```
 
-### 存活回调重绑与废弃回调淘汰
+### 回滚时作废旧分支的回调
 
-由于 `host_branch_epoch` 位于宿主侧且不污染仿真哈希，宿主按两条规则处理异步游戏回调：
+**D9 计数器复用风险。** 从第 15 帧回滚到第 10 帧时，快照会恢复激活和执行计数器。旧分支第 12 帧启动的任务与重演时新建的执行可能具有完全相同的 `(activation_id, execution_id)`，甚至整个 `FeedbackKey` 都一样。按键重绑迟到的回调会让旧任务错误地结算新执行。
 
-1. 启动每个动画/技能/计时器回调时，记录 `(FeedbackKey, host_branch_epoch)`。
-2. 回滚后或回调触发时，查询 `kernel.active_execution(key.agent, key.channel)`：
-   - 若对应执行仍存活且 `(activation_id, execution_id)` 完全一致：将其重绑到新 `host_branch_epoch`，完成时正常提交一次 `ActionFeedback`。
-   - 若已不存在或已被新 `ExecutionId` 替换：直接丢弃该废弃回调，严禁向内核投递过期反馈。
+1. 启动异步任务时，在宿主注册表中用单调递增的 `registration_id` 记录 `(host_branch_epoch, FeedbackKey)`，回调携带原始注册句柄。注册号和纪元均不随快照回滚，也不进入仿真摘要。
+2. 所有参与者准备成功后，在联合恢复屏障内推进纪元，立即作废废弃分支上的全部在途注册。准备失败时保留原绑定。只允许根据恢复点保存的注册记录确认哪些任务确实延续至今，并在屏障内更新这些绑定。重演新建的任务必须领取新句柄。详见 [ADR-0006](adr/0006-rollback-feedback-and-effect-delivery.md)。
+3. 投递时，先确认原句柄仍有效且注册纪元等于当前纪元，再取出登记的 `key`。仅当 `kernel.active_execution(key.agent, key.channel)` 返回存活执行，且 `execution.feedback_key(key.agent, key.channel) == key` 时，才调用 `kernel.push_feedback`。任一检查失败就丢弃回调。终态反馈成功入队后关闭该注册，避免重复投递。
 
 ### 三种 `EffectDelivery` 策略处理规范
 
@@ -378,7 +383,8 @@ let bytes = writer.finish()?;
 apply_core_delta_into(&base_core, core_payload, &mut dst)?;
 let pk = kernel.prepare_restore(&dst)?;
 let pg = prepare_grid_delta_restore(&receiver_grid, grid_payload)?;
-kernel.publish_restore(&dst, pk);
+// For a live rewind, retire abandoned registrations under the section 6 barrier.
+kernel.publish_restore(pk);
 publish_grid_delta_restore(&mut receiver_grid, pg);
 ```
 
@@ -403,9 +409,12 @@ KRISIX_RELAY_VERIFY="$PWD/relay-packet" cargo test --locked -p krisix-oracle --t
 ```rust
 use krisix_cook::diff::{DiffOptions, diff_checkpoints};
 
-let options = DiffOptions::new().with_grid_bundle(bundle_bytes, &limits)?;
-let report = diff_checkpoints(left_cp, right_cp, &limits, symbols.as_ref(), options)?;
-println!("{}", report.format_report());
+let mut options = DiffOptions::new().with_symbols_brain_hash(decoded.brain.hash());
+if let Some(cfg) = &decoded.spatial_grid {
+    options = options.with_grid_config(cfg)?;
+}
+let report = diff_checkpoints(left_cp, right_cp, &limits, decoded.symbols.as_ref(), options)?;
+print!("{report}");
 ```
 
 ```sh
@@ -430,8 +439,8 @@ cargo run --manifest-path sandbox/Cargo.toml --bin krisix_diff -- left.krisixcp 
 - [ ] 所有来自 ECS/网络的输入（`spawn_agent`、`push_event`、`push_feedback`、`gather_candidates`）均按稳定键（`AgentId` / `TargetKey`）排序。
 - [ ] `MandatoryLimits` 满足 ADR-0004 五类最坏并发上界（含休眠 Agent）。
 - [ ] `GridConfig::tile_pool_pages` 在 `min_tile_pool_pages()` 基础上预留了快照余量，且回滚环覆写旧槽前均调用了 `grid.try_recycle`。
-- [ ] 前台写入前发布 F+1 空间结果。Core 和 HTN 联合发布前通过 `kernel.prepared_verdict` 校验本帧已提交的 HTN 提案。按数据源修订号复核 EQS 结果。
-- [ ] 回滚恢复遵循全员 `prepare_restore -> publish_restore`，递增 `host_branch_epoch` 并正确处理存活重绑与废弃丢弃。
+- [ ] 前台写入前发布 F+1 空间结果。Core 和 HTN 联合发布前通过 `kernel.prepared_verdict` 校验本帧已提交的 HTN 提案。按数据源 ID 和修订号复核 EQS 结果。
+- [ ] 回滚恢复遵循全员 `prepare_restore -> publish_restore`，递增 `host_branch_epoch` 并在重演前作废废弃分支的注册。
 - [ ] `DeduplicatedEdge` 经 `EffectId` 账本去重，`DeferredUntilSettlement` 等到 `tick <= settled_tick` 后执行。
 - [ ] 发布版资产剥离了 `DEBUG_SYMBOLS`（`with_symbols(false)`），开发与 CI 保留符号用于追踪水合。
 - [ ] CI 对每个目标平台实际运行了单元测试与跨指令集摘要校验。

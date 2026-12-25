@@ -1,9 +1,14 @@
 //! CORE v1 in the order used by wire_codec::write_snapshot.
 use super::*;
 
-impl<'a> Walk<'a, '_> {
-    pub(super) fn core(&mut self) -> ResultWire {
-        self.field("brain_hash", Reader::digest)?;
+impl<'a, 'sym> Walk<'a, '_, 'sym> {
+    pub(super) fn core(&mut self, symbols: Option<&'sym DebugSymbolTable>) -> ResultWire {
+        let hashes = self.field("brain_hash", Reader::digest)?;
+        self.symbols = match self.options.symbols_brain_hash {
+            Some(expected) => hashes.map(|hash| symbols.filter(|_| hash == Some(Digest(expected)))),
+            None if hashes[0] == hashes[1] => [symbols; 2],
+            None => [None; 2],
+        };
         self.field("canonical_digest", Reader::digest)?;
         for path in [
             "max_leases",
@@ -37,8 +42,8 @@ impl<'a> Walk<'a, '_> {
             w.field("cadence_period", Reader::u32)?;
             let symbols = w.symbols;
             let scopes = w.read(|r| Ok(ScopeId(r.u16()?)))?;
-            w.compare("scope", scopes, |v| {
-                named(v, symbols.and_then(|s| s.scope_name(v)))
+            w.compare("scope", scopes, |out, side, v| {
+                named(out, v, symbols[side].and_then(|s| s.scope_name(v)))
             });
             w.field("activation_id", Reader::u64)?;
             w.field("last_optional_tick", Reader::u64)?;
@@ -68,8 +73,8 @@ impl<'a> Walk<'a, '_> {
             w.read(Reader::u64)?;
             let symbols = w.symbols;
             let pools = w.read(|r| Ok(PoolId(r.u16()?)))?;
-            w.compare("pool", pools, |v| {
-                named(v, symbols.and_then(|s| s.pool_name(v)))
+            w.compare("pool", pools, |out, side, v| {
+                named(out, v, symbols[side].and_then(|s| s.pool_name(v)))
             });
             w.field("slot", |r| r.optional(Reader::u32))?;
             w.feedback_key("owner.")?;
@@ -111,8 +116,12 @@ impl<'a> Walk<'a, '_> {
         for i in 0..self.extent(counts) {
             self.branch(counts.map(|n| i < n), |w| {
                 let pair = w.read(&decode)?;
-                w.compare(format_args!("{name}[{i}]"), pair, |v| {
-                    named(v, symbols.and_then(|s| lookup(s, u16::try_from(i).ok()?)))
+                w.compare(format_args!("{name}[{i}]"), pair, |out, side, v| {
+                    named(
+                        out,
+                        v,
+                        symbols[side].and_then(|s| lookup(s, u16::try_from(i).ok()?)),
+                    )
                 });
                 Ok(())
             })?;
