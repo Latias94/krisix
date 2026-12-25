@@ -255,6 +255,131 @@ pub struct HtnSnapshot<'s> {
 }
 
 impl<'s> HtnSnapshot<'s> {
+    pub(crate) fn validate_digest(&self) -> Result<(), HtnError> {
+        // Recompute exact streaming `htn.planner.v1` canonical BLAKE3 digest with zero allocation!
+        let mut h = CanonicalHasher::new(b"htn.planner.v1");
+        h.update(&self.domain_hash);
+        h.update(&self.agent.0.to_le_bytes());
+        h.update(&self.limits.max_depth.to_le_bytes());
+        h.update(&self.limits.max_frames.to_le_bytes());
+        h.update(&self.limits.max_facts.to_le_bytes());
+        h.update(&self.limits.max_expansions.to_le_bytes());
+        h.update(&self.limits.max_plan_steps.to_le_bytes());
+        h.update(&self.limits.max_undo_entries.to_le_bytes());
+
+        for &v in &self.committed_facts[..] {
+            hash_fact_value(v, &mut h);
+        }
+
+        h.update(&[u8::from(self.has_active_plan)]);
+        if self.has_active_plan {
+            h.update(&self.active_root.0.to_le_bytes());
+            h.update(&(self.active_plan_len as u64).to_le_bytes());
+            h.update(&(self.active_cursor as u64).to_le_bytes());
+            h.update(&[
+                u8::from(self.active_is_paused),
+                u8::from(self.active_step_in_flight),
+                u8::from(self.active_invalidated_awaiting_settlement),
+            ]);
+            for s in &self.active_plan[..self.active_plan_len] {
+                hash_plan_step(*s, &mut h);
+            }
+            h.update(&(self.active_mtr_len as u64).to_le_bytes());
+            for &m in &self.active_mtr[..self.active_mtr_len] {
+                h.update(&m.to_le_bytes());
+            }
+            if self.active_is_paused {
+                h.update(&(self.active_pause_tail_len as u64).to_le_bytes());
+                for st in &self.active_pause_tail[..self.active_pause_tail_len] {
+                    h.update(&st.task.0.to_le_bytes());
+                    h.update(&st.depth.to_le_bytes());
+                }
+            }
+        }
+
+        h.update(&[u8::from(self.has_staged_plan)]);
+        if self.has_staged_plan {
+            h.update(&self.staged_root.0.to_le_bytes());
+            h.update(&self.staged_completed_tick.to_le_bytes());
+            h.update(&(self.staged_plan_len as u64).to_le_bytes());
+            h.update(&[
+                u8::from(self.staged_preserves_active_mtr),
+                u8::from(self.staged_is_paused),
+            ]);
+            for s in &self.staged_plan[..self.staged_plan_len] {
+                hash_plan_step(*s, &mut h);
+            }
+            h.update(&(self.staged_mtr_len as u64).to_le_bytes());
+            for &m in &self.staged_mtr[..self.staged_mtr_len] {
+                h.update(&m.to_le_bytes());
+            }
+            if self.staged_is_paused {
+                h.update(&(self.staged_pause_tail_len as u64).to_le_bytes());
+                for st in &self.staged_pause_tail[..self.staged_pause_tail_len] {
+                    h.update(&st.task.0.to_le_bytes());
+                    h.update(&st.depth.to_le_bytes());
+                }
+            }
+        }
+
+        h.update(&[u8::from(self.search_active)]);
+        h.update(&self.search_expansions_used.to_le_bytes());
+        if self.search_active {
+            h.update(&self.search_root.0.to_le_bytes());
+            h.update(&[
+                u8::from(self.search_strict_mtr),
+                u8::from(self.search_is_pause_resume),
+            ]);
+            h.update(&self.search_deadline.0.to_le_bytes());
+            for &v in &self.shadow_facts[..] {
+                hash_fact_value(v, &mut h);
+            }
+            h.update(&(self.undo_len as u64).to_le_bytes());
+            for u in &self.undo_stack[..self.undo_len] {
+                h.update(&u.key.0.to_le_bytes());
+                hash_fact_value(u.prev, &mut h);
+            }
+            h.update(&(self.frame_len as u64).to_le_bytes());
+            for (fi, f) in self.frames[..self.frame_len].iter().enumerate() {
+                h.update(&f.compound_task.0.to_le_bytes());
+                h.update(&f.next_method_offset.to_le_bytes());
+                h.update(&f.depth.to_le_bytes());
+                h.update(&f.undo_mark.to_le_bytes());
+                h.update(&f.plan_mark.to_le_bytes());
+                h.update(&f.mtr_mark.to_le_bytes());
+                h.update(&f.saved_tail_len.to_le_bytes());
+                let base = fi * self.task_stack.len();
+                for st in &self.frame_task_pool[base..base + (f.saved_tail_len as usize)] {
+                    h.update(&st.task.0.to_le_bytes());
+                    h.update(&st.depth.to_le_bytes());
+                }
+            }
+            h.update(&(self.task_stack_len as u64).to_le_bytes());
+            for st in &self.task_stack[..self.task_stack_len] {
+                h.update(&st.task.0.to_le_bytes());
+                h.update(&st.depth.to_le_bytes());
+            }
+            h.update(&(self.working_plan_len as u64).to_le_bytes());
+            for s in &self.working_plan[..self.working_plan_len] {
+                hash_plan_step(*s, &mut h);
+            }
+            h.update(&(self.working_mtr_len as u64).to_le_bytes());
+            for &m in &self.working_mtr[..self.working_mtr_len] {
+                h.update(&m.to_le_bytes());
+            }
+        }
+
+        match self.last_outcome {
+            None => h.update(&[0]),
+            Some(o) => h.update(&[1, o as u8]),
+        }
+        if h.finalize() != self.canonical_digest {
+            return Err(HtnError::InvalidDomain);
+        }
+
+        Ok(())
+    }
+
     pub(crate) fn validate_structure(&self) -> Result<(), HtnError> {
         let task_count = self.tasks.len();
         // Cross-flag & inactive-length invariants:
@@ -1612,126 +1737,7 @@ impl<'d, 's> HtnPlanner<'d, 's> {
             }
         }
 
-        // Recompute exact streaming `htn.planner.v1` canonical BLAKE3 digest with zero allocation!
-        let mut h = CanonicalHasher::new(b"htn.planner.v1");
-        h.update(&slot.domain_hash);
-        h.update(&slot.agent.0.to_le_bytes());
-        h.update(&slot.limits.max_depth.to_le_bytes());
-        h.update(&slot.limits.max_frames.to_le_bytes());
-        h.update(&slot.limits.max_facts.to_le_bytes());
-        h.update(&slot.limits.max_expansions.to_le_bytes());
-        h.update(&slot.limits.max_plan_steps.to_le_bytes());
-        h.update(&slot.limits.max_undo_entries.to_le_bytes());
-
-        for &v in &slot.committed_facts[..self.req.facts] {
-            hash_fact_value(v, &mut h);
-        }
-
-        h.update(&[u8::from(slot.has_active_plan)]);
-        if slot.has_active_plan {
-            h.update(&slot.active_root.0.to_le_bytes());
-            h.update(&(slot.active_plan_len as u64).to_le_bytes());
-            h.update(&(slot.active_cursor as u64).to_le_bytes());
-            h.update(&[
-                u8::from(slot.active_is_paused),
-                u8::from(slot.active_step_in_flight),
-                u8::from(slot.active_invalidated_awaiting_settlement),
-            ]);
-            for s in &slot.active_plan[..slot.active_plan_len] {
-                hash_plan_step(*s, &mut h);
-            }
-            h.update(&(slot.active_mtr_len as u64).to_le_bytes());
-            for &m in &slot.active_mtr[..slot.active_mtr_len] {
-                h.update(&m.to_le_bytes());
-            }
-            if slot.active_is_paused {
-                h.update(&(slot.active_pause_tail_len as u64).to_le_bytes());
-                for st in &slot.active_pause_tail[..slot.active_pause_tail_len] {
-                    h.update(&st.task.0.to_le_bytes());
-                    h.update(&st.depth.to_le_bytes());
-                }
-            }
-        }
-
-        h.update(&[u8::from(slot.has_staged_plan)]);
-        if slot.has_staged_plan {
-            h.update(&slot.staged_root.0.to_le_bytes());
-            h.update(&slot.staged_completed_tick.to_le_bytes());
-            h.update(&(slot.staged_plan_len as u64).to_le_bytes());
-            h.update(&[
-                u8::from(slot.staged_preserves_active_mtr),
-                u8::from(slot.staged_is_paused),
-            ]);
-            for s in &slot.staged_plan[..slot.staged_plan_len] {
-                hash_plan_step(*s, &mut h);
-            }
-            h.update(&(slot.staged_mtr_len as u64).to_le_bytes());
-            for &m in &slot.staged_mtr[..slot.staged_mtr_len] {
-                h.update(&m.to_le_bytes());
-            }
-            if slot.staged_is_paused {
-                h.update(&(slot.staged_pause_tail_len as u64).to_le_bytes());
-                for st in &slot.staged_pause_tail[..slot.staged_pause_tail_len] {
-                    h.update(&st.task.0.to_le_bytes());
-                    h.update(&st.depth.to_le_bytes());
-                }
-            }
-        }
-
-        h.update(&[u8::from(slot.search_active)]);
-        h.update(&slot.search_expansions_used.to_le_bytes());
-        if slot.search_active {
-            h.update(&slot.search_root.0.to_le_bytes());
-            h.update(&[
-                u8::from(slot.search_strict_mtr),
-                u8::from(slot.search_is_pause_resume),
-            ]);
-            h.update(&slot.search_deadline.0.to_le_bytes());
-            for &v in &slot.shadow_facts[..self.req.facts] {
-                hash_fact_value(v, &mut h);
-            }
-            h.update(&(slot.undo_len as u64).to_le_bytes());
-            for u in &slot.undo_stack[..slot.undo_len] {
-                h.update(&u.key.0.to_le_bytes());
-                hash_fact_value(u.prev, &mut h);
-            }
-            h.update(&(slot.frame_len as u64).to_le_bytes());
-            for (fi, f) in slot.frames[..slot.frame_len].iter().enumerate() {
-                h.update(&f.compound_task.0.to_le_bytes());
-                h.update(&f.next_method_offset.to_le_bytes());
-                h.update(&f.depth.to_le_bytes());
-                h.update(&f.undo_mark.to_le_bytes());
-                h.update(&f.plan_mark.to_le_bytes());
-                h.update(&f.mtr_mark.to_le_bytes());
-                h.update(&f.saved_tail_len.to_le_bytes());
-                let base = fi * self.req.task_stack;
-                for st in &slot.frame_task_pool[base..base + (f.saved_tail_len as usize)] {
-                    h.update(&st.task.0.to_le_bytes());
-                    h.update(&st.depth.to_le_bytes());
-                }
-            }
-            h.update(&(slot.task_stack_len as u64).to_le_bytes());
-            for st in &slot.task_stack[..slot.task_stack_len] {
-                h.update(&st.task.0.to_le_bytes());
-                h.update(&st.depth.to_le_bytes());
-            }
-            h.update(&(slot.working_plan_len as u64).to_le_bytes());
-            for s in &slot.working_plan[..slot.working_plan_len] {
-                hash_plan_step(*s, &mut h);
-            }
-            h.update(&(slot.working_mtr_len as u64).to_le_bytes());
-            for &m in &slot.working_mtr[..slot.working_mtr_len] {
-                h.update(&m.to_le_bytes());
-            }
-        }
-
-        match slot.last_outcome {
-            None => h.update(&[0]),
-            Some(o) => h.update(&[1, o as u8]),
-        }
-        if h.finalize() != slot.canonical_digest {
-            return Err(HtnError::InvalidDomain);
-        }
+        slot.validate_digest()?;
 
         Ok(PreparedHtnRestore {
             instance_id: self.instance_id,

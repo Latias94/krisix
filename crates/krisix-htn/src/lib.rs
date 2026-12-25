@@ -15,7 +15,7 @@
 //!   `HtnPlanner::prepare_commit` before publishing both together.
 //! - **Rejection isolation**: When Core rejects a proposed step (`StepCommitOutcome::Rejected`),
 //!   the active cursor does not advance and `PlanAndExecute` effects are never applied.
-//! - **Wire v1**: [`wire_section`] encodes and decodes `HTN_DOMAIN` and `HTN_PLANNER` sections.
+//! - **Wire v1**: [`wire_section`] supports `HTN_DOMAIN`, `HTN_PLANNER` and `HTN_PLANNER_SET`.
 //!
 //! # Feature Flags
 //!
@@ -239,6 +239,8 @@ pub enum HtnError {
     InvalidFact,
     /// Unusable planner limits.
     InvalidLimits,
+    /// Insufficient destination slots for a planner set.
+    CapacityExceeded,
     /// Domain or checkpoint framing error.
     Wire(WireError),
 }
@@ -255,6 +257,7 @@ impl core::fmt::Display for HtnError {
             Self::InvalidDomain => f.write_str("krisix-htn invalid domain or task binding"),
             Self::InvalidFact => f.write_str("krisix-htn fact key or type mismatch"),
             Self::InvalidLimits => f.write_str("krisix-htn invalid or exceeded planner limits"),
+            Self::CapacityExceeded => f.write_str("krisix-htn insufficient snapshot capacity"),
             Self::Wire(e) => write!(f, "krisix-htn wire error: {e}"),
         }
     }

@@ -1,5 +1,5 @@
 //! Frozen v1 wire section codecs for HTN domains (`KRISIXBN v1`) and planner checkpoints
-//! (`KRISIXCP v1`) (ADR-0007, ADR-0008).
+//! including multi-agent sets (`KRISIXCP v1` and `KRISIXDL v1`, ADR-0007 and ADR-0008).
 //!
 //! All encoding and checkpoint decoding paths are `#![no_std]` and zero-allocation.
 
@@ -9,6 +9,7 @@ use alloc::vec::Vec;
 use krisix::{
     identity::{ActionId, AgentId, CellKey, SlotId, TargetKey},
     score::NormalizedScore,
+    snapshot::CanonicalHasher,
     tick::Tick,
     wire::WireError,
 };
@@ -24,7 +25,7 @@ use crate::{
     planner::{HtnSnapshot, PlanStep, SearchFrame, StackTask, UndoEntry},
 };
 
-/// Frozen HTN wire schema version for `HTN_DOMAIN` and `HTN_PLANNER`.
+/// Frozen HTN wire schema version for `HTN_DOMAIN`, `HTN_PLANNER` and `HTN_PLANNER_SET`.
 pub const HTN_SCHEMA_VERSION: u16 = 1;
 
 struct ByteWriter<'a> {
@@ -934,4 +935,116 @@ pub fn decode_htn_checkpoint_into(
     dst.capture_gen = dst.capture_gen.wrapping_add(1).max(1);
     dst.valid = true;
     Ok(())
+}
+
+// HTN_PLANNER_SET embeds the single-planner payload without any extra padding.
+fn planner_set_count(count: usize) -> Result<u16, HtnError> {
+    u16::try_from(count).map_err(|_| WireError::LimitExceeded.into())
+}
+
+fn planner_set_hasher(count: usize) -> CanonicalHasher {
+    let mut h = CanonicalHasher::new(b"krisix.htn.planner_set.v1");
+    h.update(&(count as u64).to_le_bytes());
+    h
+}
+
+fn hash_planner_entry(
+    h: &mut CanonicalHasher,
+    previous: &mut Option<AgentId>,
+    snap: &HtnSnapshot<'_>,
+) -> Result<(), HtnError> {
+    if previous.is_some_and(|id| id >= snap.agent) {
+        return Err(WireError::Unsorted.into());
+    }
+    *previous = Some(snap.agent);
+    h.update(&snap.agent.0.to_le_bytes());
+    h.update(&snap.canonical_digest);
+    Ok(())
+}
+
+fn write_planner_set(
+    snaps: &[&HtnSnapshot<'_>],
+    w: &mut ByteWriter<'_>,
+) -> Result<usize, HtnError> {
+    let count = planner_set_count(snaps.len())?;
+    let mut h = planner_set_hasher(snaps.len());
+    let mut previous = None;
+    w.u32(u32::from(count))?;
+    w.bytes(&[0; 32])?;
+    for snap in snaps {
+        hash_planner_entry(&mut h, &mut previous, snap)?;
+        let offset = w.pos;
+        w.u32(0)?;
+        write_htn_checkpoint(snap, w)?;
+        let len = u32::try_from(w.pos - offset - 4).map_err(|_| WireError::Overflow)?;
+        if let Some(dst) = w.dst.as_deref_mut() {
+            dst[offset..offset + 4].copy_from_slice(&len.to_le_bytes());
+        }
+    }
+    if let Some(dst) = w.dst.as_deref_mut() {
+        dst[4..36].copy_from_slice(&h.finalize());
+    }
+    Ok(w.pos)
+}
+
+/// Exact payload size for up to 65,535 snapshots ordered by strictly increasing agent ID.
+pub fn htn_planner_set_len(snaps: &[&HtnSnapshot<'_>]) -> Result<usize, HtnError> {
+    write_planner_set(snaps, &mut ByteWriter::sizing())
+}
+
+/// Encode a canonical HTN_PLANNER_SET without sorting or allocating scratch space.
+pub fn encode_htn_planner_set(
+    snaps: &[&HtnSnapshot<'_>],
+    out: &mut [u8],
+) -> Result<usize, HtnError> {
+    write_planner_set(snaps, &mut ByteWriter::writing(out))
+}
+
+/// Read the bounded planner count from the header. Entries are verified during decode.
+pub fn decode_htn_planner_set_count(payload: &[u8]) -> Result<usize, HtnError> {
+    let mut r = ByteReader::new(payload);
+    let count = planner_set_count(r.u32()? as usize)?;
+    r.take::<32>()?;
+    Ok(usize::from(count))
+}
+
+fn decode_planner_entries(
+    mut r: ByteReader<'_>,
+    slots: &mut [&mut HtnSnapshot<'_>],
+) -> Result<(), HtnError> {
+    let expected = r.take::<32>()?;
+    let mut h = planner_set_hasher(slots.len());
+    let mut previous = None;
+    for slot in slots {
+        let len = r.u32()? as usize;
+        let end = r.pos.checked_add(len).ok_or(WireError::Overflow)?;
+        let entry = r.src.get(r.pos..end).ok_or(WireError::OutOfBounds)?;
+        decode_htn_checkpoint_into(entry, slot)?;
+        slot.validate_digest()?;
+        hash_planner_entry(&mut h, &mut previous, slot)?;
+        r.pos = end;
+    }
+    r.ensure_eof()?;
+    if h.finalize() != expected {
+        return Err(HtnError::InvalidDomain);
+    }
+    Ok(())
+}
+
+/// Decode a planner set into preallocated slots in agent order. Any entry or integrity
+/// failure invalidates the entire declared set. Extra destination slots are untouched.
+pub fn decode_htn_planner_set_into(
+    payload: &[u8],
+    dsts: &mut [&mut HtnSnapshot<'_>],
+) -> Result<usize, HtnError> {
+    let mut r = ByteReader::new(payload);
+    let count = usize::from(planner_set_count(r.u32()? as usize)?);
+    let slots = dsts.get_mut(..count).ok_or(HtnError::CapacityExceeded)?;
+    if let Err(err) = decode_planner_entries(r, slots) {
+        for slot in slots {
+            slot.valid = false;
+        }
+        return Err(err);
+    }
+    Ok(count)
 }
