@@ -227,6 +227,8 @@ impl core::error::Error for CookError {
 pub struct CookedBrain(pub Vec<u8>);
 
 pub mod builder;
+#[cfg(feature = "alloc")]
+pub mod diff;
 #[cfg(all(feature = "alloc", feature = "htn"))]
 pub mod htn_builder;
 pub mod lower;
@@ -247,7 +249,9 @@ pub mod prelude {
             ActionDraft, ActionHandle, BrainBuilder, BuiltBrain, LutHandle, PersistentSlotHandle,
             PoolHandle, ScopeHandle, TransientSlotHandle,
         },
-        cook_brain, cook_bundle, decode_bundle, extract_debug_symbols,
+        cook_brain, cook_bundle, decode_bundle,
+        diff::{self, CheckpointDiff, DiffOptions, FieldDiff, SectionDiff, diff_checkpoints},
+        extract_debug_symbols,
         symbols::{DebugSymbolTable, HydratedTrace},
     };
 }
