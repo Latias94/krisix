@@ -23,7 +23,7 @@ Krisix is a **decision microkernel**, not an engine or ECS framework:
 
 ### Stable vs. Transient Identifiers
 
-- **Keep across ticks and snapshots**: `AgentId`, `PhaseSlot`, `ActionId`, `ChannelId`, `ScopeId`, `PoolId`, `TargetKey`, `ActivationId`, `ExecutionId`, `LeaseId`, `EffectId`, `EqsQueryId`.
+- **Keep across ticks and snapshots**: `AgentId`, `PhaseSlot`, `ActionId`, `ChannelId`, `ScopeId`, `PoolId`, `TargetKey`, `ActivationId`, `ExecutionId`, `lease_id: u64`, `EffectId`, `EqsQueryId`.
 - **Discard after every batch**: `AgentIdx` and `TickPlan` work indices are physical indices for one tick only. Never store `AgentIdx` in ECS components, callbacks, or checkpoints.
 - **Always pair `(ActionId, TargetKey)`**: Krisix treats an action and its concrete target as one logical unit for hysteresis, preemption, and execution identity.
 
@@ -58,15 +58,18 @@ Cross-ISA bit-exact parity (`Scalar4`, `Sse2`, `Avx2`, `Neon`, `Wasm128`) depend
    // Inside your parallel_for_each / rayon::scope:
    // batches.par_iter_mut().enumerate().try_for_each(|(worker_idx, batch)| {
    //     let _fp = DeterministicFpGuard::enter();
+   //     batch.clear(trace_enabled);
    //     let range = plan.worker_range(worker_idx, num_workers);
    //     kernel.run_batch(&plan, range, &world, SimdMode::Auto, ScoringMode::Pruned, batch)
    // })?;
    ```
 
 2. **Worker-count and merge-order independence.**
-   - `plan.worker_range(worker_idx, num_workers)` divides `0..plan.work_count()` into contiguous, disjoint ranges with exact boundary coverage.
-   - `Kernel::prepare_commit(&plan, &batches)` validates that every `BatchOutput` was produced for the current `plan`, completed without error, and that all ranges cover `0..plan.work_count()` with zero overlap and zero gaps—regardless of slice order.
+   - `plan.worker_range(worker_idx, num_workers)` divides `0..plan.work_count` into contiguous, disjoint ranges with exact boundary coverage.
+   - `Kernel::prepare_commit(&plan, &batches)` validates that every `BatchOutput` was produced for the current `plan`, completed without error, and that all ranges cover `0..plan.work_count` with zero overlap and zero gaps—regardless of slice order.
    - Passing 1 worker on one machine and 8 workers on another produces bit-identical committed intents and BLAKE3 digests.
+
+`ScoringMode::Pruned` requires valid `WorldView::read_input` results for every eligible action and target pair. Pruning can skip reads and their errors. Validate inputs before scoring or use `ScoringMode::Exhaustive` to exercise every axis during testing. With valid inputs both modes select the same winner.
 
 ---
 
@@ -94,15 +97,15 @@ let cooked = cook_bundle(
 let decoded = decode_bundle(
     &cooked.0,
     &WireLimits::default(),
-    FieldLayoutSkew(0), // Local cache-skew knob (excluded from digests)
-    tile_pool_pages,    // Local snapshot ring capacity (excluded from digests)
+    DecodeOptions::new().with_spatial(FieldLayoutSkew(0), tile_pool_pages),
 )?;
 ```
 
 ### Key Asset Practices
 
 - **Cross-asset HTN validation**: `cook_bundle` verifies that every HTN primitive `ActionId` exists in `BuiltBrain`, that targeted actions supply a valid `TargetKey` or `FactKind::Target` slot, and that untargeted actions do not pass stray targets.
-- **Zero-`krisix-cook` runtime deployments**: Shipping binaries that only consume pre-cooked bytes do not need to depend on `krisix-cook` at all—use `krisix::wire_codec::decode_brain_envelope_owned` (with `alloc`) or `EnvelopeView::parse` + borrowed `decode_*` functions in `#![no_std]`.
+- **Asset decoding** requires `alloc` for `krisix::wire_codec::decode_brain_*_owned` and `krisix_cook::decode_bundle(bytes, limits, options)`. For Core-only assets use `decode_brain_envelope_owned` without the cooker. For the example above enable `alloc`, `spatial` and `htn` on `krisix-cook`. `DecodeOptions` supplies local layout and pool capacity, both excluded from digests.
+- **Allocation-free checkpoint loading** works in `#![no_std]` with caller-provided storage. `EnvelopeView::parse_with_limits` supports required Core schema 1. Use `EnvelopeView::parse_with_support` to admit the exact extension kinds and versions your host can decode. See section 8 for payload decoders.
 - **Debug symbol hydration**: Keep `DEBUG_SYMBOLS` in dev/staging builds and hydrate `TraceEvent`, `IntentSlot`, and `IntentEvent` records with `DebugSymbolTable::{hydrate_trace, hydrate_intent_slot, hydrate_intent_event}` for readable logs, overlays, and desync diffs.
 
 ---
@@ -125,72 +128,79 @@ MandatoryCapacity >=
 ```
 
 - Mandatory work is always admitted **before** spending the optional cadence budget.
-- If a burst exceeds `MandatoryLimits`, `plan_tick` returns `Err(KrisixError::MandatoryOverload)` atomically while preserving all prior state and queued inputs so the host never loses feedback silently.
+- Check each queue push and `plan_tick` for `KrisixError::MandatoryOverload`. Keep rejected inputs in host storage. Failed admission preserves previously queued inputs.
 - Use `Kernel::pending_feedback_len()`, `pending_events_len()`, `pending_invalidations_len()`, and `pending_external_proposals_len()` to monitor queue watermarks before calling `plan_tick`.
 
 ### `GridConfig::tile_pool_pages` Sizing
 
-Call `cfg.min_tile_pool_pages()?` to get the exact baseline pages required for the active front + back buffers, then add snapshot headroom:
+`cfg.min_tile_pool_pages()?` covers one live front/back pair. If every tile in both buffers can change between captures, reserve one additional pair per retained snapshot. The sandbox has 16 tiles per buffer and eight ring slots, so it reserves `32 * (8 + 1) = 288` pages. Cold tiles share pages until written.
 
-```text
-tile_pool_pages >= cfg.min_tile_pool_pages()?
-                 + (max_dirty_tiles_per_tick * rollback_ring_slots)
+```rust
+cfg.tile_pool_pages = cfg.min_tile_pool_pages()? * (rollback_ring_slots + 1);
 ```
-
-Unmodified ("cold") tiles remain shared via reference counting across snapshots (`Tile-CoW`); only tiles mutated after a capture consume additional pool pages until the old ring slot is recycled.
 
 ### `#![no_std]` Borrowed Mode vs. `alloc` Owned Mode
 
 - **With `features = ["alloc"]`**: Use `Kernel::new_owned`, `kernel.alloc_snapshot()`, `kernel.alloc_batch_output(...)`, `ChunkedGridField::new_owned`, `grid.alloc_snapshot()`, `HtnPlanner::new_owned`, and `HtnSnapshot::new_owned`.
-- **Pure `#![no_std]` (`default = []`)**: Call `KernelRequirements::compute(&brain, cfg)?`, `GridConfig::requirements(&cfg)?`, or `HtnRequirements::compute(&domain, limits)?`, carve caller-owned slices out of a static arena, and pass them to `new_in` / `from_buffers`.
+- **Caller-owned buffers** work with empty default features. Size the slices with `KernelRequirements::compute(&brain, kernel_cfg)?`, `grid_cfg.requirements()?` and `krisix_htn::planner::PlannerRequirements::compute(&domain, limits)?`. Bind them with `Kernel::from_buffers`, `ChunkedGridField::from_buffers` and `HtnPlanner::from_buffers`.
 
 ---
 
 ## 5. Canonical Frame Lifecycle & Joint Commit Barrier
 
-When combining `krisix` with `krisix-spatial` and/or `krisix-htn`, execute every simulation tick in this exact order:
+**Scheme A publishes completed diffusion at the start of the next tick.** Capture a clean joint snapshot at tick 0. A snapshot labeled `t` includes work staged by `t - 1` and precedes any clicks for `t`. Keep ordered inputs separately. If a paused preview edits the grid, restore its clean snapshot before advancing.
 
-1. **Project committed spatial state (`Revision(F)`)**:
-   Sample committed grid/graph layers (`grid.sample(...)`, `graph.sample(...)`) into your world representation and update HTN facts (`planner.set_fact(...)`). Heavy slices started in frame `F` will not become visible until `F+1`.
-2. **Submit frame inputs & external proposals**:
-   - Push host execution completions (`kernel.push_feedback(...)`), events (`kernel.push_event(...)`), and invalidations (`kernel.push_invalidation(...)`).
-   - Submit ready EQS reservations (`propose_reservation_from_eqs(...)`) and active HTN current-step proposals (`planner.propose_current_step(...)`) via `kernel.push_external_proposal(...)`.
-3. **(Optional) Pre-slice safety capture for strict single-tick failure recovery**:
-   Heavy extension slices (`grid.step_slice`, `graph.step_slice`, `eqs.step_slice`, `htn.step_plan`) mutate internal staged work buffers during frame `F`. If your host treats a mid-tick `prepare_commit` error as recoverable without rewinding a full ring slot, capture a pre-slice hot snapshot before step 4 so all participants can roll back together if any `prepare_commit` fails.
-4. **Advance bounded extension slices**:
-   Run `grid.step_slice(tick, cell_budget, SimdMode::Auto)?`, `graph.step_slice(...)`, `eqs.step_slice(...)`, and `htn.step_plan(tick, expansion_budget)`.
-   Forward any returned `ExtensionMandatoryItem` (such as an EQS or HTN deadline timeout) into `kernel.push_extension_mandatory(item)?` so mandatory admission wakes the owning agent even when `optional_budget == 0`.
-5. **Plan and evaluate Core batches**:
-   Call `kernel.plan_tick(...)`, fan out `kernel.run_batch(...)` across `1..=16` workers (each holding `DeterministicFpGuard`), and call `let prepared_k = kernel.prepare_commit(&plan, &batches)?;`.
-6. **Inspect `prepared_verdict` BEFORE publishing Core**:
-   For each HTN-driven agent that submitted a proposal this tick, query:
+1. **Publish spatial work first.** At `tick = Tick(t)`, prepare every participating field before publishing any of them. A completed pass becomes visible only when `t` exceeds its completion tick. Front edits such as `splat_stamp` and `set_wall` invalidate staged diffusion. They also advance `FieldRevision`, so its numeric value can differ from `t`.
 
    ```rust
-   let verdict = kernel.prepared_verdict(&prepared_k, agent, channel)?;
-   let outcome = match (verdict, planner.current_step()) {
-       (Some(v), Some(step)) if v.accepted && v.action == step.action && v.target == step.target => {
-           StepCommitOutcome::AcceptedInFlight
-       }
-       (Some(_), Some(_)) => StepCommitOutcome::Rejected,
-       _ => StepCommitOutcome::None,
-   };
-   // (Or StepCommitOutcome::StepCompleted if the host's feedback completed the in-flight step.)
-   let prepared_h = planner.prepare_commit(tick, outcome)?;
-   let prepared_g = grid.prepare_commit(tick)?;
+   if tick.0 > 0 {
+       let pg = grid.prepare_commit(tick)?;
+       let graph_commit = graph.prepare_commit(tick)?;
+       grid.publish_commit(pg);
+       graph.publish_commit(graph_commit);
+   }
    ```
 
-7. **Publish all participants atomically**:
-   Only once **every** `prepare_commit` has returned `Ok` do you call the infallible `publish_commit` methods:
+2. **Apply ordered mutations and freeze observations.** Apply the tick's user actions before autonomous stamps. Sample `grid.sample(layer, cell)`, `graph.sample_node(layer, index)` or `graph.sample_target(layer, target)` into the read-only world and update planner facts via `planner.set_fact`. Queue feedback, events and invalidations.
+3. **Advance EQS and HTN.** Run `eqs.step_queries(tick, candidate_budget, &graph, score_candidate, &mut wakes)?` and `planner.step_plan(tick, expansion_budget)`. Forward the returned wake prefix and optional planner wake to `kernel.push_extension_mandatory` before planning. EQS enforces F+1 through its read APIs. Revalidate visible results against the source revision with `propose_reservation_from_eqs` and enqueue eligible proposals via `kernel.push_external_proposal`.
+4. **Track the exact HTN step submitted this tick.** Record it only after Core accepts the proposal into its queue.
 
    ```rust
+   let mut proposed_step = None;
+   if let Some(step) = planner.current_step()
+       && !planner.is_step_in_flight()
+       && let Some(proposal) = planner.propose_current_step(
+           &brain.actions()[usize::from(step.action.0)], UtilityValue::ONE, false,
+       )?
+   {
+       kernel.push_external_proposal(proposal)?;
+       proposed_step = Some(step);
+   }
+   ```
+
+5. **Evaluate Core and prepare the joint decision.** Call `kernel.plan_tick` once, then run `kernel.run_batch` for each worker range. Before publishing, query the submitted action's channel and compare both action and target. A missing verdict for a submitted step means `Rejected`. Use `None` when no step was proposed and no in-flight step settled. Pass `StepCompleted` or `Cancelled` for corresponding host feedback.
+
+   ```rust
+   let prepared_k = kernel.prepare_commit(&plan, &batches)?;
+   let outcome = if let Some(step) = proposed_step {
+       let action = &brain.actions()[usize::from(step.action.0)];
+       match kernel.prepared_verdict(&prepared_k, planner.agent(), action.channel)? {
+           Some(v) if v.accepted && v.action == step.action && v.target == step.target => {
+               StepCommitOutcome::AcceptedInFlight
+           }
+           _ => StepCommitOutcome::Rejected,
+       }
+   } else {
+       StepCommitOutcome::None
+   };
+   let prepared_h = planner.prepare_commit(tick, outcome)?;
    let report = kernel.publish_commit(prepared_k, &batches, &mut trace, digests.as_mut());
    planner.publish_commit(prepared_h);
-   grid.publish_commit(prepared_g);
    ```
 
-   If any `prepare_commit` returned `Err`, simply drop the other `Prepared*` tokens—no participant has mutated committed state, and `kernel` preserves pending feedback/events. Note that inputs pushed *after* `plan_tick` froze its counts are preserved automatically for the next tick.
-8. **Dispatch committed intents to host gameplay**:
-   Iterate `kernel.committed_events()` and `kernel.committed_slots()` to drive movement, combat, animation, and effects.
+6. **Advance host state and stage diffusion.** Reconcile `kernel.committed_slots()` and `kernel.committed_events()`, then advance deterministic movement. Run `grid.step_slice(tick, cell_budget, SimdMode::Auto)?` and `graph.step_slice(tick, edge_budget)?` for publication at `t + 1`. For one `EveryTick` update per tick, allow enough work for a full pass. The sandbox uses `u32::MAX` for the grid. A partial pass becomes visible the tick after it finishes. Capture the clean `t + 1` snapshot before accepting new edits.
+
+On failure discard unused prepared tokens. Core retains queued inputs on failed preparation. Earlier spatial publication, edits and sliced work can already have changed state. For a full retry restore **all** participants and host state from the clean anchor and replay inputs once. Keep irreversible effects behind settlement.
 
 ---
 
@@ -198,9 +208,9 @@ When combining `krisix` with `krisix-spatial` and/or `krisix-htn`, execute every
 
 ### Preallocated History Ring & Tile-CoW Recycling
 
-Allocate a fixed-size ring of `R` snapshot bundles at startup (`kernel.alloc_snapshot()?`, `grid.alloc_snapshot()?`, `HtnSnapshot::new_owned(...)`).
+Allocate a fixed-size ring of `R` snapshot bundles at startup (`kernel.alloc_snapshot()?`, `grid.alloc_snapshot()?`, `graph.alloc_snapshot()`, `eqs.alloc_snapshot()`, `planner.alloc_snapshot()`).
 
-> **Critical for `ChunkedGridField`**: Before capturing into an existing ring slot that already holds an older `GridSnapshot`, call `grid.try_recycle(&mut ring[slot].grid)?` (or `grid.recycle(&mut ring[slot].grid)`). Recycling decrements tile refcounts and returns unreferenced pages to the bounded tile pool—skipping recycle will eventually exhaust `tile_pool_pages` with `SpatialError::CapacityExceeded`.
+> Use `grid.try_recycle(&mut ring[slot].grid)?` to release a retired snapshot's page references. Capturing into a valid slot from the same pool also recycles its old references. Retaining unused snapshots can exhaust the pool and return `SpatialError::CapacityExceeded`. Keep host kinematics, ordered inputs and unsettled effects aligned with the same ring anchors.
 
 ### Joint Restore Barrier
 
@@ -210,11 +220,15 @@ When rewinding to tick `T`:
 // 1. Validate & prepare EVERY participant before mutating any state:
 let pk = kernel.prepare_restore(&slot.core)?;
 let pg = grid.prepare_restore(&slot.grid)?;
+let graph_restore = graph.prepare_restore(&slot.graph)?;
+let pe = eqs.prepare_restore(&slot.eqs)?;
 let ph = planner.prepare_restore(&slot.htn)?;
 
 // 2. Publish all together (infallible):
 kernel.publish_restore(&slot.core, pk);
 grid.publish_restore(&slot.grid, pg);
+graph.publish_restore(&slot.graph, graph_restore);
+eqs.publish_restore(&slot.eqs, pe);
 planner.publish_restore(&slot.htn, ph);
 
 // 3. Increment host-owned rollback branch epoch (excluded from simulation digests):
@@ -223,23 +237,23 @@ host_branch_epoch = host_branch_epoch.wrapping_add(1);
 
 ### Surviving vs. Abandoned Callbacks
 
-Because Krisix excludes `HostBranchEpoch` from simulation state and digests, the host reconciles asynchronous gameplay callbacks after a rewind using two simple rules:
+Because Krisix excludes `host_branch_epoch` from simulation state and digests, the host reconciles asynchronous gameplay callbacks after a rewind using two simple rules:
 
 1. Tag every launched gameplay coroutine / timer / animation callback with `(FeedbackKey, host_branch_epoch)`.
 2. When a callback finishes or after a restore:
    - Check `kernel.active_execution(key.agent, key.channel)`:
-     - If it still exists with the **same** `(activation, execution)` identity, **rebind** the surviving callback to the new `host_branch_epoch` and deliver its `ActionFeedback` once when it completes.
+     - If it still exists with the **same** `(activation_id, execution_id)` identity, **rebind** the surviving callback to the new `host_branch_epoch` and deliver its `ActionFeedback` once when it completes.
      - If it no longer exists (or was replaced by a different `ExecutionId`), **retire/drop** the abandoned callback without pushing stale feedback.
 
 ### Handling All Three `EffectDelivery` Policies
 
-Every `IntentEvent::Enter { key, action, target, delivery, effect_id }` tells the host how to execute side effects safely under rollback:
+Match `IntentEvent::Enter(slot, delivery)`. The `IntentSlot` carries `slot.key`, `slot.action` and `slot.target`. Only `EffectDelivery::DeduplicatedEdge { effect_id }` carries an effect ID. `EffectDelivery::DeferredUntilSettlement` is a unit variant. Discard pending entries from an abandoned branch before replay.
 
 | `EffectDelivery` | Recommended Host Strategy | Examples |
 | --- | --- | --- |
-| `Continuous` | Reconcile each frame directly against `kernel.committed_slots()`. No ledger needed. | Steering target, aim pose, looping locomotion state, shield-up flag. |
+| `Continuous` | Each tick, iterate `kernel.committed_slots()` and select `brain.actions()[usize::from(slot.action.0)].delivery == ActionDeliveryPolicy::Continuous`. Apply once per slot, including the entry tick. | Steering target, aim pose, looping locomotion state, shield-up flag. |
 | `DeduplicatedEdge` | Maintain a bounded host `EffectId` ledger (`effect_id -> executed_tick`). Fire the side effect only if `effect_id` is absent from the ledger; prune entries older than the rollback window once settled. | Weapon muzzle flash, hit-confirm audio, one-shot projectile VFX, cooldown popups. |
-| `DeferredUntilSettlement` | Queue the side effect keyed by `(tick, effect_id)` and execute it only once `tick <= settled_tick` (cannot be rolled back anymore). | Authoritative economy writes, achievements, analytics, external RPCs. |
+| `DeferredUntilSettlement` | Queue the side effect keyed by `(tick, slot.key)` and execute it only once `tick <= settled_tick` (cannot be rolled back anymore). | Authoritative economy writes, achievements, analytics, external RPCs. |
 
 ---
 
@@ -279,6 +293,8 @@ pub struct AiRuntime {
 
 > **Tip**: Sort any ECS query output by `KrisixAgent.id` (`AgentId`) before calling `spawn_agent`, `despawn_agent`, `push_event`, or `push_feedback`. Bevy archetype iteration order is physical layout order and must never leak into simulation input ordering.
 
+When despawning an agent, call `kernel.despawn_agent(id)?` and `eqs.cancel_agent_queries(id)` together before stepping queries or reusing the ID. `EqsPool::cancel_agent_queries` releases all of that agent's query slots and prevents late wakeups. Publish previous spatial work before projecting the Bevy read view, then stage the next pass after movement.
+
 ---
 
 ## 8. Portable Checkpoints (`KRISIXCP v1`) & Desync Debugging
@@ -315,17 +331,21 @@ writer.push_with(
 let cp_bytes = writer.finish()?;
 ```
 
+The example stores Core and grid only. Add every section that affects future decisions with `SectionFlags::REQUIRED`, in ascending `SectionKind` order. See the [ECS example](../sandbox/src/bin/ecs_integration.rs) for a four-party round trip including a live query.
+
+On load, call `EnvelopeView::parse_with_support` with supported schema versions, check `cp_view.header().magic == KRISIXCP_MAGIC` and reject missing required payloads. With preallocated storage, `decode_snapshot_payload_into`, `decode_eqs_checkpoint_into` and `decode_htn_checkpoint_into` fill snapshots without allocating. Use `prepare_grid_wire_restore` for the grid. Prepare all restores before publishing any, then compare canonical digests, including `eqs.canonical_digest()`.
+
 ### Pinpointing Cross-Machine Desyncs
 
 1. Compare `kernel.canonical_digest()` (and `grid.canonical_digest()`, `planner.canonical_digest()`) at the end of each tick.
 2. When a divergence occurs, re-run the failing tick window with a `StageDigestBuffer` (allocate `StageDigestBuffer::STAGES_PER_TICK` entries per tick; verify `!buf.is_truncated()`):
-   - Compare the 7 per-stage digests (`StageId::FreezeValidate` .. `StageId::PublishIntents`) to identify the **exact first divergent stage**.
-   - Enable a `TraceSink` (`TraceOff == TraceOn` guarantees identical decisions) and hydrate events via `DebugSymbolTable` to inspect which agent/action/input diverged.
+   - Compare the 7 per-stage digests (`StageId::FreezeValidate` .. `StageId::IntentPublication`) to identify the **exact first divergent stage**.
+   - Enable a `TraceSink`. Stage events identify the tick, agent and stage. Use `symbols.hydrate_trace(event, None, None)` if scope and action were not recorded at that stage. Hydrate committed intent edges separately with `hydrate_intent_event`.
    - Check that both peers entered `DeterministicFpGuard`, used the same `CompiledBrain` hash, and sorted `WorldView::gather_candidates` identically.
 
 ### v0.1.0 Wire v1 Scope Notes
 
-- **Single `HTN_PLANNER` section per checkpoint**: `KRISIXCP v1` enforces unique `SectionKind` entries per envelope, so `SectionKind::HTN_PLANNER` carries one `HtnPlanner` instance in `v0.1.0`. Multi-agent HTN games should either store per-agent planner checkpoints in a host manifest alongside the core checkpoint or wait for `v0.2`'s multi-planner container section.
+- **Single `HTN_PLANNER` section per checkpoint**: `KRISIXCP v1` enforces unique `SectionKind` entries per envelope, so `SectionKind::HTN_PLANNER` carries one `HtnPlanner` instance in `v0.1.0`. Multi-agent HTN games should either store per-agent planner checkpoints in a host manifest alongside the core checkpoint or use separate per-agent envelopes.
 - **Matching peer `KernelConfig`**: Peers restoring a `KRISIXCP v1` checkpoint must bind the same `CompiledBrain` hash and matching `KernelConfig` capacity/mandatory bounds so post-restore capacity and overload semantics match identically.
 
 ---
@@ -336,8 +356,8 @@ let cp_bytes = writer.finish()?;
 - [ ] All ECS/network inputs (`spawn_agent`, `push_event`, `push_feedback`, `gather_candidates`) are fed in canonical deterministic order (sorted by `AgentId` / `TargetKey`).
 - [ ] `MandatoryLimits` satisfies the ADR-0004 five-class simultaneous bound including sleepers.
 - [ ] `GridConfig::tile_pool_pages` includes headroom above `min_tile_pool_pages()`, and the rollback ring calls `grid.try_recycle` before overwriting old slots.
-- [ ] Every HTN / EQS `prepare_commit` uses `kernel.prepared_verdict` before calling any `publish_commit`.
-- [ ] Rollback recovery calls `prepare_restore` on **all** participants before `publish_restore`, bumps `HostBranchEpoch`, and reconciles surviving vs. abandoned callbacks.
+- [ ] Publish F+1 spatial results before front edits. Check `kernel.prepared_verdict` for submitted HTN steps before joint Core/HTN publication. Revalidate EQS results against the source revision.
+- [ ] Rollback recovery calls `prepare_restore` on **all** participants before `publish_restore`, bumps `host_branch_epoch`, and reconciles surviving vs. abandoned callbacks.
 - [ ] `DeduplicatedEdge` effects are deduplicated by `EffectId`, and `DeferredUntilSettlement` effects wait for `tick <= settled_tick`.
 - [ ] Shipping assets strip `DEBUG_SYMBOLS` (`with_symbols(false)`), while dev/CI retains them for trace hydration.
 - [ ] Your CI runs `cargo nextest` + cross-ISA digest checks for every target platform you ship.
