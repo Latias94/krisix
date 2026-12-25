@@ -519,7 +519,13 @@ fn m4_portable_wire_v1_roundtrip_is_bit_exact_across_simd_modes_and_isa() {
     let base = run_with_mode(SimdMode::Scalar4);
     assert_eq!(run_with_mode(SimdMode::Wide4), base);
     assert_eq!(run_with_mode(SimdMode::Auto), base);
-    eprintln!("M4_CP_WIRE_HASH={:02x?}", &base.0[..8]);
-    eprintln!("M4_CP_CORE_DIGEST={:02x?}", &base.1[..8]);
-    eprintln!("M4_CP_GRID_DIGEST={:02x?}", &base.2[..8]);
+    for (label, digest, prefix) in [
+        ("M4_CP_WIRE_HASH", base.0, 0x50ae28379a375839_u64),
+        ("M4_CP_CORE_DIGEST", base.1, 0xf702cd415c468e27),
+        ("M4_CP_GRID_DIGEST", base.2, 0x01f4aa71bf1cc905),
+    ] {
+        let actual = u64::from_be_bytes(digest[..8].try_into().unwrap());
+        eprintln!("{label}={actual:016x}");
+        assert_eq!(actual, prefix, "{label}");
+    }
 }

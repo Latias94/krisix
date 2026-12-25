@@ -374,6 +374,88 @@ fn populate_world(rng: &mut SplitMix64, world: &mut MapWorld, agents: &[AgentId]
     }
 }
 
+#[derive(Default)]
+struct TickInputs {
+    spawn: Option<(AgentId, PhaseSlot)>,
+    despawn: Option<AgentId>,
+    sleep: Vec<(AgentId, bool)>,
+    events: Vec<AgentEvent>,
+    invalidations: Vec<AgentInvalidation>,
+    feedback: Vec<ActionFeedback>,
+    proposals: Vec<ActionProposal>,
+    world: MapWorld,
+    budget: u32,
+    post_freeze: Option<AgentEvent>,
+}
+
+impl TickInputs {
+    fn run(
+        &self,
+        tick: Tick,
+        k: &mut Kernel<'_, '_>,
+        batch: &mut krisix::pipeline::BatchOutput<'_>,
+        trace: &mut CountingTrace,
+        live: &mut BTreeSet<AgentId>,
+        shadow: &mut BTreeMap<(AgentId, ChannelId), ExecutionId>,
+    ) -> ([u8; 32], Vec<IntentEvent>, bool) {
+        if let Some((id, phase)) = self.spawn {
+            k.spawn_agent(id, phase).unwrap();
+            assert!(live.insert(id));
+        }
+        if let Some(id) = self.despawn {
+            k.despawn_agent(id).unwrap();
+            assert!(live.remove(&id));
+            shadow.retain(|&(a, _), _| a != id);
+        }
+        for &(id, sleep) in &self.sleep {
+            k.set_agent_sleep(id, sleep).unwrap();
+        }
+        for &ev in &self.events {
+            k.push_event(ev).unwrap();
+        }
+        for &inv in &self.invalidations {
+            k.push_invalidation(inv).unwrap();
+        }
+        for &fb in &self.feedback {
+            k.push_feedback(fb).unwrap();
+        }
+        for &prop in &self.proposals {
+            k.push_external_proposal(prop).unwrap();
+        }
+        let before = k.canonical_digest();
+        let plan = match k.plan_tick(&self.world, tick, self.budget, trace, None) {
+            Ok(p) => p,
+            Err(KrisixError::MandatoryOverload) => {
+                assert_eq!(before, k.canonical_digest());
+                return (before, k.committed_events().to_vec(), false);
+            }
+            Err(e) => panic!("unexpected plan_tick error {e:?} at {tick:?}"),
+        };
+        if let Some(event) = self.post_freeze {
+            k.push_event(event).unwrap();
+        }
+        batch.clear(true);
+        k.run_batch(
+            &plan,
+            plan.worker_range(0, 1),
+            &self.world,
+            SimdMode::Auto,
+            ScoringMode::Pruned,
+            batch,
+        )
+        .unwrap();
+        let batches = core::slice::from_ref(batch);
+        let prepared = k.prepare_commit(&plan, batches).unwrap();
+        k.publish_commit(prepared, batches, trace, None);
+        assert_eq!(
+            k.pending_events_len(),
+            usize::from(self.post_freeze.is_some())
+        );
+        apply_committed_events_to_shadow(k, shadow, &format!("tick={tick:?}"));
+        (k.canonical_digest(), k.committed_events().to_vec(), true)
+    }
+}
+
 #[test]
 fn stateful_tight_capacity_sequence_fuzz_with_invariants_and_full_teardown() {
     let _guard = DeterministicFpGuard::enter();
@@ -397,55 +479,55 @@ fn stateful_tight_capacity_sequence_fuzz_with_invariants_and_full_teardown() {
         let mut live: BTreeSet<AgentId> = BTreeSet::new();
         let mut shadow_active: BTreeMap<(AgentId, ChannelId), ExecutionId> = BTreeMap::new();
         let mut next_agent_num = 1u64;
-        struct Anchor {
-            snap: krisix::snapshot::KrisixSnapshot<'static>,
-            live: BTreeSet<AgentId>,
-            shadow: BTreeMap<(AgentId, ChannelId), ExecutionId>,
-            tick: u64,
-        }
-        let mut ring: Vec<Anchor> = Vec::new();
-        let mut world = MapWorld::default();
-
-        for t in 0..45u64 {
-            let ctx = format!("seed={seed} tick={t}");
-
+        let mut anchor = k.alloc_snapshot().unwrap();
+        let mut anchor_live = BTreeSet::new();
+        let mut anchor_shadow = BTreeMap::new();
+        let mut history = Vec::new();
+        const ANCHOR: u64 = 15;
+        const REWIND: u64 = 22;
+        for t in 0..=45u64 {
+            if t == ANCHOR {
+                k.capture(&mut anchor).unwrap();
+                anchor_live.clone_from(&live);
+                anchor_shadow.clone_from(&shadow_active);
+            }
+            let mut inputs = TickInputs::default();
+            let mut projected = live.clone();
             // Random spawn/despawn churn (keeps compaction & ABA reuse hot).
-            if live.len() < 5 && (live.len() < 2 || rng.next_u64() % 3 == 0) {
+            if projected.len() < 5 && (projected.len() < 2 || rng.next_u64() % 3 == 0) {
                 let aid = AgentId(next_agent_num);
                 next_agent_num += 1;
-                k.spawn_agent(aid, PhaseSlot((rng.next_u64() % 4) as u32))
-                    .unwrap();
-                live.insert(aid);
+                inputs.spawn = Some((aid, PhaseSlot((rng.next_u64() % 4) as u32)));
+                projected.insert(aid);
             }
-            if live.len() > 2 && rng.next_u64() % 4 == 0 {
-                let idx = (rng.next_u64() as usize) % live.len();
-                let victim = *live.iter().nth(idx).unwrap();
-                k.despawn_agent(victim).unwrap();
-                live.remove(&victim);
-                shadow_active.retain(|&(a, _), _| a != victim);
+            if projected.len() > 2 && rng.next_u64() % 4 == 0 {
+                let idx = rng.next_usize(projected.len());
+                let victim = *projected.iter().nth(idx).unwrap();
+                inputs.despawn = Some(victim);
+                projected.remove(&victim);
             }
 
-            let live_vec: Vec<AgentId> = live.iter().copied().collect();
-            populate_world(&mut rng, &mut world, &live_vec);
+            let live_vec: Vec<AgentId> = projected.iter().copied().collect();
+            populate_world(&mut rng, &mut inputs.world, &live_vec);
 
             // Random sleep/wake toggles.
             for &aid in &live_vec {
                 if rng.next_u64() % 5 == 0 {
                     let sleep = rng.next_u64() % 2 == 0;
-                    k.set_agent_sleep(aid, sleep).unwrap();
+                    inputs.sleep.push((aid, sleep));
                 }
             }
 
             // Random events, invalidations, valid & stale feedbacks, external proposals.
             for &aid in &live_vec {
                 if rng.next_u64() % 4 == 0 {
-                    let _ = k.push_event(AgentEvent {
+                    inputs.events.push(AgentEvent {
                         agent: aid,
                         event_code: 1 + (rng.next_u64() % 2) as u32,
                     });
                 }
                 if rng.next_u64() % 5 == 0 {
-                    let _ = k.push_invalidation(AgentInvalidation {
+                    inputs.invalidations.push(AgentInvalidation {
                         agent: aid,
                         channel: Some(ChannelId((rng.next_u64() % 3) as u8)),
                     });
@@ -454,14 +536,13 @@ fn stateful_tight_capacity_sequence_fuzz_with_invariants_and_full_teardown() {
                 for ch_idx in 0..3u8 {
                     if let Some(exec) = k.active_execution(aid, ChannelId(ch_idx)) {
                         if rng.next_u64() % 5 == 0 {
-                            let (scope, act_id) = k.agent_scope(aid).unwrap();
-                            let _ = scope;
+                            let (_, act_id) = k.agent_scope(aid).unwrap();
                             let status = match rng.next_u64() % 3 {
                                 0 => TaskStatus::Running,
                                 1 => TaskStatus::Success,
                                 _ => TaskStatus::Failure,
                             };
-                            let _ = k.push_feedback(ActionFeedback {
+                            inputs.feedback.push(ActionFeedback {
                                 key: FeedbackKey {
                                     agent: aid,
                                     activation: act_id,
@@ -473,7 +554,7 @@ fn stateful_tight_capacity_sequence_fuzz_with_invariants_and_full_teardown() {
                         }
                     } else if rng.next_u64() % 9 == 0 {
                         // Stale feedback targeting an inactive execution must be ignored cleanly.
-                        let _ = k.push_feedback(ActionFeedback {
+                        inputs.feedback.push(ActionFeedback {
                             key: FeedbackKey {
                                 agent: aid,
                                 activation: krisix::identity::ActivationId(999),
@@ -525,109 +606,51 @@ fn stateful_tight_capacity_sequence_fuzz_with_invariants_and_full_teardown() {
                             is_incumbent: false,
                         },
                     };
-                    let _ = k.push_external_proposal(prop);
+                    inputs.proposals.push(prop);
                 }
             }
 
-            // Capture periodic rollback anchors BEFORE stepping tick `t`.
-            if t % 5 == 0 && ring.len() < 4 {
-                let mut snap = k.alloc_snapshot().unwrap();
-                k.capture(&mut snap).unwrap();
-                ring.push(Anchor {
-                    snap,
-                    live: live.clone(),
-                    shadow: shadow_active.clone(),
-                    tick: t,
-                });
-            }
-
-            // Drive explicit 3-step pipeline + inject post-freeze async inputs (P0-2 invariant!).
-            let opt_budget = if rng.next_u64() % 5 == 0 { 0 } else { 5 };
-            let plan = match k.plan_tick(&world, Tick(t), opt_budget, &mut trace, None) {
-                Ok(p) => p,
-                Err(KrisixError::MandatoryOverload) => {
-                    // Fail-closed: invariants must still hold intact!
-                    assert_kernel_invariants(&k, &live, &shadow_active, &format!("{ctx} overload"));
-                    continue;
-                }
-                Err(e) => panic!("unexpected plan_tick error {e:?} at {ctx}"),
-            };
-
-            let post_freeze_injected = if let Some(&aid) = live_vec.first()
+            inputs.budget = if rng.next_u64() % 5 == 0 { 0 } else { 5 };
+            if let Some(&agent) = live_vec.first()
                 && rng.next_u64() % 3 == 0
             {
-                k.push_event(AgentEvent {
-                    agent: aid,
+                inputs.post_freeze = Some(AgentEvent {
+                    agent,
                     event_code: 99,
-                })
-                .is_ok()
-            } else {
-                false
-            };
-
-            batch.clear(true);
-            k.run_batch(
-                &plan,
-                plan.worker_range(0, 1),
-                &world,
-                SimdMode::Auto,
-                ScoringMode::Pruned,
-                &mut batch,
-            )
-            .unwrap();
-            let prepared = k
-                .prepare_commit(&plan, core::slice::from_ref(&batch))
-                .unwrap();
-            let _rep = k.publish_commit(prepared, core::slice::from_ref(&batch), &mut trace, None);
-
-            if post_freeze_injected {
-                assert!(
-                    k.pending_events_len() >= 1,
-                    "post-freeze async event was lost by publish_commit at {ctx}"
-                );
+                });
             }
-
-            apply_committed_events_to_shadow(&k, &mut shadow_active, &ctx);
+            let ctx = format!("seed={seed} tick={t}");
+            let result = inputs.run(
+                Tick(t),
+                &mut k,
+                &mut batch,
+                &mut trace,
+                &mut live,
+                &mut shadow_active,
+            );
             assert_kernel_invariants(&k, &live, &shadow_active, &ctx);
-
-            // Periodic rollback + verify exact digest restoration & deterministic replay!
-            if t == 22 && !ring.is_empty() {
-                let Anchor {
-                    snap: anchor_snap,
-                    live: anchor_live,
-                    shadow: anchor_shadow,
-                    tick: anchor_t,
-                } = ring.pop().unwrap();
-                let anchor_digest = anchor_snap.canonical_digest();
-                let pr = k.prepare_restore(&anchor_snap).unwrap();
-                k.publish_restore(&anchor_snap, pr);
-                assert_eq!(k.canonical_digest(), anchor_digest);
-                live = anchor_live;
-                shadow_active = anchor_shadow;
-                assert_kernel_invariants(
-                    &k,
-                    &live,
-                    &shadow_active,
-                    &format!("{ctx} restored@{anchor_t}"),
-                );
-                // Re-step one deterministic tick after restore and verify invariants hold!
-                let live_after: Vec<AgentId> = live.iter().copied().collect();
-                populate_world(&mut rng, &mut world, &live_after);
-                let _ = k
-                    .tick_all(
-                        &world,
-                        Tick(anchor_t),
-                        5,
-                        SimdMode::Auto,
-                        ScoringMode::Pruned,
+            if (ANCHOR..=REWIND).contains(&t) {
+                history.push((t, inputs, result));
+            }
+            if t == REWIND {
+                k.restore(&anchor).unwrap();
+                assert_eq!(k.canonical_digest(), anchor.canonical_digest());
+                live.clone_from(&anchor_live);
+                shadow_active.clone_from(&anchor_shadow);
+                assert_kernel_invariants(&k, &live, &shadow_active, &ctx);
+                assert_eq!(history.len() as u64, REWIND - ANCHOR + 1);
+                for (tick, inputs, expected) in &history {
+                    let replay = inputs.run(
+                        Tick(*tick),
+                        &mut k,
                         &mut batch,
                         &mut trace,
-                        None,
-                    )
-                    .unwrap();
-                apply_committed_events_to_shadow(&k, &mut shadow_active, &format!("{ctx} replay"));
-                assert_kernel_invariants(&k, &live, &shadow_active, &format!("{ctx} replay"));
-                break; // Advance cleanly to teardown for this seed
+                        &mut live,
+                        &mut shadow_active,
+                    );
+                    assert_eq!(&replay, expected, "seed={seed} replay tick={tick}");
+                    assert_kernel_invariants(&k, &live, &shadow_active, &ctx);
+                }
             }
         }
 

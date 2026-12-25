@@ -169,6 +169,10 @@ fn steady_state_ticks_snapshots_and_error_paths_allocate_nothing() {
             .unwrap();
     }
     let mut snap = kernel.alloc_snapshot().unwrap();
+    let mut ring = [
+        kernel.alloc_snapshot().unwrap(),
+        kernel.alloc_snapshot().unwrap(),
+    ];
     let mut bad_snap = kernel.alloc_snapshot().unwrap();
     let mut batch = BatchOutput::new_owned(32, 64, true);
     let mut digest_entries = [StageDigestEntry {
@@ -219,6 +223,13 @@ fn steady_state_ticks_snapshots_and_error_paths_allocate_nothing() {
     };
     let mut grid = ChunkedGridField::new_owned(gcfg).unwrap();
     let mut g_snap = grid.alloc_snapshot().unwrap();
+    // Four front and four back pages, with only one spare page for CoW.
+    let mut tight_grid = ChunkedGridField::new_owned(GridConfig {
+        tile_pool_pages: 9,
+        ..gcfg
+    })
+    .unwrap();
+    let mut pinned = tight_grid.alloc_snapshot().unwrap();
     let grcfg = GraphConfig {
         layers: 1,
         update_policy: UpdatePolicy::EveryTick,
@@ -251,11 +262,22 @@ fn steady_state_ticks_snapshots_and_error_paths_allocate_nothing() {
         tasks: &[
             TaskDef::Compound {
                 method_start: 0,
-                method_len: 1,
+                method_len: 2,
             },
             TaskDef::Primitive {
                 action: built.brain.actions()[0].id,
                 default_target: TargetKey::Slot(SlotId(1)),
+                target_fact: None,
+                precond_start: 0,
+                precond_len: 1,
+                exec_cond_start: 0,
+                exec_cond_len: 0,
+                effect_start: 0,
+                effect_len: 1,
+            },
+            TaskDef::Primitive {
+                action: built.brain.actions()[1].id,
+                default_target: TargetKey::None,
                 target_fact: None,
                 precond_start: 0,
                 precond_len: 0,
@@ -265,15 +287,29 @@ fn steady_state_ticks_snapshots_and_error_paths_allocate_nothing() {
                 effect_len: 1,
             },
         ],
-        methods: &[MethodDef {
-            method_index: 0,
-            precond_start: 0,
-            precond_len: 0,
-            subtask_start: 0,
-            subtask_len: 1,
+        // The first method speculatively increments the fact, then fails.
+        // The second only succeeds if the planner rewound that effect correctly.
+        methods: &[
+            MethodDef {
+                method_index: 0,
+                precond_start: 0,
+                precond_len: 0,
+                subtask_start: 0,
+                subtask_len: 2,
+            },
+            MethodDef {
+                method_index: 1,
+                precond_start: 0,
+                precond_len: 0,
+                subtask_start: 2,
+                subtask_len: 1,
+            },
+        ],
+        subtasks: &[TaskId(2), TaskId(1), TaskId(1)],
+        conditions: &[krisix_htn::domain::FactCondition::Eq {
+            key: FactKey(0),
+            value: FactValue::Integer(0),
         }],
-        subtasks: &[TaskId(1)],
-        conditions: &[],
         effects: &[FactEffect {
             key: FactKey(0),
             op: FactEffectOp::AddInt(1),
@@ -290,6 +326,7 @@ fn steady_state_ticks_snapshots_and_error_paths_allocate_nothing() {
         max_undo_entries: 8,
     };
     let mut htn = HtnPlanner::new_owned(&htn_domain, htn_limits, AgentId(1)).unwrap();
+    let mut impossible = HtnPlanner::new_owned(&htn_domain, htn_limits, AgentId(2)).unwrap();
     let mut htn_snap = htn.alloc_snapshot();
 
     // M4 portable checkpoint scratch buffers (preallocated ONCE before measured region).
@@ -322,11 +359,20 @@ fn steady_state_ticks_snapshots_and_error_paths_allocate_nothing() {
             )
             .unwrap();
         black_box(report.canonical_digest);
+        let slot = &mut ring[(t % 2) as usize];
+        if t >= 2 {
+            assert_eq!(slot.min_next_tick(), Tick(t - 1));
+            kernel.recycle(slot);
+        }
+        kernel.capture(slot).unwrap();
+        assert_eq!(slot.canonical_digest(), kernel.canonical_digest());
         if t == 3 {
             kernel.capture(&mut snap).unwrap();
         }
     }
 
+    kernel.restore(&ring[0]).unwrap();
+    assert_eq!(kernel.canonical_digest(), ring[0].canonical_digest());
     // 3. Snapshot capture, restore, and recycle allocate nothing.
     kernel.recycle(&mut bad_snap);
     assert_eq!(kernel.restore(&bad_snap), Err(KrisixError::RestoreFailed));
@@ -372,6 +418,16 @@ fn steady_state_ticks_snapshots_and_error_paths_allocate_nothing() {
     );
 
     // 5. M2 spatial diffusion, Tile-CoW snapshot/restore/recycle, graph diffusion, and EQS allocate nothing.
+    tight_grid.capture(&mut pinned).unwrap();
+    let pinned_digest = tight_grid.canonical_digest();
+    assert_eq!(
+        tight_grid.step_slice(Tick(0), 64, SimdMode::Auto),
+        Err(krisix_spatial::SpatialError::CapacityExceeded)
+    );
+    assert_eq!(tight_grid.canonical_digest(), pinned_digest);
+    assert!(!tight_grid.is_slice_in_progress());
+    tight_grid.recycle(&mut pinned);
+    tight_grid.step_slice(Tick(0), 64, SimdMode::Auto).unwrap();
     grid.splat_stamp(
         0,
         CellKey {
@@ -403,6 +459,45 @@ fn steady_state_ticks_snapshots_and_error_paths_allocate_nothing() {
     graph.publish_commit(gr_prep);
     let gr_rprep = graph.prepare_restore(&gr_snap).unwrap();
     graph.publish_restore(&gr_snap, gr_rprep);
+
+    let request = EqsRequest {
+        agent: AgentId(1),
+        top_k: 2,
+        restart_policy: EqsRestartPolicy::RestartOnChange { max_restarts: 1 },
+        timeout: TickDelta(5),
+    };
+    let ids: [_; 4] =
+        core::array::from_fn(|_| eqs.submit(request, graph.revision(), Tick(0)).unwrap());
+    let full = eqs.canonical_digest();
+    assert_eq!(
+        eqs.submit(request, graph.revision(), Tick(0)),
+        Err(krisix_spatial::SpatialError::CapacityExceeded)
+    );
+    assert_eq!(eqs.canonical_digest(), full);
+    for id in &ids[1..] {
+        assert!(eqs.release(*id));
+    }
+    eqs.step_queries(
+        Tick(0),
+        1,
+        &graph,
+        |_, _| Some(UtilityValue::ONE),
+        &mut wakes,
+    )
+    .unwrap();
+    graph.set_node_value(0, 1, UtilityValue::ONE).unwrap();
+    eqs.step_queries(
+        Tick(1),
+        1,
+        &graph,
+        |_, _| Some(UtilityValue::ONE),
+        &mut wakes,
+    )
+    .unwrap();
+    let restarted = eqs.query_state(ids[0]).unwrap();
+    assert_eq!(restarted.restarts_used, 1);
+    assert_eq!(restarted.deadline, Tick(5));
+    assert!(eqs.release(ids[0]));
 
     let qid = eqs
         .submit(
@@ -443,14 +538,28 @@ fn steady_state_ticks_snapshots_and_error_paths_allocate_nothing() {
     eqs.publish_restore(&eqs_snap, e_rprep);
 
     // 6. M3 HTN planning, proposal building, commit, digest, and snapshot/restore allocate nothing.
+    impossible
+        .set_fact(FactKey(0), FactValue::Integer(1))
+        .unwrap();
+    impossible
+        .begin_plan(TaskId(0), Tick(0), TickDelta(5), false)
+        .unwrap();
+    assert_eq!(
+        impossible.step_plan(Tick(0), 32).0,
+        krisix_htn::PlanOutcome::NoPlan
+    );
+    assert!(!impossible.has_staged_plan());
+    assert_eq!(impossible.fact(FactKey(0)), Some(FactValue::Integer(1)));
     htn.begin_plan(TaskId(0), Tick(0), TickDelta(5), false)
         .unwrap();
-    let _ = black_box(htn.step_plan(Tick(0), 16));
+    assert_eq!(htn.step_plan(Tick(0), 16).0, krisix_htn::PlanOutcome::Ready);
     htn.capture(&mut htn_snap).unwrap();
     let hp = htn
         .prepare_commit(Tick(1), StepCommitOutcome::None)
         .unwrap();
     htn.publish_commit(hp);
+    assert_eq!(htn.active_plan().len(), 1);
+    assert_eq!(htn.current_step().unwrap().action, act_cover.0);
     let _ = black_box(
         htn.propose_current_step(
             &built.brain.actions()[0],

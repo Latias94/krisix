@@ -142,7 +142,7 @@ pub fn wire_with_support(
         if length > 33_554_432 {
             return Err(LimitExceeded);
         }
-        if u128::from(offset) < minimum {
+        if u128::from(offset) != minimum {
             return Err(Overlap);
         }
         let end = u128::from(offset) + u128::from(length);
@@ -155,6 +155,7 @@ pub fn wire_with_support(
         match (kind, schema_version, flags) {
             (1..=6, _, 0) => return Err(InvalidFlags),
             (_, _, 0) | (1, 1, 1) => (),
+            (1, _, 1) => return Err(UnknownRequired(kind)),
             (k, v, 1) if supports(k, v) => (),
             (_, _, 1) => return Err(UnknownRequired(kind)),
             _ => return Err(InvalidFlags),
@@ -169,6 +170,9 @@ pub fn wire_with_support(
             payload,
         });
         minimum = end;
+    }
+    if minimum != bytes.len() as u128 {
+        return Err(OutOfBounds);
     }
     Ok((
         RefHeader {

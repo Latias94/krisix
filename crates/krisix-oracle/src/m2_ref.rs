@@ -245,7 +245,7 @@ impl RefGrid {
                 let oy = (gy as i64) + dy_cells;
                 for gx in 0..w {
                     let ox = (gx as i64) + dx_cells;
-                    if ox >= 0 && oy >= 0 && (ox as usize) < w && (oy as usize) < h {
+                    if ox >= 0 && oy >= 0 && ox < w as i64 && oy < h as i64 {
                         next_open[self.mask_idx(f, gy, gx)] =
                             self.open[self.mask_idx(f, oy as usize, ox as usize)];
                         for l in 0..self.layers {
@@ -314,8 +314,12 @@ impl RefGrid {
                         let ea = read_nb(gy, xe);
                         let avg =
                             ((n * 0.25_f32) + (s * 0.25_f32)) + ((ea * 0.25_f32) + (we * 0.25_f32));
-                        let blended = c + ((avg - c) * diff);
-                        let decayed = blended * retain;
+                        let blended = if [n, s, we, ea] == [c; 4] {
+                            c
+                        } else {
+                            c + ((avg - c) * diff)
+                        };
+                        let decayed = ref_canon_nonneg(blended) * retain;
                         next[self.val_idx(l, f, gy, gx)] = ref_canon_nonneg(decayed);
                     }
                 }
@@ -396,9 +400,21 @@ impl RefGraph {
                 let mut w_sum = 0.0_f32;
                 let mut diff_acc = 0.0_f32;
                 for &(nb, w) in &self.adj[u] {
-                    w_sum += w;
+                    let w = ref_canon_nonneg(w);
+                    w_sum = ref_canon_nonneg(w_sum + w);
                     if self.open[nb] {
-                        diff_acc += (self.values[l][nb] - c) * w;
+                        let sum = diff_acc + (self.values[l][nb] - c) * w;
+                        diff_acc = if sum.is_infinite() {
+                            if sum.is_sign_positive() {
+                                f32::MAX
+                            } else {
+                                -f32::MAX
+                            }
+                        } else if sum.is_normal() {
+                            sum
+                        } else {
+                            0.0
+                        };
                     }
                 }
                 let blended = if w_sum > 0.0 && self.diffusion > 0.0 {
@@ -413,7 +429,7 @@ impl RefGraph {
                 } else {
                     c
                 };
-                next[l][u] = ref_canon_nonneg(blended * retain);
+                next[l][u] = ref_canon_nonneg(ref_canon_nonneg(blended) * retain);
             }
         }
         self.values = next;

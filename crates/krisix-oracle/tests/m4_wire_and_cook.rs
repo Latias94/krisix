@@ -30,9 +30,9 @@ use krisix::{
     world::{Candidate, CandidateBatch, NoopTrace, TraceEvent, WorldView},
 };
 use krisix_cook::{
-    BundleExtras,
+    BundleExtras, CookError, DecodeOptions,
     builder::{ActionDraft, BrainBuilder},
-    cook_brain, cook_bundle, extract_debug_symbols,
+    cook_brain, cook_bundle, decode_bundle, extract_debug_symbols,
     htn_builder::{HtnDomainBuilder, PrimitiveDraft},
     symbols::DebugSymbolTable,
 };
@@ -99,7 +99,7 @@ impl WorldView for StaticWorld {
 fn build_rich_core_brain() -> krisix_cook::builder::BuiltBrain {
     let mut b = BrainBuilder::new(2, 1);
     let cover_pool = b.add_quota_pool("cover", 1, true);
-    let _tr = b.add_transient_slot("staged_flag", SlotValue::Bool(false));
+    let tr = b.add_transient_slot("staged_flag", SlotValue::Bool(false));
     let _pe = b.add_persistent_slot("kills", SlotValue::Int(0));
     let lut = b
         .add_monotonic_lut(&[
@@ -177,7 +177,11 @@ fn build_rich_core_brain() -> krisix_cook::builder::BuiltBrain {
             op: CompareOp::Ge,
             threshold: NormalizedScore::try_new(0.5).unwrap(),
         },
-        &[],
+        &[krisix::brain::SlotWrite {
+            persistent: false,
+            slot_index: tr.0,
+            op: krisix::brain::SlotWriteOp::Set(SlotValue::Bool(true)),
+        }],
     );
     b.build().unwrap()
 }
@@ -953,24 +957,24 @@ fn hostile_and_malformed_wire_payloads_never_panic_and_fail_closed() {
     let mut rng = SplitMix64::new(0x0004_BAAD_F00D);
     for _ in 0..200 {
         let mut bad_b = valid_brain_payload.to_vec();
-        let idx = (rng.next_u64() as usize) % bad_b.len();
+        let idx = rng.next_usize(bad_b.len());
         bad_b[idx] ^= 1 << ((rng.next_u64() % 8) as u8);
         assert!(decode_brain_payload_owned(&bad_b).is_err());
 
         let mut bad_d = valid_htn_dom_payload.to_vec();
-        let didx = (rng.next_u64() as usize) % bad_d.len();
+        let didx = rng.next_usize(bad_d.len());
         bad_d[didx] ^= 1 << ((rng.next_u64() % 8) as u8);
         assert!(decode_domain_payload_owned(&bad_d).is_err());
 
         let mut bad_k = k_cp_payload.clone();
-        let kidx = (rng.next_u64() as usize) % bad_k.len();
+        let kidx = rng.next_usize(bad_k.len());
         bad_k[kidx] ^= 1 << ((rng.next_u64() % 8) as u8);
         let k_ok = decode_snapshot_payload_into(&bad_k, &mut k_dst_snap)
             .and_then(|()| k.prepare_restore(&k_dst_snap).map(|_| ()));
         assert!(k_ok.is_err(), "1-bit flip at CORE cp byte {kidx} must fail");
 
         let mut bad_g = grid_cp.clone();
-        let gidx = (rng.next_u64() as usize) % bad_g.len();
+        let gidx = rng.next_usize(bad_g.len());
         bad_g[gidx] ^= 1 << ((rng.next_u64() % 8) as u8);
         assert!(
             prepare_grid_wire_restore(&grid, &bad_g).is_err(),
@@ -978,7 +982,7 @@ fn hostile_and_malformed_wire_payloads_never_panic_and_fail_closed() {
         );
 
         let mut bad_gr = graph_cp.clone();
-        let gridx = (rng.next_u64() as usize) % bad_gr.len();
+        let gridx = rng.next_usize(bad_gr.len());
         bad_gr[gridx] ^= 1 << ((rng.next_u64() % 8) as u8);
         let gr_ok = decode_graph_checkpoint_into(&bad_gr, &mut gr_snap)
             .and_then(|()| graph.prepare_restore(&gr_snap).map(|_| ()));
@@ -988,21 +992,21 @@ fn hostile_and_malformed_wire_payloads_never_panic_and_fail_closed() {
         );
 
         let mut bad_eq = eqs_cp.clone();
-        let eidx = (rng.next_u64() as usize) % bad_eq.len();
+        let eidx = rng.next_usize(bad_eq.len());
         bad_eq[eidx] ^= 1 << ((rng.next_u64() % 8) as u8);
         let eq_ok = decode_eqs_checkpoint_into(&bad_eq, &mut e_snap)
             .and_then(|()| eqs.prepare_restore(&e_snap).map(|_| ()));
         assert!(eq_ok.is_err(), "1-bit flip at EQS cp byte {eidx} must fail");
 
         let mut bad_h = htn_cp.clone();
-        let hidx = (rng.next_u64() as usize) % bad_h.len();
+        let hidx = rng.next_usize(bad_h.len());
         bad_h[hidx] ^= 1 << ((rng.next_u64() % 8) as u8);
         let h_ok = decode_htn_checkpoint_into(&bad_h, &mut h_snap)
             .and_then(|()| htn.prepare_restore(&h_snap).map(|_| ()));
         assert!(h_ok.is_err(), "1-bit flip at HTN cp byte {hidx} must fail");
 
         let mut bad_sym = valid_sym_payload.to_vec();
-        let sidx = (rng.next_u64() as usize) % bad_sym.len();
+        let sidx = rng.next_usize(bad_sym.len());
         bad_sym[sidx] ^= 1 << ((rng.next_u64() % 8) as u8);
         let _ = DebugSymbolTable::decode_payload(&bad_sym);
     }
@@ -1078,36 +1082,8 @@ fn frozen_v1_wire_determinism_is_byte_exact_across_repeated_cooks() {
         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     ];
-    const FROZEN_V1_KRISIXCP: [u8; 229] = [
-        0x4b, 0x52, 0x49, 0x53, 0x49, 0x58, 0x43, 0x50, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00,
-        0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x28, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0xbd, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xd8, 0xca, 0x9c, 0x87, 0x34,
-        0x7a, 0x55, 0x7b, 0x77, 0x79, 0x46, 0x9f, 0x49, 0xd5, 0x76, 0xc9, 0x0e, 0x32, 0x77, 0x9a,
-        0xa9, 0x31, 0xd2, 0x59, 0xae, 0x5a, 0x7f, 0x97, 0x87, 0x1e, 0xf5, 0x8d, 0x6a, 0xe4, 0xb1,
-        0x0b, 0x2b, 0x26, 0x70, 0xa6, 0xec, 0xd5, 0xf5, 0x11, 0xd3, 0x73, 0xaa, 0xc2, 0x65, 0x98,
-        0xf0, 0x19, 0x04, 0xfe, 0x54, 0xb6, 0xea, 0x64, 0x95, 0x52, 0x1c, 0x0f, 0xf1, 0x75, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00,
-    ];
-
-    // 1. Decode historical golden bytes directly WITHOUT invoking the encoder!
     let hist_brain =
         decode_brain_envelope_owned(&FROZEN_V1_KRISIXBN, &WireLimits::default()).unwrap();
-    let mut k_hist = Kernel::new_owned(&hist_brain, KernelConfig::uniform(2, 4)).unwrap();
-    let mut snap_hist = k_hist.alloc_snapshot().unwrap();
-    decode_core_checkpoint_into(&FROZEN_V1_KRISIXCP, &WireLimits::default(), &mut snap_hist)
-        .unwrap();
-    let prep_hist = k_hist.prepare_restore(&snap_hist).unwrap();
-    k_hist.publish_restore(&snap_hist, prep_hist);
-    assert_eq!(k_hist.live_agents(), 1);
-
     // 2. Freshly cooking/encoding the identical semantic model MUST match frozen v1 byte-for-byte!
     let mut min_b = BrainBuilder::new(1, 1);
     let s0 = min_b.add_scope("root", None, UnhandledCompletionPolicy::Stay);
@@ -1117,16 +1093,87 @@ fn frozen_v1_wire_determinism_is_byte_exact_across_repeated_cooks() {
     let min_cooked = cook_brain(&min_built, false).unwrap();
     assert_eq!(min_cooked.0.as_slice(), &FROZEN_V1_KRISIXBN);
     assert_eq!(hist_brain.hash(), min_built.brain.hash());
-    let mut k_min = Kernel::new_owned(&hist_brain, KernelConfig::uniform(2, 4)).unwrap();
-    k_min.spawn_agent(AgentId(7), PhaseSlot(0)).unwrap();
-    let mut snap_min = k_min.alloc_snapshot().unwrap();
-    k_min.capture(&mut snap_min).unwrap();
-    let p_len = snapshot_payload_len(&snap_min).unwrap();
-    let mut scratch = vec![0u8; p_len];
-    let mut cp_buf = vec![0u8; 16 + 24 + p_len];
-    let cp_bytes = encode_core_checkpoint(&snap_min, &mut scratch, &mut cp_buf).unwrap();
-    assert_eq!(cp_bytes, &FROZEN_V1_KRISIXCP);
-    assert_eq!(k_hist.canonical_digest(), k_min.canonical_digest());
+}
+
+#[test]
+fn frozen_checkpoint_with_active_leases_transient_writes_and_logical_limits() {
+    let _guard = DeterministicFpGuard::enter();
+    let built = build_rich_core_brain();
+    let mut cfg = KernelConfig::for_brain(&built.brain, 4, 3);
+    cfg.mandatory = krisix::scheduler::MandatoryLimits {
+        max_feedback: 7,
+        max_events_and_invalidations: 8,
+        max_due_deadlines: 9,
+        max_expiring_leases: 10,
+        max_extension_mandatory: 11,
+    };
+    let mut live = Kernel::new_owned(&built.brain, cfg).unwrap();
+    for id in [2, 3] {
+        live.spawn_agent(AgentId(id), PhaseSlot(0)).unwrap();
+    }
+    let mut batch = live.alloc_batch_output(false);
+    let mut run = |k: &mut Kernel<'_, '_>, t| {
+        k.tick_all(
+            &StaticWorld,
+            Tick(t),
+            4,
+            SimdMode::Auto,
+            ScoringMode::Pruned,
+            &mut batch,
+            &mut NoopTrace,
+            None,
+        )
+        .unwrap();
+    };
+    run(&mut live, 0);
+    run(&mut live, 1);
+    let mut snap = live.alloc_snapshot().unwrap();
+    live.capture(&mut snap).unwrap();
+    let len = snapshot_payload_len(&snap).unwrap();
+    let mut scratch = vec![0; len];
+    let mut buf = vec![0; 40 + len];
+    let bytes = encode_core_checkpoint(&snap, &mut scratch, &mut buf).unwrap();
+    let frozen = include_bytes!("m4_wire_and_cook/active-v1.krisixcp");
+    assert_eq!(bytes, frozen);
+
+    let mut restored = Kernel::new_owned(&built.brain, cfg).unwrap();
+    let mut decoded = restored.alloc_snapshot().unwrap();
+    decode_core_checkpoint_into(frozen, &WireLimits::default(), &mut decoded).unwrap();
+    let mut more_leases = cfg;
+    more_leases.max_leases += 1;
+    let mut more_feedback = cfg;
+    more_feedback.mandatory.max_feedback += 1;
+    for other in [more_leases, more_feedback] {
+        let incompatible = Kernel::new_owned(&built.brain, other).unwrap();
+        assert_eq!(
+            incompatible.prepare_restore(&decoded).unwrap_err(),
+            KrisixError::RestoreFailed
+        );
+    }
+    restored.restore(&decoded).unwrap();
+    assert_eq!(restored.canonical_digest(), live.canonical_digest());
+    assert!(restored.live_leases() > 0);
+    assert!(restored.committed_slots().len() >= 2);
+    assert_eq!(
+        restored.agent_transient_slot(AgentId(2), 0),
+        Some(SlotValue::Bool(true))
+    );
+    restored.capture(&mut decoded).unwrap();
+    let mut roundtrip = vec![0; 40 + len];
+    assert_eq!(
+        encode_core_checkpoint(&decoded, &mut scratch, &mut roundtrip).unwrap(),
+        frozen
+    );
+    for t in 2..12 {
+        run(&mut live, t);
+        run(&mut restored, t);
+        assert_eq!(
+            restored.canonical_digest(),
+            live.canonical_digest(),
+            "tick {t}"
+        );
+        assert_eq!(restored.committed_events(), live.committed_events());
+    }
 }
 
 #[test]
@@ -1217,6 +1264,7 @@ fn joint_five_section_portable_restore_failure_injection_is_atomic_and_retryable
         agent: AgentId(0),
         tag: 0,
     }; 2];
+    let mut earlier_grid = Vec::new();
     for t in 0..2u64 {
         let _ = g_src.step_slice(Tick(t), 16, SimdMode::Auto).unwrap();
         let _ = gr_src.step_slice(Tick(t), 2).unwrap();
@@ -1250,6 +1298,10 @@ fn joint_five_section_portable_restore_failure_injection_is_atomic_and_retryable
         g_src.publish_commit(pg);
         gr_src.publish_commit(pgr);
         h_src.publish_commit(ph);
+        if t == 0 {
+            earlier_grid.resize(grid_checkpoint_len(&g_src).unwrap(), 0);
+            encode_grid_checkpoint(&g_src, &mut earlier_grid).unwrap();
+        }
     }
 
     // Encode valid source payloads.
@@ -1311,13 +1363,25 @@ fn joint_five_section_portable_restore_failure_injection_is_atomic_and_retryable
     let mut eqs_dst = eq_dst.alloc_snapshot();
     let mut hs_dst = h_dst.alloc_snapshot();
 
+    // Extension work may span frames. Its internal progress timestamps are not
+    // capture ticks. Bind the five payloads to one host history entry instead.
+    struct Capture {
+        tick: Tick,
+        hashes: [blake3::Hash; 5],
+    }
+    let sections: [&[u8]; 5] = [&p_core, &p_grid, &p_graph, &p_eqs, &p_htn];
+    let capture = Capture {
+        tick: ks_src.min_next_tick(),
+        hashes: sections.map(blake3::hash),
+    };
+    assert_eq!(capture.tick, Tick(2));
+    assert_ne!(earlier_grid, p_grid);
+    prepare_grid_wire_restore(&g_dst, &earlier_grid).unwrap();
+
     #[allow(clippy::too_many_arguments)]
     fn try_joint_restore(
-        c_bytes: &[u8],
-        g_bytes: &[u8],
-        gr_bytes: &[u8],
-        eq_bytes: &[u8],
-        h_bytes: &[u8],
+        capture: &Capture,
+        sections: [&[u8]; 5],
         k: &mut Kernel<'_, '_>,
         g: &mut ChunkedGridField<'_>,
         gr: &mut TacticalGraphField<'_>,
@@ -1328,6 +1392,7 @@ fn joint_five_section_portable_restore_failure_injection_is_atomic_and_retryable
         eqs: &mut krisix_spatial::eqs::EqsSnapshot,
         hs: &mut krisix_htn::planner::HtnSnapshot,
     ) -> Result<(), &'static str> {
+        let [c_bytes, g_bytes, gr_bytes, eq_bytes, h_bytes] = sections;
         decode_snapshot_payload_into(c_bytes, ks).map_err(|_| "core_decode")?;
         decode_graph_checkpoint_into(gr_bytes, grs).map_err(|_| "graph_decode")?;
         decode_eqs_checkpoint_into(eq_bytes, eqs).map_err(|_| "eqs_decode")?;
@@ -1337,6 +1402,9 @@ fn joint_five_section_portable_restore_failure_injection_is_atomic_and_retryable
         let pgr = gr.prepare_restore(grs).map_err(|_| "graph_prepare")?;
         let pe = eq.prepare_restore(eqs).map_err(|_| "eqs_prepare")?;
         let ph = h.prepare_restore(hs).map_err(|_| "htn_prepare")?;
+        if ks.min_next_tick() != capture.tick || sections.map(blake3::hash) != capture.hashes {
+            return Err("capture_mismatch");
+        }
         k.publish_restore(ks, pk);
         publish_grid_wire_restore(g, pg);
         gr.publish_restore(grs, pgr);
@@ -1346,7 +1414,7 @@ fn joint_five_section_portable_restore_failure_injection_is_atomic_and_retryable
     }
 
     // Inject failure into each of the 5 participants (including digest tamper on GRID & EQS)!
-    for fault in 0..6 {
+    for fault in 0..8 {
         let mut bc = p_core.clone();
         let mut bg = p_grid.clone();
         let mut bgr = p_graph.clone();
@@ -1359,14 +1427,17 @@ fn joint_five_section_portable_restore_failure_injection_is_atomic_and_retryable
             3 => beq[0] ^= 0xFF, // corrupt EQS canonical_digest -> eqs_prepare error
             4 => bh[0] ^= 0xFF,  // corrupt HTN domain_hash -> htn_prepare error
             5 => bg[32] ^= 0x01, // corrupt GRID expected_digest -> grid_prepare error (NO publish panic!)
+            6 => bg.clone_from(&earlier_grid), // valid grid captured one frame earlier
+            7 => (),             // intact sections with the wrong host tick
             _ => unreachable!(),
         }
+        let wrong_tick = Capture {
+            tick: Tick(1),
+            ..capture
+        };
         let res = try_joint_restore(
-            &bc,
-            &bg,
-            &bgr,
-            &beq,
-            &bh,
+            if fault == 7 { &wrong_tick } else { &capture },
+            [&bc, &bg, &bgr, &beq, &bh],
             &mut k_dst,
             &mut g_dst,
             &mut gr_dst,
@@ -1377,6 +1448,9 @@ fn joint_five_section_portable_restore_failure_injection_is_atomic_and_retryable
             &mut eqs_dst,
             &mut hs_dst,
         );
+        if fault >= 6 {
+            assert_eq!(res, Err("capture_mismatch"));
+        }
         assert!(res.is_err(), "fault {fault} must abort joint restore");
         assert_eq!(
             (
@@ -1393,11 +1467,8 @@ fn joint_five_section_portable_restore_failure_injection_is_atomic_and_retryable
 
     // Retry with intact 5-section checkpoint -> MUST succeed & match source bit-for-bit!
     try_joint_restore(
-        &p_core,
-        &p_grid,
-        &p_graph,
-        &p_eqs,
-        &p_htn,
+        &capture,
+        sections,
         &mut k_dst,
         &mut g_dst,
         &mut gr_dst,
@@ -1457,14 +1528,21 @@ fn m4_audit_regressions_locked() {
     }
 
     // P0-2: OOM allocation bombs rejected upfront before Vec::with_capacity!
-    let mut bomb_htn = vec![0u8; 64];
+    let mut bomb_htn = vec![0u8; 36 + 100_000 * 3];
     bomb_htn[32..36].copy_from_slice(&100_000u32.to_le_bytes()); // fact_count > u16::MAX
-    assert!(decode_domain_payload_owned(&bomb_htn).is_err());
+    assert_eq!(
+        decode_domain_payload_owned(&bomb_htn).unwrap_err(),
+        krisix_htn::HtnError::InvalidDomain
+    );
 
-    let mut bomb_core = vec![0u8; 64];
+    let mut bomb_core = vec![0u8; 43 + 100_000 * 23];
+    bomb_core[35] = 1; // cadence
     bomb_core[32] = 1; // num_channels
     bomb_core[39..43].copy_from_slice(&100_000u32.to_le_bytes()); // scope_count > u16::MAX
-    assert!(decode_brain_payload_owned(&bomb_core).is_err());
+    assert_eq!(
+        decode_brain_payload_owned(&bomb_core).unwrap_err(),
+        KrisixError::InvalidBrain
+    );
 
     // P0-3: Non-canonical `-0.0` and subnormal `RationalSigmoid::k` rejected!
     {
@@ -1599,3 +1677,6 @@ fn m4_audit_regressions_locked() {
         );
     }
 }
+
+#[path = "m4_wire_and_cook/regressions.rs"]
+mod regressions;

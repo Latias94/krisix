@@ -795,6 +795,14 @@ fn eqs_revision_churn_preserves_deadline_and_terminates_stale() {
     }; 4];
 
     for step in 1..=4u64 {
+        if step == 1 || step == 3 {
+            let id = if step == 1 { q_fail } else { q_restart };
+            assert_eq!(pool.status_at(id, Tick(step)), Some(EqsStatus::InProgress));
+            assert_eq!(
+                pool.status_at_revision(id, Tick(step), FieldRevision(step)),
+                Some(EqsStatus::Stale)
+            );
+        }
         let src = SliceSource {
             rev: FieldRevision(step),
             items: &candidates,
@@ -875,7 +883,7 @@ fn eqs_mandatory_deadline_wakes_at_zero_budget_and_fails_closed() {
         Err(SpatialError::CapacityExceeded)
     );
     assert_eq!(pool.canonical_digest(), digest_before);
-    assert_eq!(pool.status_at(q1, Tick(3)), Some(EqsStatus::InProgress));
+    assert_eq!(pool.status_at(q1, Tick(3)), Some(EqsStatus::Stale));
 
     let mut wakes = [ExtensionMandatoryItem {
         agent: AgentId(0),
@@ -1275,12 +1283,14 @@ fn joint_core_plus_spatial_transaction_failure_injection_and_rollback_chaos() {
     let mut rng = SplitMix64::new(0x52_C001_BA11);
     let mut cur_tick = 0u64;
     let mut oldest_valid_tick = 0u64;
-    let mut active_qids: Vec<Option<krisix_spatial::EqsQueryId>> = vec![None; 6];
+    let mut active_qids = [None; 6];
+    let mut handle_history = [active_qids; 16];
     for step in 0..120u64 {
         let slot = (cur_tick as usize) % 16;
         kernel.capture(&mut k_snaps[slot]).unwrap();
         grid.capture(&mut g_snaps[slot]).unwrap();
         eqs.capture(&mut e_snaps[slot]).unwrap();
+        handle_history[slot] = active_qids;
         digests[slot] = (
             kernel.canonical_digest(),
             grid.canonical_digest(),
@@ -1307,18 +1317,19 @@ fn joint_core_plus_spatial_transaction_failure_injection_and_rollback_chaos() {
             items: &cover_targets,
         };
         let a_idx = (step as usize) % 6;
-        if active_qids[a_idx].is_none()
-            && let Ok(qid) = eqs.submit(
-                EqsRequest {
-                    agent: AgentId(a_idx as u64 + 1),
-                    top_k: 2,
-                    restart_policy: EqsRestartPolicy::RestartOnChange { max_restarts: 2 },
-                    timeout: TickDelta(4),
-                },
-                grid.revision(),
-                Tick(cur_tick),
-            )
-        {
+        if active_qids[a_idx].is_none() {
+            let qid = eqs
+                .submit(
+                    EqsRequest {
+                        agent: AgentId(a_idx as u64 + 1),
+                        top_k: 2,
+                        restart_policy: EqsRestartPolicy::RestartOnChange { max_restarts: 2 },
+                        timeout: TickDelta(4),
+                    },
+                    grid.revision(),
+                    Tick(cur_tick),
+                )
+                .unwrap();
             active_qids[a_idx] = Some(qid);
         }
         let (_, wake_n) = eqs
@@ -1339,7 +1350,7 @@ fn joint_core_plus_spatial_transaction_failure_injection_and_rollback_chaos() {
             )
             .unwrap();
         for w in &wakes[..wake_n] {
-            let _ = kernel.push_extension_mandatory(*w);
+            kernel.push_extension_mandatory(*w).unwrap();
         }
         for (i, qopt) in active_qids.iter_mut().enumerate() {
             if let Some(qid) = *qopt {
@@ -1355,19 +1366,20 @@ fn joint_core_plus_spatial_transaction_failure_injection_and_rollback_chaos() {
                 )
                 .unwrap()
                 {
-                    let _ = kernel.push_external_proposal(prop);
-                    eqs.release(qid);
+                    kernel.push_external_proposal(prop).unwrap();
+                    assert!(eqs.release(qid));
                     *qopt = None;
                 } else if matches!(
                     eqs.status_at_revision(qid, Tick(cur_tick), grid.revision()),
-                    Some(EqsStatus::Stale | EqsStatus::Failed) | None
+                    Some(EqsStatus::Stale | EqsStatus::Failed | EqsStatus::Ready)
                 ) {
-                    eqs.release(qid);
+                    assert!(eqs.release(qid));
                     *qopt = None;
                 }
             }
         }
 
+        assert_eq!(eqs.active_count(), active_qids.iter().flatten().count());
         let plan = kernel
             .plan_tick(&EmptyWorld, Tick(cur_tick), 6, &mut trace, None)
             .unwrap();
@@ -1408,11 +1420,18 @@ fn joint_core_plus_spatial_transaction_failure_injection_and_rollback_chaos() {
                 digests[rslot],
                 "joint rollback to tick {target_tick} diverged"
             );
-            active_qids.fill(None);
+            active_qids = handle_history[rslot];
+            for id in active_qids.iter().flatten() {
+                assert!(eqs.query_state(*id).is_some());
+            }
             cur_tick = target_tick;
         }
     }
 
+    for id in active_qids.into_iter().flatten() {
+        assert!(eqs.release(id));
+    }
+    assert_eq!(eqs.active_count(), 0);
     for s in &mut g_snaps {
         grid.recycle(s);
     }
@@ -2082,5 +2101,101 @@ fn audit_p2_21_chunk_direct_simd_fast_path_matches_scalar_oracle() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn reference_neumann_rounding_and_rebase_by_a_full_wasm_address_space() {
+    let _guard = DeterministicFpGuard::enter();
+    let cfg = GridConfig {
+        chunk_size: 4,
+        chunks_x: 1,
+        chunks_y: 1,
+        layers: 1,
+        floors: 1,
+        origin_chunk_x: 0,
+        origin_chunk_y: 0,
+        update_policy: UpdatePolicy::EveryTick,
+        diffusion: 1.0,
+        decay: 0.0,
+        layout_skew: FieldLayoutSkew(0),
+        tile_pool_pages: 4,
+        max_portals: 0,
+    };
+    let mut grid = ChunkedGridField::new_owned(cfg).unwrap();
+    let mut reference = RefGrid::new(rcfg(cfg));
+    // Quartering this normal number loses one bit, even without flushing subnormals.
+    let value = f32::from_bits(f32::MIN_POSITIVE.to_bits() + 1);
+    grid.fill_open_layer(0, UtilityValue::try_new(value).unwrap())
+        .unwrap();
+    reference.values.fill(value);
+    step_and_commit_grid(&mut grid, Tick(0), 16, SimdMode::Auto);
+    reference.step_one();
+    let origin = cell(0, 0, 0, 0, 0);
+    assert_eq!(
+        grid.sample(0, origin).unwrap().value.to_bits(),
+        value.to_bits()
+    );
+    assert_eq!(
+        reference.sample(0, rcell(origin)).unwrap().to_bits(),
+        value.to_bits()
+    );
+    let delta = 1 << 30; // four cells per chunk, so the displacement is 2^32 cells
+    grid.shift_origin(delta, delta).unwrap();
+    reference.shift_origin(delta, delta);
+    let shifted = cell(delta, delta, 0, 0, 0);
+    assert_eq!(grid.sample(0, shifted).unwrap().value, UtilityValue::ZERO);
+    assert_eq!(reference.sample(0, rcell(shifted)), Some(0.0));
+}
+
+#[test]
+fn graph_reference_canonicalizes_each_edge_before_the_next_slice() {
+    let _guard = DeterministicFpGuard::enter();
+    let nodes = [
+        TargetKey::Entity(1),
+        TargetKey::Entity(2),
+        TargetKey::Entity(3),
+    ];
+    for (weight, value, decay, expected) in [
+        (0.5, f32::MIN_POSITIVE, 0.0, 0.0),
+        (1.0, f32::MAX, 0.5, f32::MAX * 0.25),
+    ] {
+        let cfg = GraphConfig {
+            layers: 1,
+            update_policy: UpdatePolicy::EveryTick,
+            diffusion: 1.0,
+            decay,
+        };
+        let mut graph = TacticalGraphField::new_owned(
+            cfg,
+            &nodes,
+            &[0, 2, 2, 2],
+            &[1, 2],
+            &[NormalizedScore::try_new(weight).unwrap(); 2],
+        )
+        .unwrap();
+        let mut reference = RefGraph::new(
+            1,
+            3,
+            1.0,
+            decay,
+            vec![vec![(1, weight), (2, weight)], vec![], vec![]],
+        );
+        for (i, slot) in reference.values[0].iter_mut().enumerate().skip(1) {
+            graph
+                .set_node_value(0, i, UtilityValue::try_new(value).unwrap())
+                .unwrap();
+            *slot = value;
+        }
+        reference.step_one();
+        for t in 0..5 {
+            graph.step_slice(Tick(t), 1).unwrap();
+            graph.commit(Tick(t)).unwrap();
+        }
+        assert_eq!(reference.values[0][0].to_bits(), expected.to_bits());
+        assert_eq!(
+            graph.sample_node(0, 0).unwrap().value.to_bits(),
+            expected.to_bits()
+        );
     }
 }

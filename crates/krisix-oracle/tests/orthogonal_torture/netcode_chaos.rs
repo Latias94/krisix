@@ -22,6 +22,14 @@ use krisix_spatial::{
     },
 };
 
+fn admit_callback(
+    current_epoch: u64,
+    seen_live_callbacks: &mut BTreeSet<(FeedbackKey, u64)>,
+    cb: (FeedbackKey, u64),
+) -> bool {
+    cb.1 == current_epoch && seen_live_callbacks.insert(cb)
+}
+
 fn build_netcode_brain() -> BuiltBrain {
     let mut b = BrainBuilder::new(2, 1);
     let cover_pool = b.add_quota_pool("cover", 1, true);
@@ -229,21 +237,23 @@ fn client_server_rollback_sparse_ring_late_join_and_effect_delivery() {
     let mut host_branch_epoch = 1u64;
 
     // Host EffectDelivery ledgers + registered async callbacks keyed by `(FeedbackKey, epoch)`.
-    let mut cli_dedup_ledger: BTreeMap<EffectId, u32> = BTreeMap::new();
+    let mut cli_dedup_ledger = BTreeSet::new();
+    let mut deliveries = BTreeMap::<EffectId, u32>::new();
+    let mut duplicate_edges = 0;
     let mut cli_deferred_pending: BTreeMap<u64, Vec<FeedbackKey>> = BTreeMap::new();
     let mut cli_deferred_settled: BTreeMap<u64, Vec<FeedbackKey>> = BTreeMap::new();
     let mut retired_ghost_callbacks: Vec<(FeedbackKey, u64)> = Vec::new();
     let mut active_callbacks: Vec<(FeedbackKey, u64)> = Vec::new();
 
-    let step_client = |t: u64,
-                       mispredict: bool,
-                       epoch: u64,
-                       cli_k: &mut Kernel<'_, 'static>,
-                       cli_g: &mut ChunkedGridField<'static>,
-                       cli_b: &mut BatchOutput<'static>,
-                       dedup: &mut BTreeMap<EffectId, u32>,
-                       deferred_pending: &mut BTreeMap<u64, Vec<FeedbackKey>>,
-                       active_cbs: &mut Vec<(FeedbackKey, u64)>| {
+    let mut step_client = |t: u64,
+                           mispredict: bool,
+                           epoch: u64,
+                           cli_k: &mut Kernel<'_, 'static>,
+                           cli_g: &mut ChunkedGridField<'static>,
+                           cli_b: &mut BatchOutput<'static>,
+                           dedup: &mut BTreeSet<EffectId>,
+                           deferred_pending: &mut BTreeMap<u64, Vec<FeedbackKey>>,
+                           active_cbs: &mut Vec<(FeedbackKey, u64)>| {
         let w = build_frame_world(0xABCD_1234, t, mispredict);
         let _ = cli_g.step_slice(Tick(t), 64, SimdMode::Auto).unwrap();
         let _ = cli_k
@@ -266,7 +276,11 @@ fn client_server_rollback_sparse_ring_late_join_and_effect_delivery() {
                 match delivery {
                     EffectDelivery::DeduplicatedEdge { effect_id } => {
                         // Host fires effect ONLY when absent from dedup ledger!
-                        dedup.entry(effect_id).or_insert(1);
+                        if dedup.insert(effect_id) {
+                            *deliveries.entry(effect_id).or_default() += 1;
+                        } else {
+                            duplicate_edges += 1;
+                        }
                     }
                     EffectDelivery::DeferredUntilSettlement => {
                         deferred_pending.entry(t).or_default().push(slot.key);
@@ -299,7 +313,7 @@ fn client_server_rollback_sparse_ring_late_join_and_effect_delivery() {
     host_branch_epoch += 1;
     retired_ghost_callbacks.append(&mut active_callbacks);
     cli_deferred_pending.clear();
-    cli_dedup_ledger.clear(); // Only mispredicted frames rolled back before settlement
+    // Delivered edges survive rewinds, including the frame-zero correction.
 
     // Now advance 0..120 with periodic mispredict -> sparse-ring rewind -> authoritative replay!
     let mut t = 0u64;
@@ -435,20 +449,28 @@ fn client_server_rollback_sparse_ring_late_join_and_effect_delivery() {
 
     // Verify ghost callbacks from retired epochs are strictly blocked by host epoch gate!
     assert!(!retired_ghost_callbacks.is_empty());
-    for &(_key, ep) in &retired_ghost_callbacks {
-        assert!(
-            ep < host_branch_epoch,
-            "retired callback must carry strictly older epoch"
-        );
+    let mut seen = BTreeSet::new();
+    for cb in retired_ghost_callbacks {
+        assert!(cb.1 < host_branch_epoch);
+        assert!(!admit_callback(host_branch_epoch, &mut seen, cb));
     }
-
-    // Every `DeduplicatedEdge` fired at most once (count == 1) and covers all authoritative effects!
-    for (&eid, &fires) in &cli_dedup_ledger {
-        assert_eq!(fires, 1, "DeduplicatedEdge {eid:?} fired more than once!");
+    assert!(seen.is_empty());
+    assert!(!active_callbacks.is_empty());
+    for cb in active_callbacks {
+        assert!(admit_callback(host_branch_epoch, &mut seen, cb));
+        assert!(!admit_callback(host_branch_epoch, &mut seen, cb));
+    }
+    assert!(duplicate_edges > 0);
+    assert_eq!(deliveries.len(), cli_dedup_ledger.len());
+    for eid in &cli_dedup_ledger {
+        assert_eq!(
+            deliveries[eid], 1,
+            "DeduplicatedEdge {eid:?} delivery count"
+        );
     }
     for eid in &srv_dedup_effects {
         assert!(
-            cli_dedup_ledger.contains_key(eid),
+            cli_dedup_ledger.contains(eid),
             "client missed authoritative DeduplicatedEdge {eid:?}"
         );
     }

@@ -245,7 +245,7 @@ fn all_three_aggregators_hysteresis_and_zero_veto_match_reference() {
                 true,
                 &rw
             ),
-            None
+            Ok(None)
         );
 
         // 2. Without incumbency, 1-ULP higher target t2 beats t1.
@@ -270,6 +270,7 @@ fn all_three_aggregators_hysteresis_and_zero_veto_match_reference() {
             false,
             &rw,
         )
+        .unwrap()
         .unwrap();
         assert_eq!(no_inc.utility.to_bits(), exp_t2.to_bits());
 
@@ -293,7 +294,9 @@ fn all_three_aggregators_hysteresis_and_zero_veto_match_reference() {
         assert_eq!(with_inc.target, t1);
         assert!(with_inc.is_incumbent);
         let exp_t1_inc =
-            ref_score_pair(&ref_brain.actions[0], agent.0, to_ref_target(t1), true, &rw).unwrap();
+            ref_score_pair(&ref_brain.actions[0], agent.0, to_ref_target(t1), true, &rw)
+                .unwrap()
+                .unwrap();
         assert_eq!(with_inc.utility.to_bits(), exp_t1_inc.to_bits());
     }
 }
