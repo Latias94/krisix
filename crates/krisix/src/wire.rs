@@ -1,0 +1,333 @@
+//! Experimental v1 framing. Payload validation belongs to each section owner.
+//! All integers are little-endian and offsets start at the envelope magic.
+
+/// Cooked brain magic.
+pub const KRISIXBN_MAGIC: [u8; 8] = *b"KRISIXBN";
+
+/// Portable checkpoint magic.
+pub const KRISIXCP_MAGIC: [u8; 8] = *b"KRISIXCP";
+const HEADER: usize = 16;
+const ENTRY: usize = 24;
+
+/// Stable section identifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SectionKind(pub u32);
+
+impl SectionKind {
+    /// Core section shared by both families. Always required when present.
+    pub const CORE: Self = Self(1);
+}
+
+/// Whether a reader must understand the section.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SectionFlags(u16);
+
+impl SectionFlags {
+    /// Unknown readers may skip this section.
+    pub const OPTIONAL: Self = Self(0);
+    /// Readers must support the kind and schema.
+    pub const REQUIRED: Self = Self(1);
+
+    fn validate(self, kind: SectionKind) -> Result<(), WireError> {
+        match self {
+            Self::REQUIRED => Ok(()),
+            Self::OPTIONAL if kind != SectionKind::CORE => Ok(()),
+            _ => Err(WireError::InvalidFlags),
+        }
+    }
+}
+
+/// One entry in the strictly sorted directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SectionEntry {
+    /// Logical type.
+    pub kind: SectionKind,
+    /// Payload schema local to this kind.
+    pub schema_version: u16,
+    /// Compatibility policy.
+    pub flags: SectionFlags,
+    /// Absolute byte offset.
+    pub offset: u64,
+    /// Byte count.
+    pub length: u64,
+}
+
+/// Common header. The reserved word after the version must be zero.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EnvelopeHeader {
+    /// Brain or checkpoint identifier.
+    pub magic: [u8; 8],
+    /// Envelope version.
+    pub version: u16,
+    /// Number of directory entries.
+    pub section_count: u32,
+}
+
+/// Resource limits applied before traversing payloads.
+#[derive(Debug, Clone, Copy)]
+pub struct WireLimits {
+    /// Maximum total bytes including framing.
+    pub max_bytes: u64,
+    /// Maximum directory entries.
+    pub max_sections: u32,
+    /// Maximum size of a single section.
+    pub max_section_bytes: u64,
+}
+
+impl Default for WireLimits {
+    fn default() -> Self {
+        Self {
+            max_bytes: 64 << 20,
+            max_sections: 1024,
+            max_section_bytes: 32 << 20,
+        }
+    }
+}
+
+/// Structural framing error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WireError {
+    /// Unrecognized envelope type.
+    InvalidMagic,
+    /// Unsupported framing version.
+    UnsupportedVersion,
+    /// Reserved bits are set or the core section is marked optional.
+    InvalidFlags,
+    /// The byte or section budget was exceeded.
+    LimitExceeded,
+    /// A length calculation overflowed.
+    Overflow,
+    /// Truncated input or insufficient destination capacity.
+    OutOfBounds,
+    /// Repeated directory key.
+    DuplicateKind,
+    /// Kind order is descending.
+    Unsorted,
+    /// Payload starts before the end of the directory or previous payload.
+    Overlap,
+    /// No decoder for a required kind and version.
+    UnknownRequired(SectionKind),
+    /// Writer section count differs from the declaration.
+    SectionCount,
+}
+
+fn check_magic(magic: [u8; 8]) -> Result<(), WireError> {
+    match magic {
+        KRISIXBN_MAGIC | KRISIXCP_MAGIC => Ok(()),
+        _ => Err(WireError::InvalidMagic),
+    }
+}
+
+fn directory_end(count: u32) -> Result<usize, WireError> {
+    usize::try_from(count)
+        .ok()
+        .and_then(|n| n.checked_mul(ENTRY))
+        .and_then(|n| n.checked_add(HEADER))
+        .ok_or(WireError::Overflow)
+}
+
+fn check_order(previous: Option<SectionKind>, next: SectionKind) -> Result<(), WireError> {
+    match previous {
+        Some(k) if k == next => Err(WireError::DuplicateKind),
+        Some(k) if k > next => Err(WireError::Unsorted),
+        _ => Ok(()),
+    }
+}
+
+// Fixed-size arrays prove every field read is in bounds without aligned loads.
+fn decode(b: &[u8; ENTRY]) -> SectionEntry {
+    SectionEntry {
+        kind: SectionKind(u32::from_le_bytes([b[0], b[1], b[2], b[3]])),
+        schema_version: u16::from_le_bytes([b[4], b[5]]),
+        flags: SectionFlags(u16::from_le_bytes([b[6], b[7]])),
+        offset: u64::from_le_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]),
+        length: u64::from_le_bytes([b[16], b[17], b[18], b[19], b[20], b[21], b[22], b[23]]),
+    }
+}
+
+/// Borrowed view of a structurally validated envelope.
+#[derive(Debug, Clone, Copy)]
+pub struct EnvelopeView<'a> {
+    header: EnvelopeHeader,
+    directory: &'a [[u8; ENTRY]],
+    bytes: &'a [u8],
+}
+
+impl<'a> EnvelopeView<'a> {
+    /// Parse with core schema 1 support. Unknown optional sections remain accessible.
+    pub fn parse_with_limits(bytes: &'a [u8], limits: &WireLimits) -> Result<Self, WireError> {
+        Self::parse_with_support(bytes, limits, |_, _| false)
+    }
+
+    /// Admit additional required schemas supported by the host's extension decoders.
+    pub fn parse_with_support(
+        bytes: &'a [u8],
+        limits: &WireLimits,
+        supports: impl Fn(SectionKind, u16) -> bool,
+    ) -> Result<Self, WireError> {
+        if bytes.len() as u64 > limits.max_bytes {
+            return Err(WireError::LimitExceeded);
+        }
+        let b = bytes
+            .first_chunk::<HEADER>()
+            .ok_or(WireError::OutOfBounds)?;
+        let magic = [b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]];
+        check_magic(magic)?;
+        let version = u16::from_le_bytes([b[8], b[9]]);
+        if version != 1 {
+            return Err(WireError::UnsupportedVersion);
+        }
+        if b[10] != 0 || b[11] != 0 {
+            return Err(WireError::InvalidFlags);
+        }
+        let section_count = u32::from_le_bytes([b[12], b[13], b[14], b[15]]);
+        if section_count > limits.max_sections {
+            return Err(WireError::LimitExceeded);
+        }
+        let end = directory_end(section_count)?;
+        let (directory, _) = bytes
+            .get(HEADER..end)
+            .ok_or(WireError::OutOfBounds)?
+            .as_chunks::<ENTRY>();
+        let mut previous = None;
+        let mut cursor = end as u64;
+        for e in directory.iter().map(decode) {
+            check_order(previous, e.kind)?;
+            previous = Some(e.kind);
+            if e.length > limits.max_section_bytes {
+                return Err(WireError::LimitExceeded);
+            }
+            if e.offset < cursor {
+                return Err(WireError::Overlap);
+            }
+            cursor = e.offset.checked_add(e.length).ok_or(WireError::Overflow)?;
+            if cursor > bytes.len() as u64 {
+                return Err(WireError::OutOfBounds);
+            }
+            e.flags.validate(e.kind)?;
+            if e.flags == SectionFlags::REQUIRED {
+                let known = if e.kind == SectionKind::CORE {
+                    e.schema_version == 1
+                } else {
+                    supports(e.kind, e.schema_version)
+                };
+                if !known {
+                    return Err(WireError::UnknownRequired(e.kind));
+                }
+            }
+        }
+        Ok(Self {
+            bytes,
+            directory,
+            header: EnvelopeHeader {
+                magic,
+                version,
+                section_count,
+            },
+        })
+    }
+
+    /// Return the validated header.
+    pub fn header(&self) -> EnvelopeHeader {
+        self.header
+    }
+
+    /// Iterate without storing a decoded copy of the directory.
+    pub fn entries(&self) -> impl ExactSizeIterator<Item = SectionEntry> + '_ {
+        self.directory.iter().map(decode)
+    }
+
+    /// Look up payload bytes by kind. Validate the schema before binding.
+    pub fn section(&self, kind: SectionKind) -> Option<&'a [u8]> {
+        self.section_entry(kind).map(|(_, payload)| payload)
+    }
+
+    /// Look up schema metadata and borrowed payload in one directory search.
+    pub fn section_entry(&self, kind: SectionKind) -> Option<(SectionEntry, &'a [u8])> {
+        let index = self
+            .directory
+            .binary_search_by_key(&kind, |b| decode(b).kind)
+            .ok()?;
+        let e = decode(&self.directory[index]);
+        // Parsing proved both endpoints fit this slice and therefore usize.
+        let payload = self
+            .bytes
+            .get(e.offset as usize..(e.offset + e.length) as usize)?;
+        Some((e, payload))
+    }
+}
+
+/// Sequential writer over caller-provided storage.
+#[derive(Debug)]
+pub struct SectionWriter<'a> {
+    bytes: &'a mut [u8],
+    next: usize,
+    end: usize,
+    cursor: usize,
+    previous: Option<SectionKind>,
+}
+
+impl<'a> SectionWriter<'a> {
+    /// Reserve the exact directory before writing any payloads.
+    pub fn new(bytes: &'a mut [u8], magic: [u8; 8], count: u32) -> Result<Self, WireError> {
+        check_magic(magic)?;
+        let end = directory_end(count)?;
+        if end > bytes.len() {
+            return Err(WireError::OutOfBounds);
+        }
+        bytes[..8].copy_from_slice(&magic);
+        bytes[8..12].copy_from_slice(&[1, 0, 0, 0]);
+        bytes[12..HEADER].copy_from_slice(&count.to_le_bytes());
+        Ok(Self {
+            bytes,
+            next: HEADER,
+            end,
+            cursor: end,
+            previous: None,
+        })
+    }
+
+    /// Append one section in kind order. A failed append leaves the writer unchanged.
+    pub fn push(
+        &mut self,
+        kind: SectionKind,
+        schema_version: u16,
+        flags: SectionFlags,
+        payload: &[u8],
+    ) -> Result<(), WireError> {
+        if self.next == self.end {
+            return Err(WireError::SectionCount);
+        }
+        check_order(self.previous, kind)?;
+        flags.validate(kind)?;
+        let stop = self
+            .cursor
+            .checked_add(payload.len())
+            .ok_or(WireError::Overflow)?;
+        if stop > self.bytes.len() {
+            return Err(WireError::OutOfBounds);
+        }
+        let entry = &mut self.bytes[self.next..self.end][..ENTRY];
+        entry[..4].copy_from_slice(&kind.0.to_le_bytes());
+        entry[4..6].copy_from_slice(&schema_version.to_le_bytes());
+        entry[6..8].copy_from_slice(&flags.0.to_le_bytes());
+        entry[8..16].copy_from_slice(&(self.cursor as u64).to_le_bytes());
+        entry[16..].copy_from_slice(&(payload.len() as u64).to_le_bytes());
+        self.bytes[self.cursor..stop].copy_from_slice(payload);
+        self.previous = Some(kind);
+        self.next += ENTRY;
+        self.cursor = stop;
+        Ok(())
+    }
+
+    /// Borrow exactly the written envelope after all entries have been supplied.
+    pub fn finish(self) -> Result<&'a [u8], WireError> {
+        if self.next != self.end {
+            return Err(WireError::SectionCount);
+        }
+        Ok(&self.bytes[..self.cursor])
+    }
+}
+
+#[cfg(test)]
+mod tests;

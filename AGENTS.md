@@ -1,0 +1,68 @@
+# Krisix contributor guide
+
+## Verification
+
+Run from the workspace root with Rust 1.88 or newer, cargo-nextest,
+Python 3.9 or newer and the wasm32-unknown-unknown target installed.
+
+```sh
+python3 ci/check_boundaries.py --self-test
+python3 ci/check_boundaries.py
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo nextest run --workspace --all-features
+cargo nextest run --workspace --profile fast
+cargo test --workspace --doc --all-features
+cargo check --target wasm32-unknown-unknown -p krisix --no-default-features
+cargo check --target wasm32-unknown-unknown -p krisix-spatial --no-default-features
+cargo check --target wasm32-unknown-unknown -p krisix-htn --no-default-features
+RUSTFLAGS="-C target-feature=+simd128" cargo check --target wasm32-unknown-unknown -p krisix --no-default-features
+```
+
+Use the fast profile during iteration. Run the full matrix for integration.
+WASM checks verify compilation. Count only executed backends for parity.
+
+## Repository contracts
+
+- Ship four crates together. Keep `krisix` at depth zero and both runtime
+  extensions directly above it. Only `krisix-cook` may depend on both.
+  The unpublished `krisix-oracle` tests the four from outside that DAG.
+- All four use `#![forbid(unsafe_code)]`. Keep the allocator exception in
+  the oracle's standalone counting test. Keep reference logic independent.
+- Build the three runtime crates with `#![no_std]` and empty defaults.
+  Reserve storage before ticking. Capacity failures return typed errors.
+  Keep ECS, Tokio and thread pools in the host and Serde in the cooker.
+  Use stable key order for runtime data instead of HashMap or HashSet.
+- Use mandatory `verim` for deterministic math and five-backend SIMD.
+  The host scopes a `DeterministicFpGuard` per participating thread.
+  Preserve axis order, canonical zero and software subnormal handling.
+- Treat `AgentId` and `PhaseSlot` as stable. Discard `AgentIdx` after each
+  batch. Compare and retain the complete action and target pair.
+- Keep `plan_tick -> run_batch -> commit_tick` a single-commit pipeline.
+  Workers only propose. Resolve channels and masks before global quotas.
+  Admit all mandatory work before spending the optional cadence budget.
+- Commit and restore together across extensions. Validate all, prepare all,
+  then publish all. Failed preparation preserves state and pending feedback.
+  Heavy sliced results first become visible in the next frame.
+- Keep history in the host. Hash canonical logical fields with pure BLAKE3.
+  Host branch epochs and physical layouts stay outside simulation digests.
+  Require every wire section that influences future decisions.
+
+## Release sequence
+
+M0 locks contracts and reference scaffolding. M1 implements the kernel,
+M2 spatial queries and M3 bounded HTN. M4 freezes wire v1 and cooking.
+M5 qualifies the full product. M0–M5 are internal gates for one v0.1.0.
+Keep benchmark, comparison, fuzz and sandbox workspaces isolated.
+
+## Architecture map
+
+| Change area | Read first |
+| --- | --- |
+| Ownership, data flow and milestone exits | [Architecture](ARCHITECTURE.md) |
+| Accepted decisions and replacement procedure | [ADR index](docs/adr/README.md) |
+| Workloads, mutation tests and parity | [Qualification contract](bench/README.md) |
+| Dependency closure and source boundaries | [Boundary gate](ci/check_boundaries.py) |
+| Deterministic operations and collections | [Clippy policy](clippy.toml) |
+| Licenses, sources and feature bans | [Dependency policy](deny.toml) |
+| Timeouts and test concurrency | [Nextest profiles](.config/nextest.toml) |

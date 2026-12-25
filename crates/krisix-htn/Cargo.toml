@@ -1,0 +1,21 @@
+[package]
+name = "krisix-htn"
+description = "Bounded hierarchical task planning contracts for Krisix"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+alloc = ["krisix/alloc"]
+std = ["alloc", "verim/std", "krisix/std"]
+
+[dependencies]
+krisix.workspace = true
+verim.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,26 @@
+[package]
+name = "krisix-cook"
+description = "Offline brain cooking for Krisix"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[features]
+default = ["std"]
+alloc = ["krisix/alloc"]
+std = ["alloc", "krisix/std", "serde?/std"]
+spatial = ["dep:krisix-spatial"]
+htn = ["dep:krisix-htn"]
+serde = ["alloc", "dep:serde"]
+
+[dependencies]
+krisix.workspace = true
+krisix-spatial = { workspace = true, optional = true }
+krisix-htn = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+
+[lints]
+workspace = true

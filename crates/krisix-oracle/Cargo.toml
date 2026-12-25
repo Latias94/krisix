@@ -1,0 +1,31 @@
+[package]
+name = "krisix-oracle"
+description = "Independent scalar references and qualification tests for Krisix"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+krisix.workspace = true
+krisix-spatial.workspace = true
+krisix-htn.workspace = true
+krisix-cook = { workspace = true, features = ["std", "spatial", "htn"] }
+verim.workspace = true
+blake3.workspace = true
+
+[lints.rust]
+# Only the counting allocator integration test needs an unsafe impl.
+unsafe_code = "warn"
+missing_docs = "warn"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+std_instead_of_core = "warn"
+alloc_instead_of_core = "warn"
+disallowed_methods = "deny"
+disallowed_types = "deny"

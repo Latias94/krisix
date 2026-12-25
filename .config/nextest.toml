@@ -1,0 +1,46 @@
+[test-groups.heavy-compile]
+max-threads = 1
+
+[test-groups.soak]
+max-threads = 2
+
+[test-groups.torture]
+max-threads = 2
+
+[profile.default]
+retries = 0
+fail-fast = true
+slow-timeout = { period = "30s", terminate-after = 4 }
+
+[[profile.default.overrides]]
+filter = 'test(/soak|fuzz_long/)'
+test-group = 'soak'
+slow-timeout = { period = "60s", terminate-after = 5 }
+
+[[profile.default.overrides]]
+filter = 'test(/repro_wasm|heavy_compile/)'
+test-group = 'heavy-compile'
+
+[[profile.default.overrides]]
+filter = 'binary(torture) | binary(orthogonal_torture) | test(/worker_parity/)'
+test-group = 'torture'
+
+[profile.fast]
+retries = 0
+default-filter = 'not test(/soak|fuzz_long|repro_wasm/)'
+slow-timeout = { period = "15s", terminate-after = 3 }
+
+[[profile.fast.overrides]]
+filter = 'binary(torture) | binary(orthogonal_torture) | test(/worker_parity/)'
+test-group = 'torture'
+slow-timeout = { period = "30s", terminate-after = 3 }
+
+[profile.ci]
+retries = 0
+fail-fast = false
+slow-timeout = { period = "45s", terminate-after = 4 }
+
+[[profile.ci.overrides]]
+filter = 'test(/soak|fuzz_long/)'
+test-group = 'soak'
+slow-timeout = { period = "90s", terminate-after = 4 }
