@@ -218,6 +218,89 @@ jobs:
             wasmtime -W simd=y "$WASM_BIN" --nocapture
           done
 
+  # Reuse the native and WASM caches. Only the full suites write these keys.
+  relay-emit:
+    name: Emit Linux x86_64 relay packet
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-${{ runner.os }}
+          save-if: 'false'
+
+      - name: Emit and round-trip the binary packet
+        env:
+          KRISIX_RELAY_EMIT: relay-packet
+        run: cargo test --locked -p krisix-oracle --test parity -- physical_cross_isa_relay_packet --nocapture
+
+      # Cargo runs integration tests from the package root.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cross-isa-relay-packet
+          path: crates/krisix-oracle/relay-packet/
+          if-no-files-found: error
+          retention-days: 3
+
+  relay-verify-native:
+    name: Verify Linux packet on ${{ matrix.os }}
+    needs: [relay-emit]
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.include_macos && '["windows-latest", "macos-latest"]' || '["windows-latest"]') }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-${{ runner.os }}
+          save-if: 'false'
+      - uses: actions/download-artifact@v4
+        with:
+          name: cross-isa-relay-packet
+          path: crates/krisix-oracle/relay-packet/
+
+      - name: Restore, apply delta and continue for 50 ticks
+        env:
+          KRISIX_RELAY_VERIFY: relay-packet
+        run: cargo test --locked -p krisix-oracle --test parity -- physical_cross_isa_relay_packet --nocapture
+
+  relay-verify-wasm32:
+    name: Verify Linux packet on Wasmtime SIMD128
+    needs: [relay-emit]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip1
+      - uses: taiki-e/install-action@wasmtime
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-wasm
+          save-if: 'false'
+      - uses: actions/download-artifact@v4
+        with:
+          name: cross-isa-relay-packet
+          path: relay-packet/
+
+      - name: Restore, apply delta and continue for 50 ticks under WASI
+        shell: bash
+        env:
+          RUSTFLAGS: "-C target-feature=+simd128"
+        run: |
+          WASM_BIN=$(cargo test --locked --target wasm32-wasip1 -p krisix-oracle --no-run --test parity \
+            --message-format=json-render-diagnostics | jq -r 'select(.reason == "compiler-artifact" and .target.name == "parity") | .executable')
+          test -f "$WASM_BIN"
+          wasmtime -W simd=y --dir=relay-packet::relay-packet --env KRISIX_RELAY_VERIFY=relay-packet \
+            "$WASM_BIN" physical_cross_isa_relay_packet --nocapture
+
   qualification:
     name: Qualification, Playtester, Soak & Fuzz Smoke
     runs-on: ubuntu-latest

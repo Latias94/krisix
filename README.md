@@ -17,6 +17,9 @@ Krisix separates **decision arbitration** from the host game loop: the host owns
 - **Single-commit 7-stage pipeline**: `plan_tick -> run_batch -> prepare_commit / publish_commit` guarantees worker-count and merge-order independence (`1..=16` workers), mandatory-before-optional admission, atomic rollback on failure, and `TraceOff == TraceOn`.
 - **Joint atomic rollback & refcounted Tile-CoW snapshots**: hot snapshots recycle caller-owned memory with reference-counted tile copy-on-write on 2.5D grids (zero cold-tile pixel copying; tile-handle table copy is linear in tile count), and joint restore validates and prepares every participant before publishing any change.
 - **Frozen Wire v1 (`KRISIXBN v1` & `KRISIXCP v1`)**: portable cooked brain bundles and cross-ISA simulation checkpoints with strict upfront DoS bounds, streaming BLAKE3 digest verification, and zero physical-layout leakage.
+- **Multi-agent checkpoints.** One required `SectionKind::HTN_PLANNER_SET` packs planners in ascending `AgentId` order. The `#![no_std]` codecs for `KRISIXDL v1` encode and restore incremental Core and Tile-CoW Grid checkpoints without allocating.
+- **Cross-ISA binary relay.** [CI](.github/workflows/ci.yml) transfers actual Linux x86_64 artifacts to Windows x86_64, Wasmtime SIMD128 and optionally macOS arm64. Receivers check full 32-byte BLAKE3 digests after restore, delta application and 50 more ticks.
+- **Desync diagnostics.** [Compare full checkpoints](docs/host-integration.md) with `krisix_cook::diff::diff_checkpoints` or the `krisix_diff` CLI in `sandbox/`. Structured field paths and float bit patterns expose differences as small as 1 ULP.
 
 ## Crate Architecture
 
@@ -155,7 +158,7 @@ Four standalone workspaces live outside the root Cargo lockfile so their dev/ben
 
 ## Known Boundaries (`v0.1.0`)
 
-- **Single `HTN_PLANNER` section per `KRISIXCP v1` checkpoint**: Wire v1 enforces unique `SectionKind` entries per envelope; multi-agent HTN games wrap per-agent planner checkpoints in a host manifest until a `v0.2` multi-planner container section lands.
+- **Delta bases.** Both Core and Grid must match the recorded base digests. The relay carries full Graph, EQS and planner-set payloads alongside the two deltas.
 - **Peer `KernelConfig` parity on restore**: Peers restoring `KRISIXCP v1` must bind the same `CompiledBrain` hash and matching `KernelConfig` / `MandatoryLimits` bounds.
 - **External `shootout/` adapters**: `v0.1.0` benchmarks compare Krisix against transparent handwritten Rust baselines; third-party engine/AI crate adapters are tracked as `Uncovered` for post-`v0.1.0` publication.
 

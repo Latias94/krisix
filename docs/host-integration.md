@@ -335,7 +335,88 @@ The example stores Core and grid only. Add every section that affects future dec
 
 On load, call `EnvelopeView::parse_with_support` with supported schema versions, check `cp_view.header().magic == KRISIXCP_MAGIC` and reject missing required payloads. With preallocated storage, `decode_snapshot_payload_into`, `decode_eqs_checkpoint_into` and `decode_htn_checkpoint_into` fill snapshots without allocating. Use `prepare_grid_wire_restore` for the grid. Prepare all restores before publishing any, then compare canonical digests, including `eqs.canonical_digest()`.
 
+### Multiple HTN planners in one checkpoint
+
+Capture each planner into a snapshot array in strictly increasing `AgentId` order. Duplicate and out-of-order IDs fail validation. Include one required `SectionKind::HTN_PLANNER_SET` in the directory count and reserve its payload length along with the other sections. The example uses preallocated arrays on both hosts.
+
+```rust
+use krisix_htn::wire_section::{
+    HTN_SCHEMA_VERSION, decode_htn_planner_set_into, encode_htn_planner_set,
+    htn_planner_set_len,
+};
+
+let refs = snapshots.each_ref();
+let payload_len = htn_planner_set_len(&refs)?;
+let written = encode_htn_planner_set(&refs, &mut scratch[..payload_len])?;
+writer.push(SectionKind::HTN_PLANNER_SET, HTN_SCHEMA_VERSION,
+            SectionFlags::REQUIRED, &scratch[..written])?;
+
+// Receiver, after validating the envelope and required section.
+let count = decode_htn_planner_set_into(payload, &mut slots.each_mut())?;
+if count != planners.len() {
+    return Err("unexpected planner count".into());
+}
+```
+
+Use `decode_htn_planner_set_count` only for sizing. Check the decoded count against the expected roster, then call `prepare_restore` for each corresponding planner. Publish only after every participant succeeds.
+
+### Incremental Core and Grid checkpoints (`KRISIXDL v1`)
+
+Keep the base Core snapshot and call `grid.capture_with_digest(&mut base_grid)?` before advancing. Keep that grid snapshot pinned in the same pool through encoding, then call `grid.try_recycle(&mut base_grid)?` when history releases it. With preallocated buffers the `#![no_std]` codecs need no heap allocation.
+
+```rust
+use krisix::wire::KRISIXDL_MAGIC;
+use krisix::wire_codec::{apply_core_delta_into, core_delta_len, encode_core_delta};
+use krisix_spatial::wire_section::{
+    encode_grid_delta, grid_delta_len, prepare_grid_delta_restore, publish_grid_delta_restore,
+};
+
+let size = SectionWriter::envelope_len(2,
+    core_delta_len(&base_core, &target_core)? + grid_delta_len(&base_grid, &grid)?)?;
+let mut writer = SectionWriter::new(&mut wire_buf[..size], KRISIXDL_MAGIC, 2)?;
+writer.push_with(SectionKind::CORE, CORE_SCHEMA_VERSION, SectionFlags::REQUIRED,
+                 |out| encode_core_delta(&base_core, &target_core, out))?;
+writer.push_with(SectionKind::SPATIAL_GRID, SPATIAL_SCHEMA_VERSION, SectionFlags::REQUIRED,
+                 |out| encode_grid_delta(&base_grid, &grid, out))?;
+let bytes = writer.finish()?;
+
+// Receiver, with a separate destination slot and both validated payloads.
+apply_core_delta_into(&base_core, core_payload, &mut dst)?;
+let pk = kernel.prepare_restore(&dst)?;
+let pg = prepare_grid_delta_restore(&receiver_grid, grid_payload)?;
+kernel.publish_restore(&dst, pk);
+publish_grid_delta_restore(&mut receiver_grid, pg);
+```
+
+Check `KRISIXDL_MAGIC`, required kinds and schemas before applying. Core merges into `dst` and verifies the target digest in `prepare_restore`. Grid checks the live base, reconstructed digest and spare Tile-CoW pages during preparation. A mismatched base requires the correct checkpoint. For a five-section world, include full Graph, EQS and planner-set payloads and prepare them before either publish call.
+
+### Physical cross-ISA relay
+
+[CI](../.github/workflows/ci.yml) sends the Linux x86_64 bundle, checkpoint, delta and `manifest.txt` to Windows x86_64, 32-bit `wasm32-wasip1 +simd128` under Wasmtime and optionally macOS arm64. To reproduce the [relay test](../crates/krisix-oracle/tests/parity.rs), run one command per host from the workspace root.
+
+```sh
+KRISIX_RELAY_EMIT="$PWD/relay-packet" cargo test --locked -p krisix-oracle --test parity -- physical_cross_isa_relay_packet --nocapture
+# Transfer the whole relay-packet directory to the receiver.
+KRISIX_RELAY_VERIFY="$PWD/relay-packet" cargo test --locked -p krisix-oracle --test parity -- physical_cross_isa_relay_packet --nocapture
+```
+
+The producer uses `FieldLayoutSkew(0)`. The receiver checks the three file hashes and decodes with `FieldLayoutSkew(7)`. It restores tick 12, applies the delta to tick 16 and runs 50 ticks to tick 66. At each boundary it compares seven full 32-byte BLAKE3 digests for Core, Grid, Graph, EQS and three planners under `Scalar4` and `Auto`. With neither variable set, the test runs in memory and also checks `Wide4`.
+
 ### Pinpointing Cross-Machine Desyncs
+
+Compare two full `KRISIXCP v1` snapshots at the same tick. Materialize any deltas first. The offline report gives field paths and both values, including float bit patterns that reveal 1-ULP differences. Supply the matching bundle for grid coordinates and optional debug symbols. Enable the cooker’s `spatial` and `htn` features for detailed extension reports.
+
+```rust
+use krisix_cook::diff::{DiffOptions, diff_checkpoints};
+
+let options = DiffOptions::new().with_grid_bundle(bundle_bytes, &limits)?;
+let report = diff_checkpoints(left_cp, right_cp, &limits, symbols.as_ref(), options)?;
+println!("{}", report.format_report());
+```
+
+```sh
+cargo run --manifest-path sandbox/Cargo.toml --bin krisix_diff -- left.krisixcp right.krisixcp --bundle bundle.krisixbn
+```
 
 1. Compare `kernel.canonical_digest()` (and `grid.canonical_digest()`, `planner.canonical_digest()`) at the end of each tick.
 2. When a divergence occurs, re-run the failing tick window with a `StageDigestBuffer` (allocate `StageDigestBuffer::STAGES_PER_TICK` entries per tick; verify `!buf.is_truncated()`):
@@ -345,7 +426,6 @@ On load, call `EnvelopeView::parse_with_support` with supported schema versions,
 
 ### v0.1.0 Wire v1 Scope Notes
 
-- **Single `HTN_PLANNER` section per checkpoint**: `KRISIXCP v1` enforces unique `SectionKind` entries per envelope, so `SectionKind::HTN_PLANNER` carries one `HtnPlanner` instance in `v0.1.0`. Multi-agent HTN games should either store per-agent planner checkpoints in a host manifest alongside the core checkpoint or use separate per-agent envelopes.
 - **Matching peer `KernelConfig`**: Peers restoring a `KRISIXCP v1` checkpoint must bind the same `CompiledBrain` hash and matching `KernelConfig` capacity/mandatory bounds so post-restore capacity and overload semantics match identically.
 
 ---
