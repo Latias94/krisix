@@ -14,8 +14,8 @@ fn failure(bytes: &[u8]) -> WireError {
 }
 
 #[test]
-fn unaligned_both_families() {
-    for magic in [KRISIXBN_MAGIC, KRISIXCP_MAGIC] {
+fn unaligned_all_families() {
+    for magic in [KRISIXBN_MAGIC, KRISIXCP_MAGIC, KRISIXDL_MAGIC] {
         let mut data = [0xff; 70];
         let bytes = example(&mut data[1..], magic);
         let view = EnvelopeView::parse_with_limits(bytes, &WireLimits::default()).unwrap();
@@ -36,7 +36,7 @@ fn unaligned_both_families() {
 
 #[test]
 fn core_must_be_required_on_write_and_read() {
-    for magic in [KRISIXBN_MAGIC, KRISIXCP_MAGIC] {
+    for magic in [KRISIXBN_MAGIC, KRISIXCP_MAGIC, KRISIXDL_MAGIC] {
         let mut buf = [0; HEADER + ENTRY];
         let mut writer = SectionWriter::new(&mut buf, magic, 1).unwrap();
         assert_eq!(
@@ -95,7 +95,7 @@ fn reject_bad_directory() {
 
 #[test]
 fn contiguous_sections_and_exact_end_are_required() {
-    for magic in [KRISIXBN_MAGIC, KRISIXCP_MAGIC] {
+    for magic in [KRISIXBN_MAGIC, KRISIXCP_MAGIC, KRISIXDL_MAGIC] {
         let mut bytes = [0; 70];
         let len = example(&mut bytes, magic).len();
         assert_eq!(failure(&bytes), WireError::OutOfBounds);

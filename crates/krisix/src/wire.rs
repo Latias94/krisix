@@ -1,12 +1,15 @@
-//! Frozen v1 wire framing (`KRISIXBN v1` & `KRISIXCP v1`).
+//! Frozen v1 wire framing (`KRISIXBN v1`, `KRISIXCP v1`, and `KRISIXDL v1`).
 //! Payload validation belongs to each section owner.
 //! All integers are little-endian and offsets start at the envelope magic.
 
 /// Cooked brain magic.
 pub const KRISIXBN_MAGIC: [u8; 8] = *b"KRISIXBN";
 
-/// Portable checkpoint magic.
+/// Portable full checkpoint magic.
 pub const KRISIXCP_MAGIC: [u8; 8] = *b"KRISIXCP";
+
+/// Portable incremental delta checkpoint magic.
+pub const KRISIXDL_MAGIC: [u8; 8] = *b"KRISIXDL";
 const HEADER: usize = 16;
 const ENTRY: usize = 24;
 
@@ -25,8 +28,10 @@ impl SectionKind {
     pub const SPATIAL_EQS: Self = Self(4);
     /// Compiled HTN domain definition (`KRISIXBN`). Required when present.
     pub const HTN_DOMAIN: Self = Self(5);
-    /// HTN planner checkpoint state (`KRISIXCP`). Required when present.
+    /// HTN planner checkpoint state (`KRISIXCP` / `KRISIXDL`). Required when present.
     pub const HTN_PLANNER: Self = Self(6);
+    /// Multi-agent HTN planner container section (`KRISIXCP` / `KRISIXDL`, sorted by `AgentId ASC`). Required when present.
+    pub const HTN_PLANNER_SET: Self = Self(7);
     /// Optional human-readable debug symbol table (`KRISIXBN`). May be skipped by runtime readers.
     pub const DEBUG_SYMBOLS: Self = Self(100);
 }
@@ -50,6 +55,7 @@ impl SectionFlags {
                 | SectionKind::SPATIAL_EQS
                 | SectionKind::HTN_DOMAIN
                 | SectionKind::HTN_PLANNER
+                | SectionKind::HTN_PLANNER_SET
         );
         match self {
             Self::REQUIRED => Ok(()),
@@ -157,7 +163,7 @@ impl core::error::Error for WireError {}
 
 fn check_magic(magic: [u8; 8]) -> Result<(), WireError> {
     match magic {
-        KRISIXBN_MAGIC | KRISIXCP_MAGIC => Ok(()),
+        KRISIXBN_MAGIC | KRISIXCP_MAGIC | KRISIXDL_MAGIC => Ok(()),
         _ => Err(WireError::InvalidMagic),
     }
 }
