@@ -2,12 +2,12 @@
 
 This isolated workspace contains two deliverables outside the published crate graph (`ADR-0010 L7`):
 
-1. **Bilingual (`EN / 简体中文`) Browser WASM SIMD128 Interactive Sandbox & Trace Inspector** (`src/lib.rs` + `web/index.html`):
-   - Compiles cleanly to `wasm32-unknown-unknown` with `+simd128` and zero JS bundler or `wasm-bindgen` toolchain required.
-   - Renders a live HiDPI HTML5 Canvas of the **32-agent Tactical Squad** (masked `16×16` 2.5D influence diffusion around barricade walls, 4 exclusive cover slots `C1–C4`, and 32 agents competing for cover & suppression), alongside a real-time `DebugSymbolTable`-hydrated Trace Inspector, a **10,000-unit RTS** burst benchmark, and automatic Native-vs-WASM128 canonical BLAKE3 parity verification.
+1. **Bilingual (`EN / 简体中文`) Interactive Causal WASM SIMD128 Sandbox** (`src/lib.rs` + `web/index.html`):
+   - Compiles cleanly to `wasm32-unknown-unknown +simd128` with zero JS bundler or `wasm-bindgen`.
+   - Closed-loop **12-unit Tactical Squad**: a patrolling Enemy Threat Drone stamps live danger into a masked 2.5D `ChunkedGridField` (zero wall leakage); all 12 units sample live danger via `WorldView`, move smoothly across the map, compete for 4 exclusive `QuotaPool` (`capacity = 1`) cover leases (`C1–C4`), retreat downhill when cover is full, fire orthogonal Channel 1 suppression tracers, and trigger 2-handed `EmergencyMed` (`ResourceMask(0b11)`) under critical danger spikes.
+   - Interactive controls: click units to inspect live IAUS scores & decision explanations, click open ground to drop threat flares, click cells to toggle zero-leakage walls, run a real **6-tick `KrisixSnapshot` + `GridSnapshot` (Tile-CoW) Rollback & Replay** proof, verify Tick 12 cross-ISA parity, and benchmark 10,000-unit RTS throughput.
    - Build WASM:
      `RUSTFLAGS="-C target-feature=+simd128" cargo build --manifest-path sandbox/Cargo.toml --target wasm32-unknown-unknown --release --lib`
-   - Serve locally: copy `krisix_sandbox.wasm` next to `sandbox/web/index.html` and run `python3 -m http.server`.
 2. **Minimal Single-Component `KrisixAgent` Host/ECS Integration** (`src/bin/ecs_integration.rs`):
    - Demonstrates `decode_bundle`, `Kernel::prepared_verdict` joint Core + Spatial + HTN commit barriers, all three `EffectDelivery` modes (`Continuous`, `DeduplicatedEdge` `EffectId` ledger, `DeferredUntilSettlement`), zero-copy `SectionWriter::push_with` `KRISIXCP v1` save/load, and `DebugSymbolTable` trace hydration.
    - Run locally:

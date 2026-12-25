@@ -439,11 +439,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &k2.canonical_digest()[..8]
     );
 
-    // Also smoke-verify the sandbox library scenarios (`32-agent squad` + `10k RTS`).
-    let squad = krisix_sandbox::run_sandbox_scenario(32, 6, 16);
+    // Also smoke-verify the sandbox library scenarios (`12-unit causal squad` + `10k RTS`).
+    let squad = krisix_sandbox::run_sandbox_scenario(krisix_sandbox::SQUAD_AGENT_COUNT, 12, 16);
     let rts = krisix_sandbox::run_sandbox_scenario(10_000, 2, 0);
     println!(
-        "  sandbox_32_squad: tick={} leases={} core_digest=0x{:016x} grid_digest=0x{:016x} traces={}",
+        "  sandbox_12_squad: tick={} leases={} core_digest=0x{:016x} grid_digest=0x{:016x} traces={}",
         squad.tick,
         squad.live_leases,
         squad.core_digest_prefix,

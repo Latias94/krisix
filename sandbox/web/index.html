@@ -3,22 +3,23 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Krisix — Deterministic Game AI WASM SIMD128 Sandbox</title>
+  <title>Krisix — Interactive Deterministic Game AI Sandbox (WASM SIMD128)</title>
   <style>
     :root {
       color-scheme: dark;
-      --bg: #0c0f14;
-      --surface: #131820;
-      --surface-alt: #181f2a;
-      --border: #263041;
+      --bg: #0b0e14;
+      --surface: #121721;
+      --surface-alt: #18202d;
+      --border: #253042;
       --text: #e6edf3;
-      --muted: #8b98a8;
-      --accent: #38bdf8;
-      --ok: #2ea043;
+      --muted: #8b9bb0;
+      --cyan: #38bdf8;
+      --green: #3fb950;
+      --amber: #f59e0b;
+      --magenta: #f472b6;
+      --red: #f85149;
       --ok-bg: rgba(46, 160, 67, 0.14);
-      --warn: #d29922;
       --warn-bg: rgba(210, 153, 34, 0.14);
-      --err: #f85149;
       --err-bg: rgba(248, 81, 73, 0.14);
       --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans SC", sans-serif;
       --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
@@ -26,28 +27,28 @@
     * { box-sizing: border-box; }
     body {
       margin: 0;
-      padding: 24px 20px 40px;
+      padding: 20px 18px 36px;
       background: var(--bg);
       color: var(--text);
       font-family: var(--font-sans);
       line-height: 1.5;
     }
-    .shell { max-width: 1120px; margin: 0 auto; }
+    .shell { max-width: 1180px; margin: 0 auto; }
     header {
       display: flex;
       justify-content: space-between;
       align-items: flex-start;
-      gap: 16px;
+      gap: 14px;
       flex-wrap: wrap;
-      padding-bottom: 18px;
+      padding-bottom: 14px;
       border-bottom: 1px solid var(--border);
-      margin-bottom: 20px;
+      margin-bottom: 14px;
     }
-    .brand h1 { margin: 0 0 6px; font-size: 22px; font-weight: 650; letter-spacing: -0.01em; }
-    .brand p { margin: 0; color: var(--muted); font-size: 14px; max-width: 720px; }
+    .brand h1 { margin: 0 0 4px; font-size: 21px; font-weight: 650; letter-spacing: -0.01em; }
+    .brand p { margin: 0; color: var(--muted); font-size: 13px; max-width: 720px; }
     .header-right { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-    .nav-links { display: flex; gap: 12px; font-size: 13px; margin-right: 4px; }
-    .nav-links a { color: var(--accent); text-decoration: none; }
+    .nav-links { display: flex; gap: 12px; font-size: 13px; }
+    .nav-links a { color: var(--cyan); text-decoration: none; }
     .nav-links a:hover { text-decoration: underline; }
     .lang-switch {
       display: inline-flex;
@@ -61,40 +62,58 @@
       color: var(--muted);
       border: 0;
       border-radius: 6px;
-      padding: 5px 10px;
+      padding: 4px 10px;
       font-size: 12px;
       font-weight: 600;
       cursor: pointer;
     }
-    .lang-switch button.active {
-      background: var(--surface-alt);
-      color: var(--text);
+    .lang-switch button.active { background: var(--surface-alt); color: var(--text); }
+
+    .story-bar {
+      background: linear-gradient(180deg, rgba(56, 189, 248, 0.08), rgba(18, 23, 33, 0.9));
+      border: 1px solid rgba(56, 189, 248, 0.28);
+      border-radius: 9px;
+      padding: 11px 14px;
+      font-size: 13px;
+      color: #d6e4f2;
+      margin-bottom: 14px;
+    }
+    .story-bar strong { color: #fff; }
+    .story-bar code {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      background: rgba(255, 255, 255, 0.06);
+      padding: 1px 5px;
+      border-radius: 4px;
     }
 
     .toolbar {
       display: flex;
-      gap: 10px;
+      gap: 8px;
       flex-wrap: wrap;
       align-items: center;
-      margin-bottom: 18px;
+      margin-bottom: 14px;
     }
     .btn {
       background: var(--surface-alt);
       color: var(--text);
       border: 1px solid var(--border);
       border-radius: 7px;
-      padding: 8px 14px;
+      padding: 7px 12px;
       font-size: 13px;
       font-weight: 550;
       cursor: pointer;
-      transition: background 120ms ease, border-color 120ms ease;
+      transition: background 110ms ease, border-color 110ms ease;
     }
-    .btn:hover:not(:disabled) { border-color: #46566e; background: #1f2836; }
+    .btn:hover:not(:disabled) { border-color: #4a5d78; background: #212b3b; }
     .btn:disabled { opacity: 0.45; cursor: not-allowed; }
     .btn.primary { background: #1f6feb; border-color: #388bfd; color: #fff; }
     .btn.primary:hover:not(:disabled) { background: #2c7cf6; }
+    .btn.rollback { background: #6e40c9; border-color: #8957e5; color: #fff; }
+    .btn.rollback:hover:not(:disabled) { background: #8957e5; }
     .btn.green { background: #238636; border-color: #2ea043; color: #fff; }
     .btn.green:hover:not(:disabled) { background: #2ea043; }
+
     .pill {
       display: inline-flex;
       align-items: center;
@@ -114,11 +133,11 @@
 
     .grid-layout {
       display: grid;
-      grid-template-columns: minmax(320px, 500px) minmax(300px, 1fr);
-      gap: 18px;
+      grid-template-columns: minmax(340px, 520px) minmax(320px, 1fr);
+      gap: 16px;
       align-items: start;
     }
-    @media (max-width: 880px) {
+    @media (max-width: 920px) {
       .grid-layout { grid-template-columns: 1fr; }
       .pill { margin-left: 0; }
     }
@@ -126,109 +145,200 @@
       background: var(--surface);
       border: 1px solid var(--border);
       border-radius: 10px;
-      padding: 16px;
+      padding: 15px;
     }
     .card h2 {
       margin: 0 0 10px;
       font-size: 14px;
       font-weight: 650;
-      color: var(--text);
       display: flex;
       justify-content: space-between;
       align-items: center;
       gap: 8px;
+      flex-wrap: wrap;
     }
-    .card h2 span.sub { font-weight: 400; font-size: 12px; color: var(--muted); }
+    .card h2 span.sub { font-weight: 400; font-size: 12px; color: var(--muted); font-family: var(--font-mono); }
+
+    .mode-bar {
+      display: flex;
+      gap: 6px;
+      flex-wrap: wrap;
+      margin-bottom: 10px;
+    }
+    .mode-btn {
+      flex: 1 1 auto;
+      background: var(--surface-alt);
+      color: var(--muted);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 6px 10px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      text-align: center;
+    }
+    .mode-btn.active {
+      background: rgba(56, 189, 248, 0.16);
+      border-color: var(--cyan);
+      color: #fff;
+    }
+    .canvas-hint {
+      font-size: 12px;
+      color: var(--muted);
+      margin-bottom: 8px;
+    }
     canvas#arena {
       width: 100%;
-      max-width: 468px;
+      max-width: 488px;
       aspect-ratio: 1 / 1;
       display: block;
       margin: 0 auto;
-      background: #0a0d12;
+      background: #090c11;
       border-radius: 8px;
       border: 1px solid var(--border);
+      cursor: crosshair;
     }
     .legend {
       display: flex;
-      gap: 14px;
+      gap: 10px 14px;
       flex-wrap: wrap;
-      margin-top: 12px;
+      margin-top: 11px;
       font-size: 12px;
       color: var(--muted);
     }
-    .legend-item { display: inline-flex; align-items: center; gap: 6px; }
-    .swatch { width: 11px; height: 11px; border-radius: 3px; display: inline-block; }
+    .legend-item { display: inline-flex; align-items: center; gap: 5px; }
+    .swatch { width: 10px; height: 10px; border-radius: 3px; display: inline-block; }
+    .swatch.round { border-radius: 999px; }
+
+    .stack { display: flex; flex-direction: column; gap: 14px; }
+
+    .inspector-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 8px;
+      margin-bottom: 12px;
+    }
+    .kv {
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 9px 11px;
+    }
+    .kv .k { font-size: 11px; color: var(--muted); margin-bottom: 2px; }
+    .kv .v { font-size: 13px; font-weight: 650; color: #fff; }
+    .kv .v.mono { font-family: var(--font-mono); font-size: 12px; }
+    .mask-pills { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 2px; }
+    .m-pill {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      padding: 2px 7px;
+      border-radius: 5px;
+      border: 1px solid var(--border);
+      background: #0d121a;
+      color: var(--muted);
+    }
+    .m-pill.on { border-color: var(--cyan); color: #bae6fd; background: rgba(56, 189, 248, 0.14); }
+    .m-pill.med { border-color: var(--magenta); color: #fbcfe8; background: rgba(244, 114, 182, 0.18); }
+
+    .score-list { display: flex; flex-direction: column; gap: 7px; }
+    .score-row { font-size: 12px; }
+    .score-head { display: flex; justify-content: space-between; gap: 8px; margin-bottom: 3px; }
+    .score-head .tag { color: var(--muted); font-family: var(--font-mono); font-size: 11px; }
+    .score-head .tag.won { color: #7dd3fc; font-weight: 650; }
+    .score-head .tag.denied { color: #f59e0b; }
+    .bar-track {
+      height: 7px;
+      background: #0c1018;
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      overflow: hidden;
+    }
+    .bar-fill { height: 100%; border-radius: 999px; transition: width 120ms ease; }
+
+    .why-note {
+      margin-top: 10px;
+      padding: 9px 11px;
+      border-radius: 8px;
+      background: #0d131d;
+      border-left: 3px solid var(--cyan);
+      font-size: 12.5px;
+      color: #d2e0ee;
+    }
 
     .stats {
       display: grid;
       grid-template-columns: repeat(4, minmax(0, 1fr));
-      gap: 10px;
-      margin-bottom: 14px;
+      gap: 8px;
+      margin-bottom: 10px;
     }
     @media (max-width: 560px) { .stats { grid-template-columns: repeat(2, 1fr); } }
     .stat {
       background: var(--surface-alt);
       border: 1px solid var(--border);
       border-radius: 8px;
-      padding: 10px 12px;
+      padding: 8px 10px;
     }
-    .stat .label { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
-    .stat .val { font-family: var(--font-mono); font-size: 18px; font-weight: 650; margin-top: 2px; }
+    .stat .label { font-size: 11px; color: var(--muted); }
+    .stat .val { font-family: var(--font-mono); font-size: 16px; font-weight: 650; margin-top: 1px; }
 
-    .digest-box {
-      background: #0b0e14;
-      border: 1px solid var(--border);
+    .banner {
       border-radius: 8px;
-      padding: 12px;
-      font-family: var(--font-mono);
-      font-size: 12px;
-      margin-bottom: 14px;
-      overflow-x: auto;
-    }
-    .digest-row { display: flex; justify-content: space-between; gap: 12px; margin-bottom: 6px; }
-    .digest-row:last-child { margin-bottom: 0; }
-    .digest-row .k { color: var(--muted); white-space: nowrap; }
-    .digest-row .v { color: #d2e4ff; word-break: break-all; text-align: right; }
-
-    .parity-banner {
-      border-radius: 8px;
-      padding: 10px 12px;
-      font-size: 13px;
-      margin-bottom: 14px;
+      padding: 9px 11px;
+      font-size: 12.5px;
+      margin-bottom: 10px;
       border: 1px solid var(--border);
       background: var(--surface-alt);
       white-space: pre-line;
     }
-    .parity-banner.ok { border-color: rgba(46, 160, 67, 0.5); background: var(--ok-bg); color: #7ee787; }
-    .parity-banner.err { border-color: rgba(248, 81, 73, 0.5); background: var(--err-bg); color: #ffa198; }
+    .banner.ok { border-color: rgba(46, 160, 67, 0.5); background: var(--ok-bg); color: #7ee787; }
+    .banner.err { border-color: rgba(248, 81, 73, 0.5); background: var(--err-bg); color: #ffa198; }
 
-    pre#trace-log {
-      margin: 0;
-      background: #0b0e14;
+    .digest-box {
+      background: #0a0d13;
       border: 1px solid var(--border);
       border-radius: 8px;
-      padding: 12px;
+      padding: 9px 11px;
       font-family: var(--font-mono);
-      font-size: 12px;
-      line-height: 1.55;
+      font-size: 11.5px;
+      margin-bottom: 10px;
+      overflow-x: auto;
+    }
+    .digest-row { display: flex; justify-content: space-between; gap: 10px; margin-bottom: 4px; }
+    .digest-row:last-child { margin-bottom: 0; }
+    .digest-row .k { color: var(--muted); white-space: nowrap; }
+    .digest-row .v { color: #d2e4ff; word-break: break-all; text-align: right; }
+
+    .rts-row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 8px; }
+    .rts-result {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      color: var(--muted);
+      background: #0a0d13;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 9px 11px;
+      white-space: pre-wrap;
+    }
+    details summary {
+      cursor: pointer;
+      font-size: 12.5px;
+      color: var(--muted);
+      user-select: none;
+    }
+    pre#trace-log {
+      margin: 8px 0 0;
+      background: #0a0d13;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px;
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      line-height: 1.5;
       color: #c9d1d9;
-      max-height: 280px;
+      max-height: 190px;
       overflow: auto;
       white-space: pre-wrap;
       word-break: break-word;
-    }
-    .stack { display: flex; flex-direction: column; gap: 18px; }
-    .rts-result {
-      margin-top: 10px;
-      font-family: var(--font-mono);
-      font-size: 12px;
-      color: var(--muted);
-      background: #0b0e14;
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 10px 12px;
-      white-space: pre-wrap;
     }
   </style>
 </head>
@@ -236,9 +346,9 @@
   <div class="shell">
     <header>
       <div class="brand">
-        <h1 data-i18n="title">Krisix — Deterministic Game AI WASM SIMD128 Sandbox</h1>
+        <h1 data-i18n="title">Krisix — Interactive Deterministic Game AI Sandbox</h1>
         <p data-i18n="subtitle">
-          Runs the real <code>krisix</code> + <code>krisix-spatial</code> + <code>krisix-cook</code> Rust crates compiled to <code>wasm32-unknown-unknown +simd128</code> directly in your browser, verifying bit-exact canonical BLAKE3 parity against native x86_64 AVX2 and ARM64 NEON builds.
+          Real Rust <code>krisix</code> + <code>krisix-spatial</code> + <code>krisix-cook</code> running in-browser via <code>wasm32-unknown-unknown +simd128</code> with bit-exact native AVX2/NEON parity.
         </p>
       </div>
       <div class="header-right">
@@ -254,61 +364,103 @@
       </div>
     </header>
 
+    <div class="story-bar" data-i18n="storyHtml"></div>
+
     <div class="toolbar">
       <button id="btn-play" class="btn primary" disabled data-i18n="btnPlay">Play</button>
-      <button id="btn-step" class="btn" disabled data-i18n="btnStep">Step +1 Tick</button>
-      <button id="btn-verify6" class="btn green" disabled data-i18n="btnVerify6">Verify Tick 6 Parity</button>
+      <button id="btn-step" class="btn" disabled data-i18n="btnStep">Step +1</button>
+      <button id="btn-rollback" class="btn rollback" disabled data-i18n="btnRollback">⏪ Rollback 6 Ticks &amp; Replay</button>
       <button id="btn-reset" class="btn" disabled data-i18n="btnReset">Reset</button>
-      <button id="btn-rts" class="btn" disabled data-i18n="btnRts">Run 10,000-Unit RTS (2 ticks)</button>
       <span id="status-pill" class="pill warn" data-i18n="statusLoading">Loading krisix_sandbox.wasm…</span>
     </div>
 
     <div class="grid-layout">
       <section class="card">
         <h2>
-          <span data-i18n="arenaHeading">32-Agent Tactical Squad · 2.5D Influence Grid</span>
+          <span data-i18n="arenaHeading">12-Unit Tactical Squad · Live 2.5D Danger Field</span>
           <span class="sub" id="simd-label">SIMD: —</span>
         </h2>
-        <canvas id="arena" width="468" height="468" aria-label="2.5D Influence Grid and Tactical Squad Canvas"></canvas>
+
+        <div class="mode-bar" role="group" aria-label="Canvas interaction mode">
+          <button id="mode-inspect" class="mode-btn active" type="button" data-i18n="modeInspect">Inspect Unit</button>
+          <button id="mode-flare" class="mode-btn" type="button" data-i18n="modeFlare">Drop Threat Flare</button>
+          <button id="mode-wall" class="mode-btn" type="button" data-i18n="modeWall">Toggle Wall</button>
+        </div>
+        <div id="canvas-hint" class="canvas-hint"></div>
+
+        <canvas id="arena" width="488" height="488" aria-label="Interactive Tactical Squad and 2.5D Danger Heatmap"></canvas>
+
         <div class="legend">
-          <span class="legend-item"><span class="swatch" style="background:#f59e0b"></span><span data-i18n="legHeat">Influence Field</span></span>
+          <span class="legend-item"><span class="swatch round" style="background:#f85149"></span><span data-i18n="legDrone">Enemy Threat Drone</span></span>
+          <span class="legend-item"><span class="swatch" style="background:#f59e0b"></span><span data-i18n="legHeat">Danger Field</span></span>
           <span class="legend-item"><span class="swatch" style="background:#334155;border:1px solid #64748b"></span><span data-i18n="legWall">Wall (0 Leakage)</span></span>
-          <span class="legend-item"><span class="swatch" style="background:#38bdf8"></span><span data-i18n="legCover">Exclusive Cover Lease (C1–C4)</span></span>
-          <span class="legend-item"><span class="swatch" style="background:#2ea043"></span><span data-i18n="legSuppress">Suppressing Agent</span></span>
-          <span class="legend-item"><span class="swatch" style="background:#64748b"></span><span data-i18n="legIdle">Waiting Agent</span></span>
+          <span class="legend-item"><span class="swatch round" style="background:#38bdf8"></span><span data-i18n="legCover">Take Cover (C1–C4 Cap=1)</span></span>
+          <span class="legend-item"><span class="swatch round" style="background:#f59e0b"></span><span data-i18n="legRetreat">Retreat Downhill</span></span>
+          <span class="legend-item"><span class="swatch round" style="background:#64748b"></span><span data-i18n="legPatrol">Patrol Flank</span></span>
+          <span class="legend-item"><span class="swatch round" style="background:#f472b6"></span><span data-i18n="legMed">2-Handed Medkit (0b11)</span></span>
+          <span class="legend-item"><span class="swatch" style="background:#3fb950"></span><span data-i18n="legFire">Ch1 Suppress Fire</span></span>
         </div>
       </section>
 
       <div class="stack">
         <section class="card">
           <h2>
-            <span data-i18n="telemetryHeading">Canonical State &amp; Cross-ISA Parity</span>
-            <span class="sub" id="step-ms">—</span>
+            <span id="unit-heading">Unit #1 — Live IAUS Decision Breakdown</span>
+            <span class="sub" id="unit-pos">pos=(—, —)</span>
           </h2>
-          <div class="stats">
-            <div class="stat"><div class="label" data-i18n="statTick">Tick</div><div class="val" id="m-tick">0</div></div>
-            <div class="stat"><div class="label" data-i18n="statAgents">Agents</div><div class="val" id="m-agents">0</div></div>
-            <div class="stat"><div class="label" data-i18n="statLeases">Cover Leases</div><div class="val" id="m-leases">0</div></div>
-            <div class="stat"><div class="label" data-i18n="statEvents">Intent Events</div><div class="val" id="m-events">0</div></div>
+          <div class="inspector-grid">
+            <div class="kv">
+              <div class="k" data-i18n="lblCh0">Channel 0 (Position / Movement)</div>
+              <div class="v" id="u-ch0">—</div>
+            </div>
+            <div class="kv">
+              <div class="k" data-i18n="lblCh1">Channel 1 (Weapon — Orthogonal)</div>
+              <div class="v" id="u-ch1">—</div>
+            </div>
+            <div class="kv">
+              <div class="k" data-i18n="lblMask">Active ResourceMask</div>
+              <div class="mask-pills" id="u-mask"></div>
+            </div>
+            <div class="kv">
+              <div class="k" data-i18n="lblDanger">Sampled Local Danger (Grid)</div>
+              <div class="v mono" id="u-danger">0.00</div>
+            </div>
           </div>
-          <div id="parity-banner" class="parity-banner" data-i18n="parityIdle">
-            Step to Tick 6 (or click "Verify Tick 6 Parity") to compare live WASM digests against locked native AVX2 / NEON hashes.
-          </div>
-          <div class="digest-box">
-            <div class="digest-row"><span class="k">Core BLAKE3</span><span class="v" id="d-core">—</span></div>
-            <div class="digest-row"><span class="k">Grid BLAKE3</span><span class="v" id="d-grid">—</span></div>
-          </div>
-          <div id="rts-box" class="rts-result" data-i18n="rtsIdle">
-            10,000-unit RTS benchmark ready — click "Run 10,000-Unit RTS (2 ticks)" to measure live browser throughput and parity.
-          </div>
+
+          <div class="score-list" id="u-scores"></div>
+          <div class="why-note" id="u-why">—</div>
         </section>
 
         <section class="card">
           <h2>
-            <span data-i18n="traceHeading">Hydrated Trace &amp; Intent Inspector</span>
-            <span class="sub" data-i18n="traceSub">DebugSymbolTable · TraceOff == TraceOn</span>
+            <span data-i18n="detHeading">Rollback Proof, Cross-ISA Parity &amp; 10k Stress</span>
+            <span class="sub" id="step-ms">—</span>
           </h2>
-          <pre id="trace-log"></pre>
+
+          <div class="stats">
+            <div class="stat"><div class="label" data-i18n="statTick">Tick</div><div class="val" id="m-tick">0</div></div>
+            <div class="stat"><div class="label" data-i18n="statUnits">Units</div><div class="val" id="m-agents">12</div></div>
+            <div class="stat"><div class="label" data-i18n="statLeases">Cover Leases</div><div class="val" id="m-leases">0 / 4</div></div>
+            <div class="stat"><div class="label" data-i18n="statEvents">Intent Edges</div><div class="val" id="m-events">0</div></div>
+          </div>
+
+          <div id="parity-banner" class="banner"></div>
+
+          <div class="digest-box">
+            <div class="digest-row"><span class="k">Core BLAKE3</span><span class="v" id="d-core">—</span></div>
+            <div class="digest-row"><span class="k">Grid BLAKE3</span><span class="v" id="d-grid">—</span></div>
+          </div>
+
+          <div class="rts-row">
+            <button id="btn-verify12" class="btn green" disabled data-i18n="btnVerify12">Verify Tick 12 Cross-ISA Parity</button>
+            <button id="btn-rts" class="btn" disabled data-i18n="btnRts">Run 10,000-Unit RTS (2 ticks)</button>
+          </div>
+          <div id="rts-box" class="rts-result" data-i18n="rtsIdle"></div>
+
+          <details style="margin-top: 10px;">
+            <summary data-i18n="traceToggle">Raw Hydrated Trace &amp; Intent Log (DebugSymbolTable · TraceOff == TraceOn)</summary>
+            <pre id="trace-log"></pre>
+          </details>
         </section>
       </div>
     </div>
@@ -317,90 +469,182 @@
   <script type="module">
     const I18N = {
       en: {
-        pageTitle: "Krisix — Deterministic Game AI WASM SIMD128 Sandbox",
-        title: "Krisix — Deterministic Game AI WASM SIMD128 Sandbox",
-        subtitle: "Runs the real <code>krisix</code> + <code>krisix-spatial</code> + <code>krisix-cook</code> Rust crates compiled to <code>wasm32-unknown-unknown +simd128</code> directly in your browser, verifying bit-exact canonical BLAKE3 parity against native x86_64 AVX2 and ARM64 NEON builds.",
+        pageTitle: "Krisix — Interactive Deterministic Game AI Sandbox (WASM SIMD128)",
+        title: "Krisix — Interactive Deterministic Game AI Sandbox",
+        subtitle: "Real Rust <code>krisix</code> + <code>krisix-spatial</code> + <code>krisix-cook</code> running in-browser via <code>wasm32-unknown-unknown +simd128</code> with bit-exact native AVX2/NEON parity.",
+        storyHtml: "<strong>What you're watching:</strong> The red <strong>Threat Drone</strong> patrols the block and stamps real danger heat into a 2.5D <code>ChunkedGridField</code> (walls block diffusion with <strong>zero leakage</strong>). All 12 units sample live heat: winners of exclusive <code>QuotaPool</code> cover slots <code>C1–C4</code> (cap = 1) move along cyan tethers; denied units under high heat retreat downhill; extreme heat spikes trigger 2-handed <code>EmergencyMed</code> (<code>ResourceMask 0b11</code>, preempting both movement &amp; weapon); orthogonal Channel 1 fires green suppression tracers.",
         linkReadme: "README",
         linkGuide: "Host Guide",
         readmeUrl: "https://github.com/Latias94/krisix/blob/main/README.md",
         guideUrl: "https://github.com/Latias94/krisix/blob/main/docs/host-integration.md",
         btnPlay: "Play",
         btnPause: "Pause",
-        btnStep: "Step +1 Tick",
-        btnVerify6: "Verify Tick 6 Parity",
+        btnStep: "Step +1",
+        btnRollback: "⏪ Rollback 6 Ticks & Replay",
         btnReset: "Reset",
+        btnVerify12: "Verify Tick 12 Cross-ISA Parity",
         btnRts: "Run 10,000-Unit RTS (2 ticks)",
         statusLoading: "Loading krisix_sandbox.wasm…",
         statusReady: "WASM Ready",
         statusError: "Load Failed",
-        arenaHeading: "32-Agent Tactical Squad · 2.5D Influence Grid",
-        legHeat: "Influence Field",
+        arenaHeading: "12-Unit Tactical Squad · Live 2.5D Danger Field",
+        modeInspect: "Inspect Unit",
+        modeFlare: "Drop Threat Flare",
+        modeWall: "Toggle Wall",
+        hintInspect: "Click any unit (#1–#12) on the map to see its real-time IAUS scores and why it chose its action.",
+        hintFlare: "Click any open tile to drop a danger flare — watch heat flow around walls and units scramble or pop 2-handed Medkit!",
+        hintWall: "Click any non-cover tile to toggle a zero-leakage Neumann wall barricade live.",
+        legDrone: "Threat Drone",
+        legHeat: "Danger Field",
         legWall: "Wall (0 Leakage)",
-        legCover: "Exclusive Cover Lease (C1–C4)",
-        legSuppress: "Suppressing Agent",
-        legIdle: "Waiting Agent",
-        telemetryHeading: "Canonical State & Cross-ISA Parity",
+        legCover: "Take Cover (Cap=1)",
+        legRetreat: "Retreat Downhill",
+        legPatrol: "Patrol Flank",
+        legMed: "2-Handed Medkit (0b11)",
+        legFire: "Ch1 Suppress Fire",
+        lblCh0: "Channel 0 (Position / Movement)",
+        lblCh1: "Channel 1 (Weapon — Orthogonal)",
+        lblMask: "Active ResourceMask",
+        lblDanger: "Sampled Local Danger (Grid)",
+        bitMove: "Bit0 Move",
+        bitWeapon: "Bit1 Weapon",
+        bitBoth: "0b11 Locked Both",
+        unitHeading: (id) => `Unit #${id} — Live IAUS Decision Breakdown`,
+        actNames: {
+          0: "Idle",
+          1: "Take Cover",
+          2: "Retreat from Danger",
+          3: "Patrol Flank",
+          4: "Emergency Medkit (2-Handed!)",
+          5: "Suppress Fire",
+          6: "Hold / Overwatch",
+        },
+        ch0CoverLabel: (slot, rem) => `Take Cover C${slot} (lease ${rem}t left)`,
+        ch1Preempted: "Preempted by 2-Handed 0b11",
+        coverBarLabel: (s) => `Cover C${s} IAUS Score`,
+        tagOwnedBySelf: "LEASED BY THIS UNIT ✓",
+        tagHeldByOther: (owner) => `QUOTA FULL (Held by #${owner})`,
+        tagOpen: "Available",
+        whyCover: (id, slot, rem, danger) => `Unit #${id} sampled local danger ${danger} and won exclusive QuotaPool lease on Cover C${slot} (${rem} ticks left) with hysteresis protection against thrashing.`,
+        whyMed: (id, danger) => `CRITICAL DANGER (${danger} ≥ 0.70)! Unit #${id} triggered priority-14 EmergencyMed with indivisible ResourceMask(0b11), atomically preempting BOTH movement (Ch0) and weapon (Ch1).`,
+        whyRetreat: (id, danger, occupied) =>
+          Number(danger) < 0.05
+            ? `Unit #${id} just stepped downhill into a calm cell (local danger ${danger}); hysteresis keeps Retreat active so it does not thrash back into the heat zone.`
+            : occupied >= 4
+              ? `Unit #${id} is under danger (${danger}) while all 4 exclusive cover slots (C1–C4) are held by higher-scoring teammates — retreating downhill along the negative ChunkedGridField gradient.`
+              : `Unit #${id} is under danger (${danger}): the safest cover slots are held by higher-scoring teammates and remaining open cover scores lower than retreating downhill along the negative ChunkedGridField gradient.`,
+        whyPatrol: (id, danger, occupied) =>
+          occupied >= 4
+            ? `Local danger is calm (${danger}) and all 4 cover slots are defended by teammates closer to the threat — Unit #${id} patrols its assigned flank sector.`
+            : `Local danger is calm (${danger}) and nearby safe cover is already defended — Unit #${id} patrols its assigned flank sector.`,
+        detHeading: "Rollback Proof, Cross-ISA Parity & 10k Stress",
         statTick: "Tick",
-        statAgents: "Agents",
+        statUnits: "Units",
         statLeases: "Cover Leases",
-        statEvents: "Intent Events",
-        parityIdle: "Step to Tick 6 (or click \"Verify Tick 6 Parity\") to compare live WASM digests against locked native AVX2 / NEON hashes.",
-        parityMatch: (c, g) => `BIT-EXACT CROSS-ISA PARITY MATCH ✓ (Tick 6)\nWASM == Native AVX2 / NEON | Core=${c} | Grid=${g}`,
-        parityMismatch: (gotC, expC, gotG, expG) => `PARITY MISMATCH ✗ (Tick 6)\nCore got=${gotC} expected=${expC}\nGrid got=${gotG} expected=${expG}`,
-        parityRunning: (t) => `Tick ${t} live — deterministic state advancing cleanly. Jump to Tick 6 anytime to check locked cross-ISA hashes.`,
-        rtsIdle: "10,000-unit RTS benchmark ready — click \"Run 10,000-Unit RTS (2 ticks)\" to measure live browser throughput and parity.",
-        rtsDone: (ms, got, exp, ok) => `[10,000-Unit RTS · 2 ticks]\nwall_time = ${ms} ms (${(ms / 2).toFixed(2)} ms/tick)\ncore_digest_prefix = ${got}\nnative_reference   = ${exp} → ${ok ? "MATCH ✓" : "MISMATCH ✗"}`,
-        traceHeading: "Hydrated Trace & Intent Inspector",
-        traceSub: "DebugSymbolTable · TraceOff == TraceOn",
-        traceEmpty: "(Tick 0 initialized — click Play or Step +1 Tick to inspect hydrated events.)",
-        loadHttpErr: (status) => `Failed to fetch ./krisix_sandbox.wasm (HTTP ${status}). Build the WASM module and serve this folder over HTTP.`,
-        loadNetErr: (msg) => `WASM module not loaded: ${msg}`,
-        arenaAria: "2.5D Influence Grid and Tactical Squad Canvas",
+        statEvents: "Intent Edges",
+        parityIdle: "Click \"Rollback 6 Ticks & Replay\" to test real Tile-CoW joint restore, or click \"Verify Tick 12 Cross-ISA Parity\" to compare WASM128 vs native AVX2/NEON.",
+        parityRbOk: (from, to) => `LIVE TILE-COW ROLLBACK & REPLAY BIT-EXACT ✓\nRewound Tick ${from} → ${to} (KrisixSnapshot + GridSnapshot) and replayed cleanly: Core & Grid BLAKE3 100% identical!`,
+        parityRbErr: (from, to) => `ROLLBACK MISMATCH ✗ (${from} → ${to})`,
+        parityTick12Ok: (c, g) => `CROSS-ISA PARITY MATCH ✓ (Tick 12)\nBrowser Wasm128 == Native AVX2 / NEON | Core=${c} | Grid=${g}`,
+        parityTick12Err: (gc, ec, gg, eg) => `CROSS-ISA MISMATCH ✗\nCore got=${gc} exp=${ec} | Grid got=${gg} exp=${eg}`,
+        rtsIdle: "Click \"Run 10,000-Unit RTS (2 ticks)\" to benchmark 10,000 agents in-browser and verify bit-exact parity.",
+        rtsDone: (ms, got, exp, ok) => `[10,000-Unit RTS · 2 ticks] ${ms} ms (${(ms / 2).toFixed(2)} ms/tick)\ncore_digest = ${got} | native_ref = ${exp} → ${ok ? "MATCH ✓" : "MISMATCH ✗"}`,
+        traceToggle: "Raw Hydrated Trace & Intent Log (DebugSymbolTable · TraceOff == TraceOn)",
+        traceEmpty: "(Step simulation to inspect hydrated intent events.)",
         fmtStepMs: (ms) => `${ms} ms/tick`,
         fmtBatchMs: (n, ms) => `${n} ticks in ${ms} ms`,
+        loadHttpErr: (st) => `Failed to fetch ./krisix_sandbox.wasm (HTTP ${st}).`,
+        arenaAria: "Interactive Tactical Squad and 2.5D Danger Heatmap",
+        droneLbl: "THREAT",
       },
       zh: {
-        pageTitle: "Krisix — 确定性游戏 AI WASM SIMD128 在线沙盒",
-        title: "Krisix — 确定性游戏 AI WASM SIMD128 在线沙盒",
-        subtitle: "在浏览器内直接运行由 <code>krisix</code> + <code>krisix-spatial</code> + <code>krisix-cook</code> 编译生成的 <code>wasm32-unknown-unknown +simd128</code> 真实内核，实时校验与原生 x86_64 AVX2 / ARM64 NEON 的逐比特 BLAKE3 状态一致性。",
+        pageTitle: "Krisix — 交互式确定性游戏 AI 在线沙盒（WASM SIMD128）",
+        title: "Krisix — 交互式确定性游戏 AI 在线沙盒",
+        subtitle: "在浏览器内直接运行由 Rust <code>krisix</code> + <code>krisix-spatial</code> + <code>krisix-cook</code> 编译生成的 <code>wasm32-unknown-unknown +simd128</code> 内核，与原生 x86_64 AVX2 / ARM64 NEON 逐比特一致。",
+        storyHtml: "<strong>你正在看什么？</strong> 红色 <strong>敌方威胁无人机</strong> 绕街区巡逻，实时向真实 2.5D <code>ChunkedGridField</code> 空间场释放危险热力（遇灰色掩体墙<strong>严格零穿透</strong>）。12 名友军小队单位通过 <code>WorldView</code> 实时采样脚下危险度：抢到独占 <code>QuotaPool</code>（容量=1）掩体位 <code>C1–C4</code> 的单位带蓝线奔向掩体；被配额拒收的高危单位沿热力负梯度撤离；极端危险触发<strong>双手互斥急救</strong>（<code>ResourceMask 0b11</code>，原子抢占移动+武器双通道）；正交通道 1 同步输出绿色压制火力。",
         linkReadme: "中文文档",
         linkGuide: "宿主接入指南",
         readmeUrl: "https://github.com/Latias94/krisix/blob/main/README.zh-CN.md",
         guideUrl: "https://github.com/Latias94/krisix/blob/main/docs/host-integration.zh-CN.md",
         btnPlay: "播放",
         btnPause: "暂停",
-        btnStep: "单步 +1 帧",
-        btnVerify6: "校验第 6 帧一致性",
+        btnStep: "单步 +1",
+        btnRollback: "⏪ 回滚 6 帧并重演",
         btnReset: "重置",
+        btnVerify12: "校验第 12 帧跨平台一致性",
         btnRts: "运行 10,000 单位 RTS（2 帧）",
         statusLoading: "正在加载 krisix_sandbox.wasm…",
         statusReady: "WASM 已就绪",
         statusError: "加载失败",
-        arenaHeading: "32 人战术小队 · 2.5D 影响力场",
-        legHeat: "影响力场热力",
+        arenaHeading: "12 人战术小队 · 实时 2.5D 危险热力场",
+        modeInspect: "点击选中单位",
+        modeFlare: "点击空投威胁热斑",
+        modeWall: "点击开关掩体墙",
+        hintInspect: "点击地图上任意单位（#1–#12），右侧实时拆解它的 IAUS 评分与决策原因。",
+        hintFlare: "点击任意空地空投威胁热点：亲眼看热力绕墙扩散（绝不穿墙），附近单位立即抢掩体、撤离或触发双手急救！",
+        hintWall: "点击任意非掩体格即可实时修建/拆除零穿透 Neumann 掩体墙。",
+        legDrone: "敌方威胁无人机",
+        legHeat: "危险热力场",
         legWall: "掩体墙（零穿透）",
-        legCover: "独占掩体租约（C1–C4）",
-        legSuppress: "火力压制中",
-        legIdle: "待命单位",
-        telemetryHeading: "规范状态摘要与跨指令集一致性",
+        legCover: "占领掩体（容量=1）",
+        legRetreat: "沿梯度撤离",
+        legPatrol: "侧翼巡逻",
+        legMed: "双手急救（0b11）",
+        legFire: "通道1 压制开火",
+        lblCh0: "通道 0（走位 / 战术位置）",
+        lblCh1: "通道 1（武器 — 正交并行）",
+        lblMask: "活跃资源掩码（ResourceMask）",
+        lblDanger: "实时采样脚下危险度（空间场）",
+        bitMove: "位0 移动",
+        bitWeapon: "位1 武器",
+        bitBoth: "0b11 双手独占",
+        unitHeading: (id) => `单位 #${id} — 实时 IAUS 决策透视`,
+        actNames: {
+          0: "待命",
+          1: "占领掩体",
+          2: "沿危险梯度撤离",
+          3: "侧翼巡逻",
+          4: "双手紧急急救（抢占双通道！）",
+          5: "火力压制开火",
+          6: "警戒持枪",
+        },
+        ch0CoverLabel: (slot, rem) => `占领掩体 C${slot}（独占租约剩 ${rem} 帧）`,
+        ch1Preempted: "被双手动作 0b11 原子抢占",
+        coverBarLabel: (s) => `掩体 C${s} 综合效用分`,
+        tagOwnedBySelf: "已由本单位独占租用 ✓",
+        tagHeldByOther: (owner) => `配额已满（#${owner} 独占中）`,
+        tagOpen: "空闲可抢",
+        whyCover: (id, slot, rem, danger) => `单位 #${id} 采样脚下危险度 ${danger}，在独占配额池 QuotaPool 中赢得掩体 C${slot} 租约（剩余 ${rem} 帧），并受迟滞（Hysteresis）保护防止来回抖动。`,
+        whyMed: (id, danger) => `极高危险警报（${danger} ≥ 0.70）！单位 #${id} 触发优先级 14 的双手急救（ResourceMask 0b11），原子同时抢占通道 0 走位与通道 1 武器。`,
+        whyRetreat: (id, danger, occupied) =>
+          Number(danger) < 0.05
+            ? `单位 #${id} 刚沿危险场负梯度脱离热区（当前格危险度 ${danger}），迟滞保护（Hysteresis）维持撤离状态防止在边界来回抖动。`
+            : occupied >= 4
+              ? `单位 #${id} 处于高危区（${danger}），且 4 个独占掩体均已被更高分队友占满——正沿 ChunkedGridField 危险场负梯度向安全区撤离。`
+              : `单位 #${id} 处于高危区（${danger}）：高分安全掩体已被队友占满，剩余空掩体因靠近威胁或距离过远导致效用分低于直接撤离——正沿 ChunkedGridField 危险场负梯度向安全区撤离。`,
+        whyPatrol: (id, danger, occupied) =>
+          occupied >= 4
+            ? `脚下环境安全（危险度 ${danger}），4 个掩体正由更靠近威胁的队友防守——单位 #${id} 在责任侧翼巡逻警戒。`
+            : `脚下环境安全（危险度 ${danger}），周围更优掩体已有队友防守——单位 #${id} 在责任侧翼巡逻警戒。`,
+        detHeading: "真实回滚验证、跨指令集一致性与 10k 压测",
         statTick: "当前帧",
-        statAgents: "存活单位",
+        statUnits: "存活单位",
         statLeases: "掩体租约",
         statEvents: "意图事件",
-        parityIdle: "步进至第 6 帧（或点击「校验第 6 帧一致性」），将实时 WASM 哈希与锁定的原生 AVX2 / NEON 摘要逐比特比对。",
-        parityMatch: (c, g) => `跨指令集逐比特一致性通过 ✓（第 6 帧）\nWASM == 原生 AVX2 / NEON | Core=${c} | Grid=${g}`,
-        parityMismatch: (gotC, expC, gotG, expG) => `一致性不匹配 ✗（第 6 帧）\nCore 实际=${gotC} 期望=${expC}\nGrid 实际=${gotG} 期望=${expG}`,
-        parityRunning: (t) => `当前第 ${t} 帧实时推进中；可随时点击「校验第 6 帧一致性」验证锁定跨平台摘要。`,
-        rtsIdle: "10,000 单位 RTS 压力测试已就绪 — 点击「运行 10,000 单位 RTS（2 帧）」实测浏览器吞吐与逐比特一致性。",
-        rtsDone: (ms, got, exp, ok) => `[10,000 单位 RTS · 2 帧]\n耗时 = ${ms} ms（约 ${(ms / 2).toFixed(2)} ms/帧）\ncore_digest_prefix = ${got}\n原生参考摘要       = ${exp} → ${ok ? "一致 ✓" : "不匹配 ✗"}`,
-        traceHeading: "符号水合 Trace 与意图检查器",
-        traceSub: "DebugSymbolTable · TraceOff == TraceOn",
-        traceEmpty: "（已初始化至第 0 帧 — 点击「播放」或「单步 +1 帧」查看水合后的决策日志。）",
-        loadHttpErr: (status) => `无法加载 ./krisix_sandbox.wasm（HTTP ${status}）。请先编译 WASM 模块并通过 HTTP 服务访问本目录。`,
-        loadNetErr: (msg) => `WASM 模块未能加载：${msg}`,
-        arenaAria: "2.5D 影响力场与 32 人战术小队实时画布",
+        parityIdle: "点击「回滚 6 帧并重演」亲测真实 Tile-CoW 联合快照恢复，或点击「校验第 12 帧跨平台一致性」比对浏览器与原生 AVX2/NEON 摘要。",
+        parityRbOk: (from, to) => `真实 Tile-CoW 回滚并重演逐比特一致 ✓\n已从第 ${from} 帧联合回退至第 ${to} 帧（KrisixSnapshot + GridSnapshot）并完整重演：Core 与 Grid 的 BLAKE3 摘要 100% 一致！`,
+        parityRbErr: (from, to) => `回滚重演不匹配 ✗（${from} → ${to}）`,
+        parityTick12Ok: (c, g) => `跨指令集逐比特一致性通过 ✓（第 12 帧）\n浏览器 Wasm128 == 原生 AVX2 / NEON | Core=${c} | Grid=${g}`,
+        parityTick12Err: (gc, ec, gg, eg) => `跨指令集不一致 ✗\nCore 实际=${gc} 期望=${ec} | Grid 实际=${gg} 期望=${eg}`,
+        rtsIdle: "点击「运行 10,000 单位 RTS（2 帧）」实测浏览器内 1 万单位决策吞吐与原生一致性。",
+        rtsDone: (ms, got, exp, ok) => `[10,000 单位 RTS · 2 帧] 耗时 ${ms} ms（约 ${(ms / 2).toFixed(2)} ms/帧）\ncore_digest = ${got} | 原生参考 = ${exp} → ${ok ? "一致 ✓" : "不匹配 ✗"}`,
+        traceToggle: "查看底层符号水合 Trace 与意图日志（DebugSymbolTable · TraceOff == TraceOn）",
+        traceEmpty: "（推进仿真帧后可查看水合后的原始意图事件。）",
         fmtStepMs: (ms) => `${ms} ms/帧`,
         fmtBatchMs: (n, ms) => `${n} 帧耗时 ${ms} ms`,
+        loadHttpErr: (st) => `无法加载 ./krisix_sandbox.wasm（HTTP ${st}）。`,
+        arenaAria: "交互式 12 人战术小队与 2.5D 危险热力场画布",
+        droneLbl: "威胁源",
       }
     };
 
@@ -411,6 +655,7 @@
       { slot: 3, x: 5.5, y: 10.5, label: "C3" },
       { slot: 4, x: 10.5, y: 10.5, label: "C4" },
     ];
+    const UNIT_STRIDE = 13;
 
     function detectLang() {
       const q = new URLSearchParams(window.location.search).get("lang");
@@ -427,6 +672,9 @@
     let wasm = null;
     let playing = false;
     let timerId = null;
+    let clickMode = "inspect"; // "inspect" | "flare" | "wall"
+    let selectedUnitId = 1;
+    let verifiedTick12 = false;
     let lastRts = null;
     let lastTiming = null;
     let loadErrorMsg = null;
@@ -434,6 +682,28 @@
     const el = (id) => document.getElementById(id);
     const canvas = el("arena");
     const ctx = canvas.getContext("2d");
+
+    const fmtU64 = (v) => "0x" + BigInt.asUintN(64, v).toString(16).padStart(16, "0");
+    const bytesToHex = (arr) => Array.from(arr, (b) => b.toString(16).padStart(2, "0")).join("");
+    const lePrefixU64 = (bytes) => {
+      let v = 0n;
+      for (let i = 0; i < 8; i++) v |= BigInt(bytes[i]) << BigInt(i * 8);
+      return v;
+    };
+
+    function setClickMode(mode) {
+      clickMode = mode;
+      el("mode-inspect").classList.toggle("active", mode === "inspect");
+      el("mode-flare").classList.toggle("active", mode === "flare");
+      el("mode-wall").classList.toggle("active", mode === "wall");
+      const t = I18N[lang];
+      el("canvas-hint").textContent =
+        mode === "inspect" ? t.hintInspect : mode === "flare" ? t.hintFlare : t.hintWall;
+    }
+
+    el("mode-inspect").onclick = () => setClickMode("inspect");
+    el("mode-flare").onclick = () => setClickMode("flare");
+    el("mode-wall").onclick = () => setClickMode("wall");
 
     function applyI18n() {
       const t = I18N[lang];
@@ -447,14 +717,15 @@
 
       for (const node of document.querySelectorAll("[data-i18n]")) {
         const key = node.getAttribute("data-i18n");
-        if (key === "subtitle") {
-          node.innerHTML = t.subtitle;
+        if (key === "subtitle" || key === "storyHtml") {
+          node.innerHTML = t[key];
         } else if (key === "btnPlay") {
           node.textContent = playing ? t.btnPause : t.btnPlay;
         } else if (typeof t[key] === "string") {
           node.textContent = t[key];
         }
       }
+      setClickMode(clickMode);
       if (wasm) {
         const backend = BACKEND_NAMES[wasm.krisix_wasm_simd_backend_id()] || "Unknown";
         el("status-pill").textContent = `${t.statusReady} · ${backend}`;
@@ -468,17 +739,24 @@
     el("lang-en").onclick = () => { lang = "en"; try { localStorage.setItem("krisix_lang", "en"); } catch (_) {} applyI18n(); };
     el("lang-zh").onclick = () => { lang = "zh"; try { localStorage.setItem("krisix_lang", "zh"); } catch (_) {} applyI18n(); };
 
-    const fmtU64 = (v) => "0x" + BigInt.asUintN(64, v).toString(16).padStart(16, "0");
-    const bytesToHex = (arr) => Array.from(arr, (b) => b.toString(16).padStart(2, "0")).join("");
-    const lePrefixU64 = (bytes) => {
-      let v = 0n;
-      for (let i = 0; i < 8; i++) v |= BigInt(bytes[i]) << BigInt(i * 8);
-      return v;
-    };
+    function readState() {
+      const mem = wasm.memory.buffer;
+      const dim = wasm.krisix_wasm_grid_dim();
+      const cells = new Float32Array(mem, wasm.krisix_wasm_grid_cells_ptr(), dim * dim);
+      const walls = new Uint8Array(mem, wasm.krisix_wasm_grid_walls_ptr(), dim * dim);
+      const nUnits = wasm.krisix_wasm_unit_count();
+      const units = new Uint32Array(mem, wasm.krisix_wasm_units_ptr(), nUnits * UNIT_STRIDE);
+      const summary = new Uint32Array(mem, wasm.krisix_wasm_summary_ptr(), 9);
+      const coreBytes = new Uint8Array(mem, wasm.krisix_wasm_core_digest_ptr(), 32);
+      const gridBytes = new Uint8Array(mem, wasm.krisix_wasm_grid_digest_ptr(), 32);
+      const traceLen = wasm.krisix_wasm_trace_len();
+      const traceStr = new TextDecoder().decode(new Uint8Array(mem, wasm.krisix_wasm_trace_ptr(), traceLen)).trim();
+      return { dim, cells, walls, nUnits, units, summary, coreBytes, gridBytes, traceStr };
+    }
 
-    function drawArena(dim, cells, walls, agents) {
+    function drawArena(st) {
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      const cssW = canvas.clientWidth || 468;
+      const cssW = canvas.clientWidth || 488;
       const targetPx = Math.round(cssW * dpr);
       if (canvas.width !== targetPx || canvas.height !== targetPx) {
         canvas.width = targetPx;
@@ -487,148 +765,308 @@
       ctx.save();
       ctx.scale(dpr, dpr);
       const size = cssW;
-      const cellPx = size / dim;
+      const cellPx = size / st.dim;
 
-      ctx.fillStyle = "#0a0d12";
+      ctx.fillStyle = "#090c11";
       ctx.fillRect(0, 0, size, size);
 
-      // 1. Influence heatmap & zero-leakage walls.
-      let maxVal = 0.001;
-      for (let i = 0; i < cells.length; i++) {
-        if (cells[i] > maxVal) maxVal = cells[i];
-      }
-      for (let gy = 0; gy < dim; gy++) {
-        for (let gx = 0; gx < dim; gx++) {
-          const idx = gy * dim + gx;
+      // 1. Danger heatmap & zero-leakage barricade walls.
+      let maxVal = 3.0;
+      for (let i = 0; i < st.cells.length; i++) if (st.cells[i] > maxVal) maxVal = st.cells[i];
+      for (let gy = 0; gy < st.dim; gy++) {
+        for (let gx = 0; gx < st.dim; gx++) {
+          const idx = gy * st.dim + gx;
           const x = gx * cellPx;
           const y = gy * cellPx;
-          if (walls[idx] === 0) {
+          if (st.walls[idx] === 0) {
             ctx.fillStyle = "#263244";
             ctx.fillRect(x + 0.5, y + 0.5, cellPx - 1, cellPx - 1);
-            ctx.strokeStyle = "#475569";
+            ctx.strokeStyle = "#52637c";
             ctx.lineWidth = 1;
             ctx.beginPath();
             ctx.moveTo(x + 3, y + 3);
             ctx.lineTo(x + cellPx - 3, y + cellPx - 3);
             ctx.stroke();
           } else {
-            const norm = Math.min(1, Math.pow(cells[idx] / Math.max(maxVal, 1.5), 0.65));
-            if (norm > 0.01) {
-              const r = Math.round(18 + norm * 227);
-              const g = Math.round(28 + norm * 124);
-              const b = Math.round(42 + (1 - norm) * 28);
-              ctx.fillStyle = `rgba(${r},${g},${b},${0.18 + norm * 0.72})`;
+            const norm = Math.min(1, Math.pow(st.cells[idx] / maxVal, 0.65));
+            if (norm > 0.015) {
+              const r = Math.round(160 + norm * 92);
+              const g = Math.round(70 + (1 - norm) * 85);
+              const b = Math.round(24 + (1 - norm) * 20);
+              ctx.fillStyle = `rgba(${r},${g},${b},${0.16 + norm * 0.68})`;
               ctx.fillRect(x + 0.5, y + 0.5, cellPx - 1, cellPx - 1);
             }
           }
-          ctx.strokeStyle = "rgba(148, 163, 184, 0.08)";
+          ctx.strokeStyle = "rgba(148, 163, 184, 0.07)";
           ctx.lineWidth = 1;
           ctx.strokeRect(x, y, cellPx, cellPx);
         }
       }
 
-      // 2. Exclusive cover slots (C1..C4) + owner lookup.
+      // Build cover owner map & drone pixel position.
+      const droneX = (st.summary[4] / 1000) * cellPx;
+      const droneY = (st.summary[5] / 1000) * cellPx;
       const slotOwners = new Map();
-      for (let i = 0; i < agents.length; i += 4) {
-        const aid = agents[i];
-        const slot = agents[i + 2];
-        if (slot >= 1 && slot <= 4) slotOwners.set(slot, aid);
+      for (let i = 0; i < st.nUnits; i++) {
+        const base = i * UNIT_STRIDE;
+        const id = st.units[base];
+        const slot = st.units[base + 4];
+        const rem = st.units[base + 5];
+        if (slot >= 1 && slot <= 4) slotOwners.set(slot, { id, rem });
       }
 
+      // 2. Exclusive Cover Positions C1–C4 (rings drawn under units; labels drawn above rings).
       for (const c of COVER_POS) {
         const px = c.x * cellPx;
         const py = c.y * cellPx;
-        const owner = slotOwners.get(c.slot);
-        ctx.fillStyle = owner ? "rgba(56, 189, 248, 0.22)" : "rgba(56, 189, 248, 0.07)";
-        ctx.strokeStyle = owner ? "#38bdf8" : "rgba(56, 189, 248, 0.45)";
-        ctx.lineWidth = owner ? 2 : 1.25;
+        const lease = slotOwners.get(c.slot);
+        ctx.fillStyle = lease ? "rgba(56, 189, 248, 0.18)" : "rgba(56, 189, 248, 0.06)";
+        ctx.strokeStyle = lease ? "#38bdf8" : "rgba(56, 189, 248, 0.45)";
+        ctx.lineWidth = lease ? 2 : 1.25;
         ctx.beginPath();
-        ctx.arc(px, py, cellPx * 0.78, 0, Math.PI * 2);
+        ctx.arc(px, py, cellPx * 0.72, 0, Math.PI * 2);
         ctx.fill();
         ctx.stroke();
-        ctx.fillStyle = "#e0f2fe";
-        ctx.font = `600 ${Math.max(10, Math.round(cellPx * 0.36))}px var(--font-mono)`;
-        ctx.textAlign = "center";
-        ctx.textBaseline = "middle";
-        ctx.fillText(owner ? `${c.label}:#${owner}` : c.label, px, py);
       }
 
-      // 3. Render 32 tactical squad agents.
-      const count = agents.length / 4;
-      for (let i = 0; i < count; i++) {
-        const aid = agents[i * 4];
-        const ch0Act = agents[i * 4 + 1];
-        const ch0Slot = agents[i * 4 + 2];
-        const ch1Act = agents[i * 4 + 3];
+      // 3. Tactical lines: cyan cover tethers + green Ch1 suppression tracers.
+      for (let i = 0; i < st.nUnits; i++) {
+        const base = i * UNIT_STRIDE;
+        const ux = (st.units[base + 1] / 1000) * cellPx;
+        const uy = (st.units[base + 2] / 1000) * cellPx;
+        const ch0Act = st.units[base + 3];
+        const ch0Slot = st.units[base + 4];
+        const ch1Act = st.units[base + 6];
 
-        let ax, ay;
-        if (ch0Slot >= 1 && ch0Slot <= 4) {
+        if (ch0Act === 1 && ch0Slot >= 1 && ch0Slot <= 4) {
           const c = COVER_POS[ch0Slot - 1];
-          ax = (c.x + 0.55) * cellPx;
-          ay = (c.y - 0.55) * cellPx;
-        } else {
-          // Arrange remaining agents cleanly along northern and southern squad staging lines.
-          const row = i < 16 ? 1.15 : 14.35;
-          const col = 0.85 + (i % 16) * 0.92;
-          ax = col * cellPx;
-          ay = row * cellPx;
+          ctx.save();
+          ctx.strokeStyle = "rgba(56, 189, 248, 0.55)";
+          ctx.lineWidth = 1.5;
+          ctx.setLineDash([4, 3]);
+          ctx.beginPath();
+          ctx.moveTo(ux, uy);
+          ctx.lineTo(c.x * cellPx, c.y * cellPx);
+          ctx.stroke();
+          ctx.restore();
+        }
+        if (ch1Act === 5) {
+          ctx.save();
+          ctx.strokeStyle = "rgba(63, 185, 80, 0.35)";
+          ctx.lineWidth = 1.2;
+          ctx.setLineDash([3, 5]);
+          ctx.beginPath();
+          ctx.moveTo(ux, uy);
+          ctx.lineTo(droneX, droneY);
+          ctx.stroke();
+          ctx.restore();
+        }
+      }
+
+      // 4. Patrolling Enemy Threat Drone.
+      ctx.save();
+      ctx.fillStyle = "rgba(248, 81, 73, 0.18)";
+      ctx.beginPath();
+      ctx.arc(droneX, droneY, cellPx * 1.05, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = "#f85149";
+      ctx.strokeStyle = "#fff";
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.moveTo(droneX, droneY - cellPx * 0.42);
+      ctx.lineTo(droneX + cellPx * 0.42, droneY);
+      ctx.lineTo(droneX, droneY + cellPx * 0.42);
+      ctx.lineTo(droneX - cellPx * 0.42, droneY);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = "#ffdcd7";
+      ctx.font = `700 ${Math.max(9, Math.round(cellPx * 0.30))}px var(--font-sans)`;
+      ctx.textAlign = "center";
+      ctx.fillText(I18N[lang].droneLbl, droneX, droneY - cellPx * 0.62);
+      ctx.restore();
+
+      // 5. 12 Moving Squad Units with clear state color + ID label + selection halo.
+      for (let i = 0; i < st.nUnits; i++) {
+        const base = i * UNIT_STRIDE;
+        const id = st.units[base];
+        const ux = (st.units[base + 1] / 1000) * cellPx;
+        const uy = (st.units[base + 2] / 1000) * cellPx;
+        const ch0Act = st.units[base + 3];
+        const ch1Act = st.units[base + 6];
+        const isSel = id === selectedUnitId;
+
+        const bodyColor =
+          ch0Act === 4 ? "#f472b6" :
+          ch0Act === 1 ? "#38bdf8" :
+          ch0Act === 2 ? "#f59e0b" : "#64748b";
+
+        if (isSel) {
+          ctx.strokeStyle = "#ffffff";
+          ctx.lineWidth = 2.2;
+          ctx.beginPath();
+          ctx.arc(ux, uy, cellPx * 0.48, 0, Math.PI * 2);
+          ctx.stroke();
+        }
+        if (ch0Act === 4) {
+          ctx.strokeStyle = "#f472b6";
+          ctx.lineWidth = 1.8;
+          ctx.beginPath();
+          ctx.arc(ux, uy, cellPx * 0.44, 0, Math.PI * 2);
+          ctx.stroke();
+        } else if (ch1Act === 5) {
+          ctx.strokeStyle = "#3fb950";
+          ctx.lineWidth = 1.8;
+          ctx.beginPath();
+          ctx.arc(ux, uy, cellPx * 0.38, 0, Math.PI * 2);
+          ctx.stroke();
         }
 
-        const color = ch0Act > 0 ? "#38bdf8" : ch1Act > 0 ? "#2ea043" : "#64748b";
-        ctx.fillStyle = color;
+        ctx.fillStyle = bodyColor;
         ctx.beginPath();
-        ctx.arc(ax, ay, Math.max(4.5, cellPx * 0.22), 0, Math.PI * 2);
+        ctx.arc(ux, uy, Math.max(7.5, cellPx * 0.30), 0, Math.PI * 2);
         ctx.fill();
-        ctx.strokeStyle = "#0c0f14";
-        ctx.lineWidth = 1.2;
-        ctx.stroke();
+        ctx.fillStyle = "#080b10";
+        ctx.font = `700 ${Math.max(9, Math.round(cellPx * 0.30))}px var(--font-mono)`;
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText(ch0Act === 4 ? "+" : String(id), ux, uy + 0.5);
+      }
+
+      // 6. Cover labels drawn above rings (never occluded by units occupying the cover center).
+      ctx.save();
+      ctx.font = `650 ${Math.max(9.5, Math.round(cellPx * 0.31))}px var(--font-mono)`;
+      ctx.textAlign = "center";
+      ctx.textBaseline = "bottom";
+      for (const c of COVER_POS) {
+        const px = c.x * cellPx;
+        const py = c.y * cellPx - cellPx * 0.80;
+        const lease = slotOwners.get(c.slot);
+        const lbl = lease ? `${c.label}:#${lease.id}` : c.label;
+        ctx.lineWidth = 3;
+        ctx.strokeStyle = "rgba(9, 12, 17, 0.9)";
+        ctx.strokeText(lbl, px, py);
+        ctx.fillStyle = lease ? "#e0f2fe" : "#7dd3fc";
+        ctx.fillText(lbl, px, py);
       }
       ctx.restore();
+
+      ctx.restore();
+    }
+
+    function renderInspector(st) {
+      const t = I18N[lang];
+      const idx = Math.max(0, Math.min(st.nUnits - 1, selectedUnitId - 1));
+      const base = idx * UNIT_STRIDE;
+      const id = st.units[base];
+      const x = (st.units[base + 1] / 1000).toFixed(1);
+      const y = (st.units[base + 2] / 1000).toFixed(1);
+      const ch0Act = st.units[base + 3];
+      const ch0Slot = st.units[base + 4];
+      const ch0Rem = st.units[base + 5];
+      const ch1Act = st.units[base + 6];
+      const mask = st.units[base + 7];
+      const danger = (st.units[base + 8] / 1000).toFixed(2);
+      const cScores = [st.units[base + 9], st.units[base + 10], st.units[base + 11], st.units[base + 12]];
+
+      const slotOwners = new Map();
+      for (let i = 0; i < st.nUnits; i++) {
+        const b = i * UNIT_STRIDE;
+        if (st.units[b + 4] >= 1 && st.units[b + 4] <= 4) slotOwners.set(st.units[b + 4], st.units[b]);
+      }
+
+      el("unit-heading").textContent = t.unitHeading(id);
+      el("unit-pos").textContent = `pos=(${x}, ${y})`;
+      el("u-ch0").textContent =
+        ch0Act === 1 && ch0Slot >= 1 ? t.ch0CoverLabel(ch0Slot, ch0Rem) : (t.actNames[ch0Act] || "—");
+      el("u-ch1").textContent =
+        ch0Act === 4 ? t.ch1Preempted : (t.actNames[ch1Act] || "—");
+      el("u-danger").textContent = `${danger} / 1.00`;
+
+      const maskBox = el("u-mask");
+      maskBox.innerHTML = "";
+      if (ch0Act === 4) {
+        const p = document.createElement("span");
+        p.className = "m-pill med";
+        p.textContent = t.bitBoth;
+        maskBox.appendChild(p);
+      } else {
+        const p0 = document.createElement("span");
+        p0.className = `m-pill ${(mask & 1) ? "on" : ""}`;
+        p0.textContent = t.bitMove;
+        const p1 = document.createElement("span");
+        p1.className = `m-pill ${(mask & 2) ? "on" : ""}`;
+        p1.textContent = t.bitWeapon;
+        maskBox.appendChild(p0);
+        maskBox.appendChild(p1);
+      }
+
+      const list = el("u-scores");
+      list.innerHTML = "";
+      for (let s = 1; s <= 4; s++) {
+        const scoreVal = cScores[s - 1] / 1000;
+        const owner = slotOwners.get(s);
+        const isMine = owner === id;
+        const isDenied = owner && owner !== id;
+        const row = document.createElement("div");
+        row.className = "score-row";
+        const tagText = isMine ? t.tagOwnedBySelf : isDenied ? t.tagHeldByOther(owner) : t.tagOpen;
+        const tagClass = isMine ? "tag won" : isDenied ? "tag denied" : "tag";
+        const fillColor = isMine ? "#38bdf8" : isDenied ? "#b45309" : "#475569";
+        row.innerHTML = `
+          <div class="score-head">
+            <span>${t.coverBarLabel(s)} · <strong>${scoreVal.toFixed(2)}</strong></span>
+            <span class="${tagClass}">${tagText}</span>
+          </div>
+          <div class="bar-track"><div class="bar-fill" style="width:${Math.round(scoreVal * 100)}%;background:${fillColor}"></div></div>
+        `;
+        list.appendChild(row);
+      }
+
+      const occupiedCount = slotOwners.size;
+      el("u-why").textContent =
+        ch0Act === 4 ? t.whyMed(id, danger) :
+        ch0Act === 1 ? t.whyCover(id, ch0Slot, ch0Rem, danger) :
+        ch0Act === 2 ? t.whyRetreat(id, danger, occupiedCount) :
+        t.whyPatrol(id, danger, occupiedCount);
     }
 
     function renderAll() {
       if (!wasm) return;
       const t = I18N[lang];
-      const mem = wasm.memory.buffer;
-      const dim = wasm.krisix_wasm_grid_dim();
-      const cells = new Float32Array(mem, wasm.krisix_wasm_grid_cells_ptr(), dim * dim);
-      const walls = new Uint8Array(mem, wasm.krisix_wasm_grid_walls_ptr(), dim * dim);
-      const nAgents = wasm.krisix_wasm_agent_count();
-      const agents = new Uint32Array(mem, wasm.krisix_wasm_agents_ptr(), nAgents * 4);
-      const summary = new Uint32Array(mem, wasm.krisix_wasm_summary_ptr(), 4);
-      const coreBytes = new Uint8Array(mem, wasm.krisix_wasm_core_digest_ptr(), 32);
-      const gridBytes = new Uint8Array(mem, wasm.krisix_wasm_grid_digest_ptr(), 32);
-      const traceLen = wasm.krisix_wasm_trace_len();
-      const traceBytes = new Uint8Array(mem, wasm.krisix_wasm_trace_ptr(), traceLen);
-      const traceStr = new TextDecoder().decode(traceBytes).trim();
+      const st = readState();
+      drawArena(st);
+      renderInspector(st);
 
-      drawArena(dim, cells, walls, agents);
-
-      const [tick, liveAgents, liveLeases, events] = summary;
+      const [tick, liveUnits, liveLeases, events, , , rbStatus, rbFrom, rbTo] = st.summary;
       el("m-tick").textContent = String(tick);
-      el("m-agents").textContent = String(liveAgents);
-      el("m-leases").textContent = String(liveLeases);
+      el("m-agents").textContent = String(liveUnits);
+      el("m-leases").textContent = `${liveLeases} / 4`;
       el("m-events").textContent = String(events);
-      el("d-core").textContent = bytesToHex(coreBytes);
-      el("d-grid").textContent = bytesToHex(gridBytes);
-      el("trace-log").textContent = traceStr || t.traceEmpty;
+      el("d-core").textContent = bytesToHex(st.coreBytes);
+      el("d-grid").textContent = bytesToHex(st.gridBytes);
+      el("trace-log").textContent = st.traceStr || t.traceEmpty;
 
       const banner = el("parity-banner");
-      banner.className = "parity-banner";
-      if (tick === 6) {
-        const gotC = lePrefixU64(coreBytes);
-        const gotG = lePrefixU64(gridBytes);
-        const expC = BigInt.asUintN(64, wasm.krisix_wasm_expected_squad6_core_digest());
-        const expG = BigInt.asUintN(64, wasm.krisix_wasm_expected_squad6_grid_digest());
+      banner.className = "banner";
+      if (rbStatus === 1) {
+        banner.classList.add("ok");
+        banner.textContent = t.parityRbOk(rbFrom, rbTo);
+      } else if (rbStatus === 2) {
+        banner.classList.add("err");
+        banner.textContent = t.parityRbErr(rbFrom, rbTo);
+      } else if (verifiedTick12 && tick === 12) {
+        const gotC = lePrefixU64(st.coreBytes);
+        const gotG = lePrefixU64(st.gridBytes);
+        const expC = BigInt.asUintN(64, wasm.krisix_wasm_expected_squad_core_digest());
+        const expG = BigInt.asUintN(64, wasm.krisix_wasm_expected_squad_grid_digest());
         const ok = gotC === expC && gotG === expG;
         banner.classList.add(ok ? "ok" : "err");
         banner.textContent = ok
-          ? t.parityMatch(fmtU64(gotC), fmtU64(gotG))
-          : t.parityMismatch(fmtU64(gotC), fmtU64(expC), fmtU64(gotG), fmtU64(expG));
-      } else if (tick === 0) {
-        banner.textContent = t.parityIdle;
+          ? t.parityTick12Ok(fmtU64(gotC), fmtU64(gotG))
+          : t.parityTick12Err(fmtU64(gotC), fmtU64(expC), fmtU64(gotG), fmtU64(expG));
       } else {
-        banner.textContent = t.parityRunning(tick);
+        banner.textContent = t.parityIdle;
       }
 
       if (lastRts) {
@@ -643,6 +1081,42 @@
       }
     }
 
+    canvas.addEventListener("click", (evt) => {
+      if (!wasm) return;
+      const rect = canvas.getBoundingClientRect();
+      const dim = wasm.krisix_wasm_grid_dim();
+      const cx = ((evt.clientX - rect.left) / rect.width) * dim;
+      const cy = ((evt.clientY - rect.top) / rect.height) * dim;
+      const gx = Math.max(0, Math.min(dim - 1, Math.floor(cx)));
+      const gy = Math.max(0, Math.min(dim - 1, Math.floor(cy)));
+
+      if (clickMode === "inspect") {
+        const st = readState();
+        let bestId = selectedUnitId;
+        let bestDist = Infinity;
+        for (let i = 0; i < st.nUnits; i++) {
+          const b = i * UNIT_STRIDE;
+          const ux = st.units[b + 1] / 1000;
+          const uy = st.units[b + 2] / 1000;
+          const d = Math.hypot(ux - cx, uy - cy);
+          if (d < bestDist) {
+            bestDist = d;
+            bestId = st.units[b];
+          }
+        }
+        selectedUnitId = bestId;
+        renderAll();
+      } else if (clickMode === "flare") {
+        verifiedTick12 = false;
+        wasm.krisix_wasm_drop_flare(gx, gy);
+        renderAll();
+      } else if (clickMode === "wall") {
+        verifiedTick12 = false;
+        wasm.krisix_wasm_toggle_wall(gx, gy);
+        renderAll();
+      }
+    });
+
     function stopPlay() {
       playing = false;
       if (timerId !== null) { clearInterval(timerId); timerId = null; }
@@ -655,38 +1129,52 @@
         stopPlay();
       } else {
         playing = true;
+        verifiedTick12 = false;
         el("btn-play").textContent = I18N[lang].btnPause;
         timerId = setInterval(() => {
           const t0 = performance.now();
           wasm.krisix_wasm_step_squad();
           lastTiming = { batch: null, ms: (performance.now() - t0).toFixed(2) };
           renderAll();
-        }, 260);
+        }, 280);
       }
     };
 
     el("btn-step").onclick = () => {
       if (!wasm) return;
       stopPlay();
+      verifiedTick12 = false;
       const t0 = performance.now();
       wasm.krisix_wasm_step_squad();
       lastTiming = { batch: null, ms: (performance.now() - t0).toFixed(2) };
       renderAll();
     };
 
-    el("btn-verify6").onclick = () => {
+    el("btn-rollback").onclick = () => {
       if (!wasm) return;
       stopPlay();
       const t0 = performance.now();
-      wasm.krisix_wasm_run_squad(6);
+      wasm.krisix_wasm_rollback_replay(6);
       lastTiming = { batch: 6, ms: (performance.now() - t0).toFixed(2) };
+      renderAll();
+    };
+
+    el("btn-verify12").onclick = () => {
+      if (!wasm) return;
+      stopPlay();
+      verifiedTick12 = true;
+      const t0 = performance.now();
+      wasm.krisix_wasm_run_squad(12);
+      lastTiming = { batch: 12, ms: (performance.now() - t0).toFixed(2) };
       renderAll();
     };
 
     el("btn-reset").onclick = () => {
       if (!wasm) return;
       stopPlay();
+      verifiedTick12 = false;
       wasm.krisix_wasm_init_squad();
+      for (let i = 0; i < 4; i++) wasm.krisix_wasm_step_squad();
       lastTiming = null;
       renderAll();
     };
@@ -705,9 +1193,7 @@
       applyI18n();
       try {
         const resp = await fetch("./krisix_sandbox.wasm");
-        if (!resp.ok) {
-          throw new Error(I18N[lang].loadHttpErr(resp.status));
-        }
+        if (!resp.ok) throw new Error(I18N[lang].loadHttpErr(resp.status));
         let instance;
         try {
           const streamed = await WebAssembly.instantiateStreaming(resp.clone(), {});
@@ -719,17 +1205,19 @@
         }
         wasm = instance.exports;
         wasm.krisix_wasm_init_squad();
+        // Advance 4 ticks on boot so the canvas opens alive with heat diffusion, moving units, and active cover leases!
+        for (let i = 0; i < 4; i++) wasm.krisix_wasm_step_squad();
         const backend = BACKEND_NAMES[wasm.krisix_wasm_simd_backend_id()] || "Unknown";
         el("simd-label").textContent = `SIMD: ${backend}`;
         const pill = el("status-pill");
         pill.className = "pill ok";
         pill.textContent = `${I18N[lang].statusReady} · ${backend}`;
-        for (const id of ["btn-play", "btn-step", "btn-verify6", "btn-reset", "btn-rts"]) {
+        for (const id of ["btn-play", "btn-step", "btn-rollback", "btn-reset", "btn-verify12", "btn-rts"]) {
           el(id).disabled = false;
         }
         renderAll();
       } catch (err) {
-        loadErrorMsg = err instanceof Error ? err.message : I18N[lang].loadNetErr(String(err));
+        loadErrorMsg = err instanceof Error ? err.message : String(err);
         const pill = el("status-pill");
         pill.className = "pill err";
         pill.textContent = I18N[lang].statusError;

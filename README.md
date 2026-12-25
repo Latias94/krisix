@@ -7,7 +7,7 @@ A pure-Rust, `#![no_std]`, `#![forbid(unsafe_code)]`, cross-ISA bit-exact determ
 Krisix separates **decision arbitration** from the host game loop: the host owns world state, ECS storage, thread pools, rollback rings, and effect execution, while Krisix deterministically scores target-paired actions, resolves channel/resource conflicts and global quota leases, updates spatial influence fields and EQS queries, and advances bounded HTN plans through one atomic commit barrier.
 
 - **Host Integration Guide**: [English](docs/host-integration.md) | [简体中文](docs/host-integration.zh-CN.md)
-- **Interactive WASM SIMD128 Sandbox**: [`sandbox/`](sandbox) (bilingual `EN / 简体中文` live 2.5D heatmap + Trace Inspector + Native-vs-WASM128 BLAKE3 parity; published via GitHub Pages on `main`)
+- **Interactive WASM SIMD128 Sandbox**: [`sandbox/`](sandbox) (bilingual `EN / 简体中文` causal 12-unit tactical squad with live 2.5D danger heatmap, clickable IAUS decision breakdown, threat flares/walls, real Tile-CoW rollback & replay proof, and Native-vs-WASM128 BLAKE3 parity; published via GitHub Pages on `main`)
 - **Architecture & ADRs**: [ARCHITECTURE.md](ARCHITECTURE.md) | [docs/adr/README.md](docs/adr/README.md)
 
 ## Key Guarantees
@@ -151,7 +151,7 @@ Four standalone workspaces live outside the root Cargo lockfile so their dev/ben
 - [`bench/`](bench): B1–B12 qualification runner (`krisix_bench`), L5 synthetic playtester (`playtester`), long-horizon zero-alloc soak (`soak20k`), and cache-topology benchmark (`cache_topology`).
 - [`shootout/`](shootout): common-judge comparisons against handwritten scalar baselines (external ecosystem crate adapters remain `Uncovered` until pinned in a future milestone).
 - [`fuzz/`](fuzz): deterministic corpus & mutation harnesses for `KRISIXBN v1`, `KRISIXCP v1`, and stateful kernel lifecycles.
-- [`sandbox/`](sandbox): bilingual (`EN / 简体中文`) interactive WASM32 SIMD128 browser demo (32-agent tactical squad canvas + Trace Inspector + 10,000-agent RTS burst) and native `ecs_integration` example with live canonical BLAKE3 parity.
+- [`sandbox/`](sandbox): bilingual (`EN / 简体中文`) interactive WASM32 SIMD128 browser sandbox (12-unit causal tactical squad with live IAUS score inspector, interactive threat flares/walls, real 6-tick Tile-CoW rollback & replay proof, and 10,000-agent RTS burst) plus native `ecs_integration` example with live canonical BLAKE3 parity.
 
 ## Known Boundaries (`v0.1.0`)
 

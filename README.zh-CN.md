@@ -7,7 +7,7 @@
 Krisix 将**决策仲裁**与宿主游戏循环清晰解耦：宿主掌控世界状态、ECS 存储、线程池、回滚历史环与游戏副作用执行；Krisix 在单一原子提交屏障内，确定性地完成 Target-Paired IAUS 评分、动作通道与不可分割资源掩码冲突仲裁、全局配额租约分配、2.5D 空间影响力场与分片 EQS 更新，以及有界 HTN 规划推进。
 
 - **宿主接入最佳实践指南**：[English](docs/host-integration.md) | [简体中文](docs/host-integration.zh-CN.md)
-- **交互式 WASM SIMD128 在线沙盒**：[`sandbox/`](sandbox)（中英双语实时 2.5D 热力图 + Trace 追踪检查器 + Native vs WASM128 BLAKE3 摘要实时一致性校验，通过 GitHub Pages 自动发布）
+- **交互式 WASM SIMD128 在线沙盒**：[`sandbox/`](sandbox)（中英双语 12 人因果战术小队：实时 2.5D 危险热力图、点击单兵查看 IAUS 实时打分拆解、投掷威胁信标/切墙、真实 Tile-CoW 回滚重演验证，以及 Native vs WASM128 BLAKE3 摘要一致校验，通过 GitHub Pages 自动发布）
 - **架构总览与决策记录**：[ARCHITECTURE.md](ARCHITECTURE.md) | [docs/adr/README.md](docs/adr/README.md)
 
 ## 核心保证
@@ -151,7 +151,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 - [`bench/`](bench)：B1–B12 验收基准（`krisix_bench`）、L5 合成试玩裁判（`playtester`）、20k 帧零分配长跑（`soak20k`）与缓存拓扑实验（`cache_topology`）。
 - [`shootout/`](shootout)：同裁判对比测试（当前对照手写标量基线；外部生态 crate 适配器在锁定版本前明确标为 `Uncovered`）。
 - [`fuzz/`](fuzz)：`KRISIXBN v1`、`KRISIXCP v1` 与有状态内核生命周期的确定性语料与变异 Fuzz。
-- [`sandbox/`](sandbox)：中英双语交互式 WASM32 SIMD128 浏览器沙盒（32 人战术小队实时热力图 + Trace 检查器 + 10,000 单位 RTS 突发）及原生 `ecs_integration` 完整宿主接入示例。
+- [`sandbox/`](sandbox)：中英双语交互式 WASM32 SIMD128 浏览器沙盒（12 人因果战术小队、单兵 IAUS 实时打分拆解、点击投掷威胁信标/切墙、真实 6 帧 Tile-CoW 回滚重演证明与 10,000 单位 RTS 突发）及原生 `ecs_integration` 完整宿主接入示例。
 
 ## `v0.1.0` 已知边界
 

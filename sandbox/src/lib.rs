@@ -1,6 +1,9 @@
-//! Browser WASM (`wasm32-unknown-unknown +simd128`) interactive 32-agent tactical squad +
-//! 10,000-unit RTS sandbox with live 2.5D heatmap, hydrated trace inspection, and canonical
-//! cross-ISA BLAKE3 digests (`ADR-0010 L7`).
+//! Interactive causal 2.5D Tactical Squad + 10,000-Unit RTS WASM SIMD128 Sandbox (`ADR-0010 L7`).
+//!
+//! Demonstrates real closed-loop coupling between `krisix` (Core IAUS + orthogonal channels +
+//! indivisible `ResourceMask` + exclusive `QuotaPool` leases + `KrisixSnapshot`) and
+//! `krisix-spatial` (`ChunkedGridField` masked 2.5D Neumann SIMD diffusion + refcounted Tile-CoW
+//! `GridSnapshot` rollback ring).
 
 use std::sync::OnceLock;
 
@@ -19,23 +22,195 @@ use verim::simd::SimdLevel;
 
 /// Grid side length (`4` chunks × `4` cells = `16 × 16` cells) for the interactive squad arena.
 pub const SQUAD_GRID_DIM: usize = 16;
-/// Number of agents in the interactive tactical squad arena.
-pub const SQUAD_AGENT_COUNT: usize = 32;
+/// Number of visible tactical squad units in the interactive arena.
+pub const SQUAD_AGENT_COUNT: usize = 12;
 /// Total grid cells (`16 × 16 = 256`).
 pub const SQUAD_GRID_CELLS: usize = SQUAD_GRID_DIM * SQUAD_GRID_DIM;
+/// Rollback ring depth (supports real 6-tick joint Core + Tile-CoW rewind & replay).
+const ROLLBACK_RING_SLOTS: usize = 8;
 
-/// Locked native canonical digest prefix for 32-agent squad after 6 ticks (`Scalar4 == Neon == Avx2 == Wasm128`).
-pub const EXPECTED_SQUAD6_CORE_DIGEST: u64 = 0xbffecb5e_dc77e587;
-/// Locked native canonical grid digest prefix for 32-agent squad after 6 ticks.
-pub const EXPECTED_SQUAD6_GRID_DIGEST: u64 = 0x1bf6f6dd_41b7af55;
-/// Locked native canonical core digest prefix for 10,000-unit RTS after 2 ticks.
-pub const EXPECTED_RTS2_CORE_DIGEST: u64 = 0x04c103bc_1ea187be;
+/// Four exclusive cover positions (`SlotId(1..=4)`) in milli-cells (`1000 == 1.0 cell`).
+pub const COVER_COORDS_MILLI: [(i32, i32); 4] = [
+    (3_500, 4_500),   // C1: upper-left barricade pocket
+    (12_500, 4_500),  // C2: upper-right barricade pocket
+    (5_500, 10_500),  // C3: lower-left flank bunker
+    (10_500, 10_500), // C4: lower-right flank bunker
+];
 
-struct SandboxWorld {
+/// Locked native canonical digests for the default deterministic 12-tick squad run and 2-tick 10k RTS.
+pub const EXPECTED_SQUAD_CORE_DIGEST: u64 = 0xab30243c_99f2129d;
+pub const EXPECTED_SQUAD_GRID_DIGEST: u64 = 0xeb7e1e7b_8e5a3fb6;
+pub const EXPECTED_RTS2_CORE_DIGEST: u64 = 0xe9deff48_f12a3561;
+
+// Action IDs inside the interactive tactical brain:
+// Ch0 (Movement / Position, bit 0b01):
+//   0 = take_cover      (targeted Slot 1..4, exclusive QuotaPool cap=1, prio 10, res 0b01)
+//   1 = retreat_danger  (untargeted, prio 8, res 0b01)
+//   2 = patrol_flank    (untargeted, prio 4, res 0b01)
+//   3 = emergency_med   (untargeted, prio 14, res 0b11 — 2-handed preempts BOTH Ch0 & Ch1!)
+// Ch1 (Weapon / Overwatch, bit 0b10):
+//   4 = suppress_fire   (untargeted, prio 6, res 0b10)
+//   5 = hold_position   (untargeted, prio 2, res 0b10)
+const ACT_TAKE_COVER: u16 = 0;
+const ACT_RETREAT: u16 = 1;
+const ACT_EMERGENCY_MED: u16 = 3;
+
+// InputKeys read by the brain from `TacticalWorld`:
+const IN_COVER_DESIRABILITY: u16 = 0; // TargetPaired: safety at cover * proximity * need_for_cover
+const IN_LOCAL_DANGER: u16 = 1; // Agent: danger heat sampled at agent's current cell
+const IN_PATROL_DRIVE: u16 = 2; // Agent: inverse danger (patrol when calm)
+const IN_CRITICAL_DANGER: u16 = 3; // Agent: extreme spike (> 0.78) triggers 2-handed EmergencyMed
+const IN_FIRE_OPPORTUNITY: u16 = 4; // Agent: drone in range + threat pressure -> SuppressFire
+
+/// Deterministic host-side unit kinematics (integer milli-cells for 100% cross-ISA bit-exactness).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct UnitKinematics {
+    x: i32,
+    y: i32,
+    home_x: i32,
+    home_y: i32,
+    local_danger_milli: i32,
+    cover_scores_milli: [i32; 4],
+}
+
+/// Deterministic enemy threat drone moving along a patrol loop around the central barricade.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ThreatDrone {
+    x: i32,
+    y: i32,
+}
+
+impl ThreatDrone {
+    fn at_tick(t: u64) -> Self {
+        // 48-tick deterministic perimeter/breach patrol loop around the 16x16 city block.
+        const WAYPOINTS: [(i32, i32); 8] = [
+            (7_500, 2_500),
+            (13_500, 3_000),
+            (13_500, 8_000),
+            (11_500, 13_500),
+            (7_500, 13_500),
+            (2_500, 13_000),
+            (2_500, 8_000),
+            (4_500, 3_000),
+        ];
+        let seg = ((t / 6) as usize) % WAYPOINTS.len();
+        let next = (seg + 1) % WAYPOINTS.len();
+        let frac = (t % 6) as i32;
+        let (x0, y0) = WAYPOINTS[seg];
+        let (x1, y1) = WAYPOINTS[next];
+        Self {
+            x: x0 + ((x1 - x0) * frac) / 6,
+            y: y0 + ((y1 - y0) * frac) / 6,
+        }
+    }
+}
+
+/// Read-only `WorldView` projecting real `ChunkedGridField` danger heat + integer unit positions.
+struct TacticalWorld<'a> {
+    units: &'a [UnitKinematics; SQUAD_AGENT_COUNT],
+    drone: ThreatDrone,
+    grid: &'a ChunkedGridField<'static>,
+    cover_danger_milli: [i32; 4],
+}
+
+impl<'a> TacticalWorld<'a> {
+    fn sample_danger_milli(grid: &ChunkedGridField<'static>, x_milli: i32, y_milli: i32) -> i32 {
+        let gx = (x_milli / 1000).clamp(0, (SQUAD_GRID_DIM - 1) as i32) as usize;
+        let gy = (y_milli / 1000).clamp(0, (SQUAD_GRID_DIM - 1) as i32) as usize;
+        let Some(cell) = grid.local_to_cell(0, gy, gx) else {
+            return 0;
+        };
+        let raw = grid.sample(0, cell).map_or(0.0, |s| s.value.get());
+        // Normalize raw field intensity [0.0 .. 6.0] into integer milli-score [0 .. 1000].
+        let scaled = (raw * (1000.0 / 6.0)) as i32;
+        scaled.clamp(0, 1000)
+    }
+
+    fn compute_cover_score_milli(
+        u: &UnitKinematics,
+        slot_idx: usize,
+        cover_danger_milli: i32,
+        local_danger_milli: i32,
+    ) -> i32 {
+        let (cx, cy) = COVER_COORDS_MILLI[slot_idx];
+        let dist_milli = (u.x - cx).abs() + (u.y - cy).abs(); // Manhattan distance in milli-cells
+        let proximity = (1000 - (dist_milli * 30) / 1000).clamp(320, 1000);
+        let cover_safety = (1000 - cover_danger_milli).clamp(200, 1000);
+        let urge = (580 + (local_danger_milli * 420) / 1000).clamp(580, 1000);
+        // Combine into [0..1000] deterministically using integer arithmetic.
+        let prod = (proximity as i64 * cover_safety as i64) / 1000;
+        let final_score = (prod * urge as i64) / 1000;
+        (final_score as i32).clamp(80, 990)
+    }
+}
+
+impl WorldView for TacticalWorld<'_> {
+    fn read_input(
+        &self,
+        agent: AgentId,
+        target: TargetKey,
+        input: InputKey,
+    ) -> Result<NormalizedScore, KrisixError> {
+        let idx = (agent.0.saturating_sub(1) as usize).min(SQUAD_AGENT_COUNT - 1);
+        let u = &self.units[idx];
+        let local_danger = Self::sample_danger_milli(self.grid, u.x, u.y);
+
+        let milli = match input.0 {
+            IN_COVER_DESIRABILITY => {
+                let slot_idx = match target {
+                    TargetKey::Slot(SlotId(s)) if (1..=4).contains(&s) => (s - 1) as usize,
+                    _ => 0,
+                };
+                Self::compute_cover_score_milli(
+                    u,
+                    slot_idx,
+                    self.cover_danger_milli[slot_idx],
+                    local_danger,
+                )
+            }
+            IN_LOCAL_DANGER => local_danger,
+            IN_PATROL_DRIVE => (900 - local_danger).clamp(150, 900),
+            IN_CRITICAL_DANGER => {
+                // Only fire 2-handed EmergencyMed when danger is truly critical (> 0.72)!
+                if local_danger >= 720 { local_danger } else { 0 }
+            }
+            IN_FIRE_OPPORTUNITY => {
+                let d_drone = (u.x - self.drone.x).abs() + (u.y - self.drone.y).abs();
+                let in_range = (1000 - (d_drone * 45) / 1000).clamp(100, 950);
+                // Suppress when drone is within ~11 cells or unit is under fire.
+                in_range.max(local_danger)
+            }
+            _ => 200,
+        };
+        // Quantize to exact 1/1000 steps (cleanly represented via NormalizedScore).
+        NormalizedScore::try_new((milli as f32) / 1000.0)
+    }
+
+    fn gather_candidates(&self, _agent: AgentId, _action: ActionId) -> CandidateBatch<'_> {
+        static CANDS: [Candidate; 4] = [
+            Candidate {
+                target: TargetKey::Slot(SlotId(1)),
+            },
+            Candidate {
+                target: TargetKey::Slot(SlotId(2)),
+            },
+            Candidate {
+                target: TargetKey::Slot(SlotId(3)),
+            },
+            Candidate {
+                target: TargetKey::Slot(SlotId(4)),
+            },
+        ];
+        CandidateBatch(&CANDS)
+    }
+}
+
+/// Fast deterministic world for the 10,000-unit RTS throughput stress benchmark.
+struct Rts10kWorld {
     tick: u64,
 }
 
-impl WorldView for SandboxWorld {
+impl WorldView for Rts10kWorld {
     fn read_input(
         &self,
         agent: AgentId,
@@ -50,7 +225,12 @@ impl WorldView for SandboxWorld {
             ^ tid.wrapping_mul(0xBF58_476D_1CE4_E5B9)
             ^ u64::from(input.0).wrapping_mul(17)
             ^ self.tick.wrapping_mul(31);
-        NormalizedScore::try_new(((mix % 85) + 10) as f32 / 100.0)
+        let raw = if input.0 == IN_CRITICAL_DANGER {
+            0.0
+        } else {
+            ((mix % 85) + 10) as f32 / 100.0
+        };
+        NormalizedScore::try_new(raw)
     }
 
     fn gather_candidates(&self, _agent: AgentId, _action: ActionId) -> CandidateBatch<'_> {
@@ -102,37 +282,115 @@ pub struct SandboxFrame {
     pub trace_lines: Vec<String>,
 }
 
-/// Build the shared tactical squad / RTS demo brain with a full debug symbol table.
+/// Build the shared tactical squad / RTS brain with rich symbols, hysteresis, 2-handed resource
+/// preemption (`ResourceMask(0b11)`), and exclusive cover leases (`QuotaPool` cap=1 per slot).
 pub fn build_demo_brain() -> BuiltBrain {
     let mut b = BrainBuilder::new(2, 1);
     let cover_pool = b.add_quota_pool("cover_slots", 1, true);
-    let root = b.add_scope("engagement", None, UnhandledCompletionPolicy::Stay);
+    let root = b.add_scope("tactical_engagement", None, UnhandledCompletionPolicy::Stay);
+
+    // Action 0: Take Cover (Ch0, bit 0b01, targeted C1..C4, exclusive QuotaPool cap=1, hysteresis!)
     let a_cover = b.add_action(
         "take_cover",
         ActionDraft::new(ChannelId(0))
             .targeted(true)
             .priority(10)
             .resources(ResourceMask(0b01))
-            .aggregation(Aggregation::CompensatedProduct)
-            .quota(cover_pool, TickDelta(4))
-            .max_duration(TickDelta(6))
+            .aggregation(Aggregation::Product)
+            .weight(UtilityValue::try_new(1.15).unwrap())
+            .hysteresis(
+                UtilityValue::try_new(1.15).unwrap(),
+                UtilityValue::try_new(0.05).unwrap(),
+            )
+            .min_commit(TickDelta(2))
+            .quota(cover_pool, TickDelta(6))
+            .max_duration(TickDelta(10))
             .delivery(ActionDeliveryPolicy::DeduplicatedEdge)
             .consideration(
-                InputSource::TargetPaired(InputKey(0)),
+                InputSource::TargetPaired(InputKey(IN_COVER_DESIRABILITY)),
                 ResponseCurve::identity(),
             ),
     );
-    let a_suppress = b.add_action(
-        "suppress",
-        ActionDraft::new(ChannelId(1))
-            .priority(5)
-            .resources(ResourceMask(0b10))
-            .consideration(InputSource::Agent(InputKey(1)), ResponseCurve::smoothstep()),
+    // Action 1: Retreat from Danger (Ch0, bit 0b01, untargeted fallback when cover is denied/hot)
+    let a_retreat = b.add_action(
+        "retreat_danger",
+        ActionDraft::new(ChannelId(0))
+            .priority(8)
+            .resources(ResourceMask(0b01))
+            .weight(UtilityValue::try_new(1.05).unwrap())
+            .consideration(
+                InputSource::Agent(InputKey(IN_LOCAL_DANGER)),
+                ResponseCurve::smoothstep(),
+            ),
     );
-    b.scope_action(root, a_cover);
-    b.scope_action(root, a_suppress);
-    b.add_input_name(InputKey(0), "cover_utility");
-    b.add_input_name(InputKey(1), "suppression_pressure");
+    // Action 2: Patrol Flank (Ch0, bit 0b01, calm low-danger movement)
+    let a_patrol = b.add_action(
+        "patrol_flank",
+        ActionDraft::new(ChannelId(0))
+            .priority(4)
+            .resources(ResourceMask(0b01))
+            .weight(UtilityValue::try_new(0.36).unwrap())
+            .consideration(
+                InputSource::Agent(InputKey(IN_PATROL_DRIVE)),
+                ResponseCurve::identity(),
+            ),
+    );
+    // Action 3: Emergency Medkit (Ch0, bit 0b11 — 2-HANDED! Atomically preempts BOTH Ch0 & Ch1!)
+    let a_med = b.add_action(
+        "emergency_med",
+        ActionDraft::new(ChannelId(0))
+            .priority(14)
+            .resources(ResourceMask(0b11))
+            .weight(UtilityValue::try_new(1.5).unwrap())
+            .min_commit(TickDelta(2))
+            .cooldown(TickDelta(4))
+            .max_duration(TickDelta(3))
+            .delivery(ActionDeliveryPolicy::DeduplicatedEdge)
+            .consideration(
+                InputSource::Agent(InputKey(IN_CRITICAL_DANGER)),
+                ResponseCurve::Step {
+                    threshold: NormalizedScore::try_new(0.70).unwrap(),
+                    below: NormalizedScore::ZERO,
+                    above: NormalizedScore::ONE,
+                },
+            ),
+    );
+    // Action 4: Suppress Fire (Ch1, bit 0b10, orthogonal weapon channel)
+    let a_suppress = b.add_action(
+        "suppress_fire",
+        ActionDraft::new(ChannelId(1))
+            .priority(6)
+            .resources(ResourceMask(0b10))
+            .consideration(
+                InputSource::Agent(InputKey(IN_FIRE_OPPORTUNITY)),
+                ResponseCurve::Step {
+                    threshold: NormalizedScore::try_new(0.42).unwrap(),
+                    below: NormalizedScore::ZERO,
+                    above: NormalizedScore::try_new(0.85).unwrap(),
+                },
+            ),
+    );
+    // Action 5: Hold Position / Overwatch (Ch1, bit 0b10, calm fallback)
+    let a_hold = b.add_action(
+        "hold_fire",
+        ActionDraft::new(ChannelId(1))
+            .priority(2)
+            .resources(ResourceMask(0b10))
+            .weight(UtilityValue::try_new(0.35).unwrap())
+            .consideration(
+                InputSource::Agent(InputKey(IN_PATROL_DRIVE)),
+                ResponseCurve::identity(),
+            ),
+    );
+
+    for act in [a_cover, a_retreat, a_patrol, a_med, a_suppress, a_hold] {
+        b.scope_action(root, act);
+    }
+    b.add_input_name(InputKey(IN_COVER_DESIRABILITY), "cover_safety_proximity");
+    b.add_input_name(InputKey(IN_LOCAL_DANGER), "local_danger_heat");
+    b.add_input_name(InputKey(IN_PATROL_DRIVE), "calm_patrol_drive");
+    b.add_input_name(InputKey(IN_CRITICAL_DANGER), "critical_danger_spike");
+    b.add_input_name(InputKey(IN_FIRE_OPPORTUNITY), "fire_opportunity");
     b.build().unwrap()
 }
 
@@ -150,7 +408,7 @@ fn demo_assets() -> (&'static BuiltBrain, &'static DebugSymbolTable) {
 }
 
 fn build_demo_grid() -> ChunkedGridField<'static> {
-    let mut grid = ChunkedGridField::new_owned(GridConfig {
+    let mut cfg = GridConfig {
         chunk_size: 4,
         chunks_x: 4,
         chunks_y: 4,
@@ -159,18 +417,20 @@ fn build_demo_grid() -> ChunkedGridField<'static> {
         origin_chunk_x: 0,
         origin_chunk_y: 0,
         update_policy: UpdatePolicy::EveryTick,
-        diffusion: 0.5,
-        decay: 0.05,
+        diffusion: 0.45,
+        decay: 0.08,
         layout_skew: FieldLayoutSkew(0),
         max_portals: 2,
-        tile_pool_pages: 48,
-    })
-    .unwrap();
+        tile_pool_pages: 1,
+    };
+    // Reserve ample Tile-CoW pool headroom for the 8-slot live rollback ring!
+    cfg.tile_pool_pages = cfg.min_tile_pool_pages().unwrap() + 192;
+    let mut grid = ChunkedGridField::new_owned(cfg).unwrap();
 
-    // Carve two symmetric tactical barricades inside the 16x16 arena to showcase zero wall leakage.
+    // Central tactical barricades with a center breach corridor (zero wall leakage!).
     for gx in 5..=10usize {
         if gx == 7 || gx == 8 {
-            continue; // Center breach corridor
+            continue;
         }
         let cell = grid.local_to_cell(0, 7, gx).unwrap();
         grid.set_wall(cell, true).unwrap();
@@ -181,38 +441,79 @@ fn build_demo_grid() -> ChunkedGridField<'static> {
         grid.set_wall(left, true).unwrap();
         grid.set_wall(right, true).unwrap();
     }
+    for gy in 10..=11usize {
+        let left = grid.local_to_cell(0, gy, 4).unwrap();
+        let right = grid.local_to_cell(0, gy, 11).unwrap();
+        grid.set_wall(left, true).unwrap();
+        grid.set_wall(right, true).unwrap();
+    }
 
-    // Seed two tactical influence hotspots (upper-left flank + lower-right push).
-    grid.splat_stamp(
-        0,
-        CellKey {
-            chunk_x: 1,
-            chunk_y: 1,
-            floor: 0,
-            local_x: 2,
-            local_y: 1,
-        },
-        3,
-        UtilityValue::try_new(9.0).unwrap(),
-    )
-    .unwrap();
-    grid.splat_stamp(
-        0,
-        CellKey {
-            chunk_x: 2,
-            chunk_y: 2,
-            floor: 0,
-            local_x: 2,
-            local_y: 2,
-        },
-        2,
-        UtilityValue::try_new(6.5).unwrap(),
-    )
-    .unwrap();
+    // Seed initial enemy drone danger hotspot at tick 0.
+    let drone0 = ThreatDrone::at_tick(0);
+    let gx = (drone0.x / 1000) as usize;
+    let gy = (drone0.y / 1000) as usize;
+    if let Some(cell) = grid.local_to_cell(0, gy, gx) {
+        let _ = grid.splat_stamp(0, cell, 3, UtilityValue::try_new(7.5).unwrap());
+    }
     grid
 }
 
-/// Interactive step-by-step tactical squad session (32 agents + 16x16 masked 2.5D grid).
+fn initial_units() -> [UnitKinematics; SQUAD_AGENT_COUNT] {
+    // 12 squad members positioned cleanly across northern & southern sectors (avoiding wall cells).
+    const STARTS: [(i32, i32); SQUAD_AGENT_COUNT] = [
+        (2_000, 2_000),
+        (5_500, 2_000),
+        (10_500, 2_000),
+        (14_000, 2_000),
+        (1_500, 6_000),
+        (14_500, 6_000),
+        (1_500, 10_000),
+        (14_500, 10_000),
+        (2_500, 14_500),
+        (6_000, 14_500),
+        (10_000, 14_500),
+        (13_500, 14_500),
+    ];
+    let mut out = [UnitKinematics {
+        x: 0,
+        y: 0,
+        home_x: 0,
+        home_y: 0,
+        local_danger_milli: 0,
+        cover_scores_milli: [0; 4],
+    }; SQUAD_AGENT_COUNT];
+    for (i, &(x, y)) in STARTS.iter().enumerate() {
+        out[i] = UnitKinematics {
+            x,
+            y,
+            home_x: x,
+            home_y: y,
+            local_danger_milli: 0,
+            cover_scores_milli: [0; 4],
+        };
+    }
+    out
+}
+
+/// Recorded interactive user action inside a tick so Rollback + Replay reproduces user clicks too!
+#[derive(Debug, Clone, Copy, Default)]
+struct TickHostEvent {
+    flare_cell: Option<(u8, u8)>,
+    toggle_wall_cell: Option<(u8, u8)>,
+}
+
+struct RollbackSlot {
+    valid: bool,
+    tick: u64,
+    core: KrisixSnapshot<'static>,
+    grid: GridSnapshot<'static>,
+    units: [UnitKinematics; SQUAD_AGENT_COUNT],
+    drone: ThreatDrone,
+    last_events: usize,
+}
+
+/// Interactive step-by-step tactical squad session with real closed-loop movement,
+/// `ChunkedGridField` danger sampling, user flare/wall interaction, and live Tile-CoW rollback ring!
 pub struct SquadSession {
     kernel: Kernel<'static, 'static>,
     grid: ChunkedGridField<'static>,
@@ -220,12 +521,23 @@ pub struct SquadSession {
     trace: RingTrace,
     tick: u64,
     last_events: usize,
+    units: [UnitKinematics; SQUAD_AGENT_COUNT],
+    drone: ThreatDrone,
+    cover_danger_milli: [i32; 4],
+    pending_event: TickHostEvent,
+    event_history: Vec<(u64, TickHostEvent)>,
+    ring: Vec<RollbackSlot>,
+    ring_cursor: usize,
+    pub last_rollback_matched: u32, // 0=none, 1=match, 2=mismatch
+    pub last_rollback_from: u32,
+    pub last_rollback_to: u32,
     pub grid_cells: [f32; SQUAD_GRID_CELLS],
     pub grid_walls: [u8; SQUAD_GRID_CELLS],
-    /// Flat per-agent snapshot: `[agent_id, ch0_action_plus1, ch0_cover_slot, ch1_action_plus1]`.
-    pub agents_flat: [u32; SQUAD_AGENT_COUNT * 4],
-    /// `[tick, live_agents, live_leases, committed_events]`.
-    pub summary: [u32; 4],
+    /// Flat per-unit export (`12` u32s per unit):
+    /// `[id, x_milli, y_milli, ch0_act_plus1, ch0_slot, ch0_lease_rem, ch1_act_plus1, res_mask, local_danger, c1_score, c2_score, c3_score, c4_score]` -> 13 u32s!
+    pub units_flat: [u32; SQUAD_AGENT_COUNT * 13],
+    /// `[tick, live_agents, live_leases, committed_events, drone_x_milli, drone_y_milli, rb_status, rb_from, rb_to]`
+    pub summary: [u32; 9],
     pub core_digest: [u8; 32],
     pub grid_digest: [u8; 32],
     pub trace_utf8: Vec<u8>,
@@ -238,22 +550,36 @@ impl Default for SquadSession {
 }
 
 impl SquadSession {
-    /// Initialize a fresh 32-agent tactical squad session at tick 0.
+    /// Initialize a fresh 12-unit causal tactical squad session at tick 0.
     pub fn new() -> Self {
         let _guard = DeterministicFpGuard::enter();
         let (built, _) = demo_assets();
         let mut kernel = Kernel::new_owned(
             &built.brain,
-            KernelConfig::for_brain(&built.brain, SQUAD_AGENT_COUNT, 64),
+            KernelConfig::for_brain(&built.brain, SQUAD_AGENT_COUNT, 32),
         )
         .unwrap();
         for id in 1..=(SQUAD_AGENT_COUNT as u64) {
-            kernel
-                .spawn_agent(AgentId(id), PhaseSlot(id as u32))
-                .unwrap();
+            kernel.spawn_agent(AgentId(id), PhaseSlot(0)).unwrap();
         }
         let grid = build_demo_grid();
         let batch = kernel.alloc_batch_output(true);
+        let units = initial_units();
+        let drone = ThreatDrone::at_tick(0);
+
+        let mut ring = Vec::with_capacity(ROLLBACK_RING_SLOTS);
+        for _ in 0..ROLLBACK_RING_SLOTS {
+            ring.push(RollbackSlot {
+                valid: false,
+                tick: 0,
+                core: kernel.alloc_snapshot().unwrap(),
+                grid: grid.alloc_snapshot().unwrap(),
+                units,
+                drone,
+                last_events: 0,
+            });
+        }
+
         let mut session = Self {
             kernel,
             grid,
@@ -264,52 +590,171 @@ impl SquadSession {
             },
             tick: 0,
             last_events: 0,
+            units,
+            drone,
+            cover_danger_milli: [0; 4],
+            pending_event: TickHostEvent::default(),
+            event_history: Vec::new(),
+            ring,
+            ring_cursor: 0,
+            last_rollback_matched: 0,
+            last_rollback_from: 0,
+            last_rollback_to: 0,
             grid_cells: [0.0; SQUAD_GRID_CELLS],
             grid_walls: [1; SQUAD_GRID_CELLS],
-            agents_flat: [0; SQUAD_AGENT_COUNT * 4],
-            summary: [0; 4],
+            units_flat: [0; SQUAD_AGENT_COUNT * 13],
+            summary: [0; 9],
             core_digest: [0; 32],
             grid_digest: [0; 32],
             trace_utf8: Vec::new(),
         };
+        session.refresh_unit_perceptions();
         session.refresh_exports();
         session
     }
 
-    /// Advance the session by one deterministic tick with the requested `SimdMode`.
-    pub fn step_with_mode(&mut self, simd: SimdMode) -> u64 {
+    /// Queue a user-dropped threat flare at grid cell `(gx, gy)` for the next tick (applied immediately on grid preview too!).
+    pub fn drop_flare(&mut self, gx: u32, gy: u32) {
+        let gx = (gx as usize).min(SQUAD_GRID_DIM - 1);
+        let gy = (gy as usize).min(SQUAD_GRID_DIM - 1);
+        self.pending_event.flare_cell = Some((gx as u8, gy as u8));
+        // Also splat right away if paused so the user gets immediate tactile feedback on click.
+        if let Some(cell) = self.grid.local_to_cell(0, gy, gx)
+            && self.grid.is_open(cell)
+        {
+            let _ = self
+                .grid
+                .splat_stamp(0, cell, 2, UtilityValue::try_new(8.5).unwrap());
+            self.refresh_unit_perceptions();
+            self.refresh_exports();
+        }
+    }
+
+    /// Toggle a wall barricade cell `(gx, gy)` (protecting the 4 cover slot centers).
+    pub fn toggle_wall(&mut self, gx: u32, gy: u32) {
+        let gx = (gx as usize).min(SQUAD_GRID_DIM - 1);
+        let gy = (gy as usize).min(SQUAD_GRID_DIM - 1);
+        // Protect exact cover cells so covers remain reachable.
+        for &(cx, cy) in &COVER_COORDS_MILLI {
+            if (cx / 1000) as usize == gx && (cy / 1000) as usize == gy {
+                return;
+            }
+        }
+        self.pending_event.toggle_wall_cell = Some((gx as u8, gy as u8));
+        if let Some(cell) = self.grid.local_to_cell(0, gy, gx) {
+            let currently_open = self.grid.is_open(cell);
+            let _ = self.grid.set_wall(cell, currently_open);
+            self.refresh_unit_perceptions();
+            self.refresh_exports();
+        }
+    }
+
+    fn capture_ring_slot(&mut self) {
+        let slot = &mut self.ring[self.ring_cursor % ROLLBACK_RING_SLOTS];
+        if slot.valid {
+            self.grid.try_recycle(&mut slot.grid).unwrap();
+        }
+        self.kernel.capture(&mut slot.core).unwrap();
+        self.grid.capture(&mut slot.grid).unwrap();
+        slot.tick = self.tick;
+        slot.units = self.units;
+        slot.drone = self.drone;
+        slot.last_events = self.last_events;
+        slot.valid = true;
+        self.ring_cursor += 1;
+    }
+
+    fn apply_host_event(&mut self, ev: TickHostEvent) {
+        if let Some((gx, gy)) = ev.toggle_wall_cell
+            && let Some(cell) = self.grid.local_to_cell(0, usize::from(gy), usize::from(gx))
+        {
+            let open = self.grid.is_open(cell);
+            let _ = self.grid.set_wall(cell, open);
+        }
+        if let Some((gx, gy)) = ev.flare_cell
+            && let Some(cell) = self.grid.local_to_cell(0, usize::from(gy), usize::from(gx))
+            && self.grid.is_open(cell)
+        {
+            let _ = self
+                .grid
+                .splat_stamp(0, cell, 2, UtilityValue::try_new(8.5).unwrap());
+        }
+    }
+
+    fn refresh_unit_perceptions(&mut self) {
+        for (i, &(cx, cy)) in COVER_COORDS_MILLI.iter().enumerate() {
+            self.cover_danger_milli[i] = TacticalWorld::sample_danger_milli(&self.grid, cx, cy);
+        }
+        for u in &mut self.units {
+            u.local_danger_milli = TacticalWorld::sample_danger_milli(&self.grid, u.x, u.y);
+            for s in 0..4 {
+                u.cover_scores_milli[s] = TacticalWorld::compute_cover_score_milli(
+                    u,
+                    s,
+                    self.cover_danger_milli[s],
+                    u.local_danger_milli,
+                );
+            }
+        }
+    }
+
+    fn step_internal(
+        &mut self,
+        simd: SimdMode,
+        record_history: bool,
+        replay_ev: Option<TickHostEvent>,
+    ) -> u64 {
         let _guard = DeterministicFpGuard::enter();
+        if record_history {
+            self.capture_ring_slot();
+        }
+
         let t = self.tick;
         self.trace.events.clear();
 
-        // Periodically inject a fresh influence pulse so interactive play stays visually alive.
-        if t > 0 && t % 12 == 0 {
-            let phase = ((t / 12) % 4) as i32;
-            let (cx, cy) = match phase {
-                0 => (0, 0),
-                1 => (3, 0),
-                2 => (3, 3),
-                _ => (0, 3),
-            };
-            let _ = self.grid.splat_stamp(
-                0,
-                CellKey {
-                    chunk_x: cx,
-                    chunk_y: cy,
-                    floor: 0,
-                    local_x: 2,
-                    local_y: 2,
-                },
-                2,
-                UtilityValue::try_new(7.5).unwrap(),
-            );
+        // Advance enemy threat drone and stamp its live danger heat into `ChunkedGridField`!
+        self.drone = ThreatDrone::at_tick(t);
+        let dgx = (self.drone.x / 1000).clamp(0, (SQUAD_GRID_DIM - 1) as i32) as usize;
+        let dgy = (self.drone.y / 1000).clamp(0, (SQUAD_GRID_DIM - 1) as i32) as usize;
+        if let Some(dcell) = self.grid.local_to_cell(0, dgy, dgx)
+            && self.grid.is_open(dcell)
+        {
+            let _ = self
+                .grid
+                .splat_stamp(0, dcell, 2, UtilityValue::try_new(6.0).unwrap());
         }
 
+        // Apply recorded/pending interactive user events cleanly for deterministic replay.
+        let ev = if let Some(rep) = replay_ev {
+            self.apply_host_event(rep);
+            rep
+        } else {
+            let taken = core::mem::take(&mut self.pending_event);
+            // Notice immediate preview already applied on click; only record for future replays
+            // if non-empty (and clear so replay applies exact delta from pre-tick snapshot).
+            taken
+        };
+        if record_history && (ev.flare_cell.is_some() || ev.toggle_wall_cell.is_some()) {
+            self.event_history.push((t, ev));
+        }
+
+        // 1. Slice 2.5D SIMD Neumann diffusion on `ChunkedGridField` (results visible at F+1 commit).
         let _ = self.grid.step_slice(Tick(t), u32::MAX, simd).unwrap();
+
+        // 2. Refresh unit perception samples from committed `ChunkedGridField` (Revision F).
+        self.refresh_unit_perceptions();
+        let world = TacticalWorld {
+            units: &self.units,
+            drone: self.drone,
+            grid: &self.grid,
+            cover_danger_milli: self.cover_danger_milli,
+        };
+
+        // 3. Run full 7-stage Krisix `Kernel` decision pipeline!
         let rep = self
             .kernel
             .tick_all(
-                &SandboxWorld { tick: t },
+                &world,
                 Tick(t),
                 SQUAD_AGENT_COUNT as u32,
                 simd,
@@ -320,29 +765,198 @@ impl SquadSession {
             )
             .unwrap();
         self.last_events = rep.event_count;
+
+        // 4. Commit spatial diffusion (F+1 publication).
         let pg = self.grid.prepare_commit(Tick(t)).unwrap();
         self.grid.publish_commit(pg);
+
+        // 5. Host deterministic kinematics driven directly by Krisix committed `ChannelId(0)` intents!
+        self.advance_unit_kinematics();
+
         self.tick = t + 1;
+        self.refresh_unit_perceptions();
         self.refresh_exports();
         self.tick
     }
 
-    /// Advance the session by one tick using `SimdMode::Auto`.
+    fn advance_unit_kinematics(&mut self) {
+        const STEP_MILLI: i32 = 650; // Smooth 0.65 cells/tick deterministic movement.
+        for i in 0..SQUAD_AGENT_COUNT {
+            let aid = AgentId((i + 1) as u64);
+            let Some(exec) = self.kernel.active_execution(aid, ChannelId(0)) else {
+                continue;
+            };
+            let cur_x = self.units[i].x;
+            let cur_y = self.units[i].y;
+
+            let (goal_x, goal_y) = match exec.action.0 {
+                ACT_TAKE_COVER => match exec.target {
+                    TargetKey::Slot(SlotId(s)) if (1..=4).contains(&s) => {
+                        COVER_COORDS_MILLI[(s - 1) as usize]
+                    }
+                    _ => (cur_x, cur_y),
+                },
+                ACT_EMERGENCY_MED => {
+                    // Hold ground while applying 2-handed emergency medkit!
+                    (cur_x, cur_y)
+                }
+                ACT_RETREAT => {
+                    // Move downhill along the negative `ChunkedGridField` danger gradient!
+                    let gx = (cur_x / 1000).clamp(0, (SQUAD_GRID_DIM - 1) as i32);
+                    let gy = (cur_y / 1000).clamp(0, (SQUAD_GRID_DIM - 1) as i32);
+                    let mut best = (cur_x, cur_y);
+                    let mut best_d = TacticalWorld::sample_danger_milli(&self.grid, cur_x, cur_y);
+                    for &(dx, dy) in &[
+                        (-1, 0),
+                        (1, 0),
+                        (0, -1),
+                        (0, 1),
+                        (-1, -1),
+                        (1, 1),
+                        (-1, 1),
+                        (1, -1),
+                    ] {
+                        let nx = (gx + dx).clamp(0, (SQUAD_GRID_DIM - 1) as i32);
+                        let ny = (gy + dy).clamp(0, (SQUAD_GRID_DIM - 1) as i32);
+                        if let Some(c) = self.grid.local_to_cell(0, ny as usize, nx as usize)
+                            && self.grid.is_open(c)
+                        {
+                            let cand_x = nx * 1000 + 500;
+                            let cand_y = ny * 1000 + 500;
+                            let d = TacticalWorld::sample_danger_milli(&self.grid, cand_x, cand_y);
+                            if d < best_d {
+                                best_d = d;
+                                best = (cand_x, cand_y);
+                            }
+                        }
+                    }
+                    best
+                }
+                _ => {
+                    // Patrol gently near home flank waypoint.
+                    let phase = ((self.tick + i as u64 * 3) % 16) as i32;
+                    let ox = if phase < 8 { 750 } else { -750 };
+                    (
+                        (self.units[i].home_x + ox).clamp(1_000, 15_000),
+                        self.units[i].home_y,
+                    )
+                }
+            };
+
+            let dx = goal_x - cur_x;
+            let dy = goal_y - cur_y;
+            let nx = (cur_x + dx.clamp(-STEP_MILLI, STEP_MILLI)).clamp(500, 15_500);
+            let ny = (cur_y + dy.clamp(-STEP_MILLI, STEP_MILLI)).clamp(500, 15_500);
+
+            // Simple deterministic wall collision guard (try full step, then X-only, then Y-only).
+            let can_stand = |grid: &ChunkedGridField<'static>, px: i32, py: i32| -> bool {
+                let gx = (px / 1000).clamp(0, (SQUAD_GRID_DIM - 1) as i32) as usize;
+                let gy = (py / 1000).clamp(0, (SQUAD_GRID_DIM - 1) as i32) as usize;
+                grid.local_to_cell(0, gy, gx)
+                    .is_some_and(|c| grid.is_open(c))
+            };
+            if can_stand(&self.grid, nx, ny) {
+                self.units[i].x = nx;
+                self.units[i].y = ny;
+            } else if can_stand(&self.grid, nx, cur_y) {
+                self.units[i].x = nx;
+            } else if can_stand(&self.grid, cur_x, ny) {
+                self.units[i].y = ny;
+            }
+        }
+    }
+
+    /// Advance the interactive squad by one deterministic tick with the requested `SimdMode`.
+    pub fn step_with_mode(&mut self, simd: SimdMode) -> u64 {
+        self.step_internal(simd, true, None)
+    }
+
+    /// Advance by one tick using `SimdMode::Auto`.
     pub fn step(&mut self) -> u64 {
         self.step_with_mode(SimdMode::Auto)
     }
 
-    /// Current canonical Core digest prefix (first 8 little-endian bytes).
+    /// Real joint rollback demonstration: rewind up to `frames` ticks using the preallocated
+    /// `KrisixSnapshot` + `GridSnapshot` (Tile-CoW) ring, replay those exact ticks forward, and
+    /// prove canonical Core + Grid BLAKE3 digests match bit-for-bit! Returns `1` on exact match.
+    pub fn rollback_and_replay(&mut self, frames: u32) -> u32 {
+        let cur_tick = self.tick;
+        if cur_tick == 0 {
+            self.last_rollback_matched = 0;
+            return 0;
+        }
+        let target_tick = cur_tick.saturating_sub(u64::from(frames.clamp(1, 6)));
+        let Some(anchor_idx) = self
+            .ring
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.valid && s.tick <= target_tick)
+            .max_by_key(|(_, s)| s.tick)
+            .map(|(idx, _)| idx)
+            .or_else(|| {
+                self.ring
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| s.valid)
+                    .min_by_key(|(_, s)| s.tick)
+                    .map(|(idx, _)| idx)
+            })
+        else {
+            return 0;
+        };
+
+        let before_core = self.kernel.canonical_digest();
+        let before_grid = self.grid.canonical_digest();
+        let anchor_tick = self.ring[anchor_idx].tick;
+
+        // Joint atomic `prepare_restore -> publish_restore` across Core + Spatial Tile-CoW!
+        let pk = self
+            .kernel
+            .prepare_restore(&self.ring[anchor_idx].core)
+            .unwrap();
+        let pg = self
+            .grid
+            .prepare_restore(&self.ring[anchor_idx].grid)
+            .unwrap();
+        self.kernel.publish_restore(&self.ring[anchor_idx].core, pk);
+        self.grid.publish_restore(&self.ring[anchor_idx].grid, pg);
+        self.tick = anchor_tick;
+        self.units = self.ring[anchor_idx].units;
+        self.drone = self.ring[anchor_idx].drone;
+        self.last_events = self.ring[anchor_idx].last_events;
+
+        // Replay exact historical ticks `anchor_tick .. cur_tick`!
+        let replay_events: Vec<(u64, TickHostEvent)> = self
+            .event_history
+            .iter()
+            .copied()
+            .filter(|&(et, _)| et >= anchor_tick && et < cur_tick)
+            .collect();
+        for rt in anchor_tick..cur_tick {
+            let ev = replay_events
+                .iter()
+                .find(|&&(et, _)| et == rt)
+                .map_or_else(TickHostEvent::default, |&(_, e)| e);
+            self.step_internal(SimdMode::Auto, false, Some(ev));
+        }
+
+        let matched = self.kernel.canonical_digest() == before_core
+            && self.grid.canonical_digest() == before_grid;
+        self.last_rollback_matched = if matched { 1 } else { 2 };
+        self.last_rollback_from = cur_tick as u32;
+        self.last_rollback_to = anchor_tick as u32;
+        self.refresh_exports();
+        self.last_rollback_matched
+    }
+
     pub fn core_digest_prefix(&self) -> u64 {
         u64::from_le_bytes(self.core_digest[0..8].try_into().unwrap())
     }
 
-    /// Current canonical Grid digest prefix (first 8 little-endian bytes).
     pub fn grid_digest_prefix(&self) -> u64 {
         u64::from_le_bytes(self.grid_digest[0..8].try_into().unwrap())
     }
 
-    /// Snapshot the current state into a `SandboxFrame`.
     pub fn frame(&self) -> SandboxFrame {
         let trace_text = core::str::from_utf8(&self.trace_utf8).unwrap_or("");
         let trace_lines = trace_text
@@ -380,6 +994,15 @@ impl SquadSession {
             }
         }
 
+        // Index active lease expiries by `(owner_agent, channel)` for live countdown badges.
+        let mut lease_rem = [0u32; SQUAD_AGENT_COUNT];
+        for lease in self.kernel.active_leases() {
+            let idx = lease.owner.agent.0.saturating_sub(1) as usize;
+            if idx < SQUAD_AGENT_COUNT {
+                lease_rem[idx] = lease.expires_at.0.saturating_sub(self.tick) as u32;
+            }
+        }
+
         for i in 0..SQUAD_AGENT_COUNT {
             let aid = AgentId((i + 1) as u64);
             let ch0 = self.kernel.active_execution(aid, ChannelId(0));
@@ -390,11 +1013,22 @@ impl SquadSession {
                 _ => 0,
             });
             let ch1_act = ch1.map_or(0, |e| u32::from(e.action.0) + 1);
-            let base = i * 4;
-            self.agents_flat[base] = (i + 1) as u32;
-            self.agents_flat[base + 1] = ch0_act;
-            self.agents_flat[base + 2] = ch0_slot;
-            self.agents_flat[base + 3] = ch1_act;
+            let res_mask = ch0.map_or(0, |e| e.resources.0) | ch1.map_or(0, |e| e.resources.0);
+            let u = &self.units[i];
+            let base = i * 13;
+            self.units_flat[base] = (i + 1) as u32;
+            self.units_flat[base + 1] = u.x.max(0) as u32;
+            self.units_flat[base + 2] = u.y.max(0) as u32;
+            self.units_flat[base + 3] = ch0_act;
+            self.units_flat[base + 4] = ch0_slot;
+            self.units_flat[base + 5] = lease_rem[i];
+            self.units_flat[base + 6] = ch1_act;
+            self.units_flat[base + 7] = res_mask;
+            self.units_flat[base + 8] = u.local_danger_milli.max(0) as u32;
+            self.units_flat[base + 9] = u.cover_scores_milli[0].max(0) as u32;
+            self.units_flat[base + 10] = u.cover_scores_milli[1].max(0) as u32;
+            self.units_flat[base + 11] = u.cover_scores_milli[2].max(0) as u32;
+            self.units_flat[base + 12] = u.cover_scores_milli[3].max(0) as u32;
         }
 
         self.core_digest = self.kernel.canonical_digest();
@@ -404,15 +1038,20 @@ impl SquadSession {
             self.kernel.live_agents() as u32,
             self.kernel.live_leases() as u32,
             self.last_events as u32,
+            self.drone.x.max(0) as u32,
+            self.drone.y.max(0) as u32,
+            self.last_rollback_matched,
+            self.last_rollback_from,
+            self.last_rollback_to,
         ];
 
         self.trace_utf8.clear();
-        for ev in self.kernel.committed_events().iter().take(10) {
+        for ev in self.kernel.committed_events().iter().take(12) {
             let line = symbols.hydrate_intent_event(*ev);
             self.trace_utf8.extend_from_slice(line.as_bytes());
             self.trace_utf8.push(b'\n');
         }
-        for &ev in self.trace.events.iter().take(14) {
+        for &ev in self.trace.events.iter().take(8) {
             let scope = self.kernel.agent_scope(ev.agent).map(|(s, _)| s);
             let act = self
                 .kernel
@@ -425,15 +1064,15 @@ impl SquadSession {
     }
 }
 
-/// Run `ticks` of either the 32-agent tactical squad or the 10,000-unit RTS scenario with an
-/// explicit `SimdMode`, returning the final summary frame with canonical digests and hydrated trace.
+/// Run `ticks` of either the causal tactical squad (`agent_count == 12`) or the 10,000-unit RTS
+/// throughput scenario with an explicit `SimdMode`.
 pub fn run_sandbox_scenario_with_mode(
     agent_count: usize,
     ticks: u64,
     trace_cap: usize,
     simd: SimdMode,
 ) -> SandboxFrame {
-    if agent_count == SQUAD_AGENT_COUNT && trace_cap > 0 {
+    if agent_count == SQUAD_AGENT_COUNT {
         let mut session = SquadSession::new();
         for _ in 0..ticks {
             session.step_with_mode(simd);
@@ -464,7 +1103,7 @@ pub fn run_sandbox_scenario_with_mode(
         let _ = grid.step_slice(Tick(t), u32::MAX, simd).unwrap();
         let rep = k
             .tick_all(
-                &SandboxWorld { tick: t },
+                &Rts10kWorld { tick: t },
                 Tick(t),
                 agent_count as u32,
                 simd,
@@ -507,7 +1146,7 @@ pub fn run_sandbox_scenario_with_mode(
     }
 }
 
-/// Run `ticks` of either the 32-agent tactical squad or the 10,000-unit RTS scenario using `SimdMode::Auto`.
+/// Run `ticks` of either the tactical squad (`12`) or `10,000`-unit RTS scenario using `SimdMode::Auto`.
 pub fn run_sandbox_scenario(agent_count: usize, ticks: u64, trace_cap: usize) -> SandboxFrame {
     run_sandbox_scenario_with_mode(agent_count, ticks, trace_cap, SimdMode::Auto)
 }
@@ -530,15 +1169,13 @@ mod wasm_abi {
 
     use super::*;
 
-    /// Single-threaded linear-memory state cell for `wasm32-unknown-unknown` (no threads/atomics).
     struct WasmSlot<T>(UnsafeCell<T>);
     unsafe impl<T> Sync for WasmSlot<T> {}
 
     static SESSION: WasmSlot<Option<SquadSession>> = WasmSlot(UnsafeCell::new(None));
 
     fn with_session_mut<R>(f: impl FnOnce(&mut SquadSession) -> R) -> R {
-        // SAFETY: `wasm32-unknown-unknown` without atomics is strictly single-threaded, and no
-        // exported function re-enters another exported function.
+        // SAFETY: `wasm32-unknown-unknown` without atomics is single-threaded and non-reentrant.
         let slot = unsafe { &mut *SESSION.0.get() };
         let s = slot.get_or_insert_with(SquadSession::new);
         f(s)
@@ -548,13 +1185,11 @@ mod wasm_abi {
         with_session_mut(|s| f(s))
     }
 
-    /// Return active `verim` SIMD backend code (`0=Scalar4, 1=Sse2, 2=Avx2, 3=Neon, 4=Wasm128`).
     #[unsafe(no_mangle)]
     pub extern "C" fn krisix_wasm_simd_backend_id() -> u32 {
         active_simd_backend_id()
     }
 
-    /// Initialize or reset the 32-agent tactical squad interactive session. Returns `0` (tick 0).
     #[unsafe(no_mangle)]
     pub extern "C" fn krisix_wasm_init_squad() -> u32 {
         let slot = unsafe { &mut *SESSION.0.get() };
@@ -562,13 +1197,26 @@ mod wasm_abi {
         0
     }
 
-    /// Step the active 32-agent tactical squad session by one tick. Returns the new tick number.
     #[unsafe(no_mangle)]
     pub extern "C" fn krisix_wasm_step_squad() -> u32 {
         with_session_mut(|s| s.step() as u32)
     }
 
-    /// Reset and run the 32-agent tactical squad for `ticks`, returning the 64-bit Core digest prefix.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn krisix_wasm_drop_flare(gx: u32, gy: u32) {
+        with_session_mut(|s| s.drop_flare(gx, gy));
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn krisix_wasm_toggle_wall(gx: u32, gy: u32) {
+        with_session_mut(|s| s.toggle_wall(gx, gy));
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn krisix_wasm_rollback_replay(frames: u32) -> u32 {
+        with_session_mut(|s| s.rollback_and_replay(frames))
+    }
+
     #[unsafe(no_mangle)]
     pub extern "C" fn krisix_wasm_run_squad(ticks: u32) -> u64 {
         let slot = unsafe { &mut *SESSION.0.get() };
@@ -581,7 +1229,6 @@ mod wasm_abi {
         digest
     }
 
-    /// Run the 10,000-unit RTS scenario for `ticks`, returning the 64-bit Core digest prefix.
     #[unsafe(no_mangle)]
     pub extern "C" fn krisix_wasm_run_rts_10k(ticks: u32) -> u64 {
         run_sandbox_scenario(10_000, u64::from(ticks.max(1)), 0).core_digest_prefix
@@ -603,13 +1250,13 @@ mod wasm_abi {
     }
 
     #[unsafe(no_mangle)]
-    pub extern "C" fn krisix_wasm_agent_count() -> u32 {
+    pub extern "C" fn krisix_wasm_unit_count() -> u32 {
         SQUAD_AGENT_COUNT as u32
     }
 
     #[unsafe(no_mangle)]
-    pub extern "C" fn krisix_wasm_agents_ptr() -> *const u32 {
-        with_session_ref(|s| s.agents_flat.as_ptr())
+    pub extern "C" fn krisix_wasm_units_ptr() -> *const u32 {
+        with_session_ref(|s| s.units_flat.as_ptr())
     }
 
     #[unsafe(no_mangle)]
@@ -638,13 +1285,13 @@ mod wasm_abi {
     }
 
     #[unsafe(no_mangle)]
-    pub extern "C" fn krisix_wasm_expected_squad6_core_digest() -> u64 {
-        EXPECTED_SQUAD6_CORE_DIGEST
+    pub extern "C" fn krisix_wasm_expected_squad_core_digest() -> u64 {
+        EXPECTED_SQUAD_CORE_DIGEST
     }
 
     #[unsafe(no_mangle)]
-    pub extern "C" fn krisix_wasm_expected_squad6_grid_digest() -> u64 {
-        EXPECTED_SQUAD6_GRID_DIGEST
+    pub extern "C" fn krisix_wasm_expected_squad_grid_digest() -> u64 {
+        EXPECTED_SQUAD_GRID_DIGEST
     }
 
     #[unsafe(no_mangle)]
@@ -658,26 +1305,42 @@ mod tests {
     use super::*;
 
     #[test]
-    fn squad_and_rts_scalar4_matches_auto_and_locked_native_digests() {
-        let squad_scalar = run_sandbox_scenario_with_mode(32, 6, 16, SimdMode::Scalar4);
-        let squad_auto = run_sandbox_scenario_with_mode(32, 6, 16, SimdMode::Auto);
-        assert_eq!(squad_scalar.core_digest, squad_auto.core_digest);
-        assert_eq!(squad_scalar.grid_digest, squad_auto.grid_digest);
+    fn causal_squad_rollback_and_cross_simd_parity() {
+        let sq_scalar =
+            run_sandbox_scenario_with_mode(SQUAD_AGENT_COUNT, 12, 16, SimdMode::Scalar4);
+        let sq_auto = run_sandbox_scenario_with_mode(SQUAD_AGENT_COUNT, 12, 16, SimdMode::Auto);
+        assert_eq!(sq_scalar.core_digest, sq_auto.core_digest);
+        assert_eq!(sq_scalar.grid_digest, sq_auto.grid_digest);
+        assert!(
+            (2..=4).contains(&sq_auto.live_leases),
+            "exclusive cover slots leased should reflect safe cover contention (got {})",
+            sq_auto.live_leases
+        );
 
+        // Verify live 6-tick joint Core + Tile-CoW rollback & replay is bit-exact!
+        let mut session = SquadSession::new();
+        for _ in 0..12 {
+            session.step();
+        }
+        assert_eq!(
+            session.rollback_and_replay(6),
+            1,
+            "6-tick rollback replay must match bit-for-bit"
+        );
+
+        // Verify 10,000-unit RTS parity.
         let rts_scalar = run_sandbox_scenario_with_mode(10_000, 2, 0, SimdMode::Scalar4);
         let rts_auto = run_sandbox_scenario_with_mode(10_000, 2, 0, SimdMode::Auto);
         assert_eq!(rts_scalar.core_digest, rts_auto.core_digest);
         assert_eq!(rts_scalar.grid_digest, rts_auto.grid_digest);
 
         eprintln!(
-            "SQUAD6_CORE=0x{:016x} SQUAD6_GRID=0x{:016x} RTS2_CORE=0x{:016x}",
-            squad_auto.core_digest_prefix,
-            squad_auto.grid_digest_prefix,
-            rts_auto.core_digest_prefix
+            "SQUAD12_CORE=0x{:016x} SQUAD12_GRID=0x{:016x} RTS2_CORE=0x{:016x}",
+            sq_auto.core_digest_prefix, sq_auto.grid_digest_prefix, rts_auto.core_digest_prefix
         );
-        if EXPECTED_SQUAD6_CORE_DIGEST != 0 {
-            assert_eq!(squad_auto.core_digest_prefix, EXPECTED_SQUAD6_CORE_DIGEST);
-            assert_eq!(squad_auto.grid_digest_prefix, EXPECTED_SQUAD6_GRID_DIGEST);
+        if EXPECTED_SQUAD_CORE_DIGEST != 0 {
+            assert_eq!(sq_auto.core_digest_prefix, EXPECTED_SQUAD_CORE_DIGEST);
+            assert_eq!(sq_auto.grid_digest_prefix, EXPECTED_SQUAD_GRID_DIGEST);
             assert_eq!(rts_auto.core_digest_prefix, EXPECTED_RTS2_CORE_DIGEST);
         }
     }
