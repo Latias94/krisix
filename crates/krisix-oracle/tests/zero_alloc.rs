@@ -21,7 +21,8 @@ use krisix::{
     tick::{Tick, TickDelta},
     wire::*,
     wire_codec::{
-        decode_core_checkpoint_into, decode_snapshot_payload_into, encode_core_checkpoint,
+        CORE_SCHEMA_VERSION, apply_core_delta_into, core_delta_len, decode_core_checkpoint_into,
+        decode_snapshot_payload_into, encode_core_checkpoint, encode_core_delta,
         encode_snapshot_payload, snapshot_payload_len,
     },
     world::{Candidate, CandidateBatch, TraceEvent, TraceSink, WorldView},
@@ -33,7 +34,10 @@ use krisix_htn::{
         CompiledDomain, DomainSpec, FactDef, FactEffect, FactEffectOp, MethodDef, TaskDef, TaskId,
     },
     planner::{HtnPlanner, StepCommitOutcome},
-    wire_section::{decode_htn_checkpoint_into, encode_htn_checkpoint, htn_checkpoint_len},
+    wire_section::{
+        HTN_SCHEMA_VERSION, decode_htn_checkpoint_into, decode_htn_planner_set_into,
+        encode_htn_checkpoint, encode_htn_planner_set, htn_checkpoint_len, htn_planner_set_len,
+    },
 };
 use krisix_spatial::{
     FieldLayoutSkew, UpdatePolicy,
@@ -42,10 +46,11 @@ use krisix_spatial::{
     grid::{ChunkedGridField, GridConfig},
     reservation::propose_reservation_from_eqs,
     wire_section::{
-        decode_eqs_checkpoint_into, decode_graph_checkpoint_into, decode_grid_config,
-        encode_eqs_checkpoint, encode_graph_checkpoint, encode_grid_checkpoint, encode_grid_config,
-        eqs_checkpoint_len, graph_checkpoint_len, grid_checkpoint_len, grid_config_payload_len,
-        prepare_grid_wire_restore, publish_grid_wire_restore,
+        SPATIAL_SCHEMA_VERSION, decode_eqs_checkpoint_into, decode_graph_checkpoint_into,
+        decode_grid_config, encode_eqs_checkpoint, encode_graph_checkpoint, encode_grid_checkpoint,
+        encode_grid_config, encode_grid_delta, eqs_checkpoint_len, graph_checkpoint_len,
+        grid_checkpoint_len, grid_config_payload_len, grid_delta_len, prepare_grid_delta_restore,
+        prepare_grid_wire_restore, publish_grid_delta_restore, publish_grid_wire_restore,
     },
 };
 use std::alloc::System;
@@ -89,6 +94,37 @@ impl WorldView for ZeroAllocWorld {
             _ => 0,
         };
         let raw = (((seed.wrapping_add(bonus)) % 900) + 100) as f32 / 1000.0;
+        NormalizedScore::try_new(raw)
+    }
+
+    fn gather_candidates(&self, _agent: AgentId, _action: ActionId) -> CandidateBatch<'_> {
+        CandidateBatch(&self.candidates)
+    }
+}
+
+struct LargeZeroAllocWorld {
+    candidates: [Candidate; 64],
+}
+
+impl WorldView for LargeZeroAllocWorld {
+    fn read_input(
+        &self,
+        agent: AgentId,
+        target: TargetKey,
+        input: InputKey,
+    ) -> Result<NormalizedScore, KrisixError> {
+        let preferred_slot = ((agent.0 as u32 - 1) % 64) + 1;
+        let raw = match target {
+            TargetKey::Slot(SlotId(s)) if s == preferred_slot => 0.98,
+            TargetKey::Slot(SlotId(s)) => {
+                let mix = (agent.0.wrapping_mul(37) ^ u64::from(s).wrapping_mul(29)) as u32;
+                0.2 + ((mix % 500) as f32) / 1000.0
+            }
+            _ => {
+                let mix = (agent.0.wrapping_mul(31) ^ u64::from(input.0)) as u32;
+                0.25 + ((mix % 400) as f32) / 1000.0
+            }
+        };
         NormalizedScore::try_new(raw)
     }
 
@@ -335,6 +371,79 @@ fn steady_state_ticks_snapshots_and_error_paths_allocate_nothing() {
     // M4 portable checkpoint scratch buffers (preallocated ONCE before measured region).
     let mut cp_scratch = vec![0u8; 64 * 1024];
     let mut cp_env_buf = vec![0u8; 64 * 1024];
+
+    // Large-N (N >= 512) & new-protocol (KRISIXDL, HTN_PLANNER_SET, push_with, multi-worker)
+    // cold setup — all preallocated ONCE before the measured zero-alloc region!
+    const BIG_AGENTS: usize = 512;
+    const BIG_LEASES: usize = 64;
+    const BIG_PLANNERS: usize = 32;
+    let big_world = LargeZeroAllocWorld {
+        candidates: core::array::from_fn(|i| Candidate {
+            target: TargetKey::Slot(SlotId((i + 1) as u32)),
+        }),
+    };
+    let mut big_kernel = Kernel::new_owned(
+        &built.brain,
+        KernelConfig::for_brain(&built.brain, BIG_AGENTS, BIG_LEASES),
+    )
+    .unwrap();
+    for i in 0..BIG_AGENTS {
+        big_kernel
+            .spawn_agent(AgentId((i + 1) as u64), PhaseSlot((i % 4) as u32))
+            .unwrap();
+    }
+    let mut big_base = big_kernel.alloc_snapshot().unwrap();
+    let mut big_target = big_kernel.alloc_snapshot().unwrap();
+    let mut big_dst = big_kernel.alloc_snapshot().unwrap();
+    let mut big_batches: [BatchOutput<'static>; 4] =
+        core::array::from_fn(|_| BatchOutput::new_owned(1024, 1024, true));
+    let mut big_env = vec![0u8; 512 * 1024];
+
+    let big_gcfg = GridConfig {
+        chunk_size: 4,
+        chunks_x: 8,
+        chunks_y: 8, // 64 tiles!
+        floors: 1,
+        layers: 1,
+        origin_chunk_x: 0,
+        origin_chunk_y: 0,
+        update_policy: UpdatePolicy::EveryTick,
+        diffusion: 0.5,
+        decay: 0.05,
+        layout_skew: FieldLayoutSkew(64),
+        max_portals: 4,
+        tile_pool_pages: 256,
+    };
+    let mut big_grid = ChunkedGridField::new_owned(big_gcfg).unwrap();
+    let mut big_g_base = big_grid.alloc_snapshot().unwrap();
+
+    let mut big_eqs = EqsPool::new_owned(64, 4).unwrap();
+    let mut big_eqs_snap = big_eqs.alloc_snapshot();
+    let mut big_eqs_wakes = [ExtensionMandatoryItem {
+        agent: AgentId(0),
+        tag: 0,
+    }; 64];
+    let big_eqs_targets: [TargetKey; 64] =
+        core::array::from_fn(|i| TargetKey::Slot(SlotId((i + 1) as u32)));
+    struct StaticEqsSource<'a>(krisix_spatial::SourceStamp, &'a [TargetKey]);
+    impl krisix_spatial::CandidateSource for StaticEqsSource<'_> {
+        fn candidates(&self) -> (krisix_spatial::SourceStamp, &[TargetKey]) {
+            (self.0, self.1)
+        }
+    }
+
+    let mut big_planners: [HtnPlanner<'_, 'static>; BIG_PLANNERS] = core::array::from_fn(|i| {
+        HtnPlanner::new_owned(&htn_domain, htn_limits, AgentId((i + 1) as u64)).unwrap()
+    });
+    let mut big_htn_snaps: [krisix_htn::planner::HtnSnapshot<'static>; BIG_PLANNERS] =
+        core::array::from_fn(|i| big_planners[i].alloc_snapshot());
+    let mut big_htn_dsts: [krisix_htn::planner::HtnSnapshot<'static>; BIG_PLANNERS] =
+        core::array::from_fn(|i| big_planners[i].alloc_snapshot());
+    let big_limits = WireLimits {
+        max_bytes: 512 * 1024,
+        max_sections: 16,
+        max_section_bytes: 512 * 1024,
+    };
 
     // ===== MEASURED HOT REGION: ZERO HEAP ALLOCATIONS PERMITTED =====
     let before = CALLS.load(Ordering::SeqCst);
@@ -625,6 +734,191 @@ fn steady_state_ticks_snapshots_and_error_paths_allocate_nothing() {
     decode_htn_checkpoint_into(&cp_scratch[..hn], &mut htn_snap).unwrap();
     let h_wp = htn.prepare_restore(&htn_snap).unwrap();
     htn.publish_restore(h_wp);
+
+    // 8. Large-N (512 agents / 64 leases / 64 tiles / 64 EQS / 32 HTN planners) + KRISIXDL +
+    //    HTN_PLANNER_SET + SectionWriter::push_with + 4-worker plan/run_batch/prepare/verdict/publish!
+    for t in 0..3u64 {
+        let plan = big_kernel
+            .plan_tick(&big_world, Tick(t), BIG_AGENTS as u32, &mut trace, None)
+            .unwrap();
+        for (w, out) in big_batches.iter_mut().enumerate() {
+            out.clear(true);
+            big_kernel
+                .run_batch(
+                    &plan,
+                    plan.worker_range(w, 4),
+                    &big_world,
+                    SimdMode::Auto,
+                    ScoringMode::Pruned,
+                    out,
+                )
+                .unwrap();
+        }
+        let prep = big_kernel.prepare_commit(&plan, &big_batches).unwrap();
+        let _ = black_box(
+            big_kernel
+                .prepared_verdict(&prep, AgentId(1), ChannelId(0))
+                .unwrap(),
+        );
+        let report = big_kernel.publish_commit(prep, &big_batches, &mut trace, None);
+        black_box(report.quotas_granted);
+        if t == 1 {
+            big_kernel.capture(&mut big_base).unwrap();
+        } else if t == 2 {
+            big_kernel.capture(&mut big_target).unwrap();
+        }
+    }
+    assert!(big_kernel.live_leases() >= 64);
+
+    // Large-N 64-tile Grid KRISIXDL roundtrip via SectionWriter::push_with!
+    big_grid.capture_with_digest(&mut big_g_base).unwrap();
+    for (cx, cy) in [(0, 0), (3, 5), (7, 2), (7, 7)] {
+        big_grid
+            .set_cell(
+                0,
+                CellKey {
+                    chunk_x: cx,
+                    chunk_y: cy,
+                    floor: 0,
+                    local_x: 1,
+                    local_y: 2,
+                },
+                UtilityValue::try_new(6.0).unwrap(),
+            )
+            .unwrap();
+    }
+    big_grid.step_slice(Tick(0), 1024, SimdMode::Auto).unwrap();
+    let bg_prep = big_grid.prepare_commit(Tick(1)).unwrap();
+    big_grid.publish_commit(bg_prep);
+    let big_grid_target_digest = big_grid.canonical_digest();
+
+    let expected_core_dl = core_delta_len(&big_base, &big_target).unwrap();
+    let expected_grid_dl = grid_delta_len(&big_g_base, &big_grid).unwrap();
+    let dl_bytes_len = {
+        let mut sw = SectionWriter::new(&mut big_env, KRISIXDL_MAGIC, 2).unwrap();
+        sw.push_with(
+            SectionKind::CORE,
+            CORE_SCHEMA_VERSION,
+            SectionFlags::REQUIRED,
+            |out| encode_core_delta(&big_base, &big_target, out),
+        )
+        .unwrap();
+        sw.push_with(
+            SectionKind::SPATIAL_GRID,
+            SPATIAL_SCHEMA_VERSION,
+            SectionFlags::REQUIRED,
+            |out| encode_grid_delta(&big_g_base, &big_grid, out),
+        )
+        .unwrap();
+        sw.finish().unwrap().len()
+    };
+    let dl_view =
+        EnvelopeView::parse_with_support(&big_env[..dl_bytes_len], &big_limits, |kind, ver| {
+            kind == SectionKind::SPATIAL_GRID && ver == SPATIAL_SCHEMA_VERSION
+        })
+        .unwrap();
+    let core_dl = dl_view.section(SectionKind::CORE).unwrap();
+    let grid_dl = dl_view.section(SectionKind::SPATIAL_GRID).unwrap();
+    assert_eq!(core_dl.len(), expected_core_dl);
+    assert_eq!(grid_dl.len(), expected_grid_dl);
+    apply_core_delta_into(&big_base, core_dl, &mut big_dst).unwrap();
+    let pk_big = big_kernel.prepare_restore(&big_dst).unwrap();
+    big_kernel.publish_restore(pk_big);
+    assert_eq!(big_kernel.canonical_digest(), big_target.canonical_digest());
+
+    let pg_base = big_grid.prepare_restore(&big_g_base).unwrap();
+    big_grid.publish_restore(pg_base);
+    let pg_dl = prepare_grid_delta_restore(&big_grid, grid_dl).unwrap();
+    publish_grid_delta_restore(&mut big_grid, pg_dl);
+    assert_eq!(big_grid.canonical_digest(), big_grid_target_digest);
+    big_grid.recycle(&mut big_g_base);
+
+    // Large-N 64-query EQS pool (submit + step + stamp visibility + snapshot/restore + release).
+    let big_src = StaticEqsSource(big_grid.source_stamp(), &big_eqs_targets);
+    let mut big_qids = [krisix_spatial::EqsQueryId(0); 64];
+    for (i, slot) in big_qids.iter_mut().enumerate() {
+        *slot = big_eqs
+            .submit(
+                EqsRequest {
+                    agent: AgentId((i + 1) as u64),
+                    top_k: 4,
+                    restart_policy: EqsRestartPolicy::FailOnChange,
+                    timeout: TickDelta(10),
+                },
+                big_src.0,
+                Tick(0),
+            )
+            .unwrap();
+    }
+    big_eqs
+        .step_queries(
+            Tick(0),
+            64 * 64,
+            &big_src,
+            |a, t| match t {
+                TargetKey::Slot(SlotId(s)) => {
+                    UtilityValue::try_new((((a.0 as u32 + s) % 10) + 1) as f32 * 0.1).ok()
+                }
+                _ => None,
+            },
+            &mut big_eqs_wakes,
+        )
+        .unwrap();
+    big_eqs
+        .step_queries(Tick(1), 0, &big_src, |_, _| None, &mut big_eqs_wakes)
+        .unwrap();
+    assert!(
+        big_eqs
+            .ready_results_for_stamp(big_qids[63], big_src.0)
+            .is_some()
+    );
+    big_eqs.capture(&mut big_eqs_snap).unwrap();
+    let be_rp = big_eqs.prepare_restore(&big_eqs_snap).unwrap();
+    big_eqs.publish_restore(be_rp);
+    for qid in big_qids {
+        assert!(big_eqs.release(qid));
+    }
+
+    // Large-N 32-planner HTN_PLANNER_SET via SectionWriter::push_with + zero-alloc decode/restore.
+    for (i, p) in big_planners.iter_mut().enumerate() {
+        p.begin_plan(TaskId(0), Tick(0), TickDelta(8), false)
+            .unwrap();
+        let _ = p.step_plan(Tick(0), 16);
+        let tok = p.prepare_commit(Tick(1), StepCommitOutcome::None).unwrap();
+        p.publish_commit(tok);
+        p.capture(&mut big_htn_snaps[i]).unwrap();
+    }
+    let snap_refs: [&krisix_htn::planner::HtnSnapshot<'static>; BIG_PLANNERS] =
+        core::array::from_fn(|i| &big_htn_snaps[i]);
+    let expected_set_len = htn_planner_set_len(&snap_refs).unwrap();
+    let set_env_len = {
+        let mut sw = SectionWriter::new(&mut big_env, KRISIXCP_MAGIC, 1).unwrap();
+        sw.push_with(
+            SectionKind::HTN_PLANNER_SET,
+            HTN_SCHEMA_VERSION,
+            SectionFlags::REQUIRED,
+            |out| encode_htn_planner_set(&snap_refs, out),
+        )
+        .unwrap();
+        sw.finish().unwrap().len()
+    };
+    let set_view =
+        EnvelopeView::parse_with_support(&big_env[..set_env_len], &big_limits, |kind, ver| {
+            kind == SectionKind::HTN_PLANNER_SET && ver == HTN_SCHEMA_VERSION
+        })
+        .unwrap();
+    let set_payload = set_view.section(SectionKind::HTN_PLANNER_SET).unwrap();
+    assert_eq!(set_payload.len(), expected_set_len);
+    let mut dst_refs: [&mut krisix_htn::planner::HtnSnapshot<'static>; BIG_PLANNERS] =
+        big_htn_dsts.each_mut();
+    assert_eq!(
+        decode_htn_planner_set_into(set_payload, &mut dst_refs),
+        Ok(BIG_PLANNERS)
+    );
+    for (p, dst) in big_planners.iter_mut().zip(big_htn_dsts.iter()) {
+        let ph = p.prepare_restore(dst).unwrap();
+        p.publish_restore(ph);
+    }
 
     let after = CALLS.load(Ordering::SeqCst);
     assert_eq!(
