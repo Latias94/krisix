@@ -49,10 +49,11 @@ See [ADRs 0002–0007](docs/adr/README.md) for identity and timing semantics.
 ## History and portable state
 
 The host or `reelback-core` owns one history ring. Hot `KrisixSnapshot`
-slots use preallocated storage and tile copy-on-write. Restore follows the
-same joint publication barrier as commit. Rebind surviving executions and
-retire abandoned host callbacks. Canonical BLAKE3 digests cover logical
-state independently of physical storage and callback registration epochs.
+slots use preallocated storage, and `ChunkedGridField` snapshots use
+reference-counted tile copy-on-write (zero cold-tile pixel copying). Restore
+follows the same joint publication barrier as commit. Rebind surviving
+executions and retire abandoned host callbacks. Canonical BLAKE3 digests cover
+logical state independently of physical storage and callback registration epochs.
 
 `KRISIXBN v1` carries cooked brains. `KRISIXCP v1` carries portable checkpoints.
 A fixed header precedes a sorted section directory. Core checks framing and
@@ -70,7 +71,7 @@ are frozen with checked-in compatibility fixtures for `v0.1.0`.
 | M2 spatial | Scalar field agreement, wall and origin invariants, slice equivalence and joint rollback |
 | M3 HTN | Exhaustive small-domain agreement, bounded resumption, rejection isolation and four headless arenas |
 | M4 wire and cook | Builder and asset equivalence, compatibility fixtures, cross-ISA restore and malformed-input coverage |
-| M5 qualification | B1–B12, D1–D11, soak and cache reports, fair comparisons, browser and Bevy demos, independent consumption of each package |
+| M5 qualification | B1–B12, D1–D11, soak and cache reports, handwritten shootout baselines, browser WASM and host ECS demos, independent consumption of each package |
 
 Release all four crates together after the [four release blockers](docs/adr/0010-independent-oracles-and-qualification.md)
 are clear. Report unexecuted instruction sets as `Uncovered`.

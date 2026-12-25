@@ -9,7 +9,7 @@ Deterministic, `#![no_std]`, `#![forbid(unsafe_code)]` game AI decision microker
 - **Host-owned snapshots & Wire v1** (`KRISIXBN v1` cooked brains, `KRISIXCP v1` portable checkpoints) with canonical BLAKE3 digests independent of physical storage layout or host callback epochs.
 - **Zero default features** (`default = []`): build purely `#![no_std]` with caller-provided buffers, or enable `alloc` / `std` for convenience owned constructors.
 
-See the [workspace README](https://github.com/Latias94/krisix) and [architecture guide](https://github.com/Latias94/krisix/blob/main/ARCHITECTURE.md) for quickstart examples, extension crates (`krisix-spatial`, `krisix-htn`, `krisix-cook`), and cross-ISA parity details.
+See the [workspace README](https://github.com/Latias94/krisix), [Host Integration Guide](https://github.com/Latias94/krisix/blob/main/docs/host-integration.md), and [architecture guide](https://github.com/Latias94/krisix/blob/main/ARCHITECTURE.md) for quickstart examples, extension crates (`krisix-spatial`, `krisix-htn`, `krisix-cook`), and cross-ISA parity details.
 
 ## License
 

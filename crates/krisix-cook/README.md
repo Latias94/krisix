@@ -5,11 +5,11 @@ Offline brain and HTN domain authoring, validation, lowering, and `KRISIXBN v1` 
 ## Highlights
 
 - **Typed fluent builders**: `BrainBuilder` / `ActionDraft` for hierarchical IAUS brains and optional `HtnDomainBuilder` (`htn` feature) for bounded HTN domains.
-- **Offline validation & lowering**: validates scope graphs, acyclic `Always` transitions, LUT tables, quota pools, and canonical score bounds before emitting runtime tables.
-- **Frozen `KRISIXBN v1` bundler**: packages Core brains with optional Spatial grid configs (`spatial` feature), HTN domains (`htn` feature), and optional `DebugSymbolTable` sections.
-- **Isolated authoring features**: `std` is enabled by default; `spatial`, `htn`, and `serde` are independently opt-in so runtime crates stay `#![no_std]` and serde-free.
+- **Offline & cross-asset validation**: validates scope graphs, acyclic `Always` transitions, LUT tables, quota pools, canonical score bounds, and HTN action/target bindings before emitting runtime tables.
+- **Frozen `KRISIXBN v1` bundler**: packages and single-pass decodes (`cook_bundle` / `decode_bundle`) Core brains with optional Spatial grid configs (`spatial` feature), HTN domains (`htn` feature), and optional `DebugSymbolTable` sections.
+- **Isolated authoring features**: `std` is enabled by default; `spatial`, `htn`, and `serde` (covering `CookedBrain`, `DebugSymbolTable`, and `HydratedTrace`) are independently opt-in so runtime crates stay `#![no_std]` and serde-free.
 
-See the [workspace README](https://github.com/Latias94/krisix) for quickstart code and asset bundle workflows.
+See the [workspace README](https://github.com/Latias94/krisix) and [Host Integration Guide](https://github.com/Latias94/krisix/blob/main/docs/host-integration.md) for quickstart code and asset bundle workflows.
 
 ## License
 

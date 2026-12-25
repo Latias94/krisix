@@ -1,4 +1,93 @@
-//! Bounded spatial fields and query contracts for Krisix.
+//! Bounded deterministic spatial fields, tactical graphs, and sliced EQS queries for Krisix.
+//!
+//! `krisix-spatial` is a depth-1 runtime extension above [`krisix`]. It stays strictly independent
+//! of `krisix-htn`: the host projects committed spatial readings into world inputs or planner facts
+//! and submits reservation proposals back to `krisix::pipeline::Kernel`.
+//!
+//! # Components
+//!
+//! - [`grid::ChunkedGridField`]: Masked 2.5D chunked influence grid with cross-floor portals,
+//!   chunk-direct SIMD Neumann diffusion (bit-exact across all five `verim` backends), F+1 slice
+//!   publication, and refcounted Tile-CoW [`grid::GridSnapshot`] capture/restore.
+//! - [`graph::TacticalGraphField`]: Sparse CSR tactical graph field with wall/closed-node masking,
+//!   bounded slicing, F+1 visibility, and [`graph::GraphSnapshot`] capture/restore.
+//! - [`eqs::EqsPool`]: Bounded sliced environment query pool with revision/deadline tracking,
+//!   deterministic Top-K revalidation, and [`eqs::EqsSnapshot`] capture/restore.
+//! - [`reservation`]: Helpers that turn spatial slots or EQS results into core `ActionProposal`s.
+//! - [`wire_section`]: Frozen Wire v1 `SPATIAL_GRID`, `SPATIAL_GRAPH`, and `SPATIAL_EQS` codecs.
+//!
+//! # Feature Flags
+//!
+//! | Feature | Default | Effect |
+//! | --- | --- | --- |
+//! | `alloc` | off | Enables `new_owned` field/pool/snapshot constructors and owned Wire v1 decode helpers. |
+//! | `std` | off | Implies `alloc` (runtime remains `#![no_std]`). |
+//!
+//! # Quick Example (2.5D Diffusion, F+1 Commit & Tile-CoW Snapshot)
+//!
+//! ```rust
+//! # #[cfg(feature = "alloc")]
+//! # fn main() -> Result<(), krisix_spatial::SpatialError> {
+//! use krisix::identity::CellKey;
+//! use krisix::score::UtilityValue;
+//! use krisix::tick::Tick;
+//! use krisix_spatial::prelude::*;
+//! use verim::{fp_guard::DeterministicFpGuard, simd::SimdMode};
+//!
+//! let _fp = DeterministicFpGuard::enter();
+//!
+//! let mut cfg = GridConfig {
+//!     chunks_x: 2,
+//!     chunks_y: 2,
+//!     chunk_size: 8,
+//!     floors: 1,
+//!     layers: 1,
+//!     origin_chunk_x: 0,
+//!     origin_chunk_y: 0,
+//!     update_policy: UpdatePolicy::DirtyEvent,
+//!     diffusion: 0.25,
+//!     decay: 0.05,
+//!     layout_skew: FieldLayoutSkew(0),
+//!     tile_pool_pages: 1,
+//!     max_portals: 4,
+//! };
+//! // Reserve minimum required pages plus headroom for snapshot Tile-CoW.
+//! cfg.tile_pool_pages = cfg.min_tile_pool_pages()? + 8;
+//! let mut grid = ChunkedGridField::new_owned(cfg)?;
+//! let center = CellKey {
+//!     chunk_x: 0,
+//!     chunk_y: 0,
+//!     floor: 0,
+//!     local_x: 4,
+//!     local_y: 4,
+//! };
+//! grid.set_cell(0, center, UtilityValue::ONE)?;
+//! grid.mark_dirty();
+//!
+//! // Heavy diffusion work sliced on frame 0 becomes visible on frame 1 commit (F+1).
+//! let work = grid.step_slice(Tick(0), 256, SimdMode::Auto)?;
+//! assert!(work > 0);
+//! let rev_f1 = grid.commit(Tick(1))?;
+//! assert!(rev_f1.0 >= 1);
+//!
+//! // Refcounted Tile-CoW snapshot shares cold tiles and restores bit-exactly.
+//! let mut snap = grid.alloc_snapshot()?;
+//! grid.capture(&mut snap)?;
+//! let digest_f1 = grid.canonical_digest();
+//!
+//! grid.mark_dirty();
+//! grid.step_slice(Tick(1), 256, SimdMode::Auto)?;
+//! grid.commit(Tick(2))?;
+//! assert_ne!(grid.canonical_digest(), digest_f1);
+//!
+//! grid.restore(&snap)?;
+//! assert_eq!(grid.canonical_digest(), digest_f1);
+//! grid.recycle(&mut snap);
+//! Ok(())
+//! # }
+//! # #[cfg(not(feature = "alloc"))]
+//! # fn main() {}
+//! ```
 #![no_std]
 #![forbid(unsafe_code)]
 

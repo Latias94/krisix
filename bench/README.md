@@ -1,9 +1,10 @@
 # Krisix qualification contract
 
-M0 defines the workloads and evidence required for v0.1.0. The benchmark
-workspace, arenas and comparison runners are planned work. This document
-contains no measured Krisix results. Keep `bench/`, `shootout/`, `fuzz/` and
-`sandbox/` isolated from the shipping graph and root lockfile.
+This document defines the workloads, behavioral arenas, soak tests, cache
+topology experiments, and evidence rules required to qualify Krisix `v0.1.0`.
+The four excluded workspaces (`bench/`, `shootout/`, `fuzz/`, and `sandbox/`)
+implement these harnesses outside the shipping graph and root lockfile. See
+the root [README](../README.md) for current measured snapshots.
 
 [ADR-0010](../docs/adr/0010-independent-oracles-and-qualification.md) defines
 the seven verification layers and four release blockers.
@@ -81,7 +82,8 @@ including unaligned input, overlapping ranges and unknown required sections.
 
 ## Synthetic Playtester arenas
 
-These four planned headless scenarios use independent judges. Derive scores
+These four headless scenarios (implemented in `bench/src/bin/playtester.rs`)
+use independent judges. Derive scores
 from world events, occupancy and progress observed by the harness. Keep the
 runtime's own utility scores out of the verdict.
 
@@ -124,14 +126,14 @@ load. Publish four drift curves and investigate sustained growth.
    tasks per opportunity. Check for orphan claims and stalled cycles.
 
 Extend state-machine generation to one million ticks nightly. Preserve the
-seed and first failure. The planned `--diff-oracle --shrink` workflow uses
-`ddmin` to reduce inputs. Require each reduction to reproduce the original
+seed and first failure. The `krisix-oracle` differential shrinker (`ddmin`)
+reduces failing decision sequences while preserving the original
 [failure class](../docs/adr/0010-independent-oracles-and-qualification.md).
 Save a replayable JSON case and a Rust regression test.
 
 ## Cache topology
 
-The planned `cache_topology.rs` protocol isolates layout effects on B8 and
+The `bench/src/bin/cache_topology.rs` protocol isolates layout effects on B8 and
 B9. Record last-level cache (LLC) capacity, working-set bytes, alignment,
 tile dimensions, row stride and actual buffer offsets for every sample.
 
@@ -152,9 +154,11 @@ to cache-set conflicts. Include the unskewed baseline in every report.
 
 ## Fair comparisons
 
-The planned `shootout/` workspace compares common tasks with Cranium,
-bonsai-bt, bevy_stigmergy, emergent, htn-rs, BehaviorTree.CPP and handwritten
-Rust. Pin each revision and publish adapters, compiler settings and feature
+The `shootout/` workspace compares shared subtasks under an independent judge.
+In `v0.1.0`, `shootout/` ships handwritten scalar Rust baselines for Tasks A–C;
+third-party ecosystem adapters (Cranium, bonsai-bt, bevy_stigmergy, emergent,
+htn-rs, BehaviorTree.CPP) remain `Uncovered` until pinned in a future milestone.
+Pin each revision and publish adapters, compiler settings and feature
 coverage. Use separate rankings for each shared subtask.
 
 - Feed identical fixtures, seeds, inputs and work budgets to each adapter.

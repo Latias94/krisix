@@ -9,7 +9,7 @@ Bounded `#![no_std]`, `#![forbid(unsafe_code)]` deterministic total-order Hierar
 - **Atomic Kernel integration**: rejected or cancelled in-flight steps (`StepCommitOutcome`) preserve the active cursor and committed world facts without leaking speculative effects.
 - **Wire v1 sections** for portable compiled domains and deterministic checkpoint capture/restore.
 
-See the [workspace README](https://github.com/Latias94/krisix) for full examples and integration contracts.
+See the [workspace README](https://github.com/Latias94/krisix) and [Host Integration Guide](https://github.com/Latias94/krisix/blob/main/docs/host-integration.md) for full examples and integration contracts.
 
 ## License
 

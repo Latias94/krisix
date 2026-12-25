@@ -1,4 +1,93 @@
-//! Bounded hierarchical task planning contracts for Krisix.
+//! Bounded total-order hierarchical task network (HTN) planner for Krisix.
+//!
+//! `krisix-htn` is a depth-1 runtime extension above [`krisix`]. It decomposes high-level compound
+//! tasks into ordered core actions using caller-bounded flat tables and a reversible undo stack
+//! (zero recursion, zero hot-loop heap allocations).
+//!
+//! # Execution & Transaction Contract
+//!
+//! - **F+1 visibility**: Sliced search work (`step_plan`) stages a candidate plan during frame `F`;
+//!   the new plan becomes visible at frame `F+1` via [`planner::HtnPlanner::prepare_commit`] /
+//!   [`planner::HtnPlanner::publish_commit`] (or [`planner::HtnPlanner::commit`]).
+//! - **Joint arbitration**: Proposals emitted by [`planner::HtnPlanner::propose_current_step`]
+//!   enter `krisix::pipeline::Kernel::push_external_proposal`. After `Kernel::prepare_commit`,
+//!   inspect `Kernel::prepared_verdict` and pass the resulting [`planner::StepCommitOutcome`] to
+//!   `HtnPlanner::prepare_commit` before publishing both together.
+//! - **Rejection isolation**: When Core rejects a proposed step (`StepCommitOutcome::Rejected`),
+//!   the active cursor does not advance and `PlanAndExecute` effects are never applied.
+//! - **Wire v1**: [`wire_section`] encodes and decodes `HTN_DOMAIN` and `HTN_PLANNER` sections.
+//!
+//! # Feature Flags
+//!
+//! | Feature | Default | Effect |
+//! | --- | --- | --- |
+//! | `alloc` | off | Enables `new_owned` domain, planner, and snapshot constructors plus owned Wire v1 decode helpers. |
+//! | `std` | off | Implies `alloc` (runtime remains `#![no_std]`). |
+//!
+//! # Quick Example (Bounded Plan, F+1 Commit & Rejection Isolation)
+//!
+//! ```rust
+//! # #[cfg(feature = "alloc")]
+//! # fn main() -> Result<(), krisix_htn::HtnError> {
+//! use krisix::identity::{ActionId, AgentId, TargetKey};
+//! use krisix::tick::{Tick, TickDelta};
+//! use krisix_htn::domain::FactDef;
+//! use krisix_htn::prelude::*;
+//!
+//! let facts = [FactDef {
+//!     kind: FactKind::Bool,
+//!     default: FactValue::Bool(false),
+//! }];
+//! let effects = [FactEffect {
+//!     key: FactKey(0),
+//!     op: FactEffectOp::Set(FactValue::Bool(true)),
+//!     effect_type: EffectType::PlanAndExecute,
+//! }];
+//! let tasks = [TaskDef::Primitive {
+//!     action: ActionId(0),
+//!     default_target: TargetKey::None,
+//!     target_fact: None,
+//!     precond_start: 0,
+//!     precond_len: 0,
+//!     exec_cond_start: 0,
+//!     exec_cond_len: 0,
+//!     effect_start: 0,
+//!     effect_len: 1,
+//! }];
+//! let domain = CompiledDomain::bind(DomainSpec {
+//!     facts: &facts,
+//!     tasks: &tasks,
+//!     methods: &[],
+//!     subtasks: &[],
+//!     conditions: &[],
+//!     effects: &effects,
+//! })?;
+//!
+//! let limits = PlannerLimits {
+//!     max_depth: 4,
+//!     max_frames: 8,
+//!     max_facts: 4,
+//!     max_expansions: 16,
+//!     max_plan_steps: 4,
+//!     max_undo_entries: 16,
+//! };
+//! let mut planner = HtnPlanner::new_owned(&domain, limits, AgentId(1))?;
+//!
+//! // Slice decomposition during frame 0, then publish on frame 1 (F+1).
+//! planner.begin_plan(TaskId(0), Tick(0), TickDelta(4), false)?;
+//! assert_eq!(planner.step_plan(Tick(0), 8).0, PlanOutcome::Ready);
+//! planner.commit(Tick(1), StepCommitOutcome::None)?;
+//! assert_eq!(planner.active_plan_remaining().len(), 1);
+//!
+//! // If Core arbitration rejects the proposed step, committed facts remain untouched.
+//! planner.commit(Tick(2), StepCommitOutcome::Rejected)?;
+//! assert_eq!(planner.fact(FactKey(0)), Some(FactValue::Bool(false)));
+//! assert_eq!(planner.last_outcome(), Some(PlanOutcome::Rejected));
+//! Ok(())
+//! # }
+//! # #[cfg(not(feature = "alloc"))]
+//! # fn main() {}
+//! ```
 #![no_std]
 #![forbid(unsafe_code)]
 

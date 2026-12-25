@@ -1,4 +1,153 @@
-//! Offline brain cooking, Wire v1 `KRISIXBN v1` asset emission, and debug symbol hydration for Krisix.
+//! Offline brain cooking, Wire v1 `KRISIXBN v1` asset emission, and debug symbol hydration.
+//!
+//! `krisix-cook` sits at depth 2 of the Krisix workspace DAG and is the **only** published crate
+//! that may depend on both `krisix-spatial` and `krisix-htn`, and the **only** crate that exposes
+//! optional `serde` support. Runtime games can either cook assets offline in build tools and load
+//! only the lightweight `KRISIXBN v1` bytes at runtime, or embed `krisix-cook` directly in tools
+//! and editor sandboxes.
+//!
+//! # Modules & Capabilities
+//!
+//! - [`builder`]: Fluent [`builder::BrainBuilder`] and [`builder::ActionDraft`] authoring API.
+//! - `htn_builder` (under `alloc` + `htn`): Fluent `HtnDomainBuilder` and `PrimitiveDraft`.
+//! - [`cook_brain`], [`cook_bundle`], [`decode_bundle`]: Cross-asset validation and single-pass
+//!   `KRISIXBN v1` bundle encoding/decoding.
+//! - [`symbols`]: Optional `DEBUG_SYMBOLS` section extraction and trace/intent hydration.
+//! - `serde` feature: Enables `serde::Serialize` / `serde::Deserialize` on `CookedBrain` and
+//!   `DebugSymbolTable`, and `serde::Serialize` on `HydratedTrace`.
+//!
+//! # Feature Flags
+//!
+//! | Feature | Default | Effect |
+//! | --- | --- | --- |
+//! | `std` | **on** | Implies `alloc`. |
+//! | `alloc` | via `std` | Enables builders, `cook_brain`, `cook_bundle`, `decode_bundle`, and `symbols`. |
+//! | `spatial` | off | Enables `SPATIAL_GRID` / `SPATIAL_GRAPH` sections in `BundleExtras` and `DecodedBundle`. |
+//! | `htn` | off | Enables `htn_builder` and cross-validated `HTN_DOMAIN` bundle sections. |
+//! | `serde` | off | Adds `serde` traits on `CookedBrain`, `DebugSymbolTable`, and `HydratedTrace`. |
+//!
+//! # Quick Example (Build, Cook, Decode, Run & Hydrate)
+//!
+//! ```rust
+//! # #[cfg(all(feature = "alloc", feature = "htn"))]
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! use krisix::prelude::*;
+//! use krisix_cook::prelude::*;
+//! use krisix_htn::prelude::*;
+//!
+//! let _fp = DeterministicFpGuard::enter();
+//!
+//! // 1. Author a Core brain and a matching HTN domain offline.
+//! let mut bb = BrainBuilder::new(1, 1);
+//! let root = bb.add_scope("combat", None, UnhandledCompletionPolicy::Stay);
+//! let patrol = bb.add_action(
+//!     "patrol",
+//!     ActionDraft::new(ChannelId(0))
+//!         .priority(10)
+//!         .consideration(InputSource::Agent(InputKey(0)), ResponseCurve::identity()),
+//! );
+//! bb.scope_action(root, patrol);
+//! bb.add_input_name(InputKey(0), "alertness");
+//! let built = bb.build()?;
+//!
+//! let mut hb = HtnDomainBuilder::new();
+//! let _done = hb.add_bool_fact("done", false);
+//! let step = hb.add_primitive("patrol_step", PrimitiveDraft::new(patrol.0));
+//! let htn_dom = hb.build()?;
+//!
+//! // 2. Cross-validate and cook into a frozen KRISIXBN v1 bundle (with debug symbols).
+//! let cooked = cook_bundle(
+//!     &built,
+//!     BundleExtras::new()
+//!         .with_htn_domain(&htn_dom)
+//!         .with_symbols(true),
+//! )?;
+//!
+//! // 3. Decode the bundle in one pass at runtime.
+//! let decoded = decode_bundle(
+//!     &cooked.0,
+//!     &WireLimits::default(),
+//!     #[cfg(feature = "spatial")]
+//!     krisix_spatial::FieldLayoutSkew(0),
+//!     #[cfg(feature = "spatial")]
+//!     4,
+//! )?;
+//! assert_eq!(decoded.brain.hash(), built.brain.hash());
+//! assert_eq!(
+//!     decoded.symbols.as_ref().unwrap().input_name(InputKey(0)),
+//!     Some("alertness")
+//! );
+//!
+//! // 4. Run a joint Core + HTN tick with `prepared_verdict` before publish.
+//! struct World;
+//! impl WorldView for World {
+//!     fn read_input(
+//!         &self,
+//!         _agent: AgentId,
+//!         _target: TargetKey,
+//!         _input: InputKey,
+//!     ) -> Result<NormalizedScore, KrisixError> {
+//!         NormalizedScore::try_new(0.25)
+//!     }
+//! }
+//!
+//! let mut kernel = Kernel::new_owned(
+//!     &decoded.brain,
+//!     KernelConfig::for_brain(&decoded.brain, 8, 4),
+//! )?;
+//! kernel.spawn_agent(AgentId(1), PhaseSlot(0))?;
+//!
+//! let dom = decoded.htn_domain.unwrap();
+//! let mut planner = HtnPlanner::new_owned(
+//!     &dom,
+//!     PlannerLimits {
+//!         max_depth: 4,
+//!         max_frames: 8,
+//!         max_facts: 4,
+//!         max_expansions: 16,
+//!         max_plan_steps: 4,
+//!         max_undo_entries: 16,
+//!     },
+//!     AgentId(1),
+//! )?;
+//! planner.begin_plan(step.0, Tick(0), TickDelta(4), false)?;
+//! assert_eq!(planner.step_plan(Tick(0), 8).0, PlanOutcome::Ready);
+//! planner.commit(Tick(1), StepCommitOutcome::None)?;
+//!
+//! if let Some(prop) =
+//!     planner.propose_current_step(&decoded.brain.actions()[0], UtilityValue::ONE, false)?
+//! {
+//!     kernel.push_external_proposal(prop)?;
+//! }
+//! let mut batch = kernel.alloc_batch_output(false);
+//! let mut trace = NoopTrace;
+//! let plan = kernel.plan_tick(&World, Tick(1), 8, &mut trace, None)?;
+//! kernel.run_batch(
+//!     &plan,
+//!     plan.worker_range(0, 1),
+//!     &World,
+//!     SimdMode::Auto,
+//!     ScoringMode::Pruned,
+//!     &mut batch,
+//! )?;
+//! let prepared_k = kernel.prepare_commit(&plan, core::slice::from_ref(&batch))?;
+//! let verdict = kernel
+//!     .prepared_verdict(&prepared_k, AgentId(1), ChannelId(0))?
+//!     .expect("proposal verdict available before publish");
+//! let outcome = if verdict.accepted {
+//!     StepCommitOutcome::AcceptedInFlight
+//! } else {
+//!     StepCommitOutcome::Rejected
+//! };
+//! let prepared_h = planner.prepare_commit(Tick(1), outcome)?;
+//! let _report = kernel.publish_commit(prepared_k, core::slice::from_ref(&batch), &mut trace, None);
+//! planner.publish_commit(prepared_h);
+//! assert!(planner.is_step_in_flight());
+//! Ok(())
+//! # }
+//! # #[cfg(not(all(feature = "alloc", feature = "htn")))]
+//! # fn main() {}
+//! ```
 #![cfg_attr(not(feature = "std"), no_std)]
 #![forbid(unsafe_code)]
 

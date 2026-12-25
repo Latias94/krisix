@@ -1,15 +1,21 @@
 # Krisix
 
+[English](README.md) | [简体中文](README.zh-CN.md)
+
 A pure-Rust, `#![no_std]`, `#![forbid(unsafe_code)]`, cross-ISA bit-exact deterministic game AI microkernel.
 
 Krisix separates **decision arbitration** from the host game loop: the host owns world state, ECS storage, thread pools, rollback rings, and effect execution, while Krisix deterministically scores target-paired actions, resolves channel/resource conflicts and global quota leases, updates spatial influence fields and EQS queries, and advances bounded HTN plans through one atomic commit barrier.
 
+- **Host Integration Guide**: [English](docs/host-integration.md) | [简体中文](docs/host-integration.zh-CN.md)
+- **Interactive WASM SIMD128 Sandbox**: [`sandbox/`](sandbox) (bilingual `EN / 简体中文` live 2.5D heatmap + Trace Inspector + Native-vs-WASM128 BLAKE3 parity; published via GitHub Pages on `main`)
+- **Architecture & ADRs**: [ARCHITECTURE.md](ARCHITECTURE.md) | [docs/adr/README.md](docs/adr/README.md)
+
 ## Key Guarantees
 
 - **Zero `unsafe` & `#![no_std]` by default**: all four published crates use `#![forbid(unsafe_code)]`; the three runtime crates (`krisix`, `krisix-spatial`, `krisix-htn`) ship `#![no_std]` with `default = []`, caller-owned slice construction, and zero hot-loop heap allocations.
-- **5/5 cross-ISA bit-exact SIMD parity**: mandatory `verim` arithmetic with software subnormal/signed-zero canonicalization and explicit `DeterministicFpGuard` produces bit-identical BLAKE3 canonical state digests and Wire v1 checkpoints across `Scalar4`, `Sse2`, `Avx2`, `Neon`, and `Wasm128`.
+- **5/5 cross-ISA bit-exact SIMD parity**: mandatory `verim 0.3` arithmetic with software subnormal/signed-zero canonicalization and explicit `DeterministicFpGuard` produces bit-identical BLAKE3 canonical state digests and Wire v1 checkpoints across `Scalar4`, `Sse2`, `Avx2`, `Neon`, and `Wasm128`.
 - **Single-commit 7-stage pipeline**: `plan_tick -> run_batch -> prepare_commit / publish_commit` guarantees worker-count and merge-order independence (`1..=16` workers), mandatory-before-optional admission, atomic rollback on failure, and `TraceOff == TraceOn`.
-- **Joint atomic rollback & Tile-CoW snapshots**: hot snapshots recycle caller-owned memory with `O(1)` tile copy-on-write on 2.5D grids, and joint restore validates and prepares every participant before publishing any change.
+- **Joint atomic rollback & refcounted Tile-CoW snapshots**: hot snapshots recycle caller-owned memory with reference-counted tile copy-on-write on 2.5D grids (zero cold-tile pixel copying; tile-handle table copy is linear in tile count), and joint restore validates and prepares every participant before publishing any change.
 - **Frozen Wire v1 (`KRISIXBN v1` & `KRISIXCP v1`)**: portable cooked brain bundles and cross-ISA simulation checkpoints with strict upfront DoS bounds, streaming BLAKE3 digest verification, and zero physical-layout leakage.
 
 ## Crate Architecture
@@ -19,39 +25,26 @@ Four crates ship together at `v0.1.0` with maximum dependency DAG depth 2:
 | Depth | Crate | Runtime Mode | Responsibilities |
 | --- | --- | --- | --- |
 | 0 | [`krisix`](crates/krisix) | `#![no_std]`, `default = []` | Identity, canonical scores, target-paired IAUS SIMD scoring, hierarchical scopes, 7-stage `Kernel`, global `QuotaPool` leases, snapshots, Wire v1 codecs |
-| 1 | [`krisix-spatial`](crates/krisix-spatial) | `#![no_std]`, `default = []` | Masked 2.5D chunked influence grids with SIMD Neumann diffusion and Tile-CoW snapshots, CSR tactical graphs, sliced F+1 EQS pool, Wire v1 sections |
+| 1 | [`krisix-spatial`](crates/krisix-spatial) | `#![no_std]`, `default = []` | Masked 2.5D chunked influence grids with chunk-direct SIMD Neumann diffusion and refcounted Tile-CoW snapshots, CSR tactical graphs, sliced F+1 EQS pool, Wire v1 sections |
 | 1 | [`krisix-htn`](crates/krisix-htn) | `#![no_std]`, `default = []` | Bounded total-order HTN planner with flat undo stack, F+1 step publication, atomic plan continuation, Wire v1 sections |
-| 2 | [`krisix-cook`](crates/krisix-cook) | `default = ["std"]` | Fluent `BrainBuilder` and `HtnDomainBuilder`, offline validation, lowering, `KRISIXBN v1` bundle cooking, optional `DebugSymbolTable` and `serde` |
-
-See [ARCHITECTURE.md](ARCHITECTURE.md) and [docs/adr/README.md](docs/adr/README.md) for the full design and architectural decision records.
+| 2 | [`krisix-cook`](crates/krisix-cook) | `default = ["std"]` | Fluent `BrainBuilder` and `HtnDomainBuilder`, cross-asset validation, `cook_bundle` / `decode_bundle`, optional `DebugSymbolTable`, and optional `serde` on `CookedBrain`, `DebugSymbolTable`, and `HydratedTrace` |
 
 ## Quickstart
 
-Add `krisix` (with `alloc` for owned buffers) and `krisix-cook` to your `Cargo.toml`:
+Add `krisix` (with `alloc` for owned buffers), `krisix-cook`, and `verim` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
 krisix = { version = "0.1.0", features = ["alloc"] }
 krisix-cook = "0.1.0"
-verim = "0.2"
+verim = "0.3"
 ```
 
-Build a compiled brain, attach a read-only `WorldView`, and run a deterministic tick:
+Build a compiled brain, attach a read-only `WorldView`, and run a deterministic tick (all error types implement `Display` and `core::error::Error` for `?` ergonomics):
 
 ```rust
-use krisix::{
-    brain::{Aggregation, InputSource, ResponseCurve},
-    error::KrisixError,
-    iaus::ScoringMode,
-    identity::{ActionId, AgentId, ChannelId, InputKey, PhaseSlot, SlotId, TargetKey},
-    intent::UnhandledCompletionPolicy,
-    pipeline::{BatchOutput, Kernel, KernelConfig},
-    score::NormalizedScore,
-    tick::Tick,
-    world::{Candidate, CandidateBatch, NoopTrace, WorldView},
-};
-use krisix_cook::builder::{ActionDraft, BrainBuilder};
-use verim::{fp_guard::DeterministicFpGuard, simd::SimdMode};
+use krisix::prelude::*;
+use krisix_cook::prelude::*;
 
 struct CombatWorld;
 
@@ -79,7 +72,7 @@ impl WorldView for CombatWorld {
     }
 }
 
-fn main() -> Result<(), KrisixError> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _fp = DeterministicFpGuard::enter();
 
     let mut builder = BrainBuilder::new(1, 1);
@@ -92,20 +85,19 @@ fn main() -> Result<(), KrisixError> {
             .aggregation(Aggregation::Product)
             .consideration(
                 InputSource::TargetPaired(InputKey(0)),
-                ResponseCurve::Polynomial {
-                    exponent: 2,
-                    y0: NormalizedScore::ZERO,
-                    y1: NormalizedScore::ONE,
-                },
+                ResponseCurve::polynomial(2),
             ),
     );
     builder.scope_action(root, attack);
-    let built = builder.build().expect("valid brain");
+    let built = builder.build()?;
 
-    let mut kernel = Kernel::new_owned(&built.brain, KernelConfig::uniform(64, 16))?;
+    let mut kernel = Kernel::new_owned(
+        &built.brain,
+        KernelConfig::for_brain(&built.brain, 64, 16),
+    )?;
     kernel.spawn_agent(AgentId(1), PhaseSlot(0))?;
 
-    let mut batch = BatchOutput::new_owned(64, 64, false);
+    let mut batch = kernel.alloc_batch_output(false);
     let mut trace = NoopTrace;
     let report = kernel.tick_all(
         &CombatWorld,
@@ -126,9 +118,11 @@ fn main() -> Result<(), KrisixError> {
 }
 ```
 
+For multi-threaded `plan_tick -> run_batch -> prepare_commit / publish_commit`, joint `krisix-spatial` + `krisix-htn` commit barriers via `Kernel::prepared_verdict`, `reelback-core` rollback rings, `EffectDelivery` ledgers, and Bevy ECS adapters, see the [Host Integration Guide](docs/host-integration.md).
+
 ## Verification & Performance Snapshot
 
-All numbers below were measured in `--release` on a single core of an Apple M4 (macOS `aarch64`, `SimdMode::Auto -> Neon`, `DeterministicFpGuard`), with cross-ISA parity independently executed across macOS `aarch64` (`Scalar4`, `Neon`), Windows `x86_64` (`Scalar4`, `Sse2`, `Avx2`), and `wasm32-wasip1` via `wasmtime -W simd=y` (`Scalar4`, `Wasm128`).
+All numbers below were measured in `--release` on a single core of an Apple M4 (macOS `aarch64`, `verim 0.3`, `SimdMode::Auto -> Neon`, `DeterministicFpGuard`), with cross-ISA parity independently executed across macOS `aarch64` (`Scalar4`, `Neon`), Windows `x86_64` (`Scalar4`, `Sse2`, `Avx2`), and `wasm32-wasip1` via `wasmtime -W simd=y` (`Scalar4`, `Wasm128`).
 
 ### Cross-ISA Parity (5/5 Executed SIMD Backends)
 
@@ -145,19 +139,25 @@ All numbers below were measured in `--release` on a single core of an Apple M4 (
 | Shootout Task A: 10,000 agents × 4 actions × 4 targets × 4 axes (full 7-stage kernel) | `4.65 ms` / `4.87 ms` | `0` | 10,000/10,000 exact winners vs scalar judge |
 | Shootout Task B: 256×256×4 masked influence diffusion + snapshot | `324 µs` sweep / `2.29 µs` capture | `0` | Capture 7.1× faster than `Vec::clone` (`16.3 µs`, 8 allocs); exact peak `3.04364` |
 | Shootout Task C: 200× backtracking HTN decompositions | `0.08 µs` / `0.12 µs` | `0` | 2.1× faster p50, 10× tighter p99 vs recursive `Vec`-cloning baseline (1,800 allocs) |
-| B3/B4 Sleep scalability (`active = 200`, `sleepers = 0 / 1,000 / 5,000`) | `268 µs` / `263 µs` / `274 µs` | `0` | Flat `O(active)` scaling (`1.02×` ratio) |
-| B5 Mandatory-only overload (`1,000` agents, `optional = 0`, `128` mandatory) | `16.25 µs` | `0` | Atomic fail-closed overload preservation |
+| B3/B4 Sleep scalability (`active = 200`, `sleepers = 0 / 1,000 / 5,000`, `--quick`) | `268 µs` / `263 µs` / `274 µs` | `0` | Flat `O(active)` scaling (`1.02×` ratio) |
+| B5 Mandatory-only overload (`1,000` agents, `optional = 0`, `128` mandatory, `--quick`) | `16.25 µs` | `0` | Atomic fail-closed overload preservation |
 | L5 Synthetic Playtester (`playtester`) | 4/4 controls PASS, 4/4 mutants DETECTED | — | Plus 3/3 starvation, livelock, and HTN fault-rewind gates |
-| 2,000-tick churn soak (`soak20k`) | `2.08 µs` early -> `1.96 µs` late | `0` | Zero latency creep, zero storage watermark drift |
+| 20,000-tick churn soak (`soak20k`) | Pending Wave 3 refresh | `0` | Zero latency creep, zero storage watermark drift |
 
 ## Excluded Verification & Demo Workspaces
 
 Four standalone workspaces live outside the root Cargo lockfile so their dev/benchmark/browser dependencies never taint the four published crates:
 
 - [`bench/`](bench): B1–B12 qualification runner (`krisix_bench`), L5 synthetic playtester (`playtester`), long-horizon zero-alloc soak (`soak20k`), and cache-topology benchmark (`cache_topology`).
-- [`shootout/`](shootout): common-judge comparisons against handwritten scalar baselines.
+- [`shootout/`](shootout): common-judge comparisons against handwritten scalar baselines (external ecosystem crate adapters remain `Uncovered` until pinned in a future milestone).
 - [`fuzz/`](fuzz): deterministic corpus & mutation harnesses for `KRISIXBN v1`, `KRISIXCP v1`, and stateful kernel lifecycles.
-- [`sandbox/`](sandbox): browser WASM32 interactive demo (32-agent tactical squad & 10,000-agent RTS presets) with live canonical digest parity against native builds.
+- [`sandbox/`](sandbox): bilingual (`EN / 简体中文`) interactive WASM32 SIMD128 browser demo (32-agent tactical squad canvas + Trace Inspector + 10,000-agent RTS burst) and native `ecs_integration` example with live canonical BLAKE3 parity.
+
+## Known Boundaries (`v0.1.0`)
+
+- **Single `HTN_PLANNER` section per `KRISIXCP v1` checkpoint**: Wire v1 enforces unique `SectionKind` entries per envelope; multi-agent HTN games wrap per-agent planner checkpoints in a host manifest until a `v0.2` multi-planner container section lands.
+- **Peer `KernelConfig` parity on restore**: Peers restoring `KRISIXCP v1` must bind the same `CompiledBrain` hash and matching `KernelConfig` / `MandatoryLimits` bounds.
+- **External `shootout/` adapters**: `v0.1.0` benchmarks compare Krisix against transparent handwritten Rust baselines; third-party engine/AI crate adapters are tracked as `Uncovered` for post-`v0.1.0` publication.
 
 ## License
 
