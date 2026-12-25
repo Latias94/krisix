@@ -328,8 +328,20 @@ PRIVATE = re.compile(
 
 def check_files() -> list[str]:
     errors = []
+    root_licenses = {
+        lic: (ROOT / lic).read_bytes()
+        for lic in ("LICENSE-MIT", "LICENSE-APACHE")
+        if (ROOT / lic).is_file()
+    }
+    if len(root_licenses) != 2:
+        errors.append("workspace root must provide both LICENSE-MIT and LICENSE-APACHE")
     for name in sorted(PUBLISHED):
-        src = ROOT / "crates" / name / "src"
+        pkg_dir = ROOT / "crates" / name
+        for lic, expected in root_licenses.items():
+            pkg_lic = pkg_dir / lic
+            if not pkg_lic.is_file() or pkg_lic.read_bytes() != expected:
+                errors.append(f"{name}: missing or mismatched {lic} (required in packaged tarball)")
+        src = pkg_dir / "src"
         if not (src / "lib.rs").is_file():
             errors.append(f"{name}: missing library root")
         sources = {path: path.read_text(encoding="utf-8") for path in sorted(src.parent.rglob("*.rs"))}

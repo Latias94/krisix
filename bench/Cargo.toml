@@ -15,6 +15,9 @@ krisix-cook = { path = "../crates/krisix-cook", features = ["std", "spatial", "h
 verim = { version = "0.3", default-features = false }
 blake3 = { version = "1.8", default-features = false, features = ["pure"] }
 
+[profile.dev.package."*"]
+opt-level = 2
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

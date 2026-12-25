@@ -68,10 +68,28 @@ jobs:
           test -n "$WASM_BIN"
           wasmtime -W simd=y "$WASM_BIN" --nocapture
 
-      - name: Verify package manifests for all four crates
+      - name: Pure no_std and standalone feature isolation checks
+        run: |
+          cargo clippy --locked -p krisix --no-default-features -- -D warnings
+          cargo clippy --locked -p krisix-spatial --no-default-features -- -D warnings
+          cargo clippy --locked -p krisix-htn --no-default-features -- -D warnings
+          cargo clippy --locked -p krisix-cook --no-default-features -- -D warnings
+          cargo test --locked -p krisix --no-default-features --lib
+          cargo test --locked -p krisix-spatial --no-default-features --lib
+          cargo test --locked -p krisix-htn --no-default-features --lib
+          cargo test --locked -p krisix-cook --lib
+          cargo test --locked -p krisix-cook --lib --features spatial
+          cargo test --locked -p krisix-cook --lib --features htn
+          cargo test --locked -p krisix-cook --lib --features serde
+
+      - name: Verify package manifests and bundled licenses for all four crates
         run: |
           for pkg in krisix krisix-spatial krisix-htn krisix-cook; do
-            cargo package --locked -p "$pkg" --list
+            FILES=$(cargo package --locked -p "$pkg" --list)
+            echo "=== $pkg ==="
+            echo "$FILES"
+            grep -qx "LICENSE-MIT" <<< "$FILES"
+            grep -qx "LICENSE-APACHE" <<< "$FILES"
           done
 
   parity:
@@ -125,11 +143,18 @@ jobs:
       - name: Deterministic wire and lifecycle fuzz smoke
         run: cargo run --manifest-path fuzz/Cargo.toml --release -- --iters 1000
 
-      - name: Sandbox ECS integration, parity tests & WASM SIMD128 build
+      - name: Sandbox ECS integration, CLI, parity tests & path-remapped WASM SIMD128 build
         run: |
           cargo test --manifest-path sandbox/Cargo.toml --release
+          status=0
+          cargo run --manifest-path sandbox/Cargo.toml --release --bin krisix_diff || status=$?
+          test "$status" -eq 2
           cargo run --manifest-path sandbox/Cargo.toml --release --bin ecs_integration
-          RUSTFLAGS="-C target-feature=+simd128" cargo build --manifest-path sandbox/Cargo.toml --target wasm32-unknown-unknown --release --lib
+          SYSROOT="$(rustc --print sysroot)"
+          CARGO_HOME_DIR="${CARGO_HOME:-$HOME/.cargo}"
+          RUSTFLAGS="-C target-feature=+simd128 --remap-path-prefix=${PWD}=/krisix --remap-path-prefix=${CARGO_HOME_DIR}=/cargo --remap-path-prefix=${SYSROOT}=/rust --remap-path-prefix=${HOME}=/home" \
+            cargo build --manifest-path sandbox/Cargo.toml --target wasm32-unknown-unknown --release --lib
+          python3 -c 'import os, pathlib, sys; data = pathlib.Path("sandbox/target/wasm32-unknown-unknown/release/krisix_sandbox.wasm").read_bytes(); bad = [p.encode() for p in (os.environ["HOME"], os.getcwd()) if p and p.encode() in data]; sys.exit(f"Host path leaked in wasm: {bad}") if bad else print("WASM path-leak check passed (0 local paths).")'
 
   publish-crates:
     name: Publish Crates (DAG Order via OIDC)

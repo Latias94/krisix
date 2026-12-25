@@ -268,11 +268,13 @@ impl<'b, 's> Kernel<'b, 's> {
 
                 // Install newly granted global quota lease if any.
                 if w.assigned_lease_slot != NO_LEASE_SLOT {
-                    let pool_id = prop.quota_pool.unwrap();
+                    let pool_id = prop
+                        .quota_pool
+                        .expect("granted lease slot belongs to validated quota pool");
                     let pool_def = &self.brain.quota_pools()[usize::from(pool_id.0)];
                     let key =
                         lease_key_for_proposal(pool_id, pool_def.keyed_by_target_slot, prop.target)
-                            .unwrap();
+                            .expect("granted lease slot has validated quota key");
                     self.install_lease_slot(
                         w.assigned_lease_slot,
                         LeaseRecord {

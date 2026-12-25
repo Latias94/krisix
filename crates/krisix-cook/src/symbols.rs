@@ -7,7 +7,7 @@ use alloc::{collections::BTreeMap, format, string::String, vec::Vec};
 use krisix::{
     identity::{ActionId, InputKey, PoolId, ScopeId},
     intent::{IntentEvent, IntentSlot},
-    wire::WireError,
+    wire::{WireError, WireReader},
     world::TraceEvent,
 };
 
@@ -189,28 +189,26 @@ impl DebugSymbolTable {
 
     /// Decode from an optional `SectionKind::DEBUG_SYMBOLS` v1 payload.
     pub fn decode_payload(payload: &[u8]) -> Result<Self, CookError> {
-        let mut pos = 0usize;
-        let scopes = read_u16_map(payload, &mut pos)?
+        let mut r = WireReader::new(payload);
+        let scopes = read_u16_map(&mut r)?
             .into_iter()
             .map(|(k, v)| (ScopeId(k), v))
             .collect();
-        let actions = read_u16_map(payload, &mut pos)?
+        let actions = read_u16_map(&mut r)?
             .into_iter()
             .map(|(k, v)| (ActionId(k), v))
             .collect();
-        let quota_pools = read_u16_map(payload, &mut pos)?
+        let quota_pools = read_u16_map(&mut r)?
             .into_iter()
             .map(|(k, v)| (PoolId(k), v))
             .collect();
-        let transient_slots = read_u16_map(payload, &mut pos)?;
-        let persistent_slots = read_u16_map(payload, &mut pos)?;
-        let inputs = read_u16_map(payload, &mut pos)?
+        let transient_slots = read_u16_map(&mut r)?;
+        let persistent_slots = read_u16_map(&mut r)?;
+        let inputs = read_u16_map(&mut r)?
             .into_iter()
             .map(|(k, v)| (InputKey(k), v))
             .collect();
-        if pos != payload.len() {
-            return Err(CookError::Wire(WireError::OutOfBounds));
-        }
+        r.finish().map_err(CookError::Wire)?;
         Ok(Self {
             scopes,
             actions,
@@ -239,31 +237,15 @@ fn write_u16_map<'a>(
 }
 
 #[cfg(feature = "alloc")]
-fn read_u16_map(src: &[u8], pos: &mut usize) -> Result<BTreeMap<u16, String>, CookError> {
-    let end_c = pos
-        .checked_add(4)
-        .ok_or(CookError::Wire(WireError::Overflow))?;
-    let c_bytes = src
-        .get(*pos..end_c)
-        .ok_or(CookError::Wire(WireError::OutOfBounds))?;
-    let count = usize::try_from(u32::from_le_bytes([
-        c_bytes[0], c_bytes[1], c_bytes[2], c_bytes[3],
-    ]))
-    .map_err(|_| CookError::Wire(WireError::Overflow))?;
-    *pos = end_c;
-    if count > 65_536 || count.saturating_mul(6) > src.len().saturating_sub(*pos) {
+fn read_u16_map(r: &mut WireReader<'_>) -> Result<BTreeMap<u16, String>, CookError> {
+    let count = r.count().map_err(CookError::Wire)?;
+    if count > 65_536 || count.saturating_mul(6) > r.remaining() {
         return Err(CookError::Wire(WireError::OutOfBounds));
     }
     let mut map = BTreeMap::new();
     let mut prev_key: Option<u16> = None;
     for _ in 0..count {
-        let end_h = pos
-            .checked_add(6)
-            .ok_or(CookError::Wire(WireError::Overflow))?;
-        let h = src
-            .get(*pos..end_h)
-            .ok_or(CookError::Wire(WireError::OutOfBounds))?;
-        let key = u16::from_le_bytes([h[0], h[1]]);
+        let key = r.u16().map_err(CookError::Wire)?;
         if let Some(prev) = prev_key {
             if key == prev {
                 return Err(CookError::Wire(WireError::DuplicateKind));
@@ -273,16 +255,8 @@ fn read_u16_map(src: &[u8], pos: &mut usize) -> Result<BTreeMap<u16, String>, Co
             }
         }
         prev_key = Some(key);
-        let len = usize::try_from(u32::from_le_bytes([h[2], h[3], h[4], h[5]]))
-            .map_err(|_| CookError::Wire(WireError::Overflow))?;
-        *pos = end_h;
-        let end_s = pos
-            .checked_add(len)
-            .ok_or(CookError::Wire(WireError::Overflow))?;
-        let raw = src
-            .get(*pos..end_s)
-            .ok_or(CookError::Wire(WireError::OutOfBounds))?;
-        *pos = end_s;
+        let len = r.count().map_err(CookError::Wire)?;
+        let raw = r.bytes(len).map_err(CookError::Wire)?;
         let text =
             core::str::from_utf8(raw).map_err(|_| CookError::Wire(WireError::InvalidFlags))?;
         if map.insert(key, String::from(text)).is_some() {
