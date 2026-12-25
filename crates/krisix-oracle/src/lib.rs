@@ -6,6 +6,7 @@ pub mod ddmin;
 pub mod failure;
 pub mod m1_ref;
 pub mod m2_ref;
+pub mod m3_ref;
 pub mod reference;
 
 use krisix_cook::CookedBrain;

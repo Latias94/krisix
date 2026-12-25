@@ -2,14 +2,19 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "alloc")]
+extern crate alloc;
+
+mod buf;
+
 use krisix::{identity::TargetKey, score::NormalizedScore, wire::WireError};
 
 /// Index in the bound fact schema.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FactKey(pub u16);
 
 /// Value projected by the host or staged in shadow facts.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FactValue {
     /// Predicate.
     Bool(bool),
@@ -21,13 +26,47 @@ pub enum FactValue {
     Target(TargetKey),
 }
 
+impl Default for FactValue {
+    fn default() -> Self {
+        Self::Bool(false)
+    }
+}
+
+/// Static schema type of one fact slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum FactKind {
+    /// Boolean predicate.
+    Bool = 0,
+    /// Signed 32-bit integer counter.
+    Integer = 1,
+    /// Canonical `[0, 1]` score.
+    Score = 2,
+    /// Stable [TargetKey] handle.
+    Target = 3,
+}
+
+impl FactValue {
+    /// Return the static [FactKind] of this value.
+    #[inline]
+    pub const fn kind(self) -> FactKind {
+        match self {
+            Self::Bool(_) => FactKind::Bool,
+            Self::Integer(_) => FactKind::Integer,
+            Self::Score(_) => FactKind::Score,
+            Self::Target(_) => FactKind::Target,
+        }
+    }
+}
+
 /// Visibility of a planner effect.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
 pub enum EffectType {
     /// Update only shadow facts.
-    PlanOnly,
-    /// Also stage an expected effect for execution.
-    PlanAndExecute,
+    PlanOnly = 0,
+    /// Also stage an expected effect for committed execution.
+    PlanAndExecute = 1,
 }
 
 /// Hard limits per planning request.
@@ -49,26 +88,42 @@ pub struct PlannerLimits {
 
 /// Result of planning or arbitration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
 pub enum PlanOutcome {
     /// A candidate plan is available.
-    Ready,
-    /// Work paused at a continuation.
-    Pending,
+    Ready = 0,
+    /// Work paused at a `PausePlan` continuation.
+    Pending = 1,
     /// All alternatives failed.
-    NoPlan,
+    NoPlan = 2,
     /// Arbitration declined the proposal.
-    Rejected,
+    Rejected = 3,
     /// The slice allowance ran out. Resume with the same cumulative counters.
-    BudgetExhausted,
+    BudgetExhausted = 4,
     /// The cumulative expansion cap ended this request. A new request is required.
-    ExpansionLimitReached,
+    ExpansionLimitReached = 5,
     /// Reserved storage ran out.
-    CapacityExceeded,
+    CapacityExceeded = 6,
     /// Executing conditions ceased to hold.
-    Invalidated,
+    Invalidated = 7,
 }
 
 impl PlannerLimits {
+    /// Validate that all structural limits are usable (`> 0`).
+    pub const fn validate(&self) -> Result<(), HtnError> {
+        if self.max_depth == 0
+            || self.max_frames == 0
+            || self.max_facts == 0
+            || self.max_expansions == 0
+            || self.max_plan_steps == 0
+            || self.max_undo_entries == 0
+        {
+            Err(HtnError::InvalidLimits)
+        } else {
+            Ok(())
+        }
+    }
+
     /// Check before the next expansion. The cumulative cap takes precedence
     /// when the request and its current slice run out together.
     pub const fn check_expansion(

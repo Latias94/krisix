@@ -20,6 +20,13 @@ use krisix::{
     world::{Candidate, CandidateBatch, TraceEvent, TraceSink, WorldView},
 };
 use krisix_cook::builder::{ActionDraft, BrainBuilder};
+use krisix_htn::{
+    EffectType, FactKey, FactKind, FactValue, PlannerLimits,
+    domain::{
+        CompiledDomain, DomainSpec, FactDef, FactEffect, FactEffectOp, MethodDef, TaskDef, TaskId,
+    },
+    planner::{HtnPlanner, StepCommitOutcome},
+};
 use krisix_spatial::{
     FieldLayoutSkew, UpdatePolicy,
     eqs::{EqsPool, EqsRequest, EqsRestartPolicy},
@@ -224,6 +231,56 @@ fn steady_state_ticks_snapshots_and_error_paths_allocate_nothing() {
         tag: 0,
     }; 4];
 
+    // M3 HTN cold setup (preallocated once before the measured region).
+    let htn_domain = CompiledDomain::bind_owned(DomainSpec {
+        facts: &[FactDef {
+            kind: FactKind::Integer,
+            default: FactValue::Integer(0),
+        }],
+        tasks: &[
+            TaskDef::Compound {
+                method_start: 0,
+                method_len: 1,
+            },
+            TaskDef::Primitive {
+                action: built.brain.actions()[0].id,
+                default_target: TargetKey::Slot(SlotId(1)),
+                target_fact: None,
+                precond_start: 0,
+                precond_len: 0,
+                exec_cond_start: 0,
+                exec_cond_len: 0,
+                effect_start: 0,
+                effect_len: 1,
+            },
+        ],
+        methods: &[MethodDef {
+            method_index: 0,
+            precond_start: 0,
+            precond_len: 0,
+            subtask_start: 0,
+            subtask_len: 1,
+        }],
+        subtasks: &[TaskId(1)],
+        conditions: &[],
+        effects: &[FactEffect {
+            key: FactKey(0),
+            op: FactEffectOp::AddInt(1),
+            effect_type: EffectType::PlanAndExecute,
+        }],
+    })
+    .unwrap();
+    let htn_limits = PlannerLimits {
+        max_depth: 4,
+        max_frames: 8,
+        max_facts: 4,
+        max_expansions: 32,
+        max_plan_steps: 4,
+        max_undo_entries: 8,
+    };
+    let mut htn = HtnPlanner::new_owned(&htn_domain, htn_limits, AgentId(1)).unwrap();
+    let mut htn_snap = htn.alloc_snapshot();
+
     // ===== MEASURED HOT REGION: ZERO HEAP ALLOCATIONS PERMITTED =====
     let before = CALLS.load(Ordering::SeqCst);
 
@@ -370,6 +427,31 @@ fn steady_state_ticks_snapshots_and_error_paths_allocate_nothing() {
     );
     let e_rprep = eqs.prepare_restore(&eqs_snap).unwrap();
     eqs.publish_restore(&eqs_snap, e_rprep);
+
+    // 6. M3 HTN planning, proposal building, commit, digest, and snapshot/restore allocate nothing.
+    htn.begin_plan(TaskId(0), Tick(0), TickDelta(5), false)
+        .unwrap();
+    let _ = black_box(htn.step_plan(Tick(0), 16));
+    htn.capture(&mut htn_snap).unwrap();
+    let hp = htn
+        .prepare_commit(Tick(1), StepCommitOutcome::None)
+        .unwrap();
+    htn.publish_commit(hp);
+    let _ = black_box(
+        htn.propose_current_step(
+            &built.brain.actions()[0],
+            UtilityValue::try_new(0.8).unwrap(),
+            false,
+        )
+        .unwrap(),
+    );
+    let hp2 = htn
+        .prepare_commit(Tick(2), StepCommitOutcome::StepCompleted)
+        .unwrap();
+    htn.publish_commit(hp2);
+    black_box(htn.canonical_digest());
+    let h_rprep = htn.prepare_restore(&htn_snap).unwrap();
+    htn.publish_restore(&htn_snap, h_rprep);
 
     let after = CALLS.load(Ordering::SeqCst);
     assert_eq!(
