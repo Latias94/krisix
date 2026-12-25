@@ -656,6 +656,39 @@ impl CompiledBrain<'static> {
     }
 }
 
+impl ConsiderationDef {
+    pub(crate) fn validate(&self, lut_len: usize) -> Result<(), KrisixError> {
+        if self.domain_min >= self.domain_max {
+            return Err(KrisixError::InvalidBrain);
+        }
+        match self.curve {
+            ResponseCurve::Linear { .. }
+            | ResponseCurve::Step { .. }
+            | ResponseCurve::Smoothstep { .. } => {}
+            ResponseCurve::Polynomial { exponent, .. } => {
+                if exponent == 0 || exponent > MAX_POLY_EXPONENT {
+                    return Err(KrisixError::InvalidBrain);
+                }
+            }
+            ResponseCurve::RationalSigmoid { k, .. } => {
+                let Ok(uv) = UtilityValue::try_new(k) else {
+                    return Err(KrisixError::InvalidBrain);
+                };
+                if uv.to_bits() != k.to_bits() {
+                    return Err(KrisixError::InvalidBrain);
+                }
+            }
+            ResponseCurve::BakedLut { offset, len } => {
+                if len < 2 {
+                    return Err(KrisixError::InvalidBrain);
+                }
+                IndexRange::new(offset, u32::from(len)).check_bounds(lut_len)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 fn validate_spec(spec: &BrainSpec<'_>) -> Result<(), KrisixError> {
     if spec.num_channels == 0 || spec.num_channels > MAX_CHANNELS {
         return Err(KrisixError::InvalidBrain);
@@ -685,33 +718,7 @@ fn validate_spec(spec: &BrainSpec<'_>) -> Result<(), KrisixError> {
 
     // Validate considerations and LUT references.
     for c in spec.considerations {
-        if c.domain_min >= c.domain_max {
-            return Err(KrisixError::InvalidBrain);
-        }
-        match c.curve {
-            ResponseCurve::Linear { .. }
-            | ResponseCurve::Step { .. }
-            | ResponseCurve::Smoothstep { .. } => {}
-            ResponseCurve::Polynomial { exponent, .. } => {
-                if exponent == 0 || exponent > MAX_POLY_EXPONENT {
-                    return Err(KrisixError::InvalidBrain);
-                }
-            }
-            ResponseCurve::RationalSigmoid { k, .. } => {
-                let Ok(uv) = UtilityValue::try_new(k) else {
-                    return Err(KrisixError::InvalidBrain);
-                };
-                if uv.to_bits() != k.to_bits() {
-                    return Err(KrisixError::InvalidBrain);
-                }
-            }
-            ResponseCurve::BakedLut { offset, len } => {
-                if len < 2 {
-                    return Err(KrisixError::InvalidBrain);
-                }
-                IndexRange::new(offset, u32::from(len)).check_bounds(spec.lut_table.len())?;
-            }
-        }
+        c.validate(spec.lut_table.len())?;
     }
 
     // Validate actions.

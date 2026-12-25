@@ -143,7 +143,7 @@ fn delta_merge_rejects_malformed_lists_tags_floats_and_lengths() {
     let mut short = small.slot();
     assert_eq!(
         apply_core_delta_into(&base, &bytes, &mut short),
-        Err(WireError::OutOfBounds)
+        Err(KrisixError::CapacityExceeded)
     );
     assert!(!short.is_valid());
     let mut reject = |bad: &[u8]| {
@@ -199,7 +199,7 @@ fn delta_validates_snapshot_identity_order_and_strides() {
     dst.persistent_stride = 1;
     assert_eq!(
         apply_core_delta_into(&base, &bytes, &mut dst),
-        Err(WireError::InvalidFlags)
+        Err(KrisixError::CapacityExceeded)
     );
     assert!(!dst.is_valid());
     target.transient_stride = 0;
@@ -224,7 +224,7 @@ fn delta_validates_snapshot_identity_order_and_strides() {
     assert_eq!(core_delta_len(&target, &base), Err(WireError::InvalidFlags));
     assert_eq!(
         apply_core_delta_into(&base, &bytes, &mut dst),
-        Err(WireError::InvalidFlags)
+        Err(KrisixError::Wire(WireError::InvalidFlags))
     );
     assert!(!dst.is_valid());
 }
@@ -266,4 +266,40 @@ fn delta_merge_handles_every_subset_of_four_ids() {
             );
         }
     }
+}
+
+#[test]
+fn checkpoint_and_delta_report_the_same_slot_capacity_errors() {
+    let mut a = Storage::<2>::new();
+    let mut b = Storage::<2>::new();
+    let base = a.snapshot(&[1, 2]);
+    let mut dst = b.slot();
+    let mut cp = [0; 512];
+    let checkpoint = encode_core_checkpoint(&base, &mut cp).unwrap();
+    let mut dl = [0; EMPTY_LEN];
+    encode_core_delta(&base, &base, &mut dl).unwrap();
+    dst.num_channels = 2;
+    assert_eq!(
+        decode_core_checkpoint_into(checkpoint, &WireLimits::default(), &mut dst),
+        Err(KrisixError::CapacityExceeded)
+    );
+    assert_eq!(
+        apply_core_delta_into(&base, &dl, &mut dst),
+        Err(KrisixError::CapacityExceeded)
+    );
+    assert!(!dst.is_valid());
+    let empty = SectionWriter::new(&mut cp, KRISIXCP_MAGIC, 0)
+        .unwrap()
+        .finish()
+        .unwrap();
+    assert_eq!(
+        decode_core_checkpoint_into(empty, &WireLimits::default(), &mut dst),
+        Err(KrisixError::Wire(WireError::MissingSection(
+            SectionKind::CORE
+        )))
+    );
+    assert_eq!(
+        apply_core_delta_into(&base, &[], &mut dst),
+        Err(KrisixError::Wire(WireError::OutOfBounds))
+    );
 }

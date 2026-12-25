@@ -2,6 +2,9 @@
 //! Payload validation belongs to each section owner.
 //! All integers are little-endian and offsets start at the envelope magic.
 
+mod bytes;
+pub use bytes::{WireReader, WireWriter};
+
 /// Cooked brain magic.
 pub const KRISIXBN_MAGIC: [u8; 8] = *b"KRISIXBN";
 
@@ -133,6 +136,8 @@ pub enum WireError {
     Unsorted,
     /// Payload does not immediately follow the directory or previous payload.
     Overlap,
+    /// A required section was absent from the directory.
+    MissingSection(SectionKind),
     /// No decoder for a required kind and version.
     UnknownRequired(SectionKind),
     /// Writer section count differs from the declaration.
@@ -151,6 +156,9 @@ impl core::fmt::Display for WireError {
             Self::DuplicateKind => f.write_str("duplicate section kind in wire directory"),
             Self::Unsorted => f.write_str("wire section directory is not sorted ascending"),
             Self::Overlap => f.write_str("wire section payload overlaps directory or prior data"),
+            Self::MissingSection(kind) => {
+                write!(f, "missing required wire section kind {}", kind.0)
+            }
             Self::UnknownRequired(kind) => {
                 write!(f, "unknown required wire section kind {}", kind.0)
             }
@@ -215,6 +223,31 @@ impl<'a> EnvelopeView<'a> {
         limits: &WireLimits,
         supports: impl Fn(SectionKind, u16) -> bool,
     ) -> Result<Self, WireError> {
+        Self::parse_directory(bytes, limits, |kind, version| {
+            if kind == SectionKind::CORE {
+                version == 1
+            } else {
+                supports(kind, version)
+            }
+        })
+    }
+
+    /// Validate framing and required kinds without interpreting payload schema versions.
+    /// The callback must admit every required kind, including CORE. Inspect the version
+    /// on each entry before decoding its borrowed payload.
+    pub fn parse_directory_with_versions(
+        bytes: &'a [u8],
+        limits: &WireLimits,
+        mut is_supported_kind: impl FnMut(SectionKind) -> bool,
+    ) -> Result<Self, WireError> {
+        Self::parse_directory(bytes, limits, |kind, _| is_supported_kind(kind))
+    }
+
+    fn parse_directory(
+        bytes: &'a [u8],
+        limits: &WireLimits,
+        mut supports: impl FnMut(SectionKind, u16) -> bool,
+    ) -> Result<Self, WireError> {
         if bytes.len() as u64 > limits.max_bytes {
             return Err(WireError::LimitExceeded);
         }
@@ -255,15 +288,8 @@ impl<'a> EnvelopeView<'a> {
                 return Err(WireError::OutOfBounds);
             }
             e.flags.validate(e.kind)?;
-            if e.flags == SectionFlags::REQUIRED {
-                let known = if e.kind == SectionKind::CORE {
-                    e.schema_version == 1
-                } else {
-                    supports(e.kind, e.schema_version)
-                };
-                if !known {
-                    return Err(WireError::UnknownRequired(e.kind));
-                }
+            if e.flags == SectionFlags::REQUIRED && !supports(e.kind, e.schema_version) {
+                return Err(WireError::UnknownRequired(e.kind));
             }
         }
         if cursor != bytes.len() as u64 {

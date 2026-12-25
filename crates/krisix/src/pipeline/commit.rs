@@ -60,18 +60,25 @@ impl<'b, 's> Kernel<'b, 's> {
         self.committed_events_len = 0;
 
         // 1. Release leases expired/invalidated in Stage 1 or released in Stage 3/4.
-        let mut idx = 0usize;
-        while idx < self.live_leases {
-            let slot = self.active_lease_slots[idx] as usize;
+        let mut kept = 0;
+        for i in 0..self.live_leases {
+            let handle = self.active_lease_slots[i];
+            let slot = handle as usize;
             if self.stage1_lease_released_gen[slot] == stamp
                 || (self.prepare_lease_released_gen[slot] >> 1) == prep_gen
             {
-                self.release_lease_slot(slot as u32);
-                // `release_lease_slot` compacts `active_lease_slots`, so re-check `idx`.
+                self.leases[slot].active = false;
+                self.lease_heap.remove(
+                    &mut self.lease_heap_nodes,
+                    &mut self.lease_heap_pos,
+                    handle,
+                );
             } else {
-                idx += 1;
+                self.active_lease_slots[kept] = handle;
+                kept += 1;
             }
         }
+        self.live_leases = kept;
 
         // 2. Apply Stage 1 exits, scope transitions, per-activation slot writes, wakeups,
         //    and optional tick stamps in canonical `AgentId ASC` order (`O(W)` — zero sleeper scan!).
@@ -101,7 +108,6 @@ impl<'b, 's> Kernel<'b, 's> {
                             &mut self.exec_heap_pos,
                             flat as u32,
                         );
-                        self.release_lease_if_matching(exec.lease_slot, exec.lease_id);
                         self.start_cooldown(dense, exec.action, tick);
                         self.push_committed_event(IntentEvent::Exit(
                             exec.feedback_key(wi.agent_id, ch),
@@ -173,7 +179,6 @@ impl<'b, 's> Kernel<'b, 's> {
                                 &mut self.exec_heap_pos,
                                 flat as u32,
                             );
-                            self.release_lease_if_matching(old_exec.lease_slot, old_exec.lease_id);
                             self.start_cooldown(dense, old_exec.action, tick);
                             self.push_committed_event(IntentEvent::Exit(
                                 old_exec.feedback_key(agent, ch),
@@ -314,6 +319,13 @@ impl<'b, 's> Kernel<'b, 's> {
                 ));
             }
             wi = agent_end;
+        }
+        // Stage 4 grants IDs in quota order, while Phase 3B visits agents in ID order.
+        // Every grant is newer than the surviving prefix.
+        let grants = &mut self.active_lease_slots[kept..self.live_leases];
+        let lease_id = |&slot: &u32| self.leases[slot as usize].lease_id;
+        if !grants.is_sorted_by_key(lease_id) {
+            grants.sort_unstable_by_key(lease_id);
         }
         self.next_lease_id = max_assigned_lease_id;
 
@@ -598,38 +610,9 @@ impl<'b, 's> Kernel<'b, 's> {
 
     fn install_lease_slot(&mut self, slot: u32, record: LeaseRecord) {
         let idx = slot as usize;
-        let was_active = self.leases[idx].active;
-        let old_id = self.leases[idx].lease_id;
+        debug_assert!(!self.leases[idx].active);
         self.leases[idx] = record;
-        if was_active
-            && let Ok(pos) =
-                self.active_lease_slots[..self.live_leases].binary_search_by_key(&old_id, |&s| {
-                    if s == slot {
-                        old_id
-                    } else {
-                        self.leases[s as usize].lease_id
-                    }
-                })
-        {
-            self.active_lease_slots
-                .copy_within(pos + 1..self.live_leases, pos);
-            self.live_leases -= 1;
-        }
-        // Insert `slot` into `active_lease_slots[..live_leases]` keeping `lease_id ASC` (`O(1)`
-        // fast path since new `lease_id` is strictly larger than all active leases).
-        let insert_pos = if self.live_leases == 0
-            || self.leases[self.active_lease_slots[self.live_leases - 1] as usize].lease_id
-                < record.lease_id
-        {
-            self.live_leases
-        } else {
-            self.active_lease_slots[..self.live_leases]
-                .binary_search_by_key(&record.lease_id, |&s| self.leases[s as usize].lease_id)
-                .unwrap_or_else(|p| p)
-        };
-        self.active_lease_slots
-            .copy_within(insert_pos..self.live_leases, insert_pos + 1);
-        self.active_lease_slots[insert_pos] = slot;
+        self.active_lease_slots[self.live_leases] = slot;
         self.live_leases += 1;
 
         let _ = self.lease_heap.upsert(

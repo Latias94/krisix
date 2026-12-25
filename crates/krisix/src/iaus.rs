@@ -135,8 +135,8 @@ fn eval_curve_simd<S: Simd>(
     t: S::F32s,
     curve: ResponseCurve,
     lut_table: &[NormalizedScore],
-) -> S::F32s {
-    match curve {
+) -> Result<S::F32s, KrisixError> {
+    Ok(match curve {
         ResponseCurve::Linear { y0, y1 } => lerp_endpoints_simd(s, y0, y1, t),
         ResponseCurve::Step {
             threshold,
@@ -185,25 +185,28 @@ fn eval_curve_simd<S: Simd>(
             let mut lanes = [0.0_f32; MAX_SIMD_LANES];
             s.store_f32s(t, &mut lanes);
             let mut out = [0.0_f32; MAX_SIMD_LANES];
-            let base = offset as usize;
             let count = usize::from(len);
-            let lut = &lut_table[base..base + count];
+            let lut = crate::brain::IndexRange::new(offset, u32::from(len))
+                .slice(lut_table)
+                .filter(|lut| lut.len() >= 2)
+                .ok_or(KrisixError::InvalidBrain)?;
+            let sample = |i: usize| lut.get(i).map(|v| v.get()).ok_or(KrisixError::InvalidBrain);
             let max_seg = (count - 1) as f32;
             let last_idx = count - 1;
             let mut i = 0;
             while i < S::LANES {
                 let tv = lanes[i];
                 out[i] = if tv <= 0.0 {
-                    lut[0].get()
+                    sample(0)?
                 } else if tv >= 1.0 {
-                    lut[last_idx].get()
+                    sample(last_idx)?
                 } else {
                     let scaled = tv * max_seg;
                     let fl = floor_f32(scaled);
                     let idx = (fl as usize).min(last_idx - 1);
                     let frac = scaled - (idx as f32);
-                    let a = lut[idx].get();
-                    let b = lut[idx + 1].get();
+                    let a = sample(idx)?;
+                    let b = sample(idx + 1)?;
                     if frac <= 0.0 {
                         a
                     } else if frac >= 1.0 {
@@ -216,22 +219,24 @@ fn eval_curve_simd<S: Simd>(
             }
             s.load_f32s(&out)
         }
-    }
+    })
 }
 
 /// Evaluate one consideration on a single scalar input with bit-exact SIMD parity.
+/// Returns [KrisixError::InvalidBrain] for invalid domains, curves or LUT ranges.
 pub fn eval_consideration_scalar(
     input: NormalizedScore,
     consideration: &ConsiderationDef,
     lut_table: &[NormalizedScore],
-) -> NormalizedScore {
+) -> Result<NormalizedScore, KrisixError> {
+    consideration.validate(lut_table.len())?;
     let s = Scalar4Token;
     let x = s.splat_f32(input.get());
     let t = normalize_domain_simd(s, x, consideration.domain_min, consideration.domain_max);
-    let y = eval_curve_simd(s, t, consideration.curve, lut_table);
+    let y = eval_curve_simd(s, t, consideration.curve, lut_table)?;
     let mut out = [0.0_f32; MAX_SIMD_LANES];
     s.store_f32s(y, &mut out);
-    NormalizedScore::clamp_finite(out[0])
+    Ok(NormalizedScore::clamp_finite(out[0]))
 }
 
 /// Apply aggregation compensation (for `CompensatedProduct`) in exact SIMD arithmetic.
@@ -363,17 +368,13 @@ fn score_action_targets_simd<S: Simd, W: WorldView + ?Sized>(
         .ok_or(KrisixError::InvalidBrain)?;
     let lut_table = brain.lut_table();
     let c_len = considerations.len();
-    let total = targets.len();
-    let mut offset = 0usize;
-
-    while offset < total {
-        let chunk_len = (total - offset).min(S::LANES);
+    for chunk in targets.chunks(S::LANES) {
+        let chunk_len = chunk.len();
         let mut active = [false; MAX_SIMD_LANES];
         let mut is_inc = [false; MAX_SIMD_LANES];
         let mut lane_targets = [TargetKey::None; MAX_SIMD_LANES];
 
-        for lane in 0..chunk_len {
-            let target = targets[offset + lane];
+        for (lane, &target) in chunk.iter().enumerate() {
             lane_targets[lane] = target;
             active[lane] = true;
             is_inc[lane] =
@@ -425,7 +426,7 @@ fn score_action_targets_simd<S: Simd, W: WorldView + ?Sized>(
 
                 let x = s.load_f32s(&raw_inputs);
                 let t = normalize_domain_simd(s, x, cons.domain_min, cons.domain_max);
-                let y = eval_curve_simd(s, t, cons.curve, lut_table);
+                let y = eval_curve_simd(s, t, cons.curve, lut_table)?;
 
                 acc = match action.aggregation {
                     Aggregation::Product | Aggregation::CompensatedProduct => {
@@ -498,8 +499,6 @@ fn score_action_targets_simd<S: Simd, W: WorldView + ?Sized>(
                 }
             }
         }
-
-        offset += chunk_len;
     }
 
     Ok(best)
@@ -600,10 +599,16 @@ pub(crate) fn score_channel_actions_with_simd<S: Simd, W: WorldView + ?Sized>(
     target_scratch: &mut [TargetKey],
 ) -> Result<Option<ScoredCandidate>, KrisixError> {
     let mut best: Option<ScoredCandidate> = None;
+    if channel.0 >= brain.num_channels() {
+        return Err(KrisixError::InvalidBrain);
+    }
     let untargeted = [TargetKey::None];
 
     for &aid in action_ids {
-        let action = &brain.actions()[usize::from(aid.0)];
+        let action = brain
+            .actions()
+            .get(usize::from(aid.0))
+            .ok_or(KrisixError::InvalidBrain)?;
         if action.channel != channel || !is_action_ready(aid) {
             continue;
         }
@@ -649,43 +654,55 @@ pub(crate) fn score_channel_actions_with_simd<S: Simd, W: WorldView + ?Sized>(
                 });
             let pool = action
                 .quota_pool
-                .map(|id| &brain.quota_pools()[usize::from(id.0)]);
-            let mut pos = 0usize;
-            while pos < batch.0.len() {
-                let mut filled = 0usize;
-                while pos < batch.0.len() && filled < target_scratch.len() {
-                    let target = batch.0[pos].target;
-                    pos += 1;
-                    if target == TargetKey::None {
-                        continue;
-                    }
-                    if required_target.is_some_and(|required| required != target)
-                        || pool.is_some_and(|pool| {
-                            crate::quota::lease_key_for_proposal(
-                                pool.id,
-                                pool.keyed_by_target_slot,
-                                target,
-                            )
-                            .is_none()
-                        })
-                    {
-                        continue;
-                    }
-                    target_scratch[filled] = target;
+                .map(|id| {
+                    brain
+                        .quota_pools()
+                        .get(usize::from(id.0))
+                        .ok_or(KrisixError::InvalidBrain)
+                })
+                .transpose()?;
+            let mut candidates =
+                batch
+                    .0
+                    .iter()
+                    .map(|candidate| candidate.target)
+                    .filter(|&target| {
+                        target != TargetKey::None
+                            && required_target.is_none_or(|required| required == target)
+                            && pool.is_none_or(|pool| {
+                                crate::quota::lease_key_for_proposal(
+                                    pool.id,
+                                    pool.keyed_by_target_slot,
+                                    target,
+                                )
+                                .is_some()
+                            })
+                    });
+            loop {
+                let mut filled = 0;
+                for (dst, target) in target_scratch.iter_mut().zip(&mut candidates) {
+                    *dst = target;
                     filled += 1;
                 }
-                if filled > 0 {
-                    best = score_action_targets_simd(
-                        s,
-                        brain,
-                        action,
-                        agent,
-                        &target_scratch[..filled],
-                        incumbent,
-                        world,
-                        scoring_mode,
-                        best,
-                    )?;
+                if filled == 0 {
+                    break;
+                }
+                let targets = target_scratch
+                    .get(..filled)
+                    .ok_or(KrisixError::InvalidBrain)?;
+                best = score_action_targets_simd(
+                    s,
+                    brain,
+                    action,
+                    agent,
+                    targets,
+                    incumbent,
+                    world,
+                    scoring_mode,
+                    best,
+                )?;
+                if filled < target_scratch.len() {
+                    break;
                 }
             }
         }

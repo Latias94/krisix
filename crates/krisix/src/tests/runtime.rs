@@ -672,3 +672,4 @@ fn legal_queued_events_above_sixteen_never_wedge_kernel() {
 }
 
 mod delta;
+mod quota_scale;
