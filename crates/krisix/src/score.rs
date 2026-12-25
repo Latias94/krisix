@@ -83,6 +83,20 @@ impl PartialOrd for NormalizedScore {
     }
 }
 
+impl Default for NormalizedScore {
+    #[inline(always)]
+    fn default() -> Self {
+        Self::ZERO
+    }
+}
+
+impl core::hash::Hash for NormalizedScore {
+    #[inline(always)]
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        self.0.to_bits().hash(state);
+    }
+}
+
 impl Ord for NormalizedScore {
     #[inline(always)]
     fn cmp(&self, other: &Self) -> Ordering {
@@ -143,6 +157,20 @@ impl PartialOrd for UtilityValue {
     #[inline(always)]
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
+    }
+}
+
+impl Default for UtilityValue {
+    #[inline(always)]
+    fn default() -> Self {
+        Self::ZERO
+    }
+}
+
+impl core::hash::Hash for UtilityValue {
+    #[inline(always)]
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        self.0.to_bits().hash(state);
     }
 }
 

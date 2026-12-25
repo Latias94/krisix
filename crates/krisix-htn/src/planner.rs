@@ -349,10 +349,63 @@ impl<'s> HtnSnapshot<'s> {
     pub const fn canonical_digest(&self) -> [u8; 32] {
         self.canonical_digest
     }
+}
 
-    /// Corrupt domain hash for atomic joint-restore failure testing.
-    pub fn set_domain_hash_for_test(&mut self, hash: [u8; 32]) {
-        self.domain_hash = hash;
+#[cfg(feature = "alloc")]
+impl HtnSnapshot<'static> {
+    /// Allocate a fixed-capacity owned [HtnSnapshot] matching `domain` and `limits`.
+    pub fn new_owned(domain: &CompiledDomain<'_>, limits: PlannerLimits) -> Result<Self, HtnError> {
+        let req = PlannerRequirements::compute(domain, limits)?;
+        Ok(Self {
+            valid: false,
+            capture_gen: 0,
+            domain_hash: [0; 32],
+            limits,
+            agent: AgentId(0),
+            search_active: false,
+            search_root: TaskId(0),
+            search_strict_mtr: false,
+            search_is_pause_resume: false,
+            search_deadline: Tick(0),
+            search_expansions_used: 0,
+            undo_len: 0,
+            frame_len: 0,
+            task_stack_len: 0,
+            working_plan_len: 0,
+            working_mtr_len: 0,
+            has_staged_plan: false,
+            staged_root: TaskId(0),
+            staged_completed_tick: u64::MAX,
+            staged_plan_len: 0,
+            staged_mtr_len: 0,
+            staged_preserves_active_mtr: false,
+            staged_is_paused: false,
+            staged_pause_tail_len: 0,
+            has_active_plan: false,
+            active_root: TaskId(0),
+            active_plan_len: 0,
+            active_cursor: 0,
+            active_mtr_len: 0,
+            active_is_paused: false,
+            active_pause_tail_len: 0,
+            active_step_in_flight: false,
+            last_outcome: None,
+            canonical_digest: [0; 32],
+            committed_facts: MutBuf::owned_filled(req.facts, FactValue::Bool(false)),
+            shadow_facts: MutBuf::owned_filled(req.facts, FactValue::Bool(false)),
+            undo_stack: MutBuf::owned_filled(req.undo_entries, UndoEntry::default()),
+            frames: MutBuf::owned_filled(req.frames, SearchFrame::default()),
+            frame_task_pool: MutBuf::owned_filled(req.frame_task_pool, StackTask::default()),
+            task_stack: MutBuf::owned_filled(req.task_stack, StackTask::default()),
+            working_plan: MutBuf::owned_filled(req.plan_steps, PlanStep::default()),
+            working_mtr: MutBuf::owned_filled(req.mtr_len, 0u16),
+            staged_plan: MutBuf::owned_filled(req.plan_steps, PlanStep::default()),
+            staged_mtr: MutBuf::owned_filled(req.mtr_len, 0u16),
+            staged_pause_tail: MutBuf::owned_filled(req.task_stack, StackTask::default()),
+            active_plan: MutBuf::owned_filled(req.plan_steps, PlanStep::default()),
+            active_mtr: MutBuf::owned_filled(req.mtr_len, 0u16),
+            active_pause_tail: MutBuf::owned_filled(req.task_stack, StackTask::default()),
+        })
     }
 }
 
@@ -418,7 +471,6 @@ pub struct HtnPlanner<'d, 's> {
 
     // Non-digest transaction tokens:
     commit_epoch: u64,
-    next_capture_gen: u64,
 
     // Fixed-capacity preallocated buffers:
     committed_facts: MutBuf<'s, FactValue>,
@@ -486,7 +538,6 @@ impl<'d> HtnPlanner<'d, 'static> {
             active_step_in_flight: false,
             last_outcome: None,
             commit_epoch: 1,
-            next_capture_gen: 1,
             committed_facts,
             shadow_facts,
             undo_stack: MutBuf::owned_filled(req.undo_entries, UndoEntry::default()),
@@ -650,7 +701,6 @@ impl<'d, 's> HtnPlanner<'d, 's> {
             active_step_in_flight: false,
             last_outcome: None,
             commit_epoch: 1,
-            next_capture_gen: 1,
             committed_facts: MutBuf::borrowed(cf),
             shadow_facts: MutBuf::borrowed(sf),
             undo_stack: MutBuf::borrowed(us),
@@ -754,9 +804,49 @@ impl<'d, 's> HtnPlanner<'d, 's> {
         self.active_step_in_flight
     }
 
-    /// Whether the active plan has finished its prefix steps and is awaiting `begin_resume_pause`.
+    /// Borrow the bound [CompiledDomain].
+    pub const fn domain(&self) -> &'d CompiledDomain<'d> {
+        self.domain
+    }
+
+    /// Borrow the remaining unexecuted steps of the active plan (`&active_plan()[active_cursor()..]`).
+    pub fn active_plan_remaining(&self) -> &[PlanStep] {
+        if !self.has_active_plan || self.active_cursor >= self.active_plan_len {
+            return &[];
+        }
+        &self.active_plan[self.active_cursor..self.active_plan_len]
+    }
+
+    /// Explicitly cancel any active plan, staged plan, and in-progress search while preserving
+    /// committed facts.
+    pub fn cancel_plan(&mut self) {
+        self.clear_active_plan();
+        self.search_active = false;
+        self.undo_len = 0;
+        self.frame_len = 0;
+        self.task_stack_len = 0;
+        self.working_plan_len = 0;
+        self.working_mtr_len = 0;
+        self.has_staged_plan = false;
+        self.staged_root = TaskId(0);
+        self.staged_completed_tick = u64::MAX;
+        self.staged_plan_len = 0;
+        self.staged_mtr_len = 0;
+        self.staged_preserves_active_mtr = false;
+        self.staged_is_paused = false;
+        self.staged_pause_tail_len = 0;
+        self.commit_epoch = self.commit_epoch.wrapping_add(1);
+    }
+
+    /// Whether the active plan has finished its prefix steps and is idle awaiting
+    /// [HtnPlanner::begin_resume_pause] (returns `false` once continuation search is running or
+    /// already staged for F+1 publication).
     pub const fn is_awaiting_pause_continuation(&self) -> bool {
-        self.has_active_plan && self.active_is_paused && self.active_cursor >= self.active_plan_len
+        self.has_active_plan
+            && self.active_is_paused
+            && self.active_cursor >= self.active_plan_len
+            && !self.search_active
+            && !self.has_staged_plan
     }
 
     /// Return the current executable step if an active plan exists and `cursor < len`.
@@ -947,11 +1037,17 @@ impl<'d, 's> HtnPlanner<'d, 's> {
                         &self.active_mtr[..self.active_mtr_len],
                     )
                 {
-                    if !self.backtrack_one() {
-                        self.abort_search(PlanOutcome::NoPlan);
-                        return (PlanOutcome::NoPlan, None);
+                    match self.backtrack_one() {
+                        BacktrackResult::Resumed => continue,
+                        BacktrackResult::Exhausted => {
+                            self.abort_search(PlanOutcome::NoPlan);
+                            return (PlanOutcome::NoPlan, None);
+                        }
+                        BacktrackResult::CapacityExceeded => {
+                            self.abort_search(PlanOutcome::CapacityExceeded);
+                            return (PlanOutcome::CapacityExceeded, None);
+                        }
                     }
-                    continue;
                 }
                 self.stage_working_plan(now, false);
                 self.last_outcome = Some(PlanOutcome::Ready);
@@ -991,11 +1087,17 @@ impl<'d, 's> HtnPlanner<'d, 's> {
                             &self.active_mtr[..self.active_mtr_len],
                         )
                     {
-                        if !self.backtrack_one() {
-                            self.abort_search(PlanOutcome::NoPlan);
-                            return (PlanOutcome::NoPlan, None);
+                        match self.backtrack_one() {
+                            BacktrackResult::Resumed => continue,
+                            BacktrackResult::Exhausted => {
+                                self.abort_search(PlanOutcome::NoPlan);
+                                return (PlanOutcome::NoPlan, None);
+                            }
+                            BacktrackResult::CapacityExceeded => {
+                                self.abort_search(PlanOutcome::CapacityExceeded);
+                                return (PlanOutcome::CapacityExceeded, None);
+                            }
                         }
-                        continue;
                     }
                     self.stage_working_plan(now, true);
                     self.last_outcome = Some(PlanOutcome::Pending);
@@ -1016,11 +1118,17 @@ impl<'d, 's> HtnPlanner<'d, 's> {
                         .domain
                         .eval_conditions(precond_start, precond_len, &self.shadow_facts)
                     {
-                        if !self.backtrack_one() {
-                            self.abort_search(PlanOutcome::NoPlan);
-                            return (PlanOutcome::NoPlan, None);
+                        match self.backtrack_one() {
+                            BacktrackResult::Resumed => continue,
+                            BacktrackResult::Exhausted => {
+                                self.abort_search(PlanOutcome::NoPlan);
+                                return (PlanOutcome::NoPlan, None);
+                            }
+                            BacktrackResult::CapacityExceeded => {
+                                self.abort_search(PlanOutcome::CapacityExceeded);
+                                return (PlanOutcome::CapacityExceeded, None);
+                            }
                         }
-                        continue;
                     }
                     if self.working_plan_len >= self.req.plan_steps {
                         self.abort_search(PlanOutcome::CapacityExceeded);
@@ -1068,11 +1176,17 @@ impl<'d, 's> HtnPlanner<'d, 's> {
                     method_len,
                 } => {
                     if current.depth >= self.limits.max_depth || method_len == 0 {
-                        if !self.backtrack_one() {
-                            self.abort_search(PlanOutcome::NoPlan);
-                            return (PlanOutcome::NoPlan, None);
+                        match self.backtrack_one() {
+                            BacktrackResult::Resumed => continue,
+                            BacktrackResult::Exhausted => {
+                                self.abort_search(PlanOutcome::NoPlan);
+                                return (PlanOutcome::NoPlan, None);
+                            }
+                            BacktrackResult::CapacityExceeded => {
+                                self.abort_search(PlanOutcome::CapacityExceeded);
+                                return (PlanOutcome::CapacityExceeded, None);
+                            }
                         }
-                        continue;
                     }
 
                     if self.frame_len >= self.req.frames || self.working_mtr_len >= self.req.mtr_len
@@ -1101,9 +1215,16 @@ impl<'d, 's> HtnPlanner<'d, 's> {
                         AdvanceResult::Pushed => {}
                         AdvanceResult::NoMatch => {
                             self.frame_len -= 1;
-                            if !self.backtrack_one() {
-                                self.abort_search(PlanOutcome::NoPlan);
-                                return (PlanOutcome::NoPlan, None);
+                            match self.backtrack_one() {
+                                BacktrackResult::Resumed => {}
+                                BacktrackResult::Exhausted => {
+                                    self.abort_search(PlanOutcome::NoPlan);
+                                    return (PlanOutcome::NoPlan, None);
+                                }
+                                BacktrackResult::CapacityExceeded => {
+                                    self.abort_search(PlanOutcome::CapacityExceeded);
+                                    return (PlanOutcome::CapacityExceeded, None);
+                                }
                             }
                         }
                         AdvanceResult::CapacityExceeded => {
@@ -1117,12 +1238,32 @@ impl<'d, 's> HtnPlanner<'d, 's> {
     }
 
     /// Validate phase of joint Stage 5 commit (ADR-0007).
+    ///
+    /// Rejects `AcceptedInFlight` / `StepCompleted` when no active step exists, and holds any
+    /// staged replacement plan until an in-flight active step settles (`StepCompleted`,
+    /// `Rejected`, or `Cancelled`).
     pub fn prepare_commit(
         &self,
         tick: Tick,
         step_outcome: StepCommitOutcome,
     ) -> Result<PreparedHtnCommit, HtnError> {
-        let publish_staged = self.has_staged_plan && tick.0 > self.staged_completed_tick;
+        if matches!(
+            step_outcome,
+            StepCommitOutcome::AcceptedInFlight | StepCommitOutcome::StepCompleted
+        ) && self.current_step().is_none()
+        {
+            return Err(HtnError::InvalidDomain);
+        }
+        let still_in_flight = self.has_active_plan
+            && match step_outcome {
+                StepCommitOutcome::AcceptedInFlight => true,
+                StepCommitOutcome::None => self.active_step_in_flight,
+                StepCommitOutcome::Rejected
+                | StepCommitOutcome::Cancelled
+                | StepCommitOutcome::StepCompleted => false,
+            };
+        let publish_staged =
+            self.has_staged_plan && tick.0 > self.staged_completed_tick && !still_in_flight;
         let invalidate_active = !publish_staged
             && self.has_active_plan
             && !matches!(step_outcome, StepCommitOutcome::StepCompleted)
@@ -1135,7 +1276,25 @@ impl<'d, 's> HtnPlanner<'d, 's> {
         })
     }
 
+    /// Convenience standalone commit (`prepare_commit` + `publish_commit`).
+    pub fn commit(&mut self, tick: Tick, step_outcome: StepCommitOutcome) -> Result<(), HtnError> {
+        let prepared = self.prepare_commit(tick, step_outcome)?;
+        self.publish_commit(prepared);
+        Ok(())
+    }
+
+    /// Convenience standalone restore (`prepare_restore` + `publish_restore`).
+    pub fn restore(&mut self, slot: &HtnSnapshot<'_>) -> Result<(), HtnError> {
+        let prepared = self.prepare_restore(slot)?;
+        self.publish_restore(slot, prepared);
+        Ok(())
+    }
+
     /// Infallible publish phase of joint Stage 5 commit (ADR-0007).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `prepared` is stale.
     pub fn publish_commit(&mut self, prepared: PreparedHtnCommit) {
         assert_eq!(
             prepared.commit_epoch, self.commit_epoch,
@@ -1215,14 +1374,14 @@ impl<'d, 's> HtnPlanner<'d, 's> {
         self.commit_epoch = self.commit_epoch.wrapping_add(1);
     }
 
-    /// Capture complete authoritative planner state into `slot` (zero heap allocation).
-    pub fn capture(&mut self, slot: &mut HtnSnapshot<'_>) -> Result<(), HtnError> {
-        if slot.committed_facts.len() < self.req.facts
-            || slot.shadow_facts.len() < self.req.facts
+    /// Capture complete authoritative planner state into a matching-dimension `slot` (zero heap allocation).
+    pub fn capture(&self, slot: &mut HtnSnapshot<'_>) -> Result<(), HtnError> {
+        if slot.committed_facts.len() != self.req.facts
+            || slot.shadow_facts.len() != self.req.facts
             || slot.undo_stack.len() < self.req.undo_entries
             || slot.frames.len() < self.req.frames
             || slot.frame_task_pool.len() < self.req.frame_task_pool
-            || slot.task_stack.len() < self.req.task_stack
+            || slot.task_stack.len() != self.req.task_stack
             || slot.working_plan.len() < self.req.plan_steps
             || slot.working_mtr.len() < self.req.mtr_len
             || slot.staged_plan.len() < self.req.plan_steps
@@ -1234,8 +1393,8 @@ impl<'d, 's> HtnPlanner<'d, 's> {
         {
             return Err(HtnError::InvalidLimits);
         }
-        slot.committed_facts[..self.req.facts].copy_from_slice(&self.committed_facts);
-        slot.shadow_facts[..self.req.facts].copy_from_slice(&self.shadow_facts);
+        slot.committed_facts.copy_from_slice(&self.committed_facts);
+        slot.shadow_facts.copy_from_slice(&self.shadow_facts);
         slot.undo_stack[..self.undo_len].copy_from_slice(&self.undo_stack[..self.undo_len]);
         slot.frames[..self.frame_len].copy_from_slice(&self.frames[..self.frame_len]);
         let pool_used = self.frame_len * self.req.task_stack;
@@ -1259,8 +1418,7 @@ impl<'d, 's> HtnPlanner<'d, 's> {
         slot.active_pause_tail[..self.active_pause_tail_len]
             .copy_from_slice(&self.active_pause_tail[..self.active_pause_tail_len]);
 
-        slot.capture_gen = self.next_capture_gen;
-        self.next_capture_gen = self.next_capture_gen.wrapping_add(1).max(1);
+        slot.capture_gen = slot.capture_gen.wrapping_add(1).max(1);
         slot.domain_hash = self.domain.hash();
         slot.limits = self.limits;
         slot.agent = self.agent;
@@ -1884,7 +2042,7 @@ impl<'d, 's> HtnPlanner<'d, 's> {
         AdvanceResult::NoMatch
     }
 
-    fn backtrack_one(&mut self) -> bool {
+    fn backtrack_one(&mut self) -> BacktrackResult {
         while self.frame_len > 0 {
             let frame_idx = self.frame_len - 1;
             let frame = self.frames[frame_idx];
@@ -1902,16 +2060,16 @@ impl<'d, 's> HtnPlanner<'d, 's> {
                 method_start,
                 method_len,
             }) = self.domain.task(frame.compound_task)
-                && matches!(
-                    self.try_advance_top_frame(method_start, method_len),
-                    AdvanceResult::Pushed
-                )
             {
-                return true;
+                match self.try_advance_top_frame(method_start, method_len) {
+                    AdvanceResult::Pushed => return BacktrackResult::Resumed,
+                    AdvanceResult::CapacityExceeded => return BacktrackResult::CapacityExceeded,
+                    AdvanceResult::NoMatch => {}
+                }
             }
             self.frame_len -= 1;
         }
-        false
+        BacktrackResult::Exhausted
     }
 
     fn apply_committed_step_effects(&mut self, task: TaskId) {
@@ -1938,6 +2096,12 @@ impl<'d, 's> HtnPlanner<'d, 's> {
 enum AdvanceResult {
     Pushed,
     NoMatch,
+    CapacityExceeded,
+}
+
+enum BacktrackResult {
+    Resumed,
+    Exhausted,
     CapacityExceeded,
 }
 

@@ -154,7 +154,45 @@ pub enum HtnError {
     Wire(WireError),
 }
 
+impl From<WireError> for HtnError {
+    fn from(e: WireError) -> Self {
+        Self::Wire(e)
+    }
+}
+
+impl core::fmt::Display for HtnError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::InvalidDomain => f.write_str("krisix-htn invalid domain or task binding"),
+            Self::InvalidFact => f.write_str("krisix-htn fact key or type mismatch"),
+            Self::InvalidLimits => f.write_str("krisix-htn invalid or exceeded planner limits"),
+            Self::Wire(e) => write!(f, "krisix-htn wire error: {e}"),
+        }
+    }
+}
+
+impl core::error::Error for HtnError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Wire(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
 pub mod domain;
 pub mod mtr;
 pub mod planner;
 pub mod wire_section;
+
+/// Commonly imported types for integrating `krisix-htn`.
+pub mod prelude {
+    pub use crate::{
+        EffectType, FactKey, FactKind, FactValue, HtnError, PlanOutcome, PlannerLimits,
+        domain::{
+            CompiledDomain, DomainSpec, FactCondition, FactEffect, FactEffectOp, MethodDef,
+            TaskDef, TaskId,
+        },
+        planner::{HtnPlanner, HtnSnapshot, PlanStep, StepCommitOutcome},
+    };
+}

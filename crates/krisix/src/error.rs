@@ -1,5 +1,7 @@
 //! Recoverable kernel errors.
 
+use core::fmt;
+
 use crate::wire::WireError;
 
 /// A failed operation leaves the committed state intact.
@@ -26,5 +28,35 @@ pub enum KrisixError {
 impl From<WireError> for KrisixError {
     fn from(e: WireError) -> Self {
         Self::Wire(e)
+    }
+}
+
+impl fmt::Display for KrisixError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::CapacityExceeded => f.write_str("krisix preallocated capacity exceeded"),
+            Self::InvalidBrain => f.write_str("krisix brain validation failed"),
+            Self::InvalidInput => f.write_str("krisix input outside declared domain"),
+            Self::Wire(e) => write!(f, "krisix wire envelope error: {e}"),
+            Self::RestoreFailed => f.write_str("krisix snapshot or checkpoint restore failed"),
+            Self::MandatoryOverload => {
+                f.write_str("krisix mandatory admission exceeded reserved capacity")
+            }
+            Self::UnhandledCompletion => {
+                f.write_str("krisix active scope faulted on unhandled task completion")
+            }
+            Self::StaleFeedback => {
+                f.write_str("krisix action feedback does not match a live execution")
+            }
+        }
+    }
+}
+
+impl core::error::Error for KrisixError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Wire(e) => Some(e),
+            _ => None,
+        }
     }
 }

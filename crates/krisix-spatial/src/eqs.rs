@@ -215,6 +215,24 @@ impl<'s> EqsSnapshot<'s> {
     }
 }
 
+#[cfg(feature = "alloc")]
+impl EqsSnapshot<'static> {
+    /// Allocate a fixed-capacity owned [EqsSnapshot].
+    pub fn new_owned(max_queries: usize, max_top_k: usize) -> Result<Self, SpatialError> {
+        let req = EqsRequirements::compute(max_queries, max_top_k)?;
+        Ok(Self {
+            valid: false,
+            capture_gen: 0,
+            max_queries,
+            max_top_k,
+            next_query_id: 1,
+            canonical_digest: [0; 32],
+            slots: MutBuf::owned_filled(req.slots, EqsSlotState::default()),
+            results: MutBuf::owned_filled(req.results, EqsResult::default()),
+        })
+    }
+}
+
 /// Validated restore token for [EqsPool] (ADR-0007).
 #[derive(Debug)]
 pub struct PreparedEqsRestore {
@@ -229,7 +247,6 @@ pub struct EqsPool<'s> {
     max_queries: usize,
     max_top_k: usize,
     next_query_id: u64,
-    next_capture_gen: u64,
     slots: MutBuf<'s, EqsSlotState>,
     results: MutBuf<'s, EqsResult>,
     /// Active slot indices maintained strictly sorted by `slots[idx].id ASC` (`O(active)` scans).
@@ -246,7 +263,6 @@ impl EqsPool<'static> {
             max_queries,
             max_top_k,
             next_query_id: 1,
-            next_capture_gen: 1,
             slots: MutBuf::owned_filled(req.slots, EqsSlotState::default()),
             results: MutBuf::owned_filled(req.results, EqsResult::default()),
             active_order: MutBuf::owned_filled(req.slots, 0u32),
@@ -293,7 +309,6 @@ impl<'s> EqsPool<'s> {
             max_queries,
             max_top_k,
             next_query_id: 1,
-            next_capture_gen: 1,
             slots: MutBuf::borrowed(slots),
             results: MutBuf::borrowed(results),
             active_order: MutBuf::borrowed(active_order),
@@ -560,13 +575,30 @@ impl<'s> EqsPool<'s> {
         Ok((total_scored, wakes_written))
     }
 
+    /// Number of currently occupied query slots.
+    pub const fn active_count(&self) -> usize {
+        self.active_len
+    }
+
+    /// Maximum concurrent queries supported by this pool.
+    pub const fn capacity(&self) -> usize {
+        self.max_queries
+    }
+
+    /// Convenience standalone restore (`prepare_restore` + `publish_restore`).
+    pub fn restore(&mut self, slot: &EqsSnapshot<'_>) -> Result<(), SpatialError> {
+        let prepared = self.prepare_restore(slot)?;
+        self.publish_restore(slot, prepared);
+        Ok(())
+    }
+
     /// Capture authoritative pool state into `slot` in canonical `EqsQueryId ASC` order.
-    pub fn capture(&mut self, slot: &mut EqsSnapshot<'_>) -> Result<(), SpatialError> {
-        if slot.slots.len() < self.max_queries || slot.results.len() < self.results.len() {
+    pub fn capture(&self, slot: &mut EqsSnapshot<'_>) -> Result<(), SpatialError> {
+        if slot.slots.len() != self.max_queries || slot.results.len() != self.results.len() {
             return Err(SpatialError::CapacityExceeded);
         }
-        slot.slots[..self.max_queries].fill(EqsSlotState::default());
-        slot.results[..self.results.len()].fill(EqsResult::default());
+        slot.slots.fill(EqsSlotState::default());
+        slot.results.fill(EqsResult::default());
         for oi in 0..self.active_len {
             let src_idx = self.active_order[oi] as usize;
             let mut s = self.slots[src_idx];
@@ -580,8 +612,7 @@ impl<'s> EqsPool<'s> {
             slot.results[dst_base..dst_base + klen]
                 .copy_from_slice(&self.results[src_base..src_base + klen]);
         }
-        slot.capture_gen = self.next_capture_gen;
-        self.next_capture_gen = self.next_capture_gen.wrapping_add(1).max(1);
+        slot.capture_gen = slot.capture_gen.wrapping_add(1).max(1);
         slot.max_queries = self.max_queries;
         slot.max_top_k = self.max_top_k;
         slot.next_query_id = self.next_query_id;

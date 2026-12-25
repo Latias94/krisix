@@ -283,12 +283,10 @@ fn cook_brain_and_bundle_roundtrip_with_independent_wire_oracle_and_trajectory_p
     // 2. Full bundle (`CORE` + `SPATIAL_GRID` + `HTN_DOMAIN` + `DEBUG_SYMBOLS`).
     let bundle = cook_bundle(
         &built,
-        BundleExtras {
-            spatial_grid: Some(&grid_cfg),
-            htn_domain: Some(&htn_built),
-            include_symbols: true,
-            _marker: core::marker::PhantomData,
-        },
+        BundleExtras::new()
+            .with_spatial_grid(&grid_cfg)
+            .with_htn_domain(&htn_built)
+            .with_symbols(true),
     )
     .unwrap();
     // Independent Core-only wire oracle MUST reject unknown required SPATIAL_GRID(2),
@@ -806,7 +804,7 @@ fn hostile_and_malformed_wire_payloads_never_panic_and_fail_closed() {
         diffusion: 0.5,
         decay: 0.05,
     };
-    let mut graph = TacticalGraphField::new_owned(
+    let graph = TacticalGraphField::new_owned(
         grcfg,
         &[TargetKey::Entity(1), TargetKey::Entity(2)],
         &[0, 1, 2],
@@ -819,13 +817,13 @@ fn hostile_and_malformed_wire_payloads_never_panic_and_fail_closed() {
     let mut graph_cp = vec![0u8; graph_checkpoint_len(&gr_snap).unwrap()];
     encode_graph_checkpoint(&gr_snap, &mut graph_cp).unwrap();
 
-    let mut eqs = EqsPool::new_owned(2, 2).unwrap();
+    let eqs = EqsPool::new_owned(2, 2).unwrap();
     let mut e_snap = eqs.alloc_snapshot();
     eqs.capture(&mut e_snap).unwrap();
     let mut eqs_cp = vec![0u8; eqs_checkpoint_len(&e_snap).unwrap()];
     encode_eqs_checkpoint(&e_snap, &mut eqs_cp).unwrap();
 
-    let mut htn = HtnPlanner::new_owned(&htn_dom, htn_lim, AgentId(1)).unwrap();
+    let htn = HtnPlanner::new_owned(&htn_dom, htn_lim, AgentId(1)).unwrap();
     let mut h_snap = htn.alloc_snapshot();
     htn.capture(&mut h_snap).unwrap();
     let mut htn_cp = vec![0u8; htn_checkpoint_len(&h_snap).unwrap()];
@@ -971,20 +969,12 @@ fn frozen_v1_wire_determinism_is_byte_exact_across_repeated_cooks() {
     let h2 = build_rich_htn_domain();
     let c1 = cook_bundle(
         &b1,
-        BundleExtras {
-            htn_domain: Some(&h1),
-            include_symbols: true,
-            ..BundleExtras::default()
-        },
+        BundleExtras::new().with_htn_domain(&h1).with_symbols(true),
     )
     .unwrap();
     let c2 = cook_bundle(
         &b2,
-        BundleExtras {
-            htn_domain: Some(&h2),
-            include_symbols: true,
-            ..BundleExtras::default()
-        },
+        BundleExtras::new().with_htn_domain(&h2).with_symbols(true),
     )
     .unwrap();
     assert_eq!(c1.0, c2.0, "cooked KRISIXBN v1 bytes must be deterministic");

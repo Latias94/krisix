@@ -16,7 +16,7 @@ pub struct Candidate {
 }
 
 /// Bounded, host-owned candidates in stable order.
-#[derive(Debug, Copy, Clone, Default, PartialEq)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
 pub struct CandidateBatch<'a>(pub &'a [Candidate]);
 
 /// Read-only probe in the frozen world.
@@ -31,7 +31,7 @@ pub struct SpatialProbe {
 }
 
 /// Probe availability is distinct from a measured zero.
-#[derive(Debug, Copy, Clone, PartialEq)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum ProbeResult {
     /// No observation is available.
     Unavailable,

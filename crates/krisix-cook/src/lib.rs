@@ -32,6 +32,53 @@ pub enum CookError {
     Wire(WireError),
 }
 
+impl From<WireError> for CookError {
+    fn from(e: WireError) -> Self {
+        Self::Wire(e)
+    }
+}
+
+#[cfg(feature = "spatial")]
+impl From<krisix_spatial::SpatialError> for CookError {
+    fn from(e: krisix_spatial::SpatialError) -> Self {
+        Self::Spatial(e)
+    }
+}
+
+#[cfg(feature = "htn")]
+impl From<krisix_htn::HtnError> for CookError {
+    fn from(e: krisix_htn::HtnError) -> Self {
+        Self::Htn(e)
+    }
+}
+
+impl core::fmt::Display for CookError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::InvalidBrain => f.write_str("krisix-cook invalid brain or cross-asset binding"),
+            Self::CapacityExceeded => f.write_str("krisix-cook asset exceeds declared capacity"),
+            #[cfg(feature = "spatial")]
+            Self::Spatial(e) => write!(f, "krisix-cook spatial error: {e}"),
+            #[cfg(feature = "htn")]
+            Self::Htn(e) => write!(f, "krisix-cook HTN error: {e}"),
+            Self::Wire(e) => write!(f, "krisix-cook wire error: {e}"),
+        }
+    }
+}
+
+impl core::error::Error for CookError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            #[cfg(feature = "spatial")]
+            Self::Spatial(e) => Some(e),
+            #[cfg(feature = "htn")]
+            Self::Htn(e) => Some(e),
+            Self::Wire(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
 /// Owned cooked brain bytes (`KRISIXBN v1`). Binding still validates all required sections.
 #[cfg(feature = "alloc")]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,6 +90,25 @@ pub mod htn_builder;
 pub mod lower;
 pub mod symbols;
 pub mod validate;
+
+/// Commonly imported types for authoring and cooking Krisix assets offline.
+pub mod prelude {
+    pub use crate::CookError;
+    #[cfg(all(feature = "alloc", feature = "htn"))]
+    pub use crate::htn_builder::{
+        BuiltHtnDomain, FactHandle, HtnDomainBuilder, PrimitiveDraft, TaskHandle,
+    };
+    #[cfg(feature = "alloc")]
+    pub use crate::{
+        BundleExtras, CookedBrain, DecodedBundle,
+        builder::{
+            ActionDraft, ActionHandle, BrainBuilder, BuiltBrain, LutHandle, PersistentSlotHandle,
+            PoolHandle, ScopeHandle, TransientSlotHandle,
+        },
+        cook_brain, cook_bundle, decode_bundle, extract_debug_symbols,
+        symbols::{DebugSymbolTable, HydratedTrace},
+    };
+}
 
 /// Cook a validated [builder::BuiltBrain] into a frozen `KRISIXBN v1` envelope.
 ///
@@ -112,17 +178,99 @@ pub struct BundleExtras<'a> {
     pub htn_domain: Option<&'a htn_builder::BuiltHtnDomain>,
     /// Whether to append optional `SectionKind::DEBUG_SYMBOLS`.
     pub include_symbols: bool,
-    /// Marker keeping lifetime `'a` active when neither extension feature is enabled.
-    pub _marker: core::marker::PhantomData<&'a ()>,
+    _marker: core::marker::PhantomData<&'a ()>,
+}
+
+#[cfg(feature = "alloc")]
+impl<'a> BundleExtras<'a> {
+    /// Create empty bundle extras (Core brain only, no debug symbols).
+    pub const fn new() -> Self {
+        Self {
+            #[cfg(feature = "spatial")]
+            spatial_grid: None,
+            #[cfg(feature = "htn")]
+            htn_domain: None,
+            include_symbols: false,
+            _marker: core::marker::PhantomData,
+        }
+    }
+
+    /// Attach a `REQUIRED` 2.5D spatial grid config section.
+    #[cfg(feature = "spatial")]
+    pub const fn with_spatial_grid(mut self, cfg: &'a krisix_spatial::grid::GridConfig) -> Self {
+        self.spatial_grid = Some(cfg);
+        self
+    }
+
+    /// Attach a `REQUIRED` compiled HTN domain section.
+    #[cfg(feature = "htn")]
+    pub const fn with_htn_domain(mut self, domain: &'a htn_builder::BuiltHtnDomain) -> Self {
+        self.htn_domain = Some(domain);
+        self
+    }
+
+    /// Toggle inclusion of the optional `SectionKind::DEBUG_SYMBOLS` table.
+    pub const fn with_symbols(mut self, include: bool) -> Self {
+        self.include_symbols = include;
+        self
+    }
+}
+
+/// Decoded contents of a `KRISIXBN v1` asset bundle loaded via [decode_bundle].
+#[cfg(feature = "alloc")]
+#[derive(Debug)]
+pub struct DecodedBundle {
+    /// Validated Core compiled brain.
+    pub brain: krisix::brain::CompiledBrain<'static>,
+    /// Optional decoded 2.5D spatial grid config (bound with local `FieldLayoutSkew` & pool pages).
+    #[cfg(feature = "spatial")]
+    pub spatial_grid: Option<krisix_spatial::grid::GridConfig>,
+    /// Optional validated compiled HTN domain.
+    #[cfg(feature = "htn")]
+    pub htn_domain: Option<krisix_htn::domain::CompiledDomain<'static>>,
+    /// Optional offline debug symbol table (never affects simulation state).
+    pub symbols: Option<symbols::DebugSymbolTable>,
 }
 
 /// Cook a full `KRISIXBN v1` asset bundle containing Core brain plus optional Spatial, HTN, and
 /// debug symbol sections in strictly ascending `SectionKind` directory order.
+///
+/// When `htn` is enabled and `extras.htn_domain` is present, validates cross-asset consistency:
+/// every HTN primitive task's `ActionId` must exist in `built.brain` and satisfy its `targeted`
+/// contract (static `default_target` or dynamic `FactKind::Target` binding).
 #[cfg(feature = "alloc")]
 pub fn cook_bundle(
     built: &builder::BuiltBrain,
     extras: BundleExtras<'_>,
 ) -> Result<CookedBrain, CookError> {
+    #[cfg(feature = "htn")]
+    if let Some(dom) = extras.htn_domain {
+        for task in &dom.tasks {
+            if let krisix_htn::domain::TaskDef::Primitive {
+                action,
+                default_target,
+                target_fact,
+                ..
+            } = *task
+            {
+                let Some(act_def) = built.brain.actions().get(usize::from(action.0)) else {
+                    return Err(CookError::InvalidBrain);
+                };
+                if let Some(fk) = target_fact {
+                    let Some(fdef) = dom.facts.get(usize::from(fk.0)) else {
+                        return Err(CookError::InvalidBrain);
+                    };
+                    if fdef.kind != krisix_htn::FactKind::Target || !act_def.targeted {
+                        return Err(CookError::InvalidBrain);
+                    }
+                } else if act_def.targeted != (default_target != krisix::identity::TargetKey::None)
+                {
+                    return Err(CookError::InvalidBrain);
+                }
+            }
+        }
+    }
+
     let core_len = brain_payload_len(&built.brain).map_err(CookError::Wire)?;
     let mut core_payload = vec![0u8; core_len];
     let n = encode_brain_payload(&built.brain, &mut core_payload).map_err(CookError::Wire)?;
@@ -195,14 +343,8 @@ pub fn cook_bundle(
             .checked_add(s.3.len())
             .ok_or(CookError::Wire(WireError::Overflow))?;
     }
-    let dir_bytes = sections
-        .len()
-        .checked_mul(24)
-        .ok_or(CookError::Wire(WireError::Overflow))?;
-    let total_len = 16usize
-        .checked_add(dir_bytes)
-        .and_then(|n| n.checked_add(payload_total))
-        .ok_or(CookError::Wire(WireError::Overflow))?;
+    let total_len =
+        SectionWriter::envelope_len(section_count, payload_total).map_err(CookError::Wire)?;
     let mut env = vec![0u8; total_len];
     let mut writer =
         SectionWriter::new(&mut env, KRISIXBN_MAGIC, section_count).map_err(CookError::Wire)?;
@@ -214,6 +356,98 @@ pub fn cook_bundle(
     let finished_len = writer.finish().map_err(CookError::Wire)?.len();
     env.truncate(finished_len);
     Ok(CookedBrain(env))
+}
+
+/// Decode a `KRISIXBN v1` asset bundle in a single validated envelope pass.
+///
+/// When `spatial` is enabled, `spatial_skew` and `spatial_tile_pool_pages` supply the local
+/// host's physical storage parameters if a `SectionKind::SPATIAL_GRID` section is present.
+#[cfg(feature = "alloc")]
+pub fn decode_bundle(
+    bytes: &[u8],
+    limits: &WireLimits,
+    #[cfg(feature = "spatial")] spatial_skew: krisix_spatial::FieldLayoutSkew,
+    #[cfg(feature = "spatial")] spatial_tile_pool_pages: usize,
+) -> Result<DecodedBundle, CookError> {
+    let view = EnvelopeView::parse_with_support(bytes, limits, |kind, ver| {
+        #[cfg(feature = "spatial")]
+        if kind == SectionKind::SPATIAL_GRID
+            && ver == krisix_spatial::wire_section::SPATIAL_SCHEMA_VERSION
+        {
+            return true;
+        }
+        #[cfg(feature = "htn")]
+        if kind == SectionKind::HTN_DOMAIN && ver == krisix_htn::wire_section::HTN_SCHEMA_VERSION {
+            return true;
+        }
+        let _ = (kind, ver);
+        false
+    })
+    .map_err(CookError::Wire)?;
+    if view.header().magic != KRISIXBN_MAGIC {
+        return Err(CookError::Wire(WireError::InvalidMagic));
+    }
+    let (core_entry, core_payload) =
+        view.section_entry(SectionKind::CORE)
+            .ok_or(CookError::Wire(WireError::UnknownRequired(
+                SectionKind::CORE,
+            )))?;
+    if core_entry.schema_version != CORE_SCHEMA_VERSION {
+        return Err(CookError::Wire(WireError::UnsupportedVersion));
+    }
+    let brain = krisix::wire_codec::decode_brain_payload_owned(core_payload)
+        .map_err(validate::map_bind_error)?;
+
+    #[cfg(feature = "spatial")]
+    let spatial_grid = match view.section_entry(SectionKind::SPATIAL_GRID) {
+        Some((e, payload)) => {
+            if e.schema_version != krisix_spatial::wire_section::SPATIAL_SCHEMA_VERSION {
+                return Err(CookError::Wire(WireError::UnsupportedVersion));
+            }
+            Some(
+                krisix_spatial::wire_section::decode_grid_config(
+                    payload,
+                    spatial_skew,
+                    spatial_tile_pool_pages,
+                )
+                .map_err(CookError::Spatial)?,
+            )
+        }
+        None => None,
+    };
+
+    #[cfg(feature = "htn")]
+    let htn_domain = match view.section_entry(SectionKind::HTN_DOMAIN) {
+        Some((e, payload)) => {
+            if e.schema_version != krisix_htn::wire_section::HTN_SCHEMA_VERSION {
+                return Err(CookError::Wire(WireError::UnsupportedVersion));
+            }
+            Some(
+                krisix_htn::wire_section::decode_domain_payload_owned(payload)
+                    .map_err(CookError::Htn)?,
+            )
+        }
+        None => None,
+    };
+
+    let symbols = match view.section_entry(SectionKind::DEBUG_SYMBOLS) {
+        Some((e, payload)) => {
+            if e.schema_version != symbols::DEBUG_SYMBOLS_SCHEMA_VERSION {
+                return Err(CookError::Wire(WireError::UnsupportedVersion));
+            }
+            Some(symbols::DebugSymbolTable::decode_payload(payload)?)
+        }
+        None => None,
+    };
+
+    Ok(DecodedBundle {
+        brain,
+        #[cfg(feature = "spatial")]
+        spatial_grid,
+        #[cfg(feature = "htn")]
+        htn_domain,
+        symbols,
+    })
 }
 
 /// Extract and decode the optional `SectionKind::DEBUG_SYMBOLS` table from a `KRISIXBN v1` asset.
@@ -243,5 +477,39 @@ pub fn extract_debug_symbols(
 impl serde::Serialize for CookedBrain {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_bytes(&self.0)
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for CookedBrain {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct BytesVisitor;
+        impl<'de> serde::de::Visitor<'de> for BytesVisitor {
+            type Value = CookedBrain;
+
+            fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                f.write_str("a byte buffer or sequence of u8 containing a KRISIXBN v1 envelope")
+            }
+
+            fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+                Ok(CookedBrain(v.to_vec()))
+            }
+
+            fn visit_byte_buf<E: serde::de::Error>(self, v: Vec<u8>) -> Result<Self::Value, E> {
+                Ok(CookedBrain(v))
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(1 << 20));
+                while let Some(b) = seq.next_element::<u8>()? {
+                    out.push(b);
+                }
+                Ok(CookedBrain(out))
+            }
+        }
+        deserializer.deserialize_byte_buf(BytesVisitor)
     }
 }

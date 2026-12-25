@@ -648,6 +648,9 @@ pub(crate) fn score_channel_actions_with_simd<S: Simd, W: WorldView + ?Sized>(
                 while pos < batch.0.len() && filled < target_scratch.len() {
                     let target = batch.0[pos].target;
                     pos += 1;
+                    if target == TargetKey::None {
+                        continue;
+                    }
                     if restrict_to_incumbent
                         && let Some(lock) = commit_lock
                         && (aid != lock.action || target != lock.target)

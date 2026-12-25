@@ -57,9 +57,12 @@ pub struct KernelConfig {
 
 impl KernelConfig {
     /// Default single-agent or small-scenario helper configuration.
+    ///
+    /// Note: assumes at most 2 active channels per agent for `max_feedback` / `max_due_deadlines`.
+    /// For multi-channel brains (`num_channels > 2`), prefer [KernelConfig::for_brain].
     pub fn uniform(max_agents: usize, max_leases: usize) -> Self {
-        let ma = max_agents as u32;
-        let ml = max_leases as u32;
+        let ma = u32::try_from(max_agents).unwrap_or(u32::MAX);
+        let ml = u32::try_from(max_leases).unwrap_or(u32::MAX);
         Self {
             max_agents,
             max_leases,
@@ -68,6 +71,26 @@ impl KernelConfig {
                 max_feedback: ma.saturating_mul(2),
                 max_events_and_invalidations: ma.saturating_mul(2),
                 max_due_deadlines: ma.saturating_mul(2),
+                max_expiring_leases: ml,
+                max_extension_mandatory: ma,
+            },
+        }
+    }
+
+    /// Size mandatory limits directly from `brain.num_channels()` so multi-channel agents cannot
+    /// hit premature `MandatoryOverload` when all channels complete or expire simultaneously.
+    pub fn for_brain(brain: &CompiledBrain<'_>, max_agents: usize, max_leases: usize) -> Self {
+        let ma = u32::try_from(max_agents).unwrap_or(u32::MAX);
+        let ml = u32::try_from(max_leases).unwrap_or(u32::MAX);
+        let ch = u32::from(brain.num_channels()).max(1);
+        Self {
+            max_agents,
+            max_leases,
+            max_external_proposals: max_agents.saturating_mul(usize::from(brain.num_channels())),
+            mandatory: MandatoryLimits {
+                max_feedback: ma.saturating_mul(ch),
+                max_events_and_invalidations: ma.saturating_mul(ch.max(2)),
+                max_due_deadlines: ma.saturating_mul(ch),
                 max_expiring_leases: ml,
                 max_extension_mandatory: ma,
             },
@@ -194,12 +217,20 @@ impl KernelRequirements {
 pub struct StageDigestBuffer<'a> {
     entries: &'a mut [StageDigestEntry],
     len: usize,
+    dropped: usize,
 }
 
 impl<'a> StageDigestBuffer<'a> {
+    /// Number of pipeline stage digests emitted per committed tick (`StageId` `0..=6`).
+    pub const STAGES_PER_TICK: usize = 7;
+
     /// Wrap a caller-owned slice to record stage digests.
     pub fn new(entries: &'a mut [StageDigestEntry]) -> Self {
-        Self { entries, len: 0 }
+        Self {
+            entries,
+            len: 0,
+            dropped: 0,
+        }
     }
 
     /// Borrow recorded stage digest entries.
@@ -207,15 +238,28 @@ impl<'a> StageDigestBuffer<'a> {
         &self.entries[..self.len]
     }
 
-    /// Reset recorded count without reallocating.
+    /// Number of entries dropped because the backing slice was full.
+    pub const fn dropped(&self) -> usize {
+        self.dropped
+    }
+
+    /// Return `true` if any digest entries were dropped due to insufficient slice capacity.
+    pub const fn is_truncated(&self) -> bool {
+        self.dropped > 0
+    }
+
+    /// Reset recorded and dropped counts without reallocating.
     pub fn clear(&mut self) {
         self.len = 0;
+        self.dropped = 0;
     }
 
     fn push(&mut self, entry: StageDigestEntry) {
         if self.len < self.entries.len() {
             self.entries[self.len] = entry;
             self.len += 1;
+        } else {
+            self.dropped = self.dropped.saturating_add(1);
         }
     }
 }
@@ -224,6 +268,10 @@ impl<'a> StageDigestBuffer<'a> {
 #[derive(Debug)]
 pub struct BatchOutput<'a> {
     pub(crate) tick: Tick,
+    pub(crate) plan_gen: u64,
+    pub(crate) range_start: usize,
+    pub(crate) range_end: usize,
+    pub(crate) completed: bool,
     pub(crate) proposals: MutBuf<'a, ActionProposal>,
     pub(crate) proposal_len: usize,
     pub(crate) traces: MutBuf<'a, (TraceEvent, u32)>,
@@ -240,6 +288,10 @@ impl<'a> BatchOutput<'a> {
     ) -> Self {
         Self {
             tick: Tick(0),
+            plan_gen: 0,
+            range_start: 0,
+            range_end: 0,
+            completed: false,
             proposals: MutBuf::borrowed(proposals),
             proposal_len: 0,
             traces: MutBuf::borrowed(traces),
@@ -248,8 +300,12 @@ impl<'a> BatchOutput<'a> {
         }
     }
 
-    /// Reset lengths for reuse in the next tick.
+    /// Reset lengths and plan binding for reuse in the next tick.
     pub fn clear(&mut self, trace_enabled: bool) {
+        self.plan_gen = 0;
+        self.range_start = 0;
+        self.range_end = 0;
+        self.completed = false;
         self.proposal_len = 0;
         self.trace_len = 0;
         self.trace_enabled = trace_enabled;
@@ -292,6 +348,10 @@ impl BatchOutput<'static> {
         );
         Self {
             tick: Tick(0),
+            plan_gen: 0,
+            range_start: 0,
+            range_end: 0,
+            completed: false,
             proposals: MutBuf::owned_filled(max_proposals, ActionProposal::default()),
             proposal_len: 0,
             traces: MutBuf::owned_filled(max_traces, dummy_trace),
@@ -316,6 +376,46 @@ pub struct TickPlan {
     pub stale_feedback_count: u32,
     pub(crate) plan_gen: u64,
     pub(crate) record_digests: bool,
+}
+
+impl TickPlan {
+    /// Compute the deterministic contiguous sub-range of `0..self.work_count` for `worker_idx`
+    /// among `worker_count` workers (`worker_count >= 1`, `worker_idx < worker_count`).
+    ///
+    /// Returns an empty range when `worker_count == 0` or `worker_idx >= worker_count`.
+    pub const fn worker_range(&self, worker_idx: usize, worker_count: usize) -> Range<usize> {
+        if worker_count == 0 || worker_idx >= worker_count {
+            return self.work_count..self.work_count;
+        }
+        let base = self.work_count / worker_count;
+        let rem = self.work_count % worker_count;
+        let start = worker_idx * base + if worker_idx < rem { worker_idx } else { rem };
+        let len = base + if worker_idx < rem { 1 } else { 0 };
+        start..(start + len)
+    }
+}
+
+/// Read-only Stage 3/4 arbitration verdict for one contested or winning proposal before publish.
+///
+/// Hosts coordinating extensions such as `krisix-htn` can inspect verdicts after
+/// [Kernel::prepare_commit] and before [Kernel::publish_commit] to construct exact
+/// extension commit inputs without prematurely publishing Core state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PreparedProposalVerdict {
+    /// Subject agent.
+    pub agent: AgentId,
+    /// Action channel.
+    pub channel: ChannelId,
+    /// Arbitrated action.
+    pub action: ActionId,
+    /// Arbitrated target.
+    pub target: TargetKey,
+    /// Whether this proposal passed Stage 3 and Stage 4 arbitration and will commit on publish.
+    pub accepted: bool,
+    /// Whether this proposal renews the live `(action, target)` execution on `channel`.
+    pub is_same_pair_renewal: bool,
+    /// Bitmask of channels preempted on this agent if accepted.
+    pub preempted_mask: u32,
 }
 
 /// Validated, fully prepared Stage 3–5 commit payload ready for infallible Stage 5–6 publication.
@@ -532,6 +632,11 @@ pub struct Kernel<'b, 's> {
     staged_stale_feedback: u32,
     staged_work_len: usize,
     staged_local_winners_len: usize,
+    frozen_feedback_len: usize,
+    frozen_events_len: usize,
+    frozen_invalidations_len: usize,
+    frozen_ext_mandatory_len: usize,
+    frozen_external_proposals_len: usize,
 
     agents: MutBuf<'s, AgentHeader>,
     id_map: MutBuf<'s, IdMapEntry>,
@@ -637,6 +742,11 @@ impl<'b> Kernel<'b, 'static> {
             staged_stale_feedback: 0,
             staged_work_len: 0,
             staged_local_winners_len: 0,
+            frozen_feedback_len: 0,
+            frozen_events_len: 0,
+            frozen_invalidations_len: 0,
+            frozen_ext_mandatory_len: 0,
+            frozen_external_proposals_len: 0,
             agents: MutBuf::owned_filled(req.max_agents, AgentHeader::default()),
             id_map: MutBuf::owned_filled(req.max_agents, IdMapEntry::default()),
             sleep_bits: MutBuf::owned_filled(req.sleep_words, 0u64),
@@ -844,6 +954,136 @@ impl<'b, 's> Kernel<'b, 's> {
         count
     }
 
+    /// Return `true` when `agent` is currently spawned in this kernel.
+    pub fn contains_agent(&self, agent: AgentId) -> bool {
+        id_map_find(&self.id_map[..self.live_agents], agent).is_some()
+    }
+
+    /// Iterate over all live `AgentId`s in canonical ascending order.
+    pub fn live_agent_ids(&self) -> impl ExactSizeIterator<Item = AgentId> + '_ {
+        self.id_map[..self.live_agents].iter().map(|e| e.id)
+    }
+
+    /// Iterate over all active global quota leases in canonical `lease_id ASC` order.
+    pub fn active_leases(&self) -> impl ExactSizeIterator<Item = LeaseRecord> + '_ {
+        self.active_lease_slots[..self.live_leases]
+            .iter()
+            .map(|&s| self.leases[s as usize])
+    }
+
+    /// Return the earliest tick at which `action` is off cooldown for `agent` (`None` if unknown).
+    pub fn agent_cooldown(&self, agent: AgentId, action: ActionId) -> Option<Tick> {
+        let idx = id_map_find(&self.id_map[..self.live_agents], agent)?;
+        let ac_stride = self.brain.actions().len();
+        let aid = usize::from(action.0);
+        if aid >= ac_stride {
+            return None;
+        }
+        Some(self.cooldowns[idx.0 as usize * ac_stride + aid])
+    }
+
+    /// Number of queued host feedback items waiting for commit.
+    pub const fn pending_feedback_len(&self) -> usize {
+        self.pending_feedback_len
+    }
+
+    /// Number of queued mandatory host events waiting for commit.
+    pub const fn pending_events_len(&self) -> usize {
+        self.pending_events_len
+    }
+
+    /// Number of queued mandatory invalidations waiting for commit.
+    pub const fn pending_invalidations_len(&self) -> usize {
+        self.pending_invalidations_len
+    }
+
+    /// Number of queued mandatory extension wakes waiting for commit.
+    pub const fn pending_extension_mandatory_len(&self) -> usize {
+        self.pending_ext_mandatory_len
+    }
+
+    /// Number of queued external action proposals waiting for commit.
+    pub const fn pending_external_proposals_len(&self) -> usize {
+        self.pending_external_proposals_len
+    }
+
+    /// Clear all queued external action proposals (for recovery after a rejected prepare).
+    pub fn clear_pending_external_proposals(&mut self) {
+        self.pending_external_proposals_len = 0;
+        self.frozen_external_proposals_len = 0;
+    }
+
+    /// Allocate a [BatchOutput] sized for the worst-case single-worker output of this kernel.
+    #[cfg(feature = "alloc")]
+    pub fn alloc_batch_output(&self, trace_enabled: bool) -> BatchOutput<'static> {
+        let max_slots = self
+            .config
+            .max_agents
+            .saturating_mul(usize::from(self.brain.num_channels()));
+        BatchOutput::new_owned(
+            max_slots,
+            if trace_enabled { max_slots } else { 0 },
+            trace_enabled,
+        )
+    }
+
+    /// Inspect all Stage 3/4 arbitration verdicts staged in `prepared` before calling
+    /// [Kernel::publish_commit].
+    pub fn prepared_verdicts<'a>(
+        &'a self,
+        prepared: &PreparedCommit,
+    ) -> Result<impl ExactSizeIterator<Item = PreparedProposalVerdict> + 'a, KrisixError> {
+        if self.planned_tick != Some(prepared.tick)
+            || self.plan_gen != prepared.plan_gen
+            || self.prepare_gen != prepared.prepare_gen
+        {
+            return Err(KrisixError::InvalidInput);
+        }
+        Ok(self.local_winners[..self.staged_local_winners_len]
+            .iter()
+            .map(|w| PreparedProposalVerdict {
+                agent: w.proposal.agent,
+                channel: w.proposal.channel,
+                action: w.proposal.action,
+                target: w.proposal.target,
+                accepted: w.accepted,
+                is_same_pair_renewal: w.is_same_pair_renewal,
+                preempted_mask: w.preempted_mask,
+            }))
+    }
+
+    /// Look up the staged Stage 3/4 arbitration verdict for `(agent, channel)` in `O(log W)`
+    /// before calling [Kernel::publish_commit].
+    pub fn prepared_verdict(
+        &self,
+        prepared: &PreparedCommit,
+        agent: AgentId,
+        channel: ChannelId,
+    ) -> Result<Option<PreparedProposalVerdict>, KrisixError> {
+        if self.planned_tick != Some(prepared.tick)
+            || self.plan_gen != prepared.plan_gen
+            || self.prepare_gen != prepared.prepare_gen
+        {
+            return Err(KrisixError::InvalidInput);
+        }
+        let winners = &self.local_winners[..self.staged_local_winners_len];
+        let Ok(pos) = winners.binary_search_by_key(&(agent, channel), |w| {
+            (w.proposal.agent, w.proposal.channel)
+        }) else {
+            return Ok(None);
+        };
+        let w = winners[pos];
+        Ok(Some(PreparedProposalVerdict {
+            agent: w.proposal.agent,
+            channel: w.proposal.channel,
+            action: w.proposal.action,
+            target: w.proposal.target,
+            accepted: w.accepted,
+            is_same_pair_renewal: w.is_same_pair_renewal,
+            preempted_mask: w.preempted_mask,
+        }))
+    }
+
     /// Spawn a new live agent with stable `id` and `phase_slot`.
     pub fn spawn_agent(&mut self, id: AgentId, phase_slot: PhaseSlot) -> Result<(), KrisixError> {
         self.spawn_agent_with_cadence(id, phase_slot, self.brain.default_cadence_period())
@@ -1014,6 +1254,9 @@ impl<'b, 's> Kernel<'b, 's> {
     }
 
     /// Put `agent` to sleep or wake it explicitly outside a tick.
+    ///
+    /// Invalidates any uncommitted [TickPlan] or [PreparedCommit], matching `spawn_agent` and
+    /// `despawn_agent`.
     pub fn set_agent_sleep(&mut self, agent: AgentId, sleeping: bool) -> Result<(), KrisixError> {
         let Some(idx) = id_map_find(&self.id_map[..self.live_agents], agent) else {
             return Err(KrisixError::InvalidInput);
@@ -1021,6 +1264,7 @@ impl<'b, 's> Kernel<'b, 's> {
         let dense = idx.0 as usize;
         self.agents[dense].sleeping = sleeping;
         bitset_set(&mut self.sleep_bits, dense, sleeping);
+        self.planned_tick = None;
         Ok(())
     }
 
@@ -1094,7 +1338,11 @@ impl<'b, 's> Kernel<'b, 's> {
     }
 
     /// Queue an external action proposal (e.g., from M3 HTN or M2 reservation) into single commit.
+    ///
+    /// Validates static [crate::brain::ActionDef] invariants upfront so structurally invalid
+    /// proposals never enter the pending queue or poison snapshots.
     pub fn push_external_proposal(&mut self, proposal: ActionProposal) -> Result<(), KrisixError> {
+        self.validate_proposal_static(&proposal)?;
         if self.pending_external_proposals_len >= self.pending_external_proposals.len() {
             return Err(KrisixError::CapacityExceeded);
         }
@@ -1505,10 +1753,15 @@ impl<'b, 's> Kernel<'b, 's> {
             }
         }
 
-        // All fallible steps in `plan_tick` succeeded — now commit plan metadata, traces & digests.
+        // All fallible steps in `plan_tick` succeeded — now commit plan metadata, frozen queue
+        // prefixes, traces & digests.
         self.staged_work_len = work_len;
         self.staged_mandatory_count = total_mandatory;
         self.staged_optional_count = optional_selected;
+        self.frozen_feedback_len = fb_len;
+        self.frozen_events_len = ev_len;
+        self.frozen_invalidations_len = inv_len;
+        self.frozen_ext_mandatory_len = self.pending_ext_mandatory_len;
         self.planned_tick = Some(tick);
 
         if trace.is_enabled() {
@@ -1566,6 +1819,10 @@ impl<'b, 's> Kernel<'b, 's> {
             return Err(KrisixError::InvalidInput);
         }
         out.tick = plan.tick;
+        out.plan_gen = plan.plan_gen;
+        out.range_start = range.start;
+        out.range_end = range.end;
+        out.completed = false;
         out.proposal_len = 0;
         out.trace_len = 0;
 
@@ -1710,7 +1967,9 @@ impl<'b, 's> Kernel<'b, 's> {
                 scoring_mode,
                 out,
             },
-        )
+        )?;
+        out.completed = true;
+        Ok(())
     }
 
     /// Stages 3 & 4 (Prepare phase of the ADR-0007 joint publication barrier):
@@ -1732,19 +1991,55 @@ impl<'b, 's> Kernel<'b, 's> {
         let tick = plan.tick;
 
         // Fresh prepare generation isolates Stage 3/4 release marks from Stage 1's `plan_gen`.
+        // Keep `prepare_gen` within `1..(1 << 62)` so bit 0 encodes released-free vs reassigned.
         self.prepare_gen = self.prepare_gen.wrapping_add(1);
-        if self.prepare_gen == 0 {
+        if self.prepare_gen == 0 || self.prepare_gen >= (1u64 << 62) {
             self.prepare_lease_released_gen.fill(0);
             self.prepare_gen = 1;
         }
         let prep_gen = self.prepare_gen;
+        let prep_free_tag = prep_gen << 1;
+        let prep_taken_tag = (prep_gen << 1) | 1;
+
+        // Validate batch plan bindings, completion status, and exact disjoint coverage of
+        // `0..self.staged_work_len` (zero allocations, independent of worker count or order).
+        let mut covered_work = 0usize;
+        for (bi, batch) in batches.iter().enumerate() {
+            if batch.completed {
+                if batch.tick != tick
+                    || batch.plan_gen != stamp
+                    || batch.range_start > batch.range_end
+                    || batch.range_end > self.staged_work_len
+                {
+                    return Err(KrisixError::InvalidInput);
+                }
+                let span = batch.range_end - batch.range_start;
+                if span > 0 {
+                    covered_work = covered_work
+                        .checked_add(span)
+                        .ok_or(KrisixError::InvalidInput)?;
+                    for other in &batches[..bi] {
+                        if other.completed
+                            && other.range_start < other.range_end
+                            && !(batch.range_end <= other.range_start
+                                || other.range_end <= batch.range_start)
+                        {
+                            return Err(KrisixError::InvalidInput);
+                        }
+                    }
+                }
+            } else if batch.proposal_len > 0 || batch.trace_len > 0 || batch.plan_gen != 0 {
+                // Reject failed/partial `run_batch` outputs or stale uncompleted batches.
+                return Err(KrisixError::InvalidInput);
+            }
+        }
+        if self.staged_work_len > 0 && covered_work != self.staged_work_len {
+            return Err(KrisixError::InvalidInput);
+        }
 
         // Gather and strictly validate all worker and external proposals against bound `ActionDef`.
         let mut merged_len = 0usize;
         for batch in batches {
-            if (batch.proposal_len > 0 || batch.trace_len > 0) && batch.tick != tick {
-                return Err(KrisixError::InvalidInput);
-            }
             for i in 0..batch.proposal_len {
                 let p = batch.proposals[i];
                 self.validate_proposal_against_brain(&p, false, tick, stamp)?;
@@ -1755,7 +2050,8 @@ impl<'b, 's> Kernel<'b, 's> {
                 merged_len += 1;
             }
         }
-        for i in 0..self.pending_external_proposals_len {
+        let ext_prop_len = self.pending_external_proposals_len;
+        for i in 0..ext_prop_len {
             let p = self.pending_external_proposals[i];
             self.validate_proposal_against_brain(&p, true, tick, stamp)?;
             if merged_len >= self.merged_proposals.len() {
@@ -1825,14 +2121,25 @@ impl<'b, 's> Kernel<'b, 's> {
                     };
 
                     // Case A: Same `(action, target)` renewal of live execution on this channel.
-                    let is_same_pair = retained_on_ch.is_some_and(|exec| {
-                        exec.action == prop.action && exec.target == prop.target
-                    });
-                    if is_same_pair {
-                        let exec = retained_on_ch.unwrap();
+                    if let Some(exec) = retained_on_ch
+                        && exec.action == prop.action
+                        && exec.target == prop.target
+                    {
                         if (finalized_preempted_mask & ch_bit) != 0
                             || (accepted_resource_mask & prop.resources.0) != 0
                         {
+                            continue;
+                        }
+                        let quota_key = prop.quota_pool.and_then(|pool_id| {
+                            let pool_def = &self.brain.quota_pools()[usize::from(pool_id.0)];
+                            lease_key_for_proposal(
+                                pool_id,
+                                pool_def.keyed_by_target_slot,
+                                prop.target,
+                            )
+                            .map(|k| (pool_id, k))
+                        });
+                        if prop.quota_pool.is_some() && quota_key.is_none() {
                             continue;
                         }
                         channel_decided_mask |= ch_bit;
@@ -1848,18 +2155,6 @@ impl<'b, 's> Kernel<'b, 's> {
                         } else {
                             None
                         };
-                        let quota_key = prop.quota_pool.and_then(|pool_id| {
-                            let pool_def = &self.brain.quota_pools()[usize::from(pool_id.0)];
-                            lease_key_for_proposal(
-                                pool_id,
-                                pool_def.keyed_by_target_slot,
-                                prop.target,
-                            )
-                            .map(|k| (pool_id, k))
-                        });
-                        if prop.quota_pool.is_some() && quota_key.is_none() {
-                            continue;
-                        }
                         let win_idx = winners_len;
                         self.local_winners[win_idx] = LocalWinner {
                             proposal: prop,
@@ -2014,7 +2309,8 @@ impl<'b, 's> Kernel<'b, 's> {
                             && self.leases[exec.lease_slot as usize].active
                             && self.leases[exec.lease_slot as usize].lease_id == exec.lease_id
                         {
-                            self.prepare_lease_released_gen[exec.lease_slot as usize] = prep_gen;
+                            self.prepare_lease_released_gen[exec.lease_slot as usize] =
+                                prep_free_tag;
                         }
                     }
                 }
@@ -2035,7 +2331,7 @@ impl<'b, 's> Kernel<'b, 's> {
                 let lease = self.leases[slot];
                 if lease.active
                     && self.stage1_lease_released_gen[slot] != stamp
-                    && self.prepare_lease_released_gen[slot] != prep_gen
+                    && (self.prepare_lease_released_gen[slot] >> 1) != prep_gen
                 {
                     surviving_lease_count += 1;
                     self.lease_occupancy_scratch[occ_len] = (lease.key, 1);
@@ -2111,7 +2407,7 @@ impl<'b, 's> Kernel<'b, 's> {
                             if lease.active
                                 && lease.lease_id == exec.lease_id
                                 && self.stage1_lease_released_gen[s] != stamp
-                                && self.prepare_lease_released_gen[s] != prep_gen
+                                && (self.prepare_lease_released_gen[s] >> 1) != prep_gen
                             {
                                 self_freed_slots[self_freed_len] = exec.lease_slot;
                                 self_freed_len += 1;
@@ -2137,11 +2433,16 @@ impl<'b, 's> Kernel<'b, 's> {
                         .checked_add(req.lease_ticks)
                         .ok_or(KrisixError::InvalidInput)?;
 
-                    // Release requester's own preempted leases immediately in staged Stage 4 state.
+                    // Release requester's own preempted leases immediately in staged Stage 4 state
+                    // and rewind `free_scan_cursor` so low freed slots are always visible to later
+                    // requests without layout dependence.
                     for &freed_slot in &self_freed_slots[..self_freed_len] {
                         let fs = freed_slot as usize;
                         let fk = self.leases[fs].key;
-                        self.prepare_lease_released_gen[fs] = prep_gen;
+                        self.prepare_lease_released_gen[fs] = prep_free_tag;
+                        if fs < free_scan_cursor {
+                            free_scan_cursor = fs;
+                        }
                         if let Ok(fpos) = self.lease_occupancy_scratch[..occ_len]
                             .binary_search_by_key(&fk, |e| e.0)
                         {
@@ -2151,21 +2452,22 @@ impl<'b, 's> Kernel<'b, 's> {
                         surviving_lease_count = surviving_lease_count.saturating_sub(1);
                     }
 
-                    // Allocate a free or released lease slot (reusing a self-freed slot if needed).
+                    // Allocate the lowest available free or released lease slot and mark it
+                    // `prep_taken_tag` so it can never be double-assigned even after cursor rewind.
                     let mut chosen_slot = NO_LEASE_SLOT;
                     while free_scan_cursor < self.leases.len() {
                         let s = free_scan_cursor;
                         free_scan_cursor += 1;
-                        if !self.leases[s].active
-                            || self.stage1_lease_released_gen[s] == stamp
-                            || self.prepare_lease_released_gen[s] == prep_gen
+                        let tag = self.prepare_lease_released_gen[s];
+                        if tag != prep_taken_tag
+                            && (!self.leases[s].active
+                                || self.stage1_lease_released_gen[s] == stamp
+                                || tag == prep_free_tag)
                         {
+                            self.prepare_lease_released_gen[s] = prep_taken_tag;
                             chosen_slot = s as u32;
                             break;
                         }
-                    }
-                    if chosen_slot == NO_LEASE_SLOT && self_freed_len > 0 {
-                        chosen_slot = self_freed_slots[0];
                     }
                     if chosen_slot == NO_LEASE_SLOT {
                         return Err(KrisixError::CapacityExceeded);
@@ -2246,6 +2548,7 @@ impl<'b, 's> Kernel<'b, 's> {
             [0u8; 32]
         };
         self.staged_local_winners_len = winners_len;
+        self.frozen_external_proposals_len = ext_prop_len;
 
         Ok(PreparedCommit {
             tick,
@@ -2266,8 +2569,13 @@ impl<'b, 's> Kernel<'b, 's> {
     }
 
     /// Stages 5 & 6 (Infallible Publish phase of ADR-0007): installs all prepared state,
-    /// updates deadline heaps, consumes pending queues, flushes ordered traces, and exposes
-    /// pure-data intents and canonical digest.
+    /// updates deadline heaps, consumes frozen pending prefixes, flushes ordered traces, and
+    /// exposes pure-data intents and canonical digest.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `prepared` is stale (does not match the latest `plan_tick` and `prepare_commit`)
+    /// or if `digests` is `Some(_)` when `plan_tick` was invoked with `digests: None`.
     pub fn publish_commit<T: TraceSink + ?Sized>(
         &mut self,
         prepared: PreparedCommit,
@@ -2319,7 +2627,7 @@ impl<'b, 's> Kernel<'b, 's> {
         while idx < self.live_leases {
             let slot = self.active_lease_slots[idx] as usize;
             if self.stage1_lease_released_gen[slot] == stamp
-                || self.prepare_lease_released_gen[slot] == prep_gen
+                || (self.prepare_lease_released_gen[slot] >> 1) == prep_gen
             {
                 self.release_lease_slot(slot as u32);
                 // `release_lease_slot` compacts `active_lease_slots`, so re-check `idx`.
@@ -2396,213 +2704,262 @@ impl<'b, 's> Kernel<'b, 's> {
         self.next_activation_id = self.staged_next_activation_id;
 
         // 3. Apply Stage 3 & Stage 4 outcomes in canonical `(AgentId ASC, ChannelId ASC)` order
-        //    (already sorted by `prepare_commit`).
+        //    using a two-phase per-agent commit: exit the union of all preempted old channels
+        //    ONCE before installing any newly accepted executions (prevents cross-channel
+        //    preemption from taking a newly installed channel on the same tick).
         let win_len = self.staged_local_winners_len;
         let mut max_assigned_lease_id = self.next_lease_id;
-        let mut current_agent: Option<AgentId> = None;
-        let mut agent_events_start = 0usize;
+        let mut wi = 0usize;
 
-        for wi in 0..win_len {
-            let w = self.local_winners[wi];
-            let dense = w.agent_idx.0 as usize;
-            let prop = w.proposal;
-            if current_agent != Some(prop.agent) {
-                current_agent = Some(prop.agent);
-                agent_events_start = self.committed_events_len;
+        while wi < win_len {
+            let agent = self.local_winners[wi].proposal.agent;
+            let dense = self.local_winners[wi].agent_idx.0 as usize;
+            let mut agent_end = wi + 1;
+            while agent_end < win_len && self.local_winners[agent_end].proposal.agent == agent {
+                agent_end += 1;
+            }
+            let agent_events_start = self.committed_events_len;
+
+            // Phase 3A: Exit the union of preempted old channels once in `ChannelId ASC` order.
+            let mut preempt_union = 0u32;
+            for k in wi..agent_end {
+                let w = self.local_winners[k];
+                if w.accepted && !w.is_same_pair_renewal {
+                    preempt_union |= w.preempted_mask;
+                }
+            }
+            if preempt_union != 0 {
+                for c in 0..num_ch {
+                    if (preempt_union & (1u32 << c)) != 0 {
+                        let ch = ChannelId(c);
+                        let flat = self.channel_flat_index(dense, ch);
+                        if let Some(old_exec) = self.channels[flat].take() {
+                            self.exec_heap.remove(
+                                &mut self.exec_heap_nodes,
+                                &mut self.exec_heap_pos,
+                                flat as u32,
+                            );
+                            self.release_lease_if_matching(old_exec.lease_slot, old_exec.lease_id);
+                            let cd =
+                                self.brain.actions()[usize::from(old_exec.action.0)].cooldown_ticks;
+                            if cd.0 > 0
+                                && let Some(until) = tick.checked_add(cd)
+                            {
+                                self.cooldowns
+                                    [dense * ac_stride + usize::from(old_exec.action.0)] = until;
+                            }
+                            self.push_committed_event(IntentEvent::Exit(
+                                old_exec.feedback_key(agent, ch),
+                                ExitReason::Preempted,
+                            ));
+                        }
+                    }
+                }
             }
 
-            if !w.accepted {
+            // Phase 3B: Apply denials, renewals, and install all accepted new executions.
+            for k in wi..agent_end {
+                let w = self.local_winners[k];
+                let prop = w.proposal;
+
+                if !w.accepted {
+                    if let Some(pool_id) = prop.quota_pool {
+                        let slot = dense * qp_stride + usize::from(pool_id.0);
+                        self.waiting_ages[slot] = self.waiting_ages[slot].saturating_add(1);
+                    }
+                    continue;
+                }
+
                 if let Some(pool_id) = prop.quota_pool {
                     let slot = dense * qp_stride + usize::from(pool_id.0);
-                    self.waiting_ages[slot] = self.waiting_ages[slot].saturating_add(1);
+                    self.waiting_ages[slot] = 0;
                 }
-                continue;
-            }
 
-            if let Some(pool_id) = prop.quota_pool {
-                let slot = dense * qp_stride + usize::from(pool_id.0);
-                self.waiting_ages[slot] = 0;
-            }
-
-            if w.is_same_pair_renewal {
-                if w.assigned_lease_slot != NO_LEASE_SLOT {
-                    let lslot = w.assigned_lease_slot as usize;
-                    if self.leases[lslot].active
-                        && self.leases[lslot].lease_id == w.assigned_lease_id
-                    {
-                        // Idempotent renewal of existing lease.
-                        self.leases[lslot].expires_at = w.assigned_lease_expires;
-                        let _ = self.lease_heap.upsert(
-                            &mut self.lease_heap_nodes,
-                            &mut self.lease_heap_pos,
-                            DeadlineEntry {
-                                deadline: w.assigned_lease_expires,
-                                handle: w.assigned_lease_slot,
-                                generation: self.leases[lslot].lease_id,
-                            },
-                        );
-                    } else if let Some(pool_id) = prop.quota_pool {
-                        // Renewal acquired a fresh lease slot (e.g. restored without lease).
-                        let pool_def = &self.brain.quota_pools()[usize::from(pool_id.0)];
-                        let key = lease_key_for_proposal(
-                            pool_id,
-                            pool_def.keyed_by_target_slot,
-                            prop.target,
-                        )
-                        .unwrap();
-                        let flat = self.channel_flat_index(dense, prop.channel);
-                        if let Some(ref mut exec) = self.channels[flat] {
-                            exec.lease_slot = w.assigned_lease_slot;
-                            exec.lease_id = w.assigned_lease_id;
-                            let owner = exec.feedback_key(prop.agent, prop.channel);
-                            self.install_lease_slot(
-                                w.assigned_lease_slot,
-                                LeaseRecord {
-                                    lease_id: w.assigned_lease_id,
-                                    key,
-                                    owner,
-                                    expires_at: w.assigned_lease_expires,
-                                    active: true,
+                if w.is_same_pair_renewal {
+                    if w.assigned_lease_slot != NO_LEASE_SLOT {
+                        let lslot = w.assigned_lease_slot as usize;
+                        if self.leases[lslot].active
+                            && self.leases[lslot].lease_id == w.assigned_lease_id
+                        {
+                            // Idempotent renewal of existing lease.
+                            self.leases[lslot].expires_at = w.assigned_lease_expires;
+                            let _ = self.lease_heap.upsert(
+                                &mut self.lease_heap_nodes,
+                                &mut self.lease_heap_pos,
+                                DeadlineEntry {
+                                    deadline: w.assigned_lease_expires,
+                                    handle: w.assigned_lease_slot,
+                                    generation: self.leases[lslot].lease_id,
                                 },
                             );
-                            if w.assigned_lease_id >= max_assigned_lease_id {
-                                max_assigned_lease_id = w.assigned_lease_id.saturating_add(1);
+                        } else if let Some(pool_id) = prop.quota_pool {
+                            // Renewal acquired a fresh lease slot (e.g. restored without lease).
+                            let pool_def = &self.brain.quota_pools()[usize::from(pool_id.0)];
+                            let key = lease_key_for_proposal(
+                                pool_id,
+                                pool_def.keyed_by_target_slot,
+                                prop.target,
+                            )
+                            .unwrap();
+                            let flat = self.channel_flat_index(dense, prop.channel);
+                            if let Some(ref mut exec) = self.channels[flat] {
+                                exec.lease_slot = w.assigned_lease_slot;
+                                exec.lease_id = w.assigned_lease_id;
+                                let owner = exec.feedback_key(prop.agent, prop.channel);
+                                self.install_lease_slot(
+                                    w.assigned_lease_slot,
+                                    LeaseRecord {
+                                        lease_id: w.assigned_lease_id,
+                                        key,
+                                        owner,
+                                        expires_at: w.assigned_lease_expires,
+                                        active: true,
+                                    },
+                                );
+                                if w.assigned_lease_id >= max_assigned_lease_id {
+                                    max_assigned_lease_id = w.assigned_lease_id.saturating_add(1);
+                                }
                             }
                         }
                     }
+                    continue;
                 }
-                continue;
-            }
 
-            // Preempt any replaced/conflicting channels first.
-            for c in 0..num_ch {
-                if (w.preempted_mask & (1u32 << c)) != 0 {
-                    let ch = ChannelId(c);
-                    let flat = self.channel_flat_index(dense, ch);
-                    if let Some(old_exec) = self.channels[flat].take() {
-                        self.exec_heap.remove(
-                            &mut self.exec_heap_nodes,
-                            &mut self.exec_heap_pos,
-                            flat as u32,
-                        );
-                        self.release_lease_if_matching(old_exec.lease_slot, old_exec.lease_id);
-                        let cd =
-                            self.brain.actions()[usize::from(old_exec.action.0)].cooldown_ticks;
-                        if cd.0 > 0
-                            && let Some(until) = tick.checked_add(cd)
-                        {
-                            self.cooldowns[dense * ac_stride + usize::from(old_exec.action.0)] =
-                                until;
-                        }
-                        self.push_committed_event(IntentEvent::Exit(
-                            old_exec.feedback_key(prop.agent, ch),
-                            ExitReason::Preempted,
-                        ));
+                // Start the new execution with a fresh monotonic ExecutionId.
+                let exec_id = ExecutionId(self.next_execution_id);
+                self.next_execution_id += 1;
+                let agent_hdr = self.agents[dense];
+                let action_def = &self.brain.actions()[usize::from(prop.action.0)];
+                let commit_until = tick
+                    .checked_add(action_def.min_commit_ticks)
+                    .unwrap_or(Tick(u64::MAX));
+                let deadline = action_def
+                    .max_duration_ticks
+                    .and_then(|d| tick.checked_add(d));
+
+                let new_exec = ActiveExecution {
+                    execution_id: exec_id,
+                    activation_id: agent_hdr.activation_id,
+                    action: prop.action,
+                    target: prop.target,
+                    resources: prop.resources,
+                    priority: prop.priority,
+                    started_tick: tick,
+                    commit_until,
+                    deadline,
+                    lease_slot: w.assigned_lease_slot,
+                    lease_id: w.assigned_lease_id,
+                    status: TaskStatus::Running,
+                };
+
+                let flat = self.channel_flat_index(dense, prop.channel);
+                self.channels[flat] = Some(new_exec);
+                if let Some(dl) = deadline {
+                    let _ = self.exec_heap.upsert(
+                        &mut self.exec_heap_nodes,
+                        &mut self.exec_heap_pos,
+                        DeadlineEntry {
+                            deadline: dl,
+                            handle: flat as u32,
+                            generation: exec_id.0,
+                        },
+                    );
+                }
+
+                // Install newly granted global quota lease if any.
+                if w.assigned_lease_slot != NO_LEASE_SLOT {
+                    let pool_id = prop.quota_pool.unwrap();
+                    let pool_def = &self.brain.quota_pools()[usize::from(pool_id.0)];
+                    let key =
+                        lease_key_for_proposal(pool_id, pool_def.keyed_by_target_slot, prop.target)
+                            .unwrap();
+                    self.install_lease_slot(
+                        w.assigned_lease_slot,
+                        LeaseRecord {
+                            lease_id: w.assigned_lease_id,
+                            key,
+                            owner: new_exec.feedback_key(prop.agent, prop.channel),
+                            expires_at: w.assigned_lease_expires,
+                            active: true,
+                        },
+                    );
+                    if w.assigned_lease_id >= max_assigned_lease_id {
+                        max_assigned_lease_id = w.assigned_lease_id.saturating_add(1);
                     }
                 }
-            }
 
-            // Start the new execution with a fresh monotonic ExecutionId.
-            let exec_id = ExecutionId(self.next_execution_id);
-            self.next_execution_id += 1;
-            let agent_hdr = self.agents[dense];
-            let action_def = &self.brain.actions()[usize::from(prop.action.0)];
-            let commit_until = tick
-                .checked_add(action_def.min_commit_ticks)
-                .unwrap_or(Tick(u64::MAX));
-            let deadline = action_def
-                .max_duration_ticks
-                .and_then(|d| tick.checked_add(d));
-
-            let new_exec = ActiveExecution {
-                execution_id: exec_id,
-                activation_id: agent_hdr.activation_id,
-                action: prop.action,
-                target: prop.target,
-                resources: prop.resources,
-                priority: prop.priority,
-                started_tick: tick,
-                commit_until,
-                deadline,
-                lease_slot: w.assigned_lease_slot,
-                lease_id: w.assigned_lease_id,
-                status: TaskStatus::Running,
-            };
-
-            let flat = self.channel_flat_index(dense, prop.channel);
-            self.channels[flat] = Some(new_exec);
-            if let Some(dl) = deadline {
-                let _ = self.exec_heap.upsert(
-                    &mut self.exec_heap_nodes,
-                    &mut self.exec_heap_pos,
-                    DeadlineEntry {
-                        deadline: dl,
-                        handle: flat as u32,
-                        generation: exec_id.0,
-                    },
-                );
-            }
-
-            // Install newly granted global quota lease if any.
-            if w.assigned_lease_slot != NO_LEASE_SLOT {
-                let pool_id = prop.quota_pool.unwrap();
-                let pool_def = &self.brain.quota_pools()[usize::from(pool_id.0)];
-                let key =
-                    lease_key_for_proposal(pool_id, pool_def.keyed_by_target_slot, prop.target)
-                        .unwrap();
-                self.install_lease_slot(
-                    w.assigned_lease_slot,
-                    LeaseRecord {
-                        lease_id: w.assigned_lease_id,
-                        key,
-                        owner: new_exec.feedback_key(prop.agent, prop.channel),
-                        expires_at: w.assigned_lease_expires,
-                        active: true,
-                    },
-                );
-                if w.assigned_lease_id >= max_assigned_lease_id {
-                    max_assigned_lease_id = w.assigned_lease_id.saturating_add(1);
-                }
-            }
-
-            // Compute deterministic `EffectDelivery` scanning only this agent's events (`O(1)`).
-            let delivery = match action_def.delivery {
-                ActionDeliveryPolicy::Continuous => EffectDelivery::Continuous,
-                ActionDeliveryPolicy::DeferredUntilSettlement => {
-                    EffectDelivery::DeferredUntilSettlement
-                }
-                ActionDeliveryPolicy::DeduplicatedEdge => {
-                    let ordinal = self.count_prior_matching_enter_edges(
-                        agent_events_start,
-                        prop.agent,
-                        prop.action,
-                        prop.target,
-                    );
-                    EffectDelivery::DeduplicatedEdge {
-                        effect_id: EffectId::from_edge(
-                            tick,
+                // Compute deterministic `EffectDelivery` scanning only this agent's events (`O(1)`).
+                let delivery = match action_def.delivery {
+                    ActionDeliveryPolicy::Continuous => EffectDelivery::Continuous,
+                    ActionDeliveryPolicy::DeferredUntilSettlement => {
+                        EffectDelivery::DeferredUntilSettlement
+                    }
+                    ActionDeliveryPolicy::DeduplicatedEdge => {
+                        let ordinal = self.count_prior_matching_enter_edges(
+                            agent_events_start,
                             prop.agent,
-                            agent_hdr.active_scope,
                             prop.action,
                             prop.target,
-                            ordinal,
-                        ),
+                        );
+                        EffectDelivery::DeduplicatedEdge {
+                            effect_id: EffectId::from_edge(
+                                tick,
+                                prop.agent,
+                                agent_hdr.active_scope,
+                                prop.action,
+                                prop.target,
+                                ordinal,
+                            ),
+                        }
                     }
-                }
-            };
-            self.push_committed_event(IntentEvent::Enter(
-                new_exec.intent_slot(prop.agent, prop.channel),
-                delivery,
-            ));
+                };
+                self.push_committed_event(IntentEvent::Enter(
+                    new_exec.intent_slot(prop.agent, prop.channel),
+                    delivery,
+                ));
+            }
+            wi = agent_end;
         }
         self.next_lease_id = max_assigned_lease_id;
 
-        // 4. Consume handled pending queues and advance simulation tick barrier.
-        self.pending_feedback_len = 0;
-        self.pending_events_len = 0;
-        self.pending_invalidations_len = 0;
-        self.pending_ext_mandatory_len = 0;
-        self.pending_external_proposals_len = 0;
+        // 4. Consume ONLY the frozen prefix of each pending queue, preserving any async host
+        //    inputs pushed after `plan_tick` / `prepare_commit` for the next tick.
+        let taken_fb = self.frozen_feedback_len.min(self.pending_feedback_len);
+        self.pending_feedback
+            .copy_within(taken_fb..self.pending_feedback_len, 0);
+        self.pending_feedback_len -= taken_fb;
+
+        let taken_ev = self.frozen_events_len.min(self.pending_events_len);
+        self.pending_events
+            .copy_within(taken_ev..self.pending_events_len, 0);
+        self.pending_events_len -= taken_ev;
+
+        let taken_inv = self
+            .frozen_invalidations_len
+            .min(self.pending_invalidations_len);
+        self.pending_invalidations
+            .copy_within(taken_inv..self.pending_invalidations_len, 0);
+        self.pending_invalidations_len -= taken_inv;
+
+        let taken_em = self
+            .frozen_ext_mandatory_len
+            .min(self.pending_ext_mandatory_len);
+        self.pending_ext_mandatory
+            .copy_within(taken_em..self.pending_ext_mandatory_len, 0);
+        self.pending_ext_mandatory_len -= taken_em;
+
+        let taken_ep = self
+            .frozen_external_proposals_len
+            .min(self.pending_external_proposals_len);
+        self.pending_external_proposals
+            .copy_within(taken_ep..self.pending_external_proposals_len, 0);
+        self.pending_external_proposals_len -= taken_ep;
+
+        self.frozen_feedback_len = 0;
+        self.frozen_events_len = 0;
+        self.frozen_invalidations_len = 0;
+        self.frozen_ext_mandatory_len = 0;
+        self.frozen_external_proposals_len = 0;
         self.planned_tick = None;
         self.min_next_tick = Tick(tick.0.saturating_add(1));
 
@@ -2758,6 +3115,9 @@ impl<'b, 's> Kernel<'b, 's> {
         trace: &mut T,
         digests: Option<&mut StageDigestBuffer<'_>>,
     ) -> Result<TickCommitReport, KrisixError> {
+        if digests.is_some() && !plan.record_digests {
+            return Err(KrisixError::InvalidInput);
+        }
         let prepared = self.prepare_commit(plan, batches)?;
         Ok(self.publish_commit(prepared, batches, trace, digests))
     }
@@ -3585,6 +3945,11 @@ impl<'b, 's> Kernel<'b, 's> {
             staged_stale_feedback: 0,
             staged_work_len: 0,
             staged_local_winners_len: 0,
+            frozen_feedback_len: 0,
+            frozen_events_len: 0,
+            frozen_invalidations_len: 0,
+            frozen_ext_mandatory_len: 0,
+            frozen_external_proposals_len: 0,
             agents: MutBuf::borrowed(&mut buffers.agents[..req.max_agents]),
             id_map: MutBuf::borrowed(&mut buffers.id_map[..req.max_agents]),
             sleep_bits: MutBuf::borrowed(sleep_bits),
@@ -3755,13 +4120,7 @@ impl<'b, 's> Kernel<'b, 's> {
         }
     }
 
-    fn validate_proposal_against_brain(
-        &self,
-        p: &ActionProposal,
-        is_external: bool,
-        tick: Tick,
-        stamp: u64,
-    ) -> Result<(), KrisixError> {
+    fn validate_proposal_static(&self, p: &ActionProposal) -> Result<(), KrisixError> {
         let Some(def) = self.brain.actions().get(usize::from(p.action.0)) else {
             return Err(KrisixError::InvalidInput);
         };
@@ -3770,19 +4129,51 @@ impl<'b, 's> Kernel<'b, 's> {
             || p.priority != def.priority
             || p.quota_pool != def.quota_pool
             || p.quota_lease_ticks != def.quota_lease_ticks
+            || def.targeted != (p.target != TargetKey::None)
+            || p.utility == crate::score::UtilityValue::ZERO
         {
             return Err(KrisixError::InvalidInput);
         }
-        if let Some(pool_id) = p.quota_pool
-            && usize::from(pool_id.0) >= self.brain.quota_pools().len()
-        {
-            return Err(KrisixError::InvalidInput);
+        if let Some(pool_id) = p.quota_pool {
+            let Some(pool_def) = self.brain.quota_pools().get(usize::from(pool_id.0)) else {
+                return Err(KrisixError::InvalidInput);
+            };
+            if lease_key_for_proposal(pool_id, pool_def.keyed_by_target_slot, p.target).is_none() {
+                return Err(KrisixError::InvalidInput);
+            }
         }
+        Ok(())
+    }
+
+    fn validate_proposal_against_brain(
+        &self,
+        p: &ActionProposal,
+        is_external: bool,
+        tick: Tick,
+        stamp: u64,
+    ) -> Result<(), KrisixError> {
+        self.validate_proposal_static(p)?;
         if is_external && let Some(idx) = id_map_find(&self.id_map[..self.live_agents], p.agent) {
             let dense = idx.0 as usize;
             let ac_stride = self.brain.actions().len();
             if tick < self.cooldowns[dense * ac_stride + usize::from(p.action.0)] {
                 return Err(KrisixError::InvalidInput);
+            }
+            let ov = &self.staged_overrides[dense];
+            if ov.stamp == stamp && ov.exited_channel_mask != 0 {
+                let cd = self.brain.actions()[usize::from(p.action.0)].cooldown_ticks;
+                if cd.0 > 0 {
+                    let num_ch = self.brain.num_channels();
+                    for ec in 0..num_ch {
+                        if (ov.exited_channel_mask & (1u32 << ec)) != 0
+                            && let Some(ex) =
+                                self.channels[self.channel_flat_index(dense, ChannelId(ec))]
+                            && ex.action == p.action
+                        {
+                            return Err(KrisixError::InvalidInput);
+                        }
+                    }
+                }
             }
             let (eff_scope, _, _) = self.effective_agent_scope_and_exit(dense, stamp, p.channel);
             let scope_acts = self.brain.scopes()[usize::from(eff_scope.0)]

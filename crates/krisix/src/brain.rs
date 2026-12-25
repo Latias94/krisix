@@ -239,6 +239,38 @@ pub enum ResponseCurve {
     },
 }
 
+impl ResponseCurve {
+    /// Identity ramp `f(t) = t` mapping `[0, 1] -> [0, 1]`.
+    pub const fn identity() -> Self {
+        Self::Linear {
+            y0: NormalizedScore::ZERO,
+            y1: NormalizedScore::ONE,
+        }
+    }
+
+    /// Linear ramp mapping `0.0 -> y0` and `1.0 -> y1`.
+    pub const fn linear(y0: NormalizedScore, y1: NormalizedScore) -> Self {
+        Self::Linear { y0, y1 }
+    }
+
+    /// Unit cubic smoothstep mapping `[0, 1] -> [0, 1]`.
+    pub const fn smoothstep() -> Self {
+        Self::Smoothstep {
+            y0: NormalizedScore::ZERO,
+            y1: NormalizedScore::ONE,
+        }
+    }
+
+    /// Unit monomial `t^exponent` mapping `[0, 1] -> [0, 1]`.
+    pub const fn polynomial(exponent: u8) -> Self {
+        Self::Polynomial {
+            exponent,
+            y0: NormalizedScore::ZERO,
+            y1: NormalizedScore::ONE,
+        }
+    }
+}
+
 /// One authored consideration axis inside an action.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ConsiderationDef {

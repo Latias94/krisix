@@ -6,6 +6,7 @@ use alloc::{collections::BTreeMap, format, string::String, vec::Vec};
 #[cfg(feature = "alloc")]
 use krisix::{
     identity::{ActionId, InputKey, PoolId, ScopeId},
+    intent::{IntentEvent, IntentSlot},
     wire::WireError,
     world::TraceEvent,
 };
@@ -69,6 +70,53 @@ impl DebugSymbolTable {
     /// Look up a quota pool name by identifier.
     pub fn pool_name(&self, id: PoolId) -> Option<&str> {
         self.quota_pools.get(&id).map(String::as_str)
+    }
+
+    /// Look up a transient slot name by index.
+    pub fn transient_slot_name(&self, index: u16) -> Option<&str> {
+        self.transient_slots.get(&index).map(String::as_str)
+    }
+
+    /// Look up a persistent slot name by index.
+    pub fn persistent_slot_name(&self, index: u16) -> Option<&str> {
+        self.persistent_slots.get(&index).map(String::as_str)
+    }
+
+    /// Look up an input axis name by identifier.
+    pub fn input_name(&self, key: InputKey) -> Option<&str> {
+        self.inputs.get(&key).map(String::as_str)
+    }
+
+    /// Format a committed [IntentSlot] into a human-readable diagnostic summary.
+    pub fn hydrate_intent_slot(&self, slot: IntentSlot) -> String {
+        let act = self.action_name(slot.action).unwrap_or("unknown_action");
+        format!(
+            "agent={} ch={} exec={} action={}({:?}) target={:?}",
+            slot.key.agent.0,
+            slot.key.channel.0,
+            slot.key.execution.0,
+            act,
+            slot.action.0,
+            slot.target
+        )
+    }
+
+    /// Format a committed [IntentEvent] into a human-readable diagnostic summary.
+    pub fn hydrate_intent_event(&self, event: IntentEvent) -> String {
+        match event {
+            IntentEvent::Enter(slot, delivery) => {
+                format!(
+                    "Enter {} delivery={delivery:?}",
+                    self.hydrate_intent_slot(slot)
+                )
+            }
+            IntentEvent::Exit(key, reason) => {
+                format!(
+                    "Exit agent={} ch={} exec={} reason={reason:?}",
+                    key.agent.0, key.channel.0, key.execution.0
+                )
+            }
+        }
     }
 
     /// Hydrate a runtime [TraceEvent] with optional authored scope and action names.
@@ -236,4 +284,113 @@ fn read_u16_map(src: &[u8], pos: &mut usize) -> Result<BTreeMap<u16, String>, Co
         }
     }
     Ok(map)
+}
+
+#[cfg(feature = "serde")]
+impl serde::Serialize for DebugSymbolTable {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let scopes: BTreeMap<u16, &str> =
+            self.scopes.iter().map(|(k, v)| (k.0, v.as_str())).collect();
+        let actions: BTreeMap<u16, &str> = self
+            .actions
+            .iter()
+            .map(|(k, v)| (k.0, v.as_str()))
+            .collect();
+        let quota_pools: BTreeMap<u16, &str> = self
+            .quota_pools
+            .iter()
+            .map(|(k, v)| (k.0, v.as_str()))
+            .collect();
+        let inputs: BTreeMap<u16, &str> =
+            self.inputs.iter().map(|(k, v)| (k.0, v.as_str())).collect();
+        let mut st = serializer.serialize_struct("DebugSymbolTable", 6)?;
+        st.serialize_field("scopes", &scopes)?;
+        st.serialize_field("actions", &actions)?;
+        st.serialize_field("quota_pools", &quota_pools)?;
+        st.serialize_field("transient_slots", &self.transient_slots)?;
+        st.serialize_field("persistent_slots", &self.persistent_slots)?;
+        st.serialize_field("inputs", &inputs)?;
+        st.end()
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for DebugSymbolTable {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct TableVisitor;
+        impl<'de> serde::de::Visitor<'de> for TableVisitor {
+            type Value = DebugSymbolTable;
+
+            fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                f.write_str("a map representing DebugSymbolTable")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut table = DebugSymbolTable::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "scopes" => {
+                            let raw: BTreeMap<u16, String> = map.next_value()?;
+                            table.scopes = raw.into_iter().map(|(k, v)| (ScopeId(k), v)).collect();
+                        }
+                        "actions" => {
+                            let raw: BTreeMap<u16, String> = map.next_value()?;
+                            table.actions =
+                                raw.into_iter().map(|(k, v)| (ActionId(k), v)).collect();
+                        }
+                        "quota_pools" => {
+                            let raw: BTreeMap<u16, String> = map.next_value()?;
+                            table.quota_pools =
+                                raw.into_iter().map(|(k, v)| (PoolId(k), v)).collect();
+                        }
+                        "transient_slots" => {
+                            table.transient_slots = map.next_value()?;
+                        }
+                        "persistent_slots" => {
+                            table.persistent_slots = map.next_value()?;
+                        }
+                        "inputs" => {
+                            let raw: BTreeMap<u16, String> = map.next_value()?;
+                            table.inputs = raw.into_iter().map(|(k, v)| (InputKey(k), v)).collect();
+                        }
+                        _ => {
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(table)
+            }
+        }
+        deserializer.deserialize_struct(
+            "DebugSymbolTable",
+            &[
+                "scopes",
+                "actions",
+                "quota_pools",
+                "transient_slots",
+                "persistent_slots",
+                "inputs",
+            ],
+            TableVisitor,
+        )
+    }
+}
+
+#[cfg(feature = "serde")]
+impl serde::Serialize for HydratedTrace {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut st = serializer.serialize_struct("HydratedTrace", 6)?;
+        st.serialize_field("tick", &self.tick)?;
+        st.serialize_field("agent_id", &self.agent_id)?;
+        st.serialize_field("stage", &self.stage)?;
+        st.serialize_field("scope_name", &self.scope_name)?;
+        st.serialize_field("action_name", &self.action_name)?;
+        st.serialize_field("summary", &self.summary)?;
+        st.end()
+    }
 }

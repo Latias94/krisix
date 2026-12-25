@@ -75,8 +75,45 @@ pub enum SpatialError {
     Wire(WireError),
 }
 
+impl From<WireError> for SpatialError {
+    fn from(e: WireError) -> Self {
+        Self::Wire(e)
+    }
+}
+
+impl core::fmt::Display for SpatialError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::CapacityExceeded => f.write_str("krisix-spatial preallocated capacity exceeded"),
+            Self::InvalidField => f.write_str("krisix-spatial invalid field or geometry"),
+            Self::Wire(e) => write!(f, "krisix-spatial wire error: {e}"),
+        }
+    }
+}
+
+impl core::error::Error for SpatialError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Wire(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
 pub mod eqs;
 pub mod graph;
 pub mod grid;
 pub mod reservation;
 pub mod wire_section;
+
+/// Commonly imported types for integrating `krisix-spatial`.
+pub mod prelude {
+    pub use crate::{
+        CandidateSource, EqsQueryId, EqsStatus, FieldLayoutSkew, FieldRevision, FieldSample,
+        SpatialError, UpdatePolicy,
+        eqs::{EqsPool, EqsRequest, EqsRestartPolicy, EqsResult, EqsSnapshot},
+        graph::{GraphConfig, GraphSnapshot, TacticalGraphField},
+        grid::{ChunkedGridField, FloorPortal, GridConfig, GridSnapshot},
+        reservation::{build_slot_reservation_proposal, propose_reservation_from_eqs},
+    };
+}

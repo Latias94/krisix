@@ -5,7 +5,7 @@ use alloc::{boxed::Box, vec};
 use core::ops::{Deref, DerefMut};
 
 /// Fixed-capacity read-only buffer backed by either a borrowed slice or an owned `Box<[T]>`.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) enum RoBuf<'a, T> {
     Borrowed(&'a [T]),
     #[cfg(feature = "alloc")]

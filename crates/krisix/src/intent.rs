@@ -54,8 +54,54 @@ impl EffectId {
 }
 
 /// Per-agent resources acquired as a unit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ResourceMask(pub u32);
+
+impl ResourceMask {
+    /// Empty mask requiring no exclusive per-agent resources.
+    pub const NONE: Self = Self(0);
+
+    /// Return `true` when no resource bits are set.
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Return `true` when `self` and `other` share at least one resource bit.
+    #[inline]
+    pub const fn intersects(self, other: Self) -> bool {
+        (self.0 & other.0) != 0
+    }
+
+    /// Return `true` when `self` includes every resource bit in `other`.
+    #[inline]
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+}
+
+impl core::ops::BitOr for ResourceMask {
+    type Output = Self;
+    #[inline]
+    fn bitor(self, rhs: Self) -> Self::Output {
+        Self(self.0 | rhs.0)
+    }
+}
+
+impl core::ops::BitOrAssign for ResourceMask {
+    #[inline]
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.0 |= rhs.0;
+    }
+}
+
+impl core::ops::BitAnd for ResourceMask {
+    type Output = Self;
+    #[inline]
+    fn bitand(self, rhs: Self) -> Self::Output {
+        Self(self.0 & rhs.0)
+    }
+}
 
 /// Host delivery semantics for a committed effect.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

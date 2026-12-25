@@ -226,6 +226,15 @@ impl GridConfig {
         self
     }
 
+    /// Compute the minimum `tile_pool_pages` required for front+back double buffering (`2 * total_tiles`).
+    ///
+    /// Hosts maintaining a snapshot history ring should add extra spare pages for Tile-CoW writes.
+    pub fn min_tile_pool_pages(&self) -> Result<usize, SpatialError> {
+        self.total_tiles()?
+            .checked_mul(2)
+            .ok_or(SpatialError::CapacityExceeded)
+    }
+
     /// Compute exact buffer lengths for `#![no_std]` construction.
     pub fn requirements(&self) -> Result<GridRequirements, SpatialError> {
         self.validate()?;
@@ -378,11 +387,6 @@ impl<'s> GridSnapshot<'s> {
     /// Captured field revision.
     pub const fn revision(&self) -> FieldRevision {
         self.revision
-    }
-
-    /// Corrupt config hash for atomic joint-restore failure testing.
-    pub fn set_config_hash_for_test(&mut self, hash: [u8; 32]) {
-        self.config_hash = hash;
     }
 }
 
@@ -790,8 +794,8 @@ impl<'s> ChunkedGridField<'s> {
                         let dst_off = (dst_page as usize) * self.tile_stride;
                         if old_cx >= 0
                             && old_cy >= 0
-                            && (old_cx as usize) < cx_n
-                            && (old_cy as usize) < cy_n
+                            && old_cx < (cx_n as i64)
+                            && old_cy < (cy_n as i64)
                         {
                             let src_slot = base + (old_cy as usize) * cx_n + (old_cx as usize);
                             let src_page = self.front_pages[src_slot] as usize;
@@ -826,12 +830,11 @@ impl<'s> ChunkedGridField<'s> {
                 for xi in 0..width {
                     let nx = if x_forward { xi } else { width - 1 - xi };
                     let ox = (nx as i64) + dx_cells;
-                    let val =
-                        if ox >= 0 && oy >= 0 && (ox as usize) < width && (oy as usize) < height {
-                            self.open_mask[fbase + (oy as usize) * width + (ox as usize)]
-                        } else {
-                            1u8
-                        };
+                    let val = if ox >= 0 && oy >= 0 && ox < (width as i64) && oy < (height as i64) {
+                        self.open_mask[fbase + (oy as usize) * width + (ox as usize)]
+                    } else {
+                        1u8
+                    };
                     self.open_mask[fbase + ny * width + nx] = val;
                 }
             }
@@ -1168,6 +1171,9 @@ impl<'s> ChunkedGridField<'s> {
         if !self.slice_in_progress {
             self.slice_in_progress = true;
             self.slice_cursor = 0;
+            // Consume prior dirty request at pass start so `mark_dirty()` arriving while the
+            // staged commit awaits F+1 publication is preserved for the next pass.
+            self.dirty = false;
         }
 
         let level = SimdLevel::resolve(simd_mode);
@@ -1398,6 +1404,10 @@ impl<'s> ChunkedGridField<'s> {
     }
 
     /// Infallible publish phase of joint commit (ADR-0007).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `prepared` belongs to another grid instance or is stale.
     pub fn publish_commit(&mut self, prepared: PreparedGridCommit) {
         assert_eq!(
             prepared.pool_id, self.pool_id,
@@ -1417,10 +1427,24 @@ impl<'s> ChunkedGridField<'s> {
             self.revision = prepared.next_revision;
             self.has_staged_commit = false;
             self.staged_completed_tick = u64::MAX;
-            self.dirty = false;
             self.commit_epoch = self.commit_epoch.wrapping_add(1);
             self.pool_epoch = self.pool_epoch.wrapping_add(1);
         }
+    }
+
+    /// Convenience standalone commit (`prepare_commit` + `publish_commit`).
+    pub fn commit(&mut self, tick: Tick) -> Result<FieldRevision, SpatialError> {
+        let prepared = self.prepare_commit(tick)?;
+        let rev = prepared.next_revision;
+        self.publish_commit(prepared);
+        Ok(rev)
+    }
+
+    /// Convenience standalone restore (`prepare_restore` + `publish_restore`).
+    pub fn restore(&mut self, slot: &GridSnapshot<'_>) -> Result<(), SpatialError> {
+        let prepared = self.prepare_restore(slot)?;
+        self.publish_restore(slot, prepared);
+        Ok(())
     }
 
     /// Capture logical state + Tile-CoW page handles into `slot` without copying cold pixels.

@@ -1487,3 +1487,39 @@ pub fn decode_core_checkpoint_into(
     }
     decode_snapshot_payload_into(payload, dst)
 }
+
+/// Encode a single-section `KRISIXBN v1` brain envelope into a freshly allocated `Vec<u8>`.
+#[cfg(feature = "alloc")]
+pub fn encode_brain_envelope_owned(brain: &CompiledBrain<'_>) -> Result<Vec<u8>, WireError> {
+    let payload_len = brain_payload_len(brain)?;
+    let total = SectionWriter::envelope_len(1, payload_len)?;
+    let mut buf = alloc::vec![0u8; total];
+    let mut w = SectionWriter::new(&mut buf, KRISIXBN_MAGIC, 1)?;
+    w.push_with(
+        SectionKind::CORE,
+        CORE_SCHEMA_VERSION,
+        SectionFlags::REQUIRED,
+        |dst| encode_brain_payload(brain, dst),
+    )?;
+    let written = w.finish()?.len();
+    buf.truncate(written);
+    Ok(buf)
+}
+
+/// Encode a single-section `KRISIXCP v1` core checkpoint envelope into a freshly allocated `Vec<u8>`.
+#[cfg(feature = "alloc")]
+pub fn encode_core_checkpoint_owned(snap: &KrisixSnapshot<'_>) -> Result<Vec<u8>, KrisixError> {
+    let payload_len = snapshot_payload_len(snap)?;
+    let total = SectionWriter::envelope_len(1, payload_len)?;
+    let mut buf = alloc::vec![0u8; total];
+    let mut w = SectionWriter::new(&mut buf, KRISIXCP_MAGIC, 1)?;
+    w.push_with(
+        SectionKind::CORE,
+        CORE_SCHEMA_VERSION,
+        SectionFlags::REQUIRED,
+        |dst| encode_snapshot_payload(snap, dst),
+    )?;
+    let written = w.finish()?.len();
+    buf.truncate(written);
+    Ok(buf)
+}

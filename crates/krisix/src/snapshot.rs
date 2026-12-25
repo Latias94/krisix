@@ -355,11 +355,6 @@ impl<'s> KrisixSnapshot<'s> {
         self.pending_external_proposals_len = 0;
         self.committed_events_len = 0;
     }
-
-    /// Deliberately corrupt the stored brain hash (useful for atomic restore failure testing).
-    pub fn set_brain_hash_for_test(&mut self, hash: [u8; 32]) {
-        self.brain_hash = hash;
-    }
 }
 
 #[cfg(feature = "alloc")]

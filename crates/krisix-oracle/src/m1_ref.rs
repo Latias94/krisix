@@ -1431,77 +1431,93 @@ impl RefKernel {
             }
         }
 
-        // Stage 5: Commit in canonical `(AgentId ASC, ChannelId ASC)` order.
+        // Stage 5: Two-phase per-agent commit in canonical `(AgentId ASC, ChannelId ASC)` order.
         winners.sort_by(|a, b| {
             a.prop
                 .agent
                 .cmp(&b.prop.agent)
                 .then_with(|| a.prop.channel.cmp(&b.prop.channel))
         });
-        for w in winners {
-            if !w.accepted {
-                if let Some(pid) = w.prop.quota_pool {
-                    let a = next.agents.get_mut(&w.prop.agent).unwrap();
-                    a.waiting_ages[usize::from(pid)] =
-                        a.waiting_ages[usize::from(pid)].saturating_add(1);
+        let mut wi = 0usize;
+        while wi < winners.len() {
+            let agent = winners[wi].prop.agent;
+            let mut end = wi + 1;
+            while end < winners.len() && winners[end].prop.agent == agent {
+                end += 1;
+            }
+            let mut preempt_union = 0u32;
+            for w in &winners[wi..end] {
+                if w.accepted && !w.is_renewal {
+                    preempt_union |= w.preempted_mask;
                 }
-                continue;
             }
-            if let Some(pid) = w.prop.quota_pool {
-                next.agents.get_mut(&w.prop.agent).unwrap().waiting_ages[usize::from(pid)] = 0;
-            }
-            if w.is_renewal {
-                if w.assigned_lease_id != 0
-                    && let Some(l) = next.leases.get_mut(&w.assigned_lease_id)
-                {
-                    l.expires_at = w.assigned_expires;
-                }
-                continue;
-            }
-            // Preempt old channels.
-            for c in 0..next.brain.num_channels {
-                if (w.preempted_mask & (1u32 << c)) != 0 {
-                    let a = next.agents.get_mut(&w.prop.agent).unwrap();
-                    if let Some(old) = a.channels[usize::from(c)].take() {
-                        if old.lease_id != 0 {
-                            next.leases.remove(&old.lease_id);
-                        }
-                        let cd = next.brain.actions[usize::from(old.action)].cooldown;
-                        if cd > 0 {
-                            a.cooldowns[usize::from(old.action)] =
-                                tick.saturating_add(u64::from(cd));
+            if preempt_union != 0 {
+                for c in 0..next.brain.num_channels {
+                    if (preempt_union & (1u32 << c)) != 0 {
+                        let a = next.agents.get_mut(&agent).unwrap();
+                        if let Some(old) = a.channels[usize::from(c)].take() {
+                            if old.lease_id != 0 {
+                                next.leases.remove(&old.lease_id);
+                            }
+                            let cd = next.brain.actions[usize::from(old.action)].cooldown;
+                            if cd > 0 {
+                                a.cooldowns[usize::from(old.action)] =
+                                    tick.saturating_add(u64::from(cd));
+                            }
                         }
                     }
                 }
             }
-            let exec_id = next.next_execution_id;
-            next.next_execution_id += 1;
-            let act_def = &next.brain.actions[usize::from(w.prop.action)];
-            let a = next.agents.get_mut(&w.prop.agent).unwrap();
-            let exec = RefExec {
-                execution_id: exec_id,
-                activation_id: a.activation_id,
-                action: w.prop.action,
-                target: w.prop.target,
-                resources: w.prop.resources,
-                priority: w.prop.priority,
-                commit_until: tick + u64::from(act_def.min_commit),
-                deadline: act_def.max_duration.map(|d| tick + u64::from(d)),
-                lease_id: w.assigned_lease_id,
-            };
-            a.channels[usize::from(w.prop.channel)] = Some(exec);
-            if w.assigned_lease_id != 0 {
-                let key = w.quota_key.unwrap();
-                next.leases.insert(
-                    w.assigned_lease_id,
-                    RefLease {
-                        lease_id: w.assigned_lease_id,
-                        key,
-                        owner: (w.prop.agent, a.activation_id, w.prop.channel, exec_id),
-                        expires_at: w.assigned_expires,
-                    },
-                );
+            for w in &winners[wi..end] {
+                if !w.accepted {
+                    if let Some(pid) = w.prop.quota_pool {
+                        let a = next.agents.get_mut(&w.prop.agent).unwrap();
+                        a.waiting_ages[usize::from(pid)] =
+                            a.waiting_ages[usize::from(pid)].saturating_add(1);
+                    }
+                    continue;
+                }
+                if let Some(pid) = w.prop.quota_pool {
+                    next.agents.get_mut(&w.prop.agent).unwrap().waiting_ages[usize::from(pid)] = 0;
+                }
+                if w.is_renewal {
+                    if w.assigned_lease_id != 0
+                        && let Some(l) = next.leases.get_mut(&w.assigned_lease_id)
+                    {
+                        l.expires_at = w.assigned_expires;
+                    }
+                    continue;
+                }
+                let exec_id = next.next_execution_id;
+                next.next_execution_id += 1;
+                let act_def = &next.brain.actions[usize::from(w.prop.action)];
+                let a = next.agents.get_mut(&w.prop.agent).unwrap();
+                let exec = RefExec {
+                    execution_id: exec_id,
+                    activation_id: a.activation_id,
+                    action: w.prop.action,
+                    target: w.prop.target,
+                    resources: w.prop.resources,
+                    priority: w.prop.priority,
+                    commit_until: tick + u64::from(act_def.min_commit),
+                    deadline: act_def.max_duration.map(|d| tick + u64::from(d)),
+                    lease_id: w.assigned_lease_id,
+                };
+                a.channels[usize::from(w.prop.channel)] = Some(exec);
+                if w.assigned_lease_id != 0 {
+                    let key = w.quota_key.unwrap();
+                    next.leases.insert(
+                        w.assigned_lease_id,
+                        RefLease {
+                            lease_id: w.assigned_lease_id,
+                            key,
+                            owner: (w.prop.agent, a.activation_id, w.prop.channel, exec_id),
+                            expires_at: w.assigned_expires,
+                        },
+                    );
+                }
             }
+            wi = end;
         }
 
         next.pending_feedback.clear();

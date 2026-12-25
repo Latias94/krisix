@@ -18,6 +18,12 @@ use crate::{
 
 #[cfg(feature = "alloc")]
 pub(crate) fn lower_builder(builder: BrainBuilder) -> Result<BuiltBrain, CookError> {
+    if builder.overflowed {
+        return Err(CookError::CapacityExceeded);
+    }
+    if builder.invalid_handle {
+        return Err(CookError::InvalidBrain);
+    }
     let root_scope = builder.root_scope.ok_or(CookError::InvalidBrain)?;
     let scope_count = builder.scopes.len();
 

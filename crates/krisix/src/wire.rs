@@ -133,6 +133,28 @@ pub enum WireError {
     SectionCount,
 }
 
+impl core::fmt::Display for WireError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::InvalidMagic => f.write_str("unrecognized wire envelope magic"),
+            Self::UnsupportedVersion => f.write_str("unsupported wire framing version"),
+            Self::InvalidFlags => f.write_str("invalid section flags"),
+            Self::LimitExceeded => f.write_str("wire envelope or section limit exceeded"),
+            Self::Overflow => f.write_str("wire length calculation overflowed"),
+            Self::OutOfBounds => f.write_str("wire input truncated or destination too small"),
+            Self::DuplicateKind => f.write_str("duplicate section kind in wire directory"),
+            Self::Unsorted => f.write_str("wire section directory is not sorted ascending"),
+            Self::Overlap => f.write_str("wire section payload overlaps directory or prior data"),
+            Self::UnknownRequired(kind) => {
+                write!(f, "unknown required wire section kind {}", kind.0)
+            }
+            Self::SectionCount => f.write_str("wire section count mismatch"),
+        }
+    }
+}
+
+impl core::error::Error for WireError {}
+
 fn check_magic(magic: [u8; 8]) -> Result<(), WireError> {
     match magic {
         KRISIXBN_MAGIC | KRISIXCP_MAGIC => Ok(()),
@@ -290,6 +312,20 @@ pub struct SectionWriter<'a> {
 }
 
 impl<'a> SectionWriter<'a> {
+    /// Fixed envelope header size in bytes (`magic` + `version` + `reserved` + `section_count`).
+    pub const HEADER_BYTES: usize = HEADER;
+
+    /// Fixed section directory entry size in bytes.
+    pub const ENTRY_BYTES: usize = ENTRY;
+
+    /// Compute the exact envelope byte length for `section_count` sections and `payload_bytes`
+    /// total payload bytes.
+    pub fn envelope_len(section_count: u32, payload_bytes: usize) -> Result<usize, WireError> {
+        directory_end(section_count)?
+            .checked_add(payload_bytes)
+            .ok_or(WireError::Overflow)
+    }
+
     /// Reserve the exact directory before writing any payloads.
     pub fn new(bytes: &'a mut [u8], magic: [u8; 8], count: u32) -> Result<Self, WireError> {
         check_magic(magic)?;
@@ -336,6 +372,46 @@ impl<'a> SectionWriter<'a> {
         entry[8..16].copy_from_slice(&(self.cursor as u64).to_le_bytes());
         entry[16..].copy_from_slice(&(payload.len() as u64).to_le_bytes());
         self.bytes[self.cursor..stop].copy_from_slice(payload);
+        self.previous = Some(kind);
+        self.next += ENTRY;
+        self.cursor = stop;
+        Ok(())
+    }
+
+    /// Append one section by encoding directly into the remaining envelope buffer without an
+    /// intermediate copy.
+    ///
+    /// `encode` writes the section payload into the provided tail slice and returns the exact
+    /// number of bytes written. A failed encode leaves the writer unchanged.
+    pub fn push_with<E>(
+        &mut self,
+        kind: SectionKind,
+        schema_version: u16,
+        flags: SectionFlags,
+        encode: impl FnOnce(&mut [u8]) -> Result<usize, E>,
+    ) -> Result<(), E>
+    where
+        E: From<WireError>,
+    {
+        if self.next == self.end {
+            return Err(WireError::SectionCount.into());
+        }
+        check_order(self.previous, kind)?;
+        flags.validate(kind)?;
+        let written = encode(&mut self.bytes[self.cursor..])?;
+        let stop = self
+            .cursor
+            .checked_add(written)
+            .ok_or(WireError::Overflow)?;
+        if stop > self.bytes.len() {
+            return Err(WireError::OutOfBounds.into());
+        }
+        let entry = &mut self.bytes[self.next..self.end][..ENTRY];
+        entry[..4].copy_from_slice(&kind.0.to_le_bytes());
+        entry[4..6].copy_from_slice(&schema_version.to_le_bytes());
+        entry[6..8].copy_from_slice(&flags.0.to_le_bytes());
+        entry[8..16].copy_from_slice(&(self.cursor as u64).to_le_bytes());
+        entry[16..].copy_from_slice(&(written as u64).to_le_bytes());
         self.previous = Some(kind);
         self.next += ENTRY;
         self.cursor = stop;

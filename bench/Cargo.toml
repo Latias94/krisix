@@ -12,7 +12,7 @@ krisix = { path = "../crates/krisix", features = ["std"] }
 krisix-spatial = { path = "../crates/krisix-spatial", features = ["std"] }
 krisix-htn = { path = "../crates/krisix-htn", features = ["std"] }
 krisix-cook = { path = "../crates/krisix-cook", features = ["std", "spatial", "htn"] }
-verim = { version = "0.2", default-features = false }
+verim = { version = "0.3", default-features = false }
 blake3 = { version = "1.8", default-features = false, features = ["pure"] }
 
 [profile.release]

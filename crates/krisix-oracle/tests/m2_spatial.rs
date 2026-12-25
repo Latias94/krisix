@@ -1231,9 +1231,11 @@ fn joint_core_plus_spatial_transaction_failure_injection_and_rollback_chaos() {
     );
     assert_ne!(live_d, snap_d);
 
-    let mut bad_g = grid.alloc_snapshot().unwrap();
-    grid.capture(&mut bad_g).unwrap();
-    bad_g.set_config_hash_for_test([0xAA; 32]);
+    let mut other_cfg = gcfg;
+    other_cfg.decay = 0.25;
+    let mut other_grid = ChunkedGridField::new_owned(other_cfg).unwrap();
+    let mut bad_g = other_grid.alloc_snapshot().unwrap();
+    other_grid.capture(&mut bad_g).unwrap();
     let joint_res = (|| -> Result<(), &'static str> {
         let pk = kernel.prepare_restore(&k_snaps[0]).map_err(|_| "core")?;
         let pg = grid.prepare_restore(&bad_g).map_err(|_| "grid")?;
@@ -2002,4 +2004,83 @@ fn audit_lock_eqs_policy_digest_dedup_and_fair_budget_prevent_hol_starvation() {
         .unwrap();
     assert_eq!(fair_pool.query_state(qa).unwrap().cursor, 3);
     assert_eq!(fair_pool.query_state(qb).unwrap().cursor, 3);
+}
+
+#[test]
+fn audit_p2_21_chunk_direct_simd_fast_path_matches_scalar_oracle() {
+    // Directly tests `chunk_size = 8` and `16` (multiples of MAX_SIMD_LANES = 8) hitting
+    // `NeumannOpenRowKernel` AND partial mid-row slices hitting `NeumannRowKernel` against
+    // the independent scalar reference grid (`RefGrid`).
+    for &cs in &[8u16, 16u16] {
+        let cfg = GridConfig {
+            chunks_x: 2,
+            chunks_y: 2,
+            chunk_size: cs,
+            floors: 1,
+            layers: 2,
+            origin_chunk_x: 0,
+            origin_chunk_y: 0,
+            update_policy: UpdatePolicy::EveryTick,
+            diffusion: 0.4,
+            decay: 0.05,
+            layout_skew: FieldLayoutSkew(64),
+            tile_pool_pages: 32,
+            max_portals: 4,
+        };
+        let mut g_full = ChunkedGridField::new_owned(cfg).unwrap();
+        let mut g_sliced = ChunkedGridField::new_owned(cfg).unwrap();
+        let mut r_grid = RefGrid::new(rcfg(cfg));
+
+        // Put a wall in chunk (1, 1) so chunk (0, 0) & (0, 1) take the all-open fast path while
+        // chunk (1, 1) takes the masked fallback path in the exact same sweep!
+        let wall = cell(1, 1, 0, 2, 3);
+        g_full.set_wall(wall, true).unwrap();
+        g_sliced.set_wall(wall, true).unwrap();
+        r_grid.set_wall(rcell(wall), true);
+
+        for layer in 0..2u8 {
+            let src = cell(0, 0, 0, cs - 1, cs / 2);
+            let v = UtilityValue::try_new(10.0 + f32::from(layer) * 5.0).unwrap();
+            g_full.set_cell(layer, src, v).unwrap();
+            g_sliced.set_cell(layer, src, v).unwrap();
+            r_grid.set_cell(layer, rcell(src), v.get());
+        }
+
+        for step in 0..3u64 {
+            let t_step = Tick(step * 2);
+            let t_pub = Tick(step * 2 + 1);
+            let worked = g_full.step_slice(t_step, u32::MAX, SimdMode::Auto).unwrap();
+            assert!(worked > 0);
+            g_full.commit(t_pub).unwrap();
+
+            // Slice with an odd budget (13 cells) to cross chunk boundaries mid-row!
+            loop {
+                let w = g_sliced.step_slice(t_step, 13, SimdMode::Scalar4).unwrap();
+                if w == 0 {
+                    break;
+                }
+            }
+            g_sliced.commit(t_pub).unwrap();
+            r_grid.step_one();
+
+            assert_eq!(g_full.canonical_digest(), g_sliced.canonical_digest());
+            for layer in 0..2u8 {
+                for cy in 0..2i32 {
+                    for cx in 0..2i32 {
+                        for ly in 0..cs {
+                            for lx in 0..cs {
+                                let c = cell(cx, cy, 0, lx, ly);
+                                let got = g_full.sample(layer, c).unwrap().value.to_bits();
+                                let exp = r_grid.sample(layer, rcell(c)).unwrap().to_bits();
+                                assert_eq!(
+                                    got, exp,
+                                    "chunk-direct SIMD mismatch at cs={cs} step={step} layer={layer} cell={c:?}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

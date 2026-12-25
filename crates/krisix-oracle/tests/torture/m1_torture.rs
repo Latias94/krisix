@@ -626,10 +626,9 @@ fn d3_rollback_chaos_16_slot_ring_nested_1_to_8_frame_rewinds() {
             let depth = (chaos_rng.next_usize(8) + 1).min(t);
             let rewind_to = t - depth;
 
-            // First verify a corrupt restore leaves state completely intact!
+            // First verify an invalid/recycled restore leaves state completely intact!
             let pre_corrupt_digest = chaos.canonical_digest();
-            chaos.capture(&mut bad_slot).unwrap();
-            bad_slot.set_brain_hash_for_test([0xAA; 32]);
+            chaos.recycle(&mut bad_slot);
             assert_eq!(chaos.restore(&bad_slot), Err(KrisixError::RestoreFailed));
             assert_eq!(chaos.canonical_digest(), pre_corrupt_digest);
 

@@ -328,8 +328,7 @@ fn steady_state_ticks_snapshots_and_error_paths_allocate_nothing() {
     }
 
     // 3. Snapshot capture, restore, and recycle allocate nothing.
-    kernel.capture(&mut bad_snap).unwrap();
-    bad_snap.set_brain_hash_for_test([0xFF; 32]);
+    kernel.recycle(&mut bad_snap);
     assert_eq!(kernel.restore(&bad_snap), Err(KrisixError::RestoreFailed));
     kernel.restore(&snap).unwrap();
     kernel.recycle(&mut bad_snap);

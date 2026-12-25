@@ -363,12 +363,12 @@ def self_test() -> None:
     fixture["resolve"]["nodes"][1]["deps"][0]["dep_kinds"][0]["kind"] = None
     assert check_closure(fixture, "test")
     # The oracle's std-enabled cook dependency must not taint isolated runtime features.
-    tree = "krisix-htn v0.1|default\nkrisix v0.1|\nverim v0.2|\nblake3 v1.8|pure"
+    tree = "krisix-htn v0.1|default\nkrisix v0.1|\nverim v0.3|\nblake3 v1.8|pure"
     assert not check_tree(HTN, "default", tree)
     assert not check_tree(HTN, "no defaults", tree.replace("|default", "|"))
     assert check_tree(HTN, "no defaults", tree)
     assert check_tree(HTN, "default", tree.replace("krisix v0.1|", "krisix v0.1|std"))
-    for leak in ["verim v0.2|std", "blake3 v1.8|pure,std", "krisix v0.1|alloc,std",
+    for leak in ["verim v0.3|std", "blake3 v1.8|pure,std", "krisix v0.1|alloc,std",
                  "krisix-htn v0.1|default,std", "hecs v1|", "krisix-simd-dispatch v1|",
                  "serde v1|", "bevy_ecs v1|", "krisix-spatial v0.1|"]:
         assert check_tree(HTN, "default", tree + "\n" + leak), leak

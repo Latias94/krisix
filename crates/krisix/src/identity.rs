@@ -81,9 +81,10 @@ pub struct CellKey {
 }
 
 /// Target paired with an action. Declaration order breaks ties across kinds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum TargetKey {
     /// Untargeted action.
+    #[default]
     None,
     /// Stable world entity.
     Entity(u64),

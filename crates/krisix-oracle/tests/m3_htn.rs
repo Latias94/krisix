@@ -1360,13 +1360,13 @@ fn joint_core_spatial_htn_transaction_failure_injection_and_rollback_chaos() {
     let mut gs = grid.alloc_snapshot().unwrap();
     let mut es = eqs.alloc_snapshot();
     let mut hs = htn.alloc_snapshot();
-    let mut bad_hs = htn.alloc_snapshot();
+    let bad_hs = htn.alloc_snapshot();
     kernel.capture(&mut ks).unwrap();
     grid.capture(&mut gs).unwrap();
     eqs.capture(&mut es).unwrap();
     htn.capture(&mut hs).unwrap();
-    htn.capture(&mut bad_hs).unwrap();
-    bad_hs.set_domain_hash_for_test([0xEE; 32]);
+    // `bad_hs` is uncaptured (`!bad_hs.is_valid()`), triggering HTN prepare_restore failure.
+    assert!(!bad_hs.is_valid());
 
     htn.set_fact(FactKey(1), FactValue::Integer(9)).unwrap();
     let live_d = (

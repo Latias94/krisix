@@ -962,7 +962,8 @@ fn p0_3_p0_5_p1_6_to_p1_12_p2_16_audit_lockins() {
         assert_eq!(r1.quotas_renewed, 1);
         assert_eq!(k.active_execution(a, ChannelId(0)).unwrap().action, act_a.0);
 
-        // P0-3 & P0-5: Bad external proposal fails prepare_commit cleanly without poisoning retry.
+        // P0-3 & P0-5: Structurally invalid external proposal is rejected upfront at enqueue time
+        // so it can never poison snapshots or block retry on the same kernel.
         let bad_ext = ActionProposal {
             agent: a,
             channel: ChannelId(0),
@@ -975,6 +976,10 @@ fn p0_3_p0_5_p1_6_to_p1_12_p2_16_audit_lockins() {
             quota_pool: Some(PoolId(99)),
             quota_lease_ticks: TickDelta(2),
         };
+        assert_eq!(
+            k.push_external_proposal(bad_ext),
+            Err(KrisixError::InvalidInput)
+        );
         let plan2 = k.plan_tick(&w, Tick(2), 1, &mut trace, None).unwrap();
         k.run_batch(
             &plan2,
@@ -985,12 +990,10 @@ fn p0_3_p0_5_p1_6_to_p1_12_p2_16_audit_lockins() {
             &mut batch,
         )
         .unwrap();
-        k.push_external_proposal(bad_ext).unwrap();
-        assert_eq!(
-            k.prepare_commit(&plan2, core::slice::from_ref(&batch))
-                .unwrap_err(),
-            KrisixError::InvalidInput
-        );
+        let prep2 = k
+            .prepare_commit(&plan2, core::slice::from_ref(&batch))
+            .unwrap();
+        let _ = k.publish_commit(prep2, core::slice::from_ref(&batch), &mut trace, None);
 
         // P1-6 & P1-7: Self-preemption at capacity=1 + snapshot preserves pending_external_proposals.
         let mut k_self = Kernel::new_owned(&built.brain, KernelConfig::uniform(2, 1)).unwrap();
@@ -1209,4 +1212,523 @@ fn p0_4_no_std_from_buffers_handles_oversized_slices_and_dirty_reuse() {
         .unwrap();
     assert_eq!(rep.quotas_granted, 1);
     assert_eq!(k.live_leases(), 1);
+}
+
+#[test]
+fn audit_p0_1_cross_channel_preemption_does_not_cancel_new_execution() {
+    // Reproduces Codex P0-1: ch0 holds mask 0b01 (prio 1). Next tick ch1 proposes mask 0b01
+    // (prio 3, preempting old ch0) AND ch0 simultaneously proposes mask 0b10 (prio 2, replacing
+    // old ch0). Two-phase per-agent publish must exit old ch0 ONCE and keep BOTH new executions.
+    let mut b = BrainBuilder::new(2, 1);
+    let root = b.add_scope("root", None, UnhandledCompletionPolicy::Stay);
+    let a_ch0_old = b.add_action(
+        "ch0_old",
+        ActionDraft::new(ChannelId(0))
+            .priority(1)
+            .resources(ResourceMask(0b01))
+            .consideration(InputSource::Agent(InputKey(0)), ResponseCurve::identity()),
+    );
+    let a_ch0_new = b.add_action(
+        "ch0_new",
+        ActionDraft::new(ChannelId(0))
+            .priority(2)
+            .resources(ResourceMask(0b10))
+            .consideration(InputSource::Agent(InputKey(1)), ResponseCurve::identity()),
+    );
+    let a_ch1_preempt = b.add_action(
+        "ch1_preempt",
+        ActionDraft::new(ChannelId(1))
+            .priority(3)
+            .resources(ResourceMask(0b01))
+            .consideration(InputSource::Agent(InputKey(2)), ResponseCurve::identity()),
+    );
+    b.scope_action(root, a_ch0_old);
+    b.scope_action(root, a_ch0_new);
+    b.scope_action(root, a_ch1_preempt);
+    let built = b.build().unwrap();
+
+    let mut k =
+        Kernel::new_owned(&built.brain, KernelConfig::for_brain(&built.brain, 2, 4)).unwrap();
+    let a = AgentId(1);
+    k.spawn_agent(a, PhaseSlot(0)).unwrap();
+    let mut batch = k.alloc_batch_output(false);
+    let mut trace = NoopTrace;
+
+    // Tick 0: ch0 enters a_ch0_old (mask 0b01, prio 1).
+    let mut w = MapWorld::default();
+    w.set_input(a, TargetKey::None, InputKey(0), 0.9);
+    w.set_input(a, TargetKey::None, InputKey(1), 0.0);
+    w.set_input(a, TargetKey::None, InputKey(2), 0.0);
+    k.tick_all(
+        &w,
+        Tick(0),
+        2,
+        SimdMode::Auto,
+        ScoringMode::Pruned,
+        &mut batch,
+        &mut trace,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        k.active_execution(a, ChannelId(0)).unwrap().action,
+        a_ch0_old.0
+    );
+    assert!(k.active_execution(a, ChannelId(1)).is_none());
+
+    // Tick 1: ch1 proposes mask 0b01 (prio 3) + ch0 proposes mask 0b10 (prio 2).
+    w.set_input(a, TargetKey::None, InputKey(0), 0.0);
+    w.set_input(a, TargetKey::None, InputKey(1), 0.9);
+    w.set_input(a, TargetKey::None, InputKey(2), 0.9);
+    let rep = k
+        .tick_all(
+            &w,
+            Tick(1),
+            2,
+            SimdMode::Auto,
+            ScoringMode::Pruned,
+            &mut batch,
+            &mut trace,
+            None,
+        )
+        .unwrap();
+
+    // BOTH new executions MUST survive with disjoint masks (0b10 and 0b01), and old ch0 exited ONCE!
+    assert_eq!(
+        k.active_execution(a, ChannelId(0)).map(|e| e.action),
+        Some(a_ch0_new.0),
+        "cross-channel preemption must NOT cancel newly installed ch0 execution"
+    );
+    assert_eq!(
+        k.active_execution(a, ChannelId(1)).map(|e| e.action),
+        Some(a_ch1_preempt.0)
+    );
+    let exits = k
+        .committed_events()
+        .iter()
+        .filter(|e| matches!(e, krisix::intent::IntentEvent::Exit(..)))
+        .count();
+    let enters = k
+        .committed_events()
+        .iter()
+        .filter(|e| matches!(e, krisix::intent::IntentEvent::Enter(..)))
+        .count();
+    assert_eq!(exits, 1, "old ch0 must exit exactly once");
+    assert_eq!(enters, 2, "both new executions must emit Enter");
+    assert_eq!(rep.event_count, 3);
+}
+
+#[test]
+fn audit_p0_2_post_freeze_pending_inputs_survive_publish() {
+    // Reproduces Codex P0-2: feedback pushed after `plan_tick` and external proposals pushed
+    // after `prepare_commit` must survive `publish_commit` for the next tick.
+    let mut b = BrainBuilder::new(1, 1);
+    let root = b.add_scope("root", None, UnhandledCompletionPolicy::Stay);
+    let act = b.add_action(
+        "work",
+        ActionDraft::new(ChannelId(0))
+            .priority(5)
+            .consideration(InputSource::Agent(InputKey(0)), ResponseCurve::identity()),
+    );
+    b.scope_action(root, act);
+    let built = b.build().unwrap();
+
+    let mut k =
+        Kernel::new_owned(&built.brain, KernelConfig::for_brain(&built.brain, 2, 2)).unwrap();
+    let a = AgentId(1);
+    k.spawn_agent(a, PhaseSlot(0)).unwrap();
+    let mut w = MapWorld::default();
+    w.set_input(a, TargetKey::None, InputKey(0), 0.8);
+    let mut batch = k.alloc_batch_output(false);
+    let mut trace = NoopTrace;
+
+    // Tick 0 establishes a live execution.
+    k.tick_all(
+        &w,
+        Tick(0),
+        2,
+        SimdMode::Auto,
+        ScoringMode::Pruned,
+        &mut batch,
+        &mut trace,
+        None,
+    )
+    .unwrap();
+    let live = k.active_execution(a, ChannelId(0)).unwrap();
+
+    // Tick 1: plan_tick freezes empty feedback queue, then async feedback arrives before publish.
+    let plan = k.plan_tick(&w, Tick(1), 2, &mut trace, None).unwrap();
+    k.push_feedback(ActionFeedback {
+        key: live.feedback_key(a, ChannelId(0)),
+        status: TaskStatus::Success,
+    })
+    .unwrap();
+    k.run_batch(
+        &plan,
+        0..plan.work_count,
+        &w,
+        SimdMode::Auto,
+        ScoringMode::Pruned,
+        &mut batch,
+    )
+    .unwrap();
+    let prep = k
+        .prepare_commit(&plan, core::slice::from_ref(&batch))
+        .unwrap();
+    // External proposal arrives after prepare_commit!
+    k.push_external_proposal(krisix::quota::ActionProposal {
+        agent: a,
+        channel: ChannelId(0),
+        action: act.0,
+        target: TargetKey::None,
+        priority: 5,
+        resources: ResourceMask::NONE,
+        utility: UtilityValue::ONE,
+        is_incumbent: false,
+        quota_pool: None,
+        quota_lease_ticks: TickDelta(0),
+    })
+    .unwrap();
+    let _ = k.publish_commit(prep, core::slice::from_ref(&batch), &mut trace, None);
+
+    assert_eq!(
+        k.pending_feedback_len(),
+        1,
+        "post-freeze feedback preserved"
+    );
+    assert_eq!(
+        k.pending_external_proposals_len(),
+        1,
+        "post-prepare external proposal preserved"
+    );
+
+    // Tick 2 consumes both cleanly!
+    w.set_input(a, TargetKey::None, InputKey(0), 0.0);
+    let rep2 = k
+        .tick_all(
+            &w,
+            Tick(2),
+            0,
+            SimdMode::Auto,
+            ScoringMode::Pruned,
+            &mut batch,
+            &mut trace,
+            None,
+        )
+        .unwrap();
+    assert_eq!(rep2.mandatory_count, 1);
+    assert_eq!(k.pending_feedback_len(), 0);
+    assert_eq!(k.pending_external_proposals_len(), 0);
+    assert!(k.active_execution(a, ChannelId(0)).is_some());
+}
+
+#[test]
+fn audit_p1_2_stage4_multi_lease_self_preemption_reuses_low_freed_slots() {
+    // Reproduces Gemini P0-1 / Codex P1-2: max_leases = 3; Agent 2 holds slots 0 & 1 on ch0 & ch1;
+    // Agent 1 takes free slot 2 (advancing free_scan_cursor to end == 3); Agent 2 self-preempts
+    // BOTH ch0 and ch1 with a single 2-handed quota action (freeing 2 slots, taking 1); Agent 3
+    // MUST acquire the remaining freed slot instead of hitting spurious CapacityExceeded!
+    let mut b = BrainBuilder::new(2, 1);
+    let pool = b.add_quota_pool("tokens", 3, false);
+    let root = b.add_scope("root", None, UnhandledCompletionPolicy::Stay);
+    let a_ch0 = b.add_action(
+        "ch0_lease",
+        ActionDraft::new(ChannelId(0))
+            .priority(5)
+            .resources(ResourceMask(0b01))
+            .quota(pool, TickDelta(10))
+            .consideration(InputSource::Agent(InputKey(0)), ResponseCurve::identity()),
+    );
+    let a_ch1 = b.add_action(
+        "ch1_lease",
+        ActionDraft::new(ChannelId(1))
+            .priority(5)
+            .resources(ResourceMask(0b10))
+            .quota(pool, TickDelta(10))
+            .consideration(InputSource::Agent(InputKey(1)), ResponseCurve::identity()),
+    );
+    let a_twohand = b.add_action(
+        "twohand_lease",
+        ActionDraft::new(ChannelId(0))
+            .priority(10)
+            .resources(ResourceMask(0b11))
+            .quota(pool, TickDelta(10))
+            .consideration(InputSource::Agent(InputKey(2)), ResponseCurve::identity()),
+    );
+    b.scope_action(root, a_ch0);
+    b.scope_action(root, a_ch1);
+    b.scope_action(root, a_twohand);
+    let built = b.build().unwrap();
+
+    let mut k =
+        Kernel::new_owned(&built.brain, KernelConfig::for_brain(&built.brain, 4, 3)).unwrap();
+    let (a1, a2, a3) = (AgentId(1), AgentId(2), AgentId(3));
+    k.spawn_agent(a1, PhaseSlot(0)).unwrap();
+    k.spawn_agent(a2, PhaseSlot(0)).unwrap();
+    k.spawn_agent(a3, PhaseSlot(0)).unwrap();
+    let mut batch = k.alloc_batch_output(false);
+    let mut trace = NoopTrace;
+
+    // Tick 0: Agent 2 grabs slots 0 and 1 (ch0 + ch1). Slot 2 remains free.
+    let mut w = MapWorld::default();
+    for agent in [a1, a2, a3] {
+        for key in [InputKey(0), InputKey(1), InputKey(2)] {
+            w.set_input(agent, TargetKey::None, key, 0.0);
+        }
+    }
+    w.set_input(a2, TargetKey::None, InputKey(0), 0.9);
+    w.set_input(a2, TargetKey::None, InputKey(1), 0.9);
+    let r0 = k
+        .tick_all(
+            &w,
+            Tick(0),
+            4,
+            SimdMode::Auto,
+            ScoringMode::Pruned,
+            &mut batch,
+            &mut trace,
+            None,
+        )
+        .unwrap();
+    assert_eq!(r0.quotas_granted, 2);
+
+    // Tick 1:
+    // - Agent 1 (prio 10, util 0.95) grabs free slot 2 -> free_scan_cursor reaches 3.
+    // - Agent 2 (prio 10, util 0.90) self-preempts BOTH slots 0 and 1 -> frees 2, takes 1.
+    // - Agent 3 (prio 5, util 0.80) has self_freed_len == 0 and MUST get the remaining free slot!
+    w.set_input(a1, TargetKey::None, InputKey(2), 0.95);
+    w.set_input(a2, TargetKey::None, InputKey(0), 0.0);
+    w.set_input(a2, TargetKey::None, InputKey(1), 0.0);
+    w.set_input(a2, TargetKey::None, InputKey(2), 0.90);
+    w.set_input(a3, TargetKey::None, InputKey(0), 0.80);
+    let r1 = k
+        .tick_all(
+            &w,
+            Tick(1),
+            4,
+            SimdMode::Auto,
+            ScoringMode::Pruned,
+            &mut batch,
+            &mut trace,
+            None,
+        )
+        .expect("Stage 4 must reuse low freed lease slot without spurious CapacityExceeded");
+    assert_eq!(r1.quotas_granted, 3);
+    assert_eq!(k.live_leases(), 3);
+    assert!(k.active_execution(a1, ChannelId(0)).is_some());
+    assert!(k.active_execution(a2, ChannelId(0)).is_some());
+    assert!(k.active_execution(a3, ChannelId(0)).is_some());
+}
+
+#[test]
+fn audit_p1_1_and_p1_3_prepared_verdict_and_batch_validation_and_error_traits() {
+    use krisix_cook::{
+        BundleExtras, CookError, cook_bundle, decode_bundle,
+        htn_builder::{HtnDomainBuilder, PrimitiveDraft},
+    };
+    use krisix_htn::{
+        HtnError, PlannerLimits,
+        domain::TaskId,
+        planner::{HtnPlanner, StepCommitOutcome},
+    };
+    use krisix_spatial::{
+        FieldLayoutSkew, SpatialError, UpdatePolicy,
+        grid::{ChunkedGridField, GridConfig},
+    };
+
+    // 1. Verify Display + core::error::Error `?` ergonomics across all 5 error types.
+    fn check_err<E: core::error::Error + core::fmt::Display>(e: E) -> String {
+        format!("{e}")
+    }
+    assert!(!check_err(KrisixError::MandatoryOverload).is_empty());
+    assert!(!check_err(krisix::wire::WireError::InvalidMagic).is_empty());
+    assert!(!check_err(SpatialError::InvalidField).is_empty());
+    assert!(!check_err(HtnError::InvalidDomain).is_empty());
+    assert!(!check_err(CookError::InvalidBrain).is_empty());
+
+    // 2. Verify cook_bundle cross-asset validation + decode_bundle single-pass roundtrip.
+    let mut bb = BrainBuilder::new(1, 1);
+    let root = bb.add_scope("root", None, UnhandledCompletionPolicy::Stay);
+    let act = bb.add_action(
+        "patrol",
+        ActionDraft::new(ChannelId(0))
+            .priority(5)
+            .consideration(InputSource::Agent(InputKey(0)), ResponseCurve::identity()),
+    );
+    bb.scope_action(root, act);
+    bb.add_input_name(InputKey(0), "threat");
+    let built = bb.build().unwrap();
+
+    let mut bad_htn = HtnDomainBuilder::new();
+    let _f_ghost = bad_htn.add_bool_fact("f", false);
+    let _bad_p = bad_htn.add_primitive("ghost", PrimitiveDraft::new(ActionId(99)));
+    let bad_dom = bad_htn.build().unwrap();
+    assert_eq!(
+        cook_bundle(&built, BundleExtras::new().with_htn_domain(&bad_dom)),
+        Err(CookError::InvalidBrain)
+    );
+
+    let mut good_htn = HtnDomainBuilder::new();
+    let _f_done = good_htn.add_bool_fact("done", false);
+    let p0 = good_htn.add_primitive("step0", PrimitiveDraft::new(act.0));
+    let pause = good_htn.add_pause_plan("pause");
+    let root_pause = good_htn.add_compound("root_pause");
+    good_htn.add_method(root_pause, [], [p0, pause]).unwrap();
+    let good_dom = good_htn.build().unwrap();
+    let gcfg = GridConfig {
+        chunks_x: 1,
+        chunks_y: 1,
+        chunk_size: 4,
+        floors: 1,
+        layers: 1,
+        origin_chunk_x: 0,
+        origin_chunk_y: 0,
+        update_policy: UpdatePolicy::DirtyEvent,
+        diffusion: 0.25,
+        decay: 0.0,
+        layout_skew: FieldLayoutSkew(0),
+        tile_pool_pages: 4,
+        max_portals: 2,
+    };
+    let cooked = cook_bundle(
+        &built,
+        BundleExtras::new()
+            .with_spatial_grid(&gcfg)
+            .with_htn_domain(&good_dom)
+            .with_symbols(true),
+    )
+    .unwrap();
+    let decoded = decode_bundle(
+        &cooked.0,
+        &krisix::wire::WireLimits::default(),
+        FieldLayoutSkew(0),
+        4,
+    )
+    .unwrap();
+    assert_eq!(decoded.brain.hash(), built.brain.hash());
+    assert!(decoded.spatial_grid.is_some());
+    assert!(decoded.htn_domain.is_some());
+    assert_eq!(
+        decoded.symbols.as_ref().unwrap().input_name(InputKey(0)),
+        Some("threat")
+    );
+
+    // 3. True joint prepare-before-publish using `Kernel::prepared_verdict` + BatchOutput checks.
+    let mut k = Kernel::new_owned(
+        &decoded.brain,
+        KernelConfig::for_brain(&decoded.brain, 2, 2),
+    )
+    .unwrap();
+    k.spawn_agent(AgentId(1), PhaseSlot(0)).unwrap();
+    let dom = decoded.htn_domain.unwrap();
+    let mut htn = HtnPlanner::new_owned(
+        &dom,
+        PlannerLimits {
+            max_expansions: 16,
+            max_depth: 4,
+            max_plan_steps: 4,
+            max_facts: 4,
+            max_frames: 8,
+            max_undo_entries: 16,
+        },
+        AgentId(1),
+    )
+    .unwrap();
+    // P1-11: prepare_commit must reject AcceptedInFlight / StepCompleted before any plan is active.
+    assert_eq!(
+        htn.prepare_commit(Tick(0), StepCommitOutcome::AcceptedInFlight)
+            .unwrap_err(),
+        HtnError::InvalidDomain
+    );
+    assert_eq!(
+        htn.prepare_commit(Tick(0), StepCommitOutcome::StepCompleted)
+            .unwrap_err(),
+        HtnError::InvalidDomain
+    );
+
+    htn.begin_plan(TaskId(0), Tick(0), TickDelta(4), false)
+        .unwrap();
+    let _ = htn.step_plan(Tick(0), 8);
+    htn.commit(Tick(1), StepCommitOutcome::None).unwrap();
+    let step = htn.current_step().unwrap();
+    let prop = htn
+        .propose_current_step(&decoded.brain.actions()[0], UtilityValue::ONE, false)
+        .unwrap()
+        .unwrap();
+    k.push_external_proposal(prop).unwrap();
+
+    let mut w = MapWorld::default();
+    w.set_input(AgentId(1), TargetKey::None, InputKey(0), 0.1);
+    let mut trace = NoopTrace;
+    let plan = k.plan_tick(&w, Tick(1), 2, &mut trace, None).unwrap();
+    // Passing an un-run empty batch when work_count == 1 MUST fail P1-3 coverage validation!
+    let mut batch = k.alloc_batch_output(false);
+    assert_eq!(
+        k.prepare_commit(&plan, core::slice::from_ref(&batch))
+            .unwrap_err(),
+        KrisixError::InvalidInput
+    );
+    let r = plan.worker_range(0, 1);
+    k.run_batch(
+        &plan,
+        r,
+        &w,
+        SimdMode::Auto,
+        ScoringMode::Pruned,
+        &mut batch,
+    )
+    .unwrap();
+    let pk = k
+        .prepare_commit(&plan, core::slice::from_ref(&batch))
+        .unwrap();
+    let verdict = k
+        .prepared_verdict(&pk, AgentId(1), ChannelId(0))
+        .unwrap()
+        .expect("verdict visible before publish");
+    assert!(verdict.accepted);
+    assert_eq!(verdict.action, step.action);
+    let outcome =
+        if verdict.accepted && verdict.action == step.action && verdict.target == step.target {
+            StepCommitOutcome::AcceptedInFlight
+        } else {
+            StepCommitOutcome::Rejected
+        };
+    let ph = htn.prepare_commit(Tick(1), outcome).unwrap();
+    let _ = k.publish_commit(pk, core::slice::from_ref(&batch), &mut trace, None);
+    htn.publish_commit(ph);
+    assert!(htn.is_step_in_flight());
+
+    // P1-11 + P1-12: While step 0 is in flight, stage a replacement `[p0, pause]` compound task.
+    // On Tick(2) commit with None (still in flight), the replacement plan must stay staged
+    // and NOT overwrite the active in-flight step; once StepCompleted fires, it swaps in.
+    htn.begin_plan(root_pause.0, Tick(1), TickDelta(4), false)
+        .unwrap();
+    let _ = htn.step_plan(Tick(1), 8);
+    assert!(!htn.is_awaiting_pause_continuation());
+    htn.commit(Tick(2), StepCommitOutcome::None).unwrap();
+    assert!(htn.is_step_in_flight());
+    htn.commit(Tick(3), StepCommitOutcome::StepCompleted)
+        .unwrap();
+    assert!(!htn.is_step_in_flight());
+    assert_eq!(htn.active_plan_remaining().len(), 1);
+    assert!(!htn.is_awaiting_pause_continuation());
+    htn.commit(Tick(4), StepCommitOutcome::AcceptedInFlight)
+        .unwrap();
+    htn.commit(Tick(5), StepCommitOutcome::StepCompleted)
+        .unwrap();
+    assert!(htn.active_plan_remaining().is_empty());
+    assert!(htn.is_awaiting_pause_continuation());
+
+    // 4. DirtyEvent `mark_dirty` during staged F+1 wait is preserved + large shift_origin safe.
+    let mut grid = ChunkedGridField::new_owned(gcfg).unwrap();
+    grid.mark_dirty();
+    assert!(grid.step_slice(Tick(0), 64, SimdMode::Auto).unwrap() > 0);
+    // Mark dirty again BEFORE F+1 publish!
+    grid.mark_dirty();
+    grid.commit(Tick(1)).unwrap();
+    assert!(
+        grid.step_slice(Tick(1), 64, SimdMode::Auto).unwrap() > 0,
+        "mark_dirty during F+1 wait must not be swallowed by publish_commit"
+    );
+    grid.shift_origin(1 << 28, 0).unwrap();
 }

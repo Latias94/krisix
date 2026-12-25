@@ -197,7 +197,7 @@ pub struct DomainSpec<'a> {
 }
 
 /// Validated, immutable flat HTN domain supporting both borrowed `#![no_std]` and owned `alloc` forms.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct CompiledDomain<'a> {
     facts: RoBuf<'a, FactDef>,
     tasks: RoBuf<'a, TaskDef>,
@@ -229,6 +229,18 @@ impl<'a> CompiledDomain<'a> {
     /// Borrow fact schema definitions.
     pub fn facts(&self) -> &[FactDef] {
         &self.facts
+    }
+
+    /// Borrow all tables as a [DomainSpec] view.
+    pub fn as_spec(&self) -> DomainSpec<'_> {
+        DomainSpec {
+            facts: &self.facts,
+            tasks: &self.tasks,
+            methods: &self.methods,
+            subtasks: &self.subtasks,
+            conditions: &self.conditions,
+            effects: &self.effects,
+        }
     }
 
     /// Borrow task definitions.

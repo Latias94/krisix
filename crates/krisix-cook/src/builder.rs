@@ -260,6 +260,8 @@ pub struct BrainBuilder {
     pub(crate) persistent_slots: Vec<SlotDef>,
     pub(crate) quota_pools: Vec<PoolDraft>,
     pub(crate) symbols: DebugSymbolTable,
+    pub(crate) overflowed: bool,
+    pub(crate) invalid_handle: bool,
 }
 
 #[cfg(feature = "alloc")]
@@ -277,7 +279,14 @@ impl BrainBuilder {
             persistent_slots: Vec::new(),
             quota_pools: Vec::new(),
             symbols: DebugSymbolTable::default(),
+            overflowed: false,
+            invalid_handle: false,
         }
+    }
+
+    /// Register a human-readable debug name for an input axis (`SectionKind::DEBUG_SYMBOLS`).
+    pub fn add_input_name(&mut self, key: krisix::identity::InputKey, name: &str) {
+        self.symbols.inputs.insert(key, String::from(name));
     }
 
     /// Register a global shared quota pool (`capacity = 1` for exclusive slots, `N` for tokens).
@@ -287,7 +296,11 @@ impl BrainBuilder {
         capacity: u32,
         keyed_by_target_slot: bool,
     ) -> PoolHandle {
-        let id = PoolId(self.quota_pools.len() as u16);
+        let Ok(raw) = u16::try_from(self.quota_pools.len()) else {
+            self.overflowed = true;
+            return PoolHandle(PoolId(u16::MAX));
+        };
+        let id = PoolId(raw);
         self.quota_pools.push(PoolDraft {
             id,
             capacity,
@@ -299,7 +312,10 @@ impl BrainBuilder {
 
     /// Declare a generation-stamped transient slot reset on every scope entry.
     pub fn add_transient_slot(&mut self, name: &str, initial: SlotValue) -> TransientSlotHandle {
-        let idx = self.transient_slots.len() as u16;
+        let Ok(idx) = u16::try_from(self.transient_slots.len()) else {
+            self.overflowed = true;
+            return TransientSlotHandle(u16::MAX);
+        };
         self.transient_slots.push(SlotDef { initial });
         self.symbols.transient_slots.insert(idx, String::from(name));
         TransientSlotHandle(idx)
@@ -307,7 +323,10 @@ impl BrainBuilder {
 
     /// Declare a persistent slot retained across scope entries.
     pub fn add_persistent_slot(&mut self, name: &str, initial: SlotValue) -> PersistentSlotHandle {
-        let idx = self.persistent_slots.len() as u16;
+        let Ok(idx) = u16::try_from(self.persistent_slots.len()) else {
+            self.overflowed = true;
+            return PersistentSlotHandle(u16::MAX);
+        };
         self.persistent_slots.push(SlotDef { initial });
         self.symbols
             .persistent_slots
@@ -340,7 +359,11 @@ impl BrainBuilder {
 
     /// Register a new action and return its typed handle.
     pub fn add_action(&mut self, name: &str, draft: ActionDraft) -> ActionHandle {
-        let id = ActionId(self.actions.len() as u16);
+        let Ok(raw) = u16::try_from(self.actions.len()) else {
+            self.overflowed = true;
+            return ActionHandle(ActionId(u16::MAX));
+        };
+        let id = ActionId(raw);
         self.actions.push(draft);
         self.symbols.actions.insert(id, String::from(name));
         ActionHandle(id)
@@ -353,7 +376,11 @@ impl BrainBuilder {
         parent: Option<ScopeHandle>,
         unhandled_completion: UnhandledCompletionPolicy,
     ) -> ScopeHandle {
-        let id = ScopeId(self.scopes.len() as u16);
+        let Ok(raw) = u16::try_from(self.scopes.len()) else {
+            self.overflowed = true;
+            return ScopeHandle(ScopeId(u16::MAX));
+        };
+        let id = ScopeId(raw);
         if self.root_scope.is_none() {
             self.root_scope = Some(id);
         }
@@ -378,6 +405,8 @@ impl BrainBuilder {
     pub fn set_failure_target(&mut self, scope: ScopeHandle, target: ScopeHandle) {
         if let Some(s) = self.scopes.get_mut(usize::from(scope.0.0)) {
             s.failure_target = Some(target.0);
+        } else {
+            self.invalid_handle = true;
         }
     }
 
@@ -385,6 +414,8 @@ impl BrainBuilder {
     pub fn scope_action(&mut self, scope: ScopeHandle, action: ActionHandle) {
         if let Some(s) = self.scopes.get_mut(usize::from(scope.0.0)) {
             s.actions.push(action.0);
+        } else {
+            self.invalid_handle = true;
         }
     }
 
@@ -399,7 +430,10 @@ impl BrainBuilder {
         slot_writes: &[SlotWrite],
     ) {
         if let Some(s) = self.scopes.get_mut(usize::from(from.0.0)) {
-            let declaration_order = s.transitions.len() as u16;
+            let Ok(declaration_order) = u16::try_from(s.transitions.len()) else {
+                self.overflowed = true;
+                return;
+            };
             s.transitions.push(TransitionDraft {
                 from: from.0,
                 to: to.0,
@@ -409,6 +443,8 @@ impl BrainBuilder {
                 trigger,
                 slot_writes: slot_writes.to_vec(),
             });
+        } else {
+            self.invalid_handle = true;
         }
     }
 

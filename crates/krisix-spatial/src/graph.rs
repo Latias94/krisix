@@ -219,6 +219,32 @@ impl<'s> GraphSnapshot<'s> {
     }
 }
 
+#[cfg(feature = "alloc")]
+impl GraphSnapshot<'static> {
+    /// Allocate a fixed-capacity owned [GraphSnapshot] for `config` and `node_count`.
+    pub fn new_owned(config: GraphConfig, node_count: usize) -> Result<Self, SpatialError> {
+        let req = config.requirements(node_count, 0)?;
+        Ok(Self {
+            valid: false,
+            capture_gen: 0,
+            topology_hash: [0; 32],
+            revision: FieldRevision(0),
+            dirty: false,
+            slice_in_progress: false,
+            slice_cursor: 0,
+            slice_edge_cursor: 0,
+            slice_w_sum: 0.0,
+            slice_diff_acc: 0.0,
+            has_staged_commit: false,
+            staged_completed_tick: u64::MAX,
+            canonical_digest: [0; 32],
+            front_values: MutBuf::owned_filled(req.values, 0.0_f32),
+            back_values: MutBuf::owned_filled(req.values, 0.0_f32),
+            open_nodes: MutBuf::owned_filled(req.nodes, 1u8),
+        })
+    }
+}
+
 /// Validated prepare token for infallible graph commit publication (ADR-0007).
 #[derive(Debug)]
 pub struct PreparedGraphCommit {
@@ -251,7 +277,6 @@ pub struct TacticalGraphField<'s> {
     has_staged_commit: bool,
     staged_completed_tick: u64,
     commit_epoch: u64,
-    next_capture_gen: u64,
 
     nodes: MutBuf<'s, TargetKey>,
     node_order: MutBuf<'s, u32>,
@@ -350,7 +375,6 @@ impl TacticalGraphField<'static> {
             has_staged_commit: false,
             staged_completed_tick: u64::MAX,
             commit_epoch: 1,
-            next_capture_gen: 1,
             nodes: nodes_buf,
             node_order,
             row_offsets: ro_buf,
@@ -444,7 +468,6 @@ impl<'s> TacticalGraphField<'s> {
             has_staged_commit: false,
             staged_completed_tick: u64::MAX,
             commit_epoch: 1,
-            next_capture_gen: 1,
             nodes: MutBuf::borrowed(nodes_s),
             node_order: MutBuf::borrowed(no_s),
             row_offsets: MutBuf::borrowed(ro_s),
@@ -559,6 +582,7 @@ impl<'s> TacticalGraphField<'s> {
             self.slice_edge_cursor = 0;
             self.slice_w_sum = 0.0;
             self.slice_diff_acc = 0.0;
+            self.dirty = false;
         }
 
         let layers = usize::from(self.config.layers);
@@ -668,6 +692,10 @@ impl<'s> TacticalGraphField<'s> {
     }
 
     /// Infallible publish phase of joint commit (ADR-0007).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `prepared` is stale.
     pub fn publish_commit(&mut self, prepared: PreparedGraphCommit) {
         assert_eq!(
             prepared.commit_epoch, self.commit_epoch,
@@ -679,24 +707,47 @@ impl<'s> TacticalGraphField<'s> {
             self.revision = prepared.next_revision;
             self.has_staged_commit = false;
             self.staged_completed_tick = u64::MAX;
-            self.dirty = false;
             self.commit_epoch = self.commit_epoch.wrapping_add(1);
         }
     }
 
-    /// Capture authoritative state into `slot`.
-    pub fn capture(&mut self, slot: &mut GraphSnapshot<'_>) -> Result<(), SpatialError> {
-        if slot.front_values.len() < self.front_values.len()
-            || slot.back_values.len() < self.back_values.len()
-            || slot.open_nodes.len() < self.node_count
+    /// Return the static [GraphConfig] bound to this field.
+    pub const fn config(&self) -> GraphConfig {
+        self.config
+    }
+
+    /// Return whether `node_idx` is currently open (`false` if blocked or out of bounds).
+    pub fn is_node_open(&self, node_idx: usize) -> bool {
+        self.open_nodes.get(node_idx).copied().unwrap_or(0) != 0
+    }
+
+    /// Convenience standalone commit (`prepare_commit` + `publish_commit`).
+    pub fn commit(&mut self, tick: Tick) -> Result<FieldRevision, SpatialError> {
+        let prepared = self.prepare_commit(tick)?;
+        let rev = prepared.next_revision;
+        self.publish_commit(prepared);
+        Ok(rev)
+    }
+
+    /// Convenience standalone restore (`prepare_restore` + `publish_restore`).
+    pub fn restore(&mut self, slot: &GraphSnapshot<'_>) -> Result<(), SpatialError> {
+        let prepared = self.prepare_restore(slot)?;
+        self.publish_restore(slot, prepared);
+        Ok(())
+    }
+
+    /// Capture authoritative state into a matching-dimension `slot`.
+    pub fn capture(&self, slot: &mut GraphSnapshot<'_>) -> Result<(), SpatialError> {
+        if slot.front_values.len() != self.front_values.len()
+            || slot.back_values.len() != self.back_values.len()
+            || slot.open_nodes.len() != self.node_count
         {
             return Err(SpatialError::CapacityExceeded);
         }
-        slot.front_values[..self.front_values.len()].copy_from_slice(&self.front_values);
-        slot.back_values[..self.back_values.len()].copy_from_slice(&self.back_values);
-        slot.open_nodes[..self.node_count].copy_from_slice(&self.open_nodes);
-        slot.capture_gen = self.next_capture_gen;
-        self.next_capture_gen = self.next_capture_gen.wrapping_add(1).max(1);
+        slot.front_values.copy_from_slice(&self.front_values);
+        slot.back_values.copy_from_slice(&self.back_values);
+        slot.open_nodes.copy_from_slice(&self.open_nodes);
+        slot.capture_gen = slot.capture_gen.wrapping_add(1).max(1);
         slot.topology_hash = self.topology_hash;
         slot.revision = self.revision;
         slot.dirty = self.dirty;
