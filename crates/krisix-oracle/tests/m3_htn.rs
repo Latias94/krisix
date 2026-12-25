@@ -1315,24 +1315,27 @@ fn joint_core_spatial_htn_transaction_failure_injection_and_rollback_chaos() {
     let mut bb = BrainBuilder::new(1, 1);
     let pool = bb.add_quota_pool("cover", 1, true);
     let root_s = bb.add_scope("root", None, UnhandledCompletionPolicy::Stay);
-    let act_cover = bb.add_action(
-        "cover",
-        ActionDraft::new(ChannelId(0))
-            .targeted(true)
-            .priority(10)
+    // ID 0 is a competing EQS reservation. IDs 1..=7 follow the tactical domain.
+    for (i, name) in [
+        "reserve", "cover", "heal", "aim", "burst", "patrol", "single", "reload",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let mut draft = ActionDraft::new(ChannelId(0))
+            .priority(if i == 0 { 20 } else { 10 })
             .resources(ResourceMask(1))
-            .quota(pool, TickDelta(3))
-            .consideration(
-                InputSource::Agent(InputKey(0)),
-                ResponseCurve::Linear {
-                    y0: NormalizedScore::ZERO,
-                    y1: NormalizedScore::ONE,
-                },
-            ),
-    );
-    bb.scope_action(root_s, act_cover);
+            .targeted(matches!(i, 0 | 1 | 4 | 6))
+            .consideration(InputSource::Agent(InputKey(0)), ResponseCurve::identity());
+        if i <= 1 {
+            draft = draft.quota(pool, TickDelta(3));
+        }
+        let action = bb.add_action(name, draft);
+        assert_eq!(action.0, ActionId(i as u16));
+        bb.scope_action(root_s, action);
+    }
     let built = bb.build().unwrap();
-    let cover_def = &built.brain.actions()[0];
+    let reservation = &built.brain.actions()[0];
 
     let mut kernel = Kernel::new_owned(&built.brain, KernelConfig::uniform(4, 8)).unwrap();
     kernel.spawn_agent(AgentId(1), PhaseSlot(0)).unwrap();
@@ -1422,11 +1425,17 @@ fn joint_core_spatial_htn_transaction_failure_injection_and_rollback_chaos() {
     let mut rng = SplitMix64::new(0xA3_9999_7777);
     let mut cur_tick = 0u64;
     let mut oldest_valid = 0u64;
+    let mut query = None;
+    let mut query_ring = [None; 16];
+    let mut cover_submitted = false;
+    let (mut submitted, mut accepted, mut rejected, mut completed, mut ready, mut rollbacks) =
+        (0, 0, 0, 0, 0, 0);
     for _step in 0..100u64 {
         let slot = (cur_tick as usize) % 16;
         kernel.capture(&mut k_ring[slot]).unwrap();
         grid.capture(&mut g_ring[slot]).unwrap();
         eqs.capture(&mut e_ring[slot]).unwrap();
+        query_ring[slot] = query;
         htn.capture(&mut h_ring[slot]).unwrap();
         d_ring[slot] = (
             kernel.canonical_digest(),
@@ -1441,15 +1450,54 @@ fn joint_core_spatial_htn_transaction_failure_injection_and_rollback_chaos() {
         // Spatial step -> host projects health/ammo -> HTN sliced plan -> Core commit!
         let _ = grid.step_slice(Tick(cur_tick), 16, SimdMode::Auto).unwrap();
         let src = Src(grid.revision(), &cover_slots);
-        let _ = eqs
-            .step_queries(
-                Tick(cur_tick),
-                4,
-                &src,
-                |_, _| Some(UtilityValue::try_new(0.7).unwrap()),
-                &mut wakes,
-            )
+        let now = Tick(cur_tick);
+        let agent = AgentId(1);
+        let channel = ChannelId(0);
+        if query.is_none() {
+            query = Some(
+                eqs.submit(
+                    EqsRequest {
+                        agent,
+                        top_k: 2,
+                        restart_policy: EqsRestartPolicy::FailOnChange,
+                        timeout: TickDelta(4),
+                    },
+                    src.0,
+                    now,
+                )
+                .unwrap(),
+            );
+        }
+        let (_, wake_count) = eqs
+            .step_queries(now, 4, &src, |_, _| Some(UtilityValue::ONE), &mut wakes)
             .unwrap();
+        for &wake in &wakes[..wake_count] {
+            kernel.push_extension_mandatory(wake).unwrap();
+        }
+        let id = query.unwrap();
+        let mut competitor = None;
+        match eqs.status_at_revision(id, now, src.0).unwrap() {
+            krisix_spatial::EqsStatus::InProgress => (),
+            status => {
+                if status == krisix_spatial::EqsStatus::Ready {
+                    competitor = propose_reservation_from_eqs(
+                        &eqs,
+                        id,
+                        now,
+                        src.0,
+                        agent,
+                        reservation,
+                        |_| false,
+                        |_| true,
+                    )
+                    .unwrap();
+                    assert!(competitor.is_some());
+                    ready += 1;
+                }
+                assert!(eqs.release(id));
+                query = None;
+            }
+        }
         if !htn.is_search_active() && !htn.has_staged_plan() && htn.active_plan().is_empty() {
             let low = (rng.next_u64() & 1) == 0;
             htn.set_fact(
@@ -1463,25 +1511,44 @@ fn joint_core_spatial_htn_transaction_failure_injection_and_rollback_chaos() {
         }
         let (_, wake_opt) = htn.step_plan(Tick(cur_tick), 2);
         if let Some(w) = wake_opt {
-            let _ = kernel.push_extension_mandatory(w);
+            kernel.push_extension_mandatory(w).unwrap();
         }
-        let step_outcome = if let Some(st) = htn.current_step()
-            && st.action == cover_def.id
-            && let Some(prop) = htn
-                .propose_current_step(cover_def, UtilityValue::try_new(0.9).unwrap(), false)
-                .unwrap()
-        {
-            let _ = kernel.push_external_proposal(prop);
-            StepCommitOutcome::StepCompleted
-        } else if htn.current_step().is_some() {
-            StepCommitOutcome::StepCompleted
+        let finishing = htn.is_step_in_flight();
+        if let Some(exec) = kernel.active_execution(agent, channel) {
+            if finishing {
+                let step = htn.current_step().unwrap();
+                assert_eq!((exec.action, exec.target), (step.action, step.target));
+            } else {
+                assert_eq!(exec.action, reservation.id);
+            }
+            kernel
+                .push_feedback(ActionFeedback {
+                    key: exec.feedback_key(agent, channel),
+                    status: TaskStatus::Success,
+                })
+                .unwrap();
         } else {
-            StepCommitOutcome::None
-        };
-
+            assert!(!finishing);
+        }
+        let mut proposed = None;
+        if !finishing && let Some(step) = htn.current_step() {
+            let def = &built.brain.actions()[usize::from(step.action.0)];
+            let prop = htn
+                .propose_current_step(def, UtilityValue::try_new(0.9).unwrap(), false)
+                .unwrap()
+                .unwrap();
+            kernel.push_external_proposal(prop).unwrap();
+            proposed = Some(prop);
+            cover_submitted |= prop.action == ActionId(1);
+            submitted += 1;
+            if let Some(other) = competitor {
+                kernel.push_external_proposal(other).unwrap();
+            }
+        }
         let plan = kernel
             .plan_tick(&EmptyWorld, Tick(cur_tick), 4, &mut trace, None)
             .unwrap();
+        assert_eq!(plan.stale_feedback_count, 0);
         batches[0].clear(false);
         kernel
             .run_batch(
@@ -1495,6 +1562,30 @@ fn joint_core_spatial_htn_transaction_failure_injection_and_rollback_chaos() {
             .unwrap();
         let pk = kernel.prepare_commit(&plan, &batches).unwrap();
         let pg = grid.prepare_commit(Tick(cur_tick)).unwrap();
+        let step_outcome = if let Some(prop) = proposed {
+            let verdict = kernel
+                .prepared_verdict(&pk, agent, channel)
+                .unwrap()
+                .unwrap();
+            if verdict.accepted && (verdict.action, verdict.target) == (prop.action, prop.target) {
+                accepted += 1;
+                StepCommitOutcome::AcceptedInFlight
+            } else {
+                let winner = competitor.unwrap();
+                assert!(verdict.accepted);
+                assert_eq!(
+                    (verdict.action, verdict.target),
+                    (winner.action, winner.target)
+                );
+                rejected += 1;
+                StepCommitOutcome::Rejected
+            }
+        } else if finishing {
+            completed += 1;
+            StepCommitOutcome::StepCompleted
+        } else {
+            StepCommitOutcome::None
+        };
         let ph = htn.prepare_commit(Tick(cur_tick), step_outcome).unwrap();
         let _ = kernel.publish_commit(pk, &batches, &mut trace, None);
         grid.publish_commit(pg);
@@ -1514,6 +1605,8 @@ fn joint_core_spatial_htn_transaction_failure_injection_and_rollback_chaos() {
             grid.publish_restore(&g_ring[rslot], rpg);
             eqs.publish_restore(&e_ring[rslot], rpe);
             htn.publish_restore(&h_ring[rslot], rph);
+            query = query_ring[rslot];
+            rollbacks += 1;
             assert_eq!(
                 (
                     kernel.canonical_digest(),
@@ -1526,6 +1619,20 @@ fn joint_core_spatial_htn_transaction_failure_injection_and_rollback_chaos() {
             cur_tick = target_tick;
         }
     }
+    if let Some(id) = query {
+        assert!(eqs.release(id));
+    }
+    assert_eq!(eqs.active_count(), 0);
+    assert!(cover_submitted);
+    assert_eq!(submitted, accepted + rejected);
+    assert!(
+        submitted > 0 && accepted > 0 && rejected > 0 && completed > 0,
+        "submitted={submitted} accepted={accepted} rejected={rejected} completed={completed}"
+    );
+    assert!(
+        ready > 0 && rollbacks > 0,
+        "ready={ready} rollbacks={rollbacks}"
+    );
     for s in &mut g_ring {
         grid.recycle(s);
     }

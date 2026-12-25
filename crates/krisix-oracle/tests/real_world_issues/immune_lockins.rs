@@ -1601,8 +1601,7 @@ fn audit_p1_1_and_p1_3_prepared_verdict_and_batch_validation_and_error_traits() 
     let decoded = decode_bundle(
         &cooked.0,
         &krisix::wire::WireLimits::default(),
-        FieldLayoutSkew(0),
-        4,
+        krisix_cook::DecodeOptions::new().with_spatial(FieldLayoutSkew(0), 4),
     )
     .unwrap();
     assert_eq!(decoded.brain.hash(), built.brain.hash());

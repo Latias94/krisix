@@ -95,7 +95,7 @@ fn all_576_bit_flips_match_metadata_or_error_category() {
 }
 
 #[test]
-fn asymmetric_fields_and_gaps_decode_in_little_endian_order() {
+fn asymmetric_fields_decode_in_little_endian_order_and_gaps_are_rejected() {
     // Hand-encoded directory with a gap before a 0x0123-byte optional payload.
     let mut data = b"KRISIXCP\x01\0\0\0\x01\0\0\0".to_vec();
     data.extend([0x78, 0x56, 0x34, 0x12, 0xcd, 0xab, 0, 0]);
@@ -103,6 +103,10 @@ fn asymmetric_fields_and_gaps_decode_in_little_endian_order() {
     data.extend([0x23, 0x01, 0, 0, 0, 0, 0, 0]);
     data.resize(0x234, 0xee);
     data.resize(0x234 + 0x123, 0x42);
+    assert_eq!(production(&data), Err(RefWireError::Overlap));
+    assert_eq!(reference::wire(&data), Err(RefWireError::Overlap));
+    data.drain(40..0x234);
+    data[24..32].copy_from_slice(&40u64.to_le_bytes());
     let (header, entries) = reference::wire(&data).unwrap();
     assert_eq!(
         entries,
@@ -110,7 +114,7 @@ fn asymmetric_fields_and_gaps_decode_in_little_endian_order() {
             kind: 0x12345678,
             schema_version: 0xabcd,
             flags: 0,
-            offset: 0x234,
+            offset: 40,
             length: 0x123,
             payload: &[0x42; 0x123]
         }]

@@ -50,7 +50,7 @@ impl SplitMix64 {
 
     /// Generate a uniform `usize` in `0..bound`.
     pub fn next_usize(&mut self, bound: usize) -> usize {
-        (self.next_u64() as usize) % bound
+        (self.next_u64() % bound as u64) as usize
     }
 }
 
@@ -404,34 +404,51 @@ pub fn extract_kernel_state(
         agents.insert(id.0, (scope.0, act.0, sleeping, ch));
     }
 
-    // Compare execution-level lease ownership from committed active executions.
     let mut leases = BTreeMap::new();
-    for &id in agent_ids {
+    for lease in kernel.active_leases() {
+        let owner = lease.owner;
+        let exec = kernel
+            .active_execution(owner.agent, owner.channel)
+            .expect("orphan lease");
+        assert_eq!(exec.lease_id, lease.lease_id);
+        assert_eq!(exec.activation_id, owner.activation);
+        assert_eq!(exec.execution_id, owner.execution);
+        let record = RefLease {
+            lease_id: lease.lease_id,
+            key: (lease.key.pool.0, lease.key.slot.map(|s| s.0)),
+            owner: (
+                owner.agent.0,
+                owner.activation.0,
+                owner.channel.0,
+                owner.execution.0,
+            ),
+            expires_at: lease.expires_at.0,
+        };
+        assert!(leases.insert(record.lease_id, record).is_none());
+    }
+    for id in kernel.live_agent_ids() {
         for c in 0..num_ch {
-            if let Some(exec) = kernel.active_execution(id, ChannelId(c))
-                && exec.lease_id != 0
-            {
-                let act_def = &kernel.brain().actions()[usize::from(exec.action.0)];
-                let pool_id = act_def.quota_pool.unwrap();
-                let pool_def = &kernel.brain().quota_pools()[usize::from(pool_id.0)];
-                let slot_opt = if pool_def.keyed_by_target_slot {
-                    match exec.target {
-                        TargetKey::Slot(SlotId(s)) => Some(s),
-                        _ => None,
-                    }
-                } else {
-                    None
+            let Some(exec) = kernel.active_execution(id, ChannelId(c)) else {
+                continue;
+            };
+            let Some(pool) = kernel.brain().actions()[usize::from(exec.action.0)].quota_pool else {
+                assert_eq!(exec.lease_id, 0);
+                continue;
+            };
+            let slot = if kernel.brain().quota_pools()[usize::from(pool.0)].keyed_by_target_slot {
+                let TargetKey::Slot(slot) = exec.target else {
+                    panic!("missing lease slot")
                 };
-                leases.insert(
-                    exec.lease_id,
-                    RefLease {
-                        lease_id: exec.lease_id,
-                        key: (pool_id.0, slot_opt),
-                        owner: (id.0, exec.activation_id.0, c, exec.execution_id.0),
-                        expires_at: 0, // expiry verified via tick progression & lease count
-                    },
-                );
-            }
+                Some(slot.0)
+            } else {
+                None
+            };
+            let lease = &leases[&exec.lease_id];
+            assert_eq!(
+                lease.owner,
+                (id.0, exec.activation_id.0, c, exec.execution_id.0)
+            );
+            assert_eq!(lease.key, (pool.0, slot));
         }
     }
     RefCommittedState {
@@ -474,6 +491,10 @@ pub fn assert_matches_reference(
             .leases
             .get(lid)
             .unwrap_or_else(|| panic!("{context}: missing lease {lid}"));
+        assert_eq!(
+            act_l.expires_at, exp_l.expires_at,
+            "{context}: lease {lid} expiry mismatch"
+        );
         assert_eq!(act_l.key, exp_l.key, "{context}: lease {lid} key mismatch");
         assert_eq!(
             act_l.owner, exp_l.owner,

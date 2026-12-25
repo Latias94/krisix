@@ -144,6 +144,7 @@ fn factorio_heavy_mode_every_tick_snapshot_and_wire_v1_zero_drift() {
         grid: ChunkedGridField<'static>,
         graph: TacticalGraphField<'static>,
         eqs: EqsPool<'static>,
+        query: Option<krisix_spatial::EqsQueryId>,
         htn: HtnPlanner<'a, 'static>,
         batch: BatchOutput<'static>,
     }
@@ -209,6 +210,7 @@ fn factorio_heavy_mode_every_tick_snapshot_and_wire_v1_zero_drift() {
             grid,
             graph,
             eqs,
+            query: None,
             htn,
             batch,
         }
@@ -230,15 +232,20 @@ fn factorio_heavy_mode_every_tick_snapshot_and_wire_v1_zero_drift() {
             rig.graph.mark_dirty();
         }
         if t % 7 == 0 {
-            let _ = rig.eqs.submit(
-                EqsRequest {
-                    agent: AgentId(2),
-                    top_k: 2,
-                    restart_policy: EqsRestartPolicy::RestartOnChange { max_restarts: 2 },
-                    timeout: TickDelta(6),
-                },
-                rig.graph.revision(),
-                Tick(t),
+            assert!(rig.query.is_none());
+            rig.query = Some(
+                rig.eqs
+                    .submit(
+                        EqsRequest {
+                            agent: AgentId(2),
+                            top_k: 2,
+                            restart_policy: EqsRestartPolicy::RestartOnChange { max_restarts: 2 },
+                            timeout: TickDelta(6),
+                        },
+                        rig.graph.revision(),
+                        Tick(t),
+                    )
+                    .unwrap(),
             );
         }
         if t == 0 {
@@ -273,6 +280,19 @@ fn factorio_heavy_mode_every_tick_snapshot_and_wire_v1_zero_drift() {
             .unwrap();
         for &w in &wakes[..wc] {
             let _ = rig.k.push_extension_mandatory(w);
+        }
+        if let Some(id) = rig.query {
+            let status = rig
+                .eqs
+                .status_at_revision(id, Tick(t), rig.graph.revision())
+                .unwrap();
+            if status != EqsStatus::InProgress {
+                if status == EqsStatus::Ready {
+                    assert!(!rig.eqs.ready_results(id, Tick(t)).unwrap().is_empty());
+                }
+                assert!(rig.eqs.release(id));
+                rig.query = None;
+            }
         }
         let (_out, hw) = rig.htn.step_plan(Tick(t), 2);
         if let Some(w) = hw {
@@ -462,7 +482,14 @@ fn factorio_heavy_mode_every_tick_snapshot_and_wire_v1_zero_drift() {
         fresh.graph.publish_restore(&wgr, pgr);
         fresh.eqs.publish_restore(&weq, peq);
         fresh.htn.publish_restore(&wht, ph);
+        fresh.query = rig_wire.query;
         rig_wire = fresh;
+        for rig in [&rig_clean, &rig_snap, &rig_wire] {
+            assert_eq!(rig.eqs.active_count(), usize::from(rig.query.is_some()));
+            if let Some(id) = rig.query {
+                assert!(rig.eqs.query_state(id).is_some());
+            }
+        }
 
         // Every single subsystem digest MUST match across Clean == HotSnap == FreshWire on EVERY tick!
         assert_eq!(
@@ -517,6 +544,12 @@ fn factorio_heavy_mode_every_tick_snapshot_and_wire_v1_zero_drift() {
         );
     }
 
+    for rig in [&mut rig_clean, &mut rig_snap, &mut rig_wire] {
+        if let Some(id) = rig.query.take() {
+            assert!(rig.eqs.release(id));
+        }
+        assert_eq!(rig.eqs.active_count(), 0);
+    }
     rig_snap.grid.recycle(&mut snap_grid);
 }
 

@@ -94,6 +94,15 @@ fn hostile_input_atomic_rejection_gauntlet_across_all_crates() {
     );
     assert_eq!(k.canonical_digest(), d0);
 
+    assert_eq!(
+        k.push_invalidation(AgentInvalidation {
+            agent: AgentId(1),
+            channel: Some(ChannelId(2))
+        }),
+        Err(KrisixError::InvalidInput)
+    );
+    assert_eq!(k.canonical_digest(), d0);
+
     // Hostile external proposals: targeted+None, untargeted+Slot, utility ZERO, bad action, bad channel, bad lease_ticks=0.
     let hostile_props = [
         ActionProposal {
@@ -166,6 +175,12 @@ fn hostile_input_atomic_rejection_gauntlet_across_all_crates() {
     }
     assert_eq!(k.pending_external_proposals_len(), 0);
     assert_eq!(k.canonical_digest(), d0);
+
+    let valid = ActionProposal {
+        target: TargetKey::Slot(SlotId(1)),
+        ..hostile_props[0]
+    };
+    check_pending_proposal_restore(&built, kcfg, valid);
 
     // Hostile BatchOutput coverage & digests mismatch:
     let mut w = MapWorld::default();
@@ -393,12 +408,13 @@ fn hostile_input_atomic_rejection_gauntlet_across_all_crates() {
         ..bad_gcfg
     })
     .unwrap();
+    let grid_before_digest = g_ok.canonical_digest();
     assert!(
         prepare_grid_wire_restore(&g_ok, view.section(SectionKind::SPATIAL_GRID).unwrap()).is_err()
     );
     // Drop `_pk_ok` without publishing: both `k` and `g_ok` remain bit-exact!
     assert_eq!(k.canonical_digest(), d0);
-    let _ = g_ok.canonical_digest();
+    assert_eq!(g_ok.canonical_digest(), grid_before_digest);
 }
 
 /// Cartesian lifecycle & scoring contract matrix:
@@ -442,6 +458,7 @@ fn cartesian_scoring_tie_break_and_unhandled_completion_matrix() {
         }
         for simd in [SimdMode::Scalar4, SimdMode::Wide4, SimdMode::Auto] {
             for scoring in [ScoringMode::Pruned, ScoringMode::Exhaustive] {
+                let mut baseline = None;
                 for trace_on in [false, true] {
                     let mut k = Kernel::new_owned(
                         &built.brain,
@@ -450,9 +467,20 @@ fn cartesian_scoring_tie_break_and_unhandled_completion_matrix() {
                     .unwrap();
                     k.spawn_agent(AgentId(1), PhaseSlot(0)).unwrap();
                     let mut batch = k.alloc_batch_output(trace_on);
-                    let mut trace = NoopTrace;
-                    k.tick_all(&w, Tick(0), 2, simd, scoring, &mut batch, &mut trace, None)
+                    let mut events = VecTrace(Vec::new());
+                    let sink: &mut dyn TraceSink = if trace_on {
+                        &mut events
+                    } else {
+                        &mut NoopTrace
+                    };
+                    k.tick_all(&w, Tick(0), 2, simd, scoring, &mut batch, sink, None)
                         .unwrap();
+                    if trace_on {
+                        assert!(!events.0.is_empty());
+                        assert_eq!(Some(k.canonical_digest()), baseline);
+                    } else {
+                        baseline = Some(k.canonical_digest());
+                    }
                     let exec = k.active_execution(AgentId(1), ChannelId(0)).unwrap();
                     assert_eq!(
                         exec.target,
@@ -556,5 +584,86 @@ fn cartesian_scoring_tie_break_and_unhandled_completion_matrix() {
                 assert_eq!(res.unwrap_err(), KrisixError::UnhandledCompletion);
             }
         }
+    }
+}
+
+struct VecTrace(Vec<TraceEvent>);
+impl TraceSink for VecTrace {
+    fn is_enabled(&self) -> bool {
+        true
+    }
+    fn record(&mut self, event: TraceEvent) {
+        self.0.push(event);
+    }
+}
+
+// Build a digest-consistent empty kernel with one queued proposal. A stale digest
+// would mask a missing static check in prepare_restore.
+fn check_pending_proposal_restore(built: &BuiltBrain, cfg: KernelConfig, valid: ActionProposal) {
+    use krisix::snapshot::CanonicalHasher;
+    let mut kernel = Kernel::new_owned(&built.brain, cfg).unwrap();
+    kernel.push_external_proposal(valid).unwrap();
+    let before = kernel.canonical_digest();
+    let mut snap = kernel.alloc_snapshot().unwrap();
+    kernel.capture(&mut snap).unwrap();
+    let mut encoded = vec![0; snapshot_payload_len(&snap).unwrap()];
+    encode_snapshot_payload(&snap, &mut encoded).unwrap();
+    let mut config = CanonicalHasher::new(b"kernel.config.v1");
+    for field in encoded[64..88].as_chunks::<4>().0 {
+        config.update(field);
+    }
+    for prop in [
+        valid,
+        ActionProposal {
+            utility: UtilityValue::ZERO,
+            ..valid
+        },
+        ActionProposal {
+            target: TargetKey::Entity(1),
+            ..valid
+        },
+    ] {
+        let mut h = CanonicalHasher::new(b"kernel.state.v1");
+        h.update(&encoded[..32]);
+        h.update(&config.finalize());
+        for field in encoded[88..120].as_chunks::<8>().0 {
+            h.update(field);
+        }
+        // No agents, leases, feedback, events, invalidations or extension wakes.
+        for _ in 0..6 {
+            h.update(&0u64.to_le_bytes());
+        }
+        h.update(&1u64.to_le_bytes());
+        h.update(&prop.agent.0.to_le_bytes());
+        h.update(&[prop.channel.0, 0]);
+        h.update(&prop.action.0.to_le_bytes());
+        h.update_target_key(prop.target);
+        h.update(&prop.priority.to_le_bytes());
+        h.update(&prop.resources.0.to_le_bytes());
+        h.update(&prop.utility.to_bits().to_le_bytes());
+        h.update(&[1]);
+        h.update(&prop.quota_pool.unwrap().0.to_le_bytes());
+        h.update(&prop.quota_lease_ticks.0.to_le_bytes());
+        h.update(&0u64.to_le_bytes()); // no committed events
+        let mut payload = encoded.clone();
+        payload[32..64].copy_from_slice(&h.finalize());
+        // A slot proposal occupies 34 bytes before the empty committed-event count.
+        let start = payload.len() - 4 - 34;
+        payload[start + 22..start + 26].copy_from_slice(&prop.utility.to_bits().to_le_bytes());
+        if let TargetKey::Entity(id) = prop.target {
+            payload[start + 11] = 1;
+            payload.splice(start + 12..start + 16, id.to_le_bytes());
+        }
+        decode_snapshot_payload_into(&payload, &mut snap).unwrap();
+        if prop == valid {
+            assert_eq!(payload, encoded);
+            kernel.prepare_restore(&snap).unwrap();
+        } else {
+            assert_eq!(
+                kernel.prepare_restore(&snap).unwrap_err(),
+                KrisixError::RestoreFailed
+            );
+        }
+        assert_eq!(kernel.canonical_digest(), before);
     }
 }

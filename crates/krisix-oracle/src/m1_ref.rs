@@ -451,22 +451,32 @@ pub fn ref_eval_consideration(x: f32, cons: &RefConsideration) -> f32 {
 
 /// Independently score one `(action, target)` pair against `world`.
 /// Returns `None` if a spatial probe rejected the candidate or final utility is `0.0`.
+/// A missing required axis fails the tick with InvalidInput.
 pub fn ref_score_pair(
     action: &RefAction,
     agent: u64,
     target: RefTarget,
     is_incumbent: bool,
     world: &RefWorld,
-) -> Option<f32> {
+) -> Result<Option<f32>, &'static str> {
     let mut acc = 1.0_f32;
     for c in &action.considerations {
         let raw = match c.source {
-            RefInputSource::Agent(k) => *world.inputs.get(&(agent, RefTarget::None, k))?,
-            RefInputSource::TargetPaired(k) => *world.inputs.get(&(agent, target, k))?,
+            RefInputSource::Agent(k) => *world
+                .inputs
+                .get(&(agent, RefTarget::None, k))
+                .ok_or("InvalidInput")?,
+            RefInputSource::TargetPaired(k) => *world
+                .inputs
+                .get(&(agent, target, k))
+                .ok_or("InvalidInput")?,
             RefInputSource::SpatialProbe { kind, fallback } => {
                 match world.probes.get(&(agent, target, kind)).copied() {
                     Some(v) => v,
-                    None => fallback?,
+                    None => match fallback {
+                        Some(value) => value,
+                        None => return Ok(None),
+                    },
                 }
             }
         };
@@ -500,10 +510,10 @@ pub fn ref_score_pair(
 
     let base = ref_saturate_utility(score * action.weight);
     if base == 0.0 {
-        return None;
+        return Ok(None);
     }
     if !is_incumbent {
-        return Some(base);
+        return Ok(Some(base));
     }
     let scaled = if action.hysteresis_mul == 1.0 {
         base
@@ -515,7 +525,7 @@ pub fn ref_score_pair(
     } else {
         ref_saturate_utility(scaled + action.hysteresis_add)
     };
-    if final_u == 0.0 { None } else { Some(final_u) }
+    Ok((final_u != 0.0).then_some(final_u))
 }
 
 /// Active channel execution in the independent reference model.
@@ -621,6 +631,10 @@ pub struct RefKernel {
     pub agents: BTreeMap<u64, RefAgent>,
     /// Live leases keyed by `lease_id`.
     pub leases: BTreeMap<u64, RefLease>,
+    /// Maximum live leases across all keys.
+    pub max_leases: usize,
+    /// Earliest admissible tick after the previous commit.
+    pub min_next_tick: u64,
     /// Global monotonic activation counter.
     pub next_activation_id: u64,
     /// Global monotonic execution counter.
@@ -639,11 +653,13 @@ pub struct RefKernel {
 
 impl RefKernel {
     /// Construct a fresh reference interpreter for `brain`.
-    pub fn new(brain: RefBrain) -> Self {
+    pub fn new(brain: RefBrain, max_leases: usize) -> Self {
         Self {
             brain,
             agents: BTreeMap::new(),
             leases: BTreeMap::new(),
+            max_leases,
+            min_next_tick: 0,
             next_activation_id: 1,
             next_execution_id: 1,
             next_lease_id: 1,
@@ -717,7 +733,7 @@ impl RefKernel {
         event_code: Option<u32>,
         world: &RefWorld,
         filter_mode: u8,
-    ) -> Option<RefTransition> {
+    ) -> Result<Option<RefTransition>, &'static str> {
         let mut best: Option<(RefTransition, u16)> = None;
         let mut cur = Some(agent.scope);
         while let Some(sid) = cur {
@@ -757,7 +773,7 @@ impl RefKernel {
                             .get(&(agent.id, RefTarget::None, input))
                             .copied()
                             .and_then(reference::score)
-                            .unwrap_or(0.0);
+                            .ok_or("InvalidInput")?;
                         match op {
                             RefCmpOp::Lt => v < threshold,
                             RefCmpOp::Le => v <= threshold,
@@ -810,7 +826,7 @@ impl RefKernel {
             }
             cur = scope.parent;
         }
-        best.map(|(t, _)| t)
+        Ok(best.map(|(t, _)| t))
     }
 
     /// Execute one complete M1 reference tick atomically (returns `Err("UnhandledCompletion")`
@@ -821,7 +837,12 @@ impl RefKernel {
         tick: u64,
         optional_budget: u32,
     ) -> Result<RefCommittedState, &'static str> {
+        if tick == u64::MAX || tick < self.min_next_tick {
+            return Err("InvalidInput");
+        }
+        let future = |delta: u32| tick.checked_add(u64::from(delta)).ok_or("InvalidInput");
         let mut next = self.clone();
+        next.min_next_tick = tick + 1;
         let mut stale_feedback = 0u32;
         let mut mandatory_agents: BTreeSet<u64> = BTreeSet::new();
         let mut exited_channels: BTreeMap<(u64, u8), ()> = BTreeMap::new();
@@ -933,7 +954,7 @@ impl RefKernel {
                     None,
                     world,
                     0,
-                ) {
+                )? {
                     enter_scope(&mut next, &mut exited_channels, fb.agent, tr.to);
                     apply_writes(&mut next, fb.agent, &tr.writes);
                 } else {
@@ -1021,7 +1042,7 @@ impl RefKernel {
             let mut conditional_taken = false;
             for _ in 0..next.brain.scopes.len().min(16) {
                 let a_snap = next.agents[&aid].clone();
-                let Some(tr) = next.select_transition(&a_snap, None, ev_code, world, 1) else {
+                let Some(tr) = next.select_transition(&a_snap, None, ev_code, world, 1)? else {
                     break;
                 };
                 let is_always = matches!(tr.trigger, RefTrigger::Always);
@@ -1080,7 +1101,7 @@ impl RefKernel {
             let mut conditional_taken = false;
             for _ in 0..next.brain.scopes.len().min(16) {
                 let a_snap = next.agents[&aid].clone();
-                let Some(tr) = next.select_transition(&a_snap, None, None, world, 2) else {
+                let Some(tr) = next.select_transition(&a_snap, None, None, world, 2)? else {
                     break;
                 };
                 let is_always = matches!(tr.trigger, RefTrigger::Always);
@@ -1158,7 +1179,7 @@ impl RefKernel {
                             continue;
                         }
                         let is_inc = inc == Some((act_id, target));
-                        let Some(u) = ref_score_pair(act, aid, target, is_inc, world) else {
+                        let Some(u) = ref_score_pair(act, aid, target, is_inc, world)? else {
                             continue;
                         };
                         let cand = Prop {
@@ -1350,6 +1371,7 @@ impl RefKernel {
 
         // Count surviving active leases per key.
         let mut used_map: BTreeMap<(u16, Option<u32>), u32> = BTreeMap::new();
+        let mut occupied = next.leases.len();
         for l in next.leases.values() {
             *used_map.entry(l.key).or_default() += 1;
         }
@@ -1359,7 +1381,7 @@ impl RefKernel {
             if let Some(lid) = w.renew_lease_id {
                 w.accepted = true;
                 w.assigned_lease_id = lid;
-                w.assigned_expires = tick + u64::from(w.prop.quota_lease_ticks);
+                w.assigned_expires = future(w.prop.quota_lease_ticks)?;
             }
         }
 
@@ -1412,7 +1434,8 @@ impl RefKernel {
                 .copied()
                 .unwrap_or(0)
                 .saturating_sub(self_freed_same);
-            if used < cap {
+            if used < cap && occupied - self_freed_ids.len() < next.max_leases {
+                occupied = occupied - self_freed_ids.len() + 1;
                 for (fid, fkey) in self_freed_ids {
                     next.leases.remove(&fid);
                     if let Some(cnt) = used_map.get_mut(&fkey) {
@@ -1424,8 +1447,7 @@ impl RefKernel {
                 *used_map.entry(key).or_default() += 1;
                 winners[idx].accepted = true;
                 winners[idx].assigned_lease_id = lid;
-                winners[idx].assigned_expires =
-                    tick + u64::from(winners[idx].prop.quota_lease_ticks);
+                winners[idx].assigned_expires = future(winners[idx].prop.quota_lease_ticks)?;
             } else {
                 winners[idx].accepted = false;
             }
@@ -1499,8 +1521,8 @@ impl RefKernel {
                     target: w.prop.target,
                     resources: w.prop.resources,
                     priority: w.prop.priority,
-                    commit_until: tick + u64::from(act_def.min_commit),
-                    deadline: act_def.max_duration.map(|d| tick + u64::from(d)),
+                    commit_until: future(act_def.min_commit)?,
+                    deadline: act_def.max_duration.map(future).transpose()?,
                     lease_id: w.assigned_lease_id,
                 };
                 a.channels[usize::from(w.prop.channel)] = Some(exec);

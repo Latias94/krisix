@@ -284,7 +284,7 @@ fn differential_10k_agents_run_and_dense_subset_matches_independent_reference() 
     // 2. Exact differential check against independent pure-std `RefKernel` across 64 diverse agents × 30 ticks.
     let n = 64usize;
     let mut prod = Kernel::new_owned(&built.brain, KernelConfig::uniform(n, 64)).unwrap();
-    let mut reference = RefKernel::new(to_ref_brain(&built.brain));
+    let mut reference = RefKernel::new(to_ref_brain(&built.brain), 64);
     let mut ids = Vec::with_capacity(n);
     for i in 0..n {
         let id = AgentId((i as u64 + 1) * 10);
@@ -1372,4 +1372,123 @@ fn ddmin_shrinks_faulty_decision_sequence_preserving_failure_class() {
         classify(candidate) == Some(FailureClass::WrongWinner)
     });
     assert_eq!(reduced, vec![5, 19]);
+}
+
+#[test]
+fn reference_matches_global_lease_limit_missing_axes_and_tick_boundaries() {
+    let _guard = DeterministicFpGuard::enter();
+    let mut b = BrainBuilder::new(1, 1);
+    let root = b.add_scope("root", None, UnhandledCompletionPolicy::Stay);
+    let other = b.add_scope("other", Some(root), UnhandledCompletionPolicy::Stay);
+    b.add_transition(
+        root,
+        other,
+        1,
+        1,
+        TransitionTrigger::OnInputThreshold {
+            input: InputKey(0),
+            op: krisix::brain::CompareOp::Ge,
+            threshold: NormalizedScore::ONE,
+        },
+        &[],
+    );
+    let pool = b.add_quota_pool("tokens", 2, false);
+    let action = b.add_action(
+        "use",
+        ActionDraft::new(ChannelId(0))
+            .quota(pool, TickDelta(2))
+            .cooldown(TickDelta(5))
+            .consideration(InputSource::Agent(InputKey(1)), ResponseCurve::identity()),
+    );
+    b.scope_action(root, action);
+    let built = b.build().unwrap();
+    let cfg = KernelConfig::for_brain(&built.brain, 2, 1);
+    let mut prod = Kernel::new_owned(&built.brain, cfg).unwrap();
+    let mut reference = RefKernel::new(to_ref_brain(&built.brain), cfg.max_leases);
+    let ids = [AgentId(1), AgentId(2)];
+    for id in ids {
+        prod.spawn_agent(id, PhaseSlot(0)).unwrap();
+        reference.spawn(id.0, 0, 1);
+    }
+    let mut batch = prod.alloc_batch_output(false);
+    let mut run = |k: &mut Kernel<'_, '_>, world: &MapWorld, tick, budget| {
+        k.tick_all(
+            world,
+            Tick(tick),
+            budget,
+            SimdMode::Scalar4,
+            ScoringMode::Exhaustive,
+            &mut batch,
+            &mut NoopTrace,
+            None,
+        )
+    };
+    let mut world = MapWorld::default();
+    // Missing transition axis, missing scoring axis, lease expiry overflow, forbidden tick.
+    for (case, tick) in [0, 0, u64::MAX - 1, u64::MAX].into_iter().enumerate() {
+        let before = prod.canonical_digest();
+        assert_eq!(
+            run(&mut prod, &world, tick, 2).unwrap_err(),
+            KrisixError::InvalidInput
+        );
+        assert_eq!(
+            reference.step_tick(&world.to_ref_world(), tick, 2),
+            Err("InvalidInput")
+        );
+        assert_eq!(prod.canonical_digest(), before);
+        assert_eq!(reference.min_next_tick, 0);
+        if case < 2 {
+            for id in ids {
+                world.set_input(id, TargetKey::None, InputKey(case as u16), case as f32);
+            }
+        }
+    }
+    let start = u64::MAX - 3;
+    run(&mut prod, &world, start, 2).unwrap();
+    let state = reference
+        .step_tick(&world.to_ref_world(), start, 2)
+        .unwrap();
+    assert_matches_reference(
+        &prod,
+        &ids,
+        0,
+        &state,
+        "one global slot for two eligible owners",
+    );
+    assert_eq!(prod.live_leases(), 1);
+    let key = prod.active_leases().next().unwrap().owner;
+    assert_eq!(
+        prod.active_leases().next().unwrap().expires_at,
+        Tick(start + 2)
+    );
+    prod.push_feedback(ActionFeedback {
+        key,
+        status: TaskStatus::Success,
+    })
+    .unwrap();
+    reference.pending_feedback.push(RefFeedback {
+        agent: key.agent.0,
+        activation: key.activation.0,
+        channel: 0,
+        execution: key.execution.0,
+        status: 1,
+    });
+    run(&mut prod, &world, start + 1, 0).unwrap();
+    let state = reference
+        .step_tick(&world.to_ref_world(), start + 1, 0)
+        .unwrap();
+    assert_matches_reference(&prod, &ids, 0, &state, "saturating cooldown");
+    assert_eq!(
+        prod.agent_cooldown(key.agent, action.0),
+        Some(Tick(u64::MAX))
+    );
+    assert_eq!(reference.agents[&key.agent.0].cooldowns[0], u64::MAX);
+    assert_eq!(
+        reference.step_tick(&world.to_ref_world(), start + 1, 0),
+        Err("InvalidInput")
+    );
+    assert_eq!(
+        run(&mut prod, &world, start + 1, 0).unwrap_err(),
+        KrisixError::InvalidInput
+    );
 }
