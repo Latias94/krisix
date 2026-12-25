@@ -214,7 +214,7 @@ impl<'a> ByteReader<'a> {
 // =========================================================================
 
 fn write_grid_config(cfg: &GridConfig, w: &mut ByteWriter<'_>) -> Result<(), SpatialError> {
-    cfg.validate()?;
+    cfg.validate_logical()?;
     w.u16(cfg.chunk_size)?;
     w.u16(cfg.chunks_x)?;
     w.u16(cfg.chunks_y)?;
@@ -426,14 +426,6 @@ fn cell_in_restored_grid(
         && rel_cy < i32::from(cfg.chunks_y)
 }
 
-fn hash_cell_key_wire(c: CellKey, h: &mut CanonicalHasher) {
-    h.update(&c.chunk_x.to_le_bytes());
-    h.update(&c.chunk_y.to_le_bytes());
-    h.update(&c.floor.to_le_bytes());
-    h.update(&c.local_x.to_le_bytes());
-    h.update(&c.local_y.to_le_bytes());
-}
-
 /// Validate phase of portable `ChunkedGridField` restore (ADR-0007): zero mutation on error!
 ///
 /// Validates geometry, slice invariants, wall zeroes, portal bounds/order, CoW page headroom,
@@ -576,8 +568,8 @@ pub fn prepare_grid_wire_restore<'a>(
             return Err(SpatialError::InvalidField);
         }
         prev_key = Some((to, from));
-        hash_cell_key_wire(from, &mut h);
-        hash_cell_key_wire(to, &mut h);
+        crate::hash_cell_key(from, &mut h);
+        crate::hash_cell_key(to, &mut h);
         h.update(&w.to_bits().to_le_bytes());
     }
     let portals_bytes = &payload[portals_start..r.pos];
@@ -588,7 +580,7 @@ pub fn prepare_grid_wire_restore<'a>(
     }
 
     // Verify Tile-CoW pool has enough free pages to perform the restore infallibly!
-    let needed = field.wire_cow_needed(back_count > 0);
+    let needed = field.wire_cow_needed(back_count);
     if !field.has_free_cow_pages(needed) {
         return Err(SpatialError::CapacityExceeded);
     }
@@ -781,7 +773,9 @@ pub fn decode_graph_checkpoint_into(
     }
     let has_staged_commit = r.bool()?;
     let staged_completed_tick = r.u64()?;
-    if (slice_in_progress && has_staged_commit)
+    if (!slice_in_progress
+        && (slice_cursor != 0 || slice_edge_cursor != 0 || w_sum_bits != 0 || diff_acc_bits != 0))
+        || (slice_in_progress && has_staged_commit)
         || (!has_staged_commit && staged_completed_tick != u64::MAX)
     {
         return Err(SpatialError::InvalidField);
@@ -813,9 +807,6 @@ pub fn decode_graph_checkpoint_into(
         }
         slice_cursor
     } else {
-        if slice_cursor != 0 {
-            return Err(SpatialError::InvalidField);
-        }
         0
     };
     if back_count != expected_back {
@@ -824,7 +815,11 @@ pub fn decode_graph_checkpoint_into(
 
     dst.open_nodes.copy_from_slice(open_slice);
     for i in 0..val_count {
-        dst.front_values[i] = r.canon_nonneg_f32()?;
+        let value = r.canon_nonneg_f32()?;
+        if open_slice[i % node_count] == 0 && value != 0.0 {
+            return Err(SpatialError::InvalidField);
+        }
+        dst.front_values[i] = value;
     }
     for i in 0..back_count {
         dst.back_values[i] = r.canon_nonneg_f32()?;
@@ -863,25 +858,10 @@ fn write_eqs_checkpoint(
     w.u32(u32::try_from(snap.max_queries).map_err(|_| SpatialError::Wire(WireError::Overflow))?)?;
     w.u32(u32::try_from(snap.max_top_k).map_err(|_| SpatialError::Wire(WireError::Overflow))?)?;
     w.u64(snap.next_query_id)?;
-
-    // Emit active queries strictly in canonical `EqsQueryId ASC` order (independent of physical slot order).
-    let active_count = snap
-        .slots
-        .iter()
-        .take(snap.max_queries)
-        .filter(|s| s.active)
-        .count();
+    w.u64(snap.round_robin_after_id)?;
+    let active_count = snap.active_count();
     w.u32(u32::try_from(active_count).map_err(|_| SpatialError::Wire(WireError::Overflow))?)?;
-    let mut min_prev = 0u64;
-    for _ in 0..active_count {
-        let mut best: Option<(u64, usize)> = None;
-        for (idx, s) in snap.slots.iter().take(snap.max_queries).enumerate() {
-            if s.active && s.id.0 > min_prev && best.is_none_or(|(bid, _)| s.id.0 < bid) {
-                best = Some((s.id.0, idx));
-            }
-        }
-        let (id, idx) = best.ok_or(SpatialError::InvalidField)?;
-        min_prev = id;
+    snap.for_each_ordered(active_count, |idx| {
         let s = &snap.slots[idx];
         w.u64(s.id.0)?;
         w.u64(s.agent.0)?;
@@ -899,18 +879,14 @@ fn write_eqs_checkpoint(
             EqsRestartPolicy::FailOnChange => w.u8(1)?,
         }
         w.u64(s.deadline.0)?;
-        w.u64(if s.status == EqsStatus::Ready {
-            s.completed_at_tick.0
-        } else {
-            u64::MAX
-        })?;
+        w.u64(s.completed_at_tick.0)?;
         let base = idx * snap.max_top_k;
         for res in &snap.results[base..base + usize::from(s.top_k_len)] {
             w.target(res.target)?;
             w.u32(res.score.to_bits())?;
         }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 /// Exact encoded byte length of a `SectionKind::SPATIAL_EQS` checkpoint payload.
@@ -943,6 +919,7 @@ pub fn decode_eqs_checkpoint_into(
     let max_top_k =
         usize::try_from(r.u32()?).map_err(|_| SpatialError::Wire(WireError::Overflow))?;
     let next_query_id = r.u64()?;
+    let round_robin_after_id = r.u64()?;
     let active_count =
         usize::try_from(r.u32()?).map_err(|_| SpatialError::Wire(WireError::Overflow))?;
 
@@ -952,7 +929,7 @@ pub fn decode_eqs_checkpoint_into(
     {
         return Err(SpatialError::CapacityExceeded);
     }
-    if next_query_id == 0 {
+    if round_robin_after_id >= next_query_id {
         return Err(SpatialError::InvalidField);
     }
     dst.slots.fill(EqsSlotState::default());
@@ -978,9 +955,6 @@ pub fn decode_eqs_checkpoint_into(
             usize::try_from(r.u64()?).map_err(|_| SpatialError::Wire(WireError::Overflow))?;
         let top_k_cap = r.u16()?;
         let top_k_len = r.u16()?;
-        if top_k_cap == 0 || usize::from(top_k_cap) > max_top_k || top_k_len > top_k_cap {
-            return Err(SpatialError::InvalidField);
-        }
         let restarts_used = r.u16()?;
         let restart_policy = match r.u8()? {
             0 => EqsRestartPolicy::RestartOnChange {
@@ -991,32 +965,6 @@ pub fn decode_eqs_checkpoint_into(
         };
         let deadline = Tick(r.u64()?);
         let completed_at_tick = Tick(r.u64()?);
-        match status {
-            EqsStatus::Ready => {
-                if top_k_len == 0 {
-                    return Err(SpatialError::InvalidField);
-                }
-            }
-            EqsStatus::InProgress => {
-                if completed_at_tick != Tick(u64::MAX) {
-                    return Err(SpatialError::InvalidField);
-                }
-            }
-            EqsStatus::Stale | EqsStatus::Failed => {
-                if top_k_len != 0 || completed_at_tick != Tick(u64::MAX) {
-                    return Err(SpatialError::InvalidField);
-                }
-            }
-        }
-        match restart_policy {
-            EqsRestartPolicy::RestartOnChange { max_restarts } if restarts_used > max_restarts => {
-                return Err(SpatialError::InvalidField);
-            }
-            EqsRestartPolicy::FailOnChange if restarts_used != 0 => {
-                return Err(SpatialError::InvalidField);
-            }
-            _ => {}
-        }
         dst.slots[slot_idx] = EqsSlotState {
             active: true,
             id,
@@ -1031,6 +979,7 @@ pub fn decode_eqs_checkpoint_into(
             deadline,
             completed_at_tick,
         };
+        dst.slots[slot_idx].validate(max_top_k)?;
         let base = slot_idx * max_top_k;
         for k in 0..usize::from(top_k_len) {
             let item = EqsResult {
@@ -1054,6 +1003,7 @@ pub fn decode_eqs_checkpoint_into(
     r.ensure_eof()?;
 
     dst.next_query_id = next_query_id;
+    dst.round_robin_after_id = round_robin_after_id;
     dst.canonical_digest = canonical_digest;
     dst.capture_gen = dst.capture_gen.wrapping_add(1).max(1);
     dst.valid = true;

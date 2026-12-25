@@ -32,6 +32,13 @@ pub struct EngagementSlot {
     pub sector: u16,
 }
 
+fn validate_reservation_action(action: &ActionDef) -> Result<(), SpatialError> {
+    if !action.targeted || action.quota_pool.is_none() || action.quota_lease_ticks.0 == 0 {
+        return Err(SpatialError::InvalidField);
+    }
+    Ok(())
+}
+
 /// Build an ordinary core [ActionProposal] claiming an exclusive reservation `SlotId`.
 ///
 /// The proposal enters `krisix::Kernel::push_external_proposal` so Core's single-commit
@@ -44,11 +51,8 @@ pub fn build_slot_reservation_proposal(
     utility: UtilityValue,
     is_incumbent: bool,
 ) -> Result<ActionProposal, SpatialError> {
-    if !action_def.targeted
-        || action_def.quota_pool.is_none()
-        || action_def.quota_lease_ticks.0 == 0
-        || utility == UtilityValue::ZERO
-    {
+    validate_reservation_action(action_def)?;
+    if utility == UtilityValue::ZERO {
         return Err(SpatialError::InvalidField);
     }
     Ok(ActionProposal {
@@ -82,6 +86,7 @@ pub fn propose_reservation_from_eqs(
     is_incumbent: impl Fn(SlotId) -> bool,
     mut is_still_valid: impl FnMut(TargetKey) -> bool,
 ) -> Result<Option<ActionProposal>, SpatialError> {
+    validate_reservation_action(action_def)?;
     let Some(state) = pool.query_state(query_id) else {
         return Ok(None);
     };

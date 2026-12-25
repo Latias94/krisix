@@ -96,7 +96,12 @@ extern crate alloc;
 
 mod buf;
 
-use krisix::{identity::TargetKey, score::UtilityValue, wire::WireError};
+use krisix::{
+    identity::{CellKey, TargetKey},
+    score::UtilityValue,
+    snapshot::CanonicalHasher,
+    wire::WireError,
+};
 
 /// Logical version of the committed field.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -206,3 +211,39 @@ pub mod prelude {
         reservation::{build_slot_reservation_proposal, propose_reservation_from_eqs},
     };
 }
+
+// Local transaction identity never enters logical state or wire data.
+fn next_instance_id() -> u64 {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+fn hash_cell_key(c: CellKey, h: &mut CanonicalHasher) {
+    h.update(&c.chunk_x.to_le_bytes());
+    h.update(&c.chunk_y.to_le_bytes());
+    h.update(&c.floor.to_le_bytes());
+    h.update(&c.local_x.to_le_bytes());
+    h.update(&c.local_y.to_le_bytes());
+}
+
+fn hash_target_key(tk: TargetKey, h: &mut CanonicalHasher) {
+    match tk {
+        TargetKey::None => h.update(&[0]),
+        TargetKey::Entity(id) => {
+            h.update(&[1]);
+            h.update(&id.to_le_bytes());
+        }
+        TargetKey::Cell(c) => {
+            h.update(&[2]);
+            hash_cell_key(c, h);
+        }
+        TargetKey::Slot(s) => {
+            h.update(&[3]);
+            h.update(&s.0.to_le_bytes());
+        }
+    }
+}
+
+#[cfg(all(test, feature = "alloc"))]
+mod tests;

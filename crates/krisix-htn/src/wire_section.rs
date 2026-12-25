@@ -3,7 +3,6 @@
 //!
 //! All encoding and checkpoint decoding paths are `#![no_std]` and zero-allocation.
 
-#[cfg(feature = "alloc")]
 use alloc::vec::Vec;
 
 use krisix::{
@@ -13,14 +12,12 @@ use krisix::{
     wire::WireError,
 };
 
-#[cfg(feature = "alloc")]
 use crate::{
-    EffectType, FactKind,
-    domain::{DomainSpec, FactDef, FactEffect, MethodDef},
-};
-use crate::{
-    FactKey, FactValue, HtnError, PlanOutcome, PlannerLimits,
-    domain::{CompiledDomain, FactCondition, FactEffectOp, TaskDef, TaskId},
+    EffectType, FactKey, FactKind, FactValue, HtnError, PlanOutcome, PlannerLimits,
+    domain::{
+        CompiledDomain, DomainSpec, FactCondition, FactDef, FactEffect, FactEffectOp, MethodDef,
+        TaskDef, TaskId,
+    },
     planner::{HtnSnapshot, PlanStep, SearchFrame, StackTask, UndoEntry},
 };
 
@@ -373,7 +370,6 @@ pub fn encode_domain_payload(
 }
 
 /// Decode, validate, and bind an owned [CompiledDomain] from a `SectionKind::HTN_DOMAIN` payload.
-#[cfg(feature = "alloc")]
 pub fn decode_domain_payload_owned(payload: &[u8]) -> Result<CompiledDomain<'static>, HtnError> {
     let mut r = ByteReader::new(payload);
     let expected_hash = r.take::<32>()?;
@@ -565,6 +561,7 @@ fn write_htn_checkpoint(snap: &HtnSnapshot<'_>, w: &mut ByteWriter<'_>) -> Resul
         w.u32(to_u32(snap.active_cursor)?)?;
         w.bool(snap.active_is_paused)?;
         w.bool(snap.active_step_in_flight)?;
+        w.bool(snap.active_invalidated_awaiting_settlement)?;
         for s in &snap.active_plan[..snap.active_plan_len] {
             w.plan_step(*s)?;
         }
@@ -694,6 +691,9 @@ pub fn decode_htn_checkpoint_into(
         max_undo_entries: r.u32()?,
     };
     limits.validate()?;
+    if domain_hash != dst.domain_hash {
+        return Err(HtnError::InvalidDomain);
+    }
     if limits != dst.limits {
         return Err(HtnError::InvalidLimits);
     }
@@ -715,6 +715,7 @@ pub fn decode_htn_checkpoint_into(
     let mut active_cursor = 0usize;
     let mut active_is_paused = false;
     let mut active_step_in_flight = false;
+    let mut active_invalidated_awaiting_settlement = false;
     let mut active_mtr_len = 0usize;
     let mut active_pause_tail_len = 0usize;
     if has_active_plan {
@@ -725,6 +726,7 @@ pub fn decode_htn_checkpoint_into(
             usize::try_from(r.u32()?).map_err(|_| HtnError::Wire(WireError::Overflow))?;
         active_is_paused = r.bool()?;
         active_step_in_flight = r.bool()?;
+        active_invalidated_awaiting_settlement = r.bool()?;
         if active_plan_len > dst.active_plan.len() {
             return Err(HtnError::InvalidLimits);
         }
@@ -922,7 +924,9 @@ pub fn decode_htn_checkpoint_into(
     dst.active_is_paused = active_is_paused;
     dst.active_pause_tail_len = active_pause_tail_len;
     dst.active_step_in_flight = active_step_in_flight;
+    dst.active_invalidated_awaiting_settlement = active_invalidated_awaiting_settlement;
     dst.last_outcome = last_outcome;
+    dst.validate_structure()?;
     dst.capture_gen = dst.capture_gen.wrapping_add(1).max(1);
     dst.valid = true;
     Ok(())
