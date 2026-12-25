@@ -125,7 +125,7 @@ pub enum WireError {
     DuplicateKind,
     /// Kind order is descending.
     Unsorted,
-    /// Payload starts before the end of the directory or previous payload.
+    /// Payload does not immediately follow the directory or previous payload.
     Overlap,
     /// No decoder for a required kind and version.
     UnknownRequired(SectionKind),
@@ -241,7 +241,7 @@ impl<'a> EnvelopeView<'a> {
             if e.length > limits.max_section_bytes {
                 return Err(WireError::LimitExceeded);
             }
-            if e.offset < cursor {
+            if e.offset != cursor {
                 return Err(WireError::Overlap);
             }
             cursor = e.offset.checked_add(e.length).ok_or(WireError::Overflow)?;
@@ -259,6 +259,9 @@ impl<'a> EnvelopeView<'a> {
                     return Err(WireError::UnknownRequired(e.kind));
                 }
             }
+        }
+        if cursor != bytes.len() as u64 {
+            return Err(WireError::OutOfBounds);
         }
         Ok(Self {
             bytes,

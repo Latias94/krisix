@@ -18,7 +18,7 @@ pub(crate) const NOT_IN_HEAP: u32 = u32::MAX;
 ///                    + max_expiring_leases
 ///                    + max_extension_mandatory
 /// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MandatoryLimits {
     /// Maximum simultaneous pending feedback records admitted in one tick.
     pub max_feedback: u32,

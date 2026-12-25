@@ -3,9 +3,7 @@
 use crate::{
     buf::RoBuf,
     error::KrisixError,
-    identity::{
-        ActionId, CellKey, ChannelId, InputKey, PoolId, ProbeKind, ScopeId, SlotId, TargetKey,
-    },
+    identity::{ActionId, ChannelId, InputKey, PoolId, ProbeKind, ScopeId, TargetKey},
     intent::{ResourceMask, UnhandledCompletionPolicy},
     score::{NormalizedScore, UtilityValue},
     snapshot::CanonicalHasher,
@@ -99,37 +97,8 @@ impl SlotValue {
             }
             Self::Target(t) => {
                 h.update(&[3]);
-                hash_target(t, h);
+                h.update_target_key(t);
             }
-        }
-    }
-}
-
-/// Feed canonical encoding of a [TargetKey] into a [CanonicalHasher].
-pub(crate) fn hash_target(target: TargetKey, h: &mut CanonicalHasher) {
-    match target {
-        TargetKey::None => h.update(&[0]),
-        TargetKey::Entity(id) => {
-            h.update(&[1]);
-            h.update(&id.to_le_bytes());
-        }
-        TargetKey::Cell(CellKey {
-            chunk_x,
-            chunk_y,
-            floor,
-            local_x,
-            local_y,
-        }) => {
-            h.update(&[2]);
-            h.update(&chunk_x.to_le_bytes());
-            h.update(&chunk_y.to_le_bytes());
-            h.update(&floor.to_le_bytes());
-            h.update(&local_x.to_le_bytes());
-            h.update(&local_y.to_le_bytes());
-        }
-        TargetKey::Slot(SlotId(id)) => {
-            h.update(&[3]);
-            h.update(&id.to_le_bytes());
         }
     }
 }
@@ -697,7 +666,8 @@ fn validate_spec(spec: &BrainSpec<'_>) -> Result<(), KrisixError> {
     if usize::from(spec.root_scope.0) >= spec.scopes.len() {
         return Err(KrisixError::InvalidBrain);
     }
-    if spec.scopes.len() > usize::from(u16::MAX)
+    if spec.transitions.len() > u32::MAX as usize
+        || spec.scopes.len() > usize::from(u16::MAX)
         || spec.actions.len() > usize::from(u16::MAX)
         || spec.quota_pools.len() > usize::from(u16::MAX)
         || spec.transient_slots.len() > usize::from(u16::MAX)
@@ -901,63 +871,89 @@ fn validate_spec(spec: &BrainSpec<'_>) -> Result<(), KrisixError> {
     Ok(())
 }
 
-/// Resolve the highest-priority effective `Always` transition for `scope_id`,
-/// including transitions inherited from ancestor scopes (`cmp_transition`).
-fn winning_effective_always(spec: &BrainSpec<'_>, scope_id: ScopeId) -> Option<ScopeId> {
-    let mut best: Option<(TransitionDef, u16)> = None;
-    let mut cursor = Some(scope_id);
-    while let Some(sid) = cursor {
-        let scope = &spec.scopes[usize::from(sid.0)];
-        let trs = scope.transitions.slice(spec.transitions)?;
-        for &tr in trs {
-            if !matches!(tr.trigger, TransitionTrigger::Always) {
+/// Find the winning direct edge using the same order as runtime selection.
+fn direct_always(transitions: &[TransitionDef]) -> Option<usize> {
+    transitions
+        .iter()
+        .enumerate()
+        .filter(|(_, tr)| matches!(tr.trigger, TransitionTrigger::Always))
+        .max_by(|(_, a), (_, b)| crate::state::cmp_transition(a, 0, b, 0))
+        .map(|(offset, _)| offset)
+}
+
+/// Validate the effective successor graph, including inherited edges, in O(N + T).
+/// Scope IDs span at most 64 groups of 1024. Cache the winner of every list
+/// longer than T / 1024. The validated lists are disjoint, so they fit, and
+/// even N uncached lookups inspect at most 64T entries per depth and hop.
+/// Both hierarchy depth and staged hops have fixed bounds.
+fn check_always_acyclic(spec: &BrainSpec<'_>) -> Result<(), KrisixError> {
+    use crate::{
+        pipeline::MAX_STAGED_TRANSITIONS_PER_TICK,
+        state::{bitset_get, bitset_set, cmp_transition},
+    };
+    const CACHE_SIZE: usize = 1024;
+    let mut verified_acyclic = [0u64; 1024];
+    let mut has_direct_always = [0u64; 1024];
+    let mut owners = [(ScopeId(0), 0u16); CACHE_SIZE];
+    let mut count = 0;
+    let threshold = spec.transitions.len() / CACHE_SIZE;
+    for scope in spec.scopes {
+        let list = scope
+            .transitions
+            .slice(spec.transitions)
+            .ok_or(KrisixError::InvalidBrain)?;
+        if let Some(offset) = direct_always(list) {
+            bitset_set(&mut has_direct_always, usize::from(scope.id.0), true);
+            if list.len() > threshold {
+                owners[count] = (scope.id, offset as u16);
+                count += 1;
+            }
+        }
+    }
+    let successor = |start: ScopeId| {
+        let mut best: Option<(&TransitionDef, u16)> = None;
+        let mut cursor = Some(start);
+        while let Some(id) = cursor {
+            let index = usize::from(id.0);
+            let scope = &spec.scopes[index];
+            cursor = scope.parent;
+            if !bitset_get(&has_direct_always, index) {
                 continue;
             }
-            let replace = match best {
-                None => true,
-                Some((prev, prev_depth)) => {
-                    crate::state::cmp_transition(&tr, scope.depth, &prev, prev_depth)
-                        == core::cmp::Ordering::Greater
-                }
+            let list = scope.transitions.slice(spec.transitions)?;
+            let offset = if list.len() > threshold {
+                let pos = owners[..count]
+                    .binary_search_by_key(&id, |entry| entry.0)
+                    .ok()?;
+                usize::from(owners[pos].1)
+            } else {
+                direct_always(list)?
             };
-            if replace {
+            let tr = &list[offset];
+            if best.is_none_or(|(prev, depth)| cmp_transition(tr, scope.depth, prev, depth).is_gt())
+            {
                 best = Some((tr, scope.depth));
             }
         }
-        cursor = scope.parent;
-    }
-    best.map(|(tr, _)| tr.to)
-}
-
-/// Check that unconditional `Always` transitions (including ancestor inheritance) are acyclic
-/// in polynomial `O(N * MAX_SCOPE_DEPTH)` time and `O(1)` stack memory via Floyd's algorithm.
-fn check_always_acyclic(spec: &BrainSpec<'_>) -> Result<(), KrisixError> {
-    let n = spec.scopes.len();
-    for start in 0..n {
-        let start_id = ScopeId(start as u16);
-        let Some(first) = winning_effective_always(spec, start_id) else {
+        best.map(|(tr, _)| tr.to)
+    };
+    for scope in spec.scopes {
+        if bitset_get(&verified_acyclic, usize::from(scope.id.0)) {
             continue;
-        };
-        if first == start_id {
-            return Err(KrisixError::InvalidBrain);
         }
-        // Floyd tortoise-and-hare over the deterministic winning effective Always map.
-        let mut slow = start_id;
-        let mut fast = start_id;
-        let mut hops = 0usize;
-        while let Some(next_slow) = winning_effective_always(spec, slow) {
-            slow = next_slow;
-            let Some(fast_1) = winning_effective_always(spec, fast) else {
+        // A verified suffix still counts against a new prefix's hop budget.
+        // Every cycle necessarily exceeds the bound, even a cycle inherited
+        // from a parent that targets a descendant.
+        let mut current = scope.id;
+        for hops in 0..=MAX_STAGED_TRANSITIONS_PER_TICK {
+            bitset_set(&mut verified_acyclic, usize::from(current.0), true);
+            let Some(next) = successor(current) else {
                 break;
             };
-            let Some(fast_2) = winning_effective_always(spec, fast_1) else {
-                break;
-            };
-            fast = fast_2;
-            hops += 1;
-            if slow == fast || hops > n {
+            if hops == MAX_STAGED_TRANSITIONS_PER_TICK {
                 return Err(KrisixError::InvalidBrain);
             }
+            current = next;
         }
     }
     Ok(())

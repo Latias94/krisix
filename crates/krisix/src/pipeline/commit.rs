@@ -1,0 +1,695 @@
+use super::*;
+
+impl<'b, 's> Kernel<'b, 's> {
+    /// Stages 5 & 6 (Infallible Publish phase of ADR-0007): installs all prepared state,
+    /// updates deadline heaps, consumes frozen pending prefixes, flushes ordered traces, and
+    /// exposes pure-data intents and canonical digest.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `prepared` is stale (does not match the latest `plan_tick` and `prepare_commit`)
+    /// or if `digests` is `Some(_)` when `plan_tick` was invoked with `digests: None`.
+    pub fn publish_commit<T: TraceSink + ?Sized>(
+        &mut self,
+        prepared: PreparedCommit,
+        batches: &[BatchOutput<'_>],
+        trace: &mut T,
+        mut digests: Option<&mut StageDigestBuffer<'_>>,
+    ) -> TickCommitReport {
+        self.validate_prepared_commit(&prepared)
+            .expect("stale PreparedCommit passed to publish_commit");
+        let stamp = prepared.plan_gen;
+        let prep_gen = prepared.prepare_gen;
+        let tick = prepared.tick;
+        let num_ch = self.brain.num_channels();
+        let tr_stride = self.brain.transient_slots().len();
+        let pe_stride = self.brain.persistent_slots().len();
+
+        if let Some(ref mut db) = digests {
+            assert!(
+                prepared.has_stage_digests,
+                "pass Some(&mut StageDigestBuffer) to plan_tick before requesting stage digests in publish_commit"
+            );
+            db.push(StageDigestEntry {
+                step_index: tick.0,
+                stage_id: StageId::FreezeValidate,
+                digest: prepared.stage0_digest,
+            });
+            db.push(StageDigestEntry {
+                step_index: tick.0,
+                stage_id: StageId::MandatoryInvalidations,
+                digest: prepared.stage1_digest,
+            });
+            db.push(StageDigestEntry {
+                step_index: tick.0,
+                stage_id: StageId::ReadOnlyProposals,
+                digest: prepared.stage2_digest,
+            });
+            db.push(StageDigestEntry {
+                step_index: tick.0,
+                stage_id: StageId::ChannelAndResourceArbitration,
+                digest: prepared.stage3_digest,
+            });
+            db.push(StageDigestEntry {
+                step_index: tick.0,
+                stage_id: StageId::GlobalQuotaArbitration,
+                digest: prepared.stage4_digest,
+            });
+        }
+
+        self.committed_events_len = 0;
+
+        // 1. Release leases expired/invalidated in Stage 1 or released in Stage 3/4.
+        let mut idx = 0usize;
+        while idx < self.live_leases {
+            let slot = self.active_lease_slots[idx] as usize;
+            if self.stage1_lease_released_gen[slot] == stamp
+                || (self.prepare_lease_released_gen[slot] >> 1) == prep_gen
+            {
+                self.release_lease_slot(slot as u32);
+                // `release_lease_slot` compacts `active_lease_slots`, so re-check `idx`.
+            } else {
+                idx += 1;
+            }
+        }
+
+        // 2. Apply Stage 1 exits, scope transitions, per-activation slot writes, wakeups,
+        //    and optional tick stamps in canonical `AgentId ASC` order (`O(W)` — zero sleeper scan!).
+        for wi_i in 0..self.staged_work_len {
+            let wi = self.work_list[wi_i];
+            let dense = wi.agent_idx.0 as usize;
+            let ov = self.staged_overrides[dense];
+            if ov.stamp != stamp {
+                continue;
+            }
+            if ov.woken_mandatory && self.agents[dense].sleeping {
+                self.agents[dense].sleeping = false;
+                bitset_set(&mut self.sleep_bits, dense, false);
+            }
+            if ov.selected_optional {
+                self.agents[dense].last_optional_tick = tick.0;
+            }
+
+            // Publish Stage 1 channel exits in ascending ChannelId order.
+            for c in 0..num_ch {
+                if (ov.exited_channel_mask & (1u32 << c)) != 0 {
+                    let ch = ChannelId(c);
+                    let flat = self.channel_flat_index(dense, ch);
+                    if let Some(exec) = self.channels[flat].take() {
+                        self.exec_heap.remove(
+                            &mut self.exec_heap_nodes,
+                            &mut self.exec_heap_pos,
+                            flat as u32,
+                        );
+                        self.release_lease_if_matching(exec.lease_slot, exec.lease_id);
+                        self.start_cooldown(dense, exec.action, tick);
+                        self.push_committed_event(IntentEvent::Exit(
+                            exec.feedback_key(wi.agent_id, ch),
+                            ov.exit_reasons[usize::from(c)],
+                        ));
+                    }
+                }
+            }
+
+            // Apply staged scope transition(s), stamping each transition's transient writes with
+            // its OWN activation so a subsequent transition invalidates earlier transient writes.
+            if ov.scope_changed {
+                self.agents[dense].active_scope = ov.new_scope;
+                self.agents[dense].activation_id = ov.new_activation;
+                for &(tr_idx, tr_act) in
+                    &ov.applied_transitions[..usize::from(ov.applied_transition_len)]
+                {
+                    if let Some(tr) = self.brain.transitions().get(tr_idx as usize)
+                        && let Some(writes) = tr.slot_writes.slice(self.brain.slot_writes())
+                    {
+                        let t_slice =
+                            &mut self.transient_slots[dense * tr_stride..(dense + 1) * tr_stride];
+                        let p_slice =
+                            &mut self.persistent_slots[dense * pe_stride..(dense + 1) * pe_stride];
+                        for &w in writes {
+                            let _ = apply_slot_write(self.brain, tr_act, t_slice, p_slice, w);
+                        }
+                    }
+                }
+            }
+        }
+        self.next_activation_id = self.staged_next_activation_id;
+
+        // 3. Apply Stage 3 & Stage 4 outcomes in canonical `(AgentId ASC, ChannelId ASC)` order
+        //    using a two-phase per-agent commit: exit the union of all preempted old channels
+        //    ONCE before installing any newly accepted executions (prevents cross-channel
+        //    preemption from taking a newly installed channel on the same tick).
+        let win_len = self.staged_local_winners_len;
+        let mut max_assigned_lease_id = self.next_lease_id;
+        let mut wi = 0usize;
+
+        while wi < win_len {
+            let agent = self.local_winners[wi].proposal.agent;
+            let dense = self.local_winners[wi].agent_idx.0 as usize;
+            let mut agent_end = wi + 1;
+            while agent_end < win_len && self.local_winners[agent_end].proposal.agent == agent {
+                agent_end += 1;
+            }
+            let agent_events_start = self.committed_events_len;
+
+            // Phase 3A: Exit the union of preempted old channels once in `ChannelId ASC` order.
+            let mut preempt_union = 0u32;
+            for k in wi..agent_end {
+                let w = self.local_winners[k];
+                if w.accepted() && !w.is_same_pair_renewal {
+                    preempt_union |= w.preempted_mask;
+                }
+            }
+            if preempt_union != 0 {
+                for c in 0..num_ch {
+                    if (preempt_union & (1u32 << c)) != 0 {
+                        let ch = ChannelId(c);
+                        let flat = self.channel_flat_index(dense, ch);
+                        if let Some(old_exec) = self.channels[flat].take() {
+                            self.exec_heap.remove(
+                                &mut self.exec_heap_nodes,
+                                &mut self.exec_heap_pos,
+                                flat as u32,
+                            );
+                            self.release_lease_if_matching(old_exec.lease_slot, old_exec.lease_id);
+                            self.start_cooldown(dense, old_exec.action, tick);
+                            self.push_committed_event(IntentEvent::Exit(
+                                old_exec.feedback_key(agent, ch),
+                                ExitReason::Preempted,
+                            ));
+                        }
+                    }
+                }
+            }
+
+            self.update_waiting_ages(dense, wi..agent_end);
+            // Phase 3B: Renew leases and install accepted executions.
+            for k in wi..agent_end {
+                let w = self.local_winners[k];
+                let prop = w.proposal;
+
+                if !w.accepted() {
+                    continue;
+                }
+
+                if w.is_same_pair_renewal {
+                    if w.assigned_lease_slot != NO_LEASE_SLOT {
+                        let lslot = w.assigned_lease_slot as usize;
+                        debug_assert!(
+                            self.leases[lslot].active
+                                && self.leases[lslot].lease_id == w.assigned_lease_id
+                        );
+                        // Idempotent renewal of existing lease.
+                        self.leases[lslot].expires_at = w.assigned_lease_expires;
+                        let _ = self.lease_heap.upsert(
+                            &mut self.lease_heap_nodes,
+                            &mut self.lease_heap_pos,
+                            DeadlineEntry {
+                                deadline: w.assigned_lease_expires,
+                                handle: w.assigned_lease_slot,
+                                generation: self.leases[lslot].lease_id,
+                            },
+                        );
+                    }
+                    continue;
+                }
+
+                // Start the new execution with a fresh monotonic ExecutionId.
+                let exec_id = ExecutionId(self.next_execution_id);
+                self.next_execution_id += 1;
+                let agent_hdr = self.agents[dense];
+                let action_def = &self.brain.actions()[usize::from(prop.action.0)];
+                let commit_until = tick
+                    .checked_add(action_def.min_commit_ticks)
+                    .unwrap_or(Tick(u64::MAX));
+                let deadline = action_def
+                    .max_duration_ticks
+                    .and_then(|d| tick.checked_add(d));
+
+                let new_exec = ActiveExecution {
+                    execution_id: exec_id,
+                    activation_id: agent_hdr.activation_id,
+                    action: prop.action,
+                    target: prop.target,
+                    resources: prop.resources,
+                    priority: prop.priority,
+                    started_tick: tick,
+                    commit_until,
+                    deadline,
+                    lease_slot: w.assigned_lease_slot,
+                    lease_id: w.assigned_lease_id,
+                };
+
+                let flat = self.channel_flat_index(dense, prop.channel);
+                self.channels[flat] = Some(new_exec);
+                if let Some(dl) = deadline {
+                    let _ = self.exec_heap.upsert(
+                        &mut self.exec_heap_nodes,
+                        &mut self.exec_heap_pos,
+                        DeadlineEntry {
+                            deadline: dl,
+                            handle: flat as u32,
+                            generation: exec_id.0,
+                        },
+                    );
+                }
+
+                // Install newly granted global quota lease if any.
+                if w.assigned_lease_slot != NO_LEASE_SLOT {
+                    let pool_id = prop.quota_pool.unwrap();
+                    let pool_def = &self.brain.quota_pools()[usize::from(pool_id.0)];
+                    let key =
+                        lease_key_for_proposal(pool_id, pool_def.keyed_by_target_slot, prop.target)
+                            .unwrap();
+                    self.install_lease_slot(
+                        w.assigned_lease_slot,
+                        LeaseRecord {
+                            lease_id: w.assigned_lease_id,
+                            key,
+                            owner: new_exec.feedback_key(prop.agent, prop.channel),
+                            expires_at: w.assigned_lease_expires,
+                            active: true,
+                        },
+                    );
+                    if w.assigned_lease_id >= max_assigned_lease_id {
+                        max_assigned_lease_id = w.assigned_lease_id.saturating_add(1);
+                    }
+                }
+
+                // Compute deterministic `EffectDelivery` scanning only this agent's events (`O(1)`).
+                let delivery = match action_def.delivery {
+                    ActionDeliveryPolicy::Continuous => EffectDelivery::Continuous,
+                    ActionDeliveryPolicy::DeferredUntilSettlement => {
+                        EffectDelivery::DeferredUntilSettlement
+                    }
+                    ActionDeliveryPolicy::DeduplicatedEdge => {
+                        let ordinal = self.count_prior_matching_enter_edges(
+                            agent_events_start,
+                            prop.agent,
+                            prop.action,
+                            prop.target,
+                        );
+                        EffectDelivery::DeduplicatedEdge {
+                            effect_id: EffectId::from_edge(
+                                tick,
+                                prop.agent,
+                                agent_hdr.active_scope,
+                                prop.action,
+                                prop.target,
+                                ordinal,
+                            ),
+                        }
+                    }
+                };
+                self.push_committed_event(IntentEvent::Enter(
+                    new_exec.intent_slot(prop.agent, prop.channel),
+                    delivery,
+                ));
+            }
+            wi = agent_end;
+        }
+        self.next_lease_id = max_assigned_lease_id;
+
+        // 4. Consume ONLY the frozen prefix of each pending queue, preserving any async host
+        //    inputs pushed after `plan_tick` / `prepare_commit` for the next tick.
+        let taken_fb = self.frozen_feedback_len.min(self.pending_feedback_len);
+        self.pending_feedback
+            .copy_within(taken_fb..self.pending_feedback_len, 0);
+        self.pending_feedback_len -= taken_fb;
+
+        let taken_ev = self.frozen_events_len.min(self.pending_events_len);
+        self.pending_events
+            .copy_within(taken_ev..self.pending_events_len, 0);
+        self.pending_events_len -= taken_ev;
+
+        let taken_inv = self
+            .frozen_invalidations_len
+            .min(self.pending_invalidations_len);
+        self.pending_invalidations
+            .copy_within(taken_inv..self.pending_invalidations_len, 0);
+        self.pending_invalidations_len -= taken_inv;
+
+        let taken_em = self
+            .frozen_ext_mandatory_len
+            .min(self.pending_ext_mandatory_len);
+        self.pending_ext_mandatory
+            .copy_within(taken_em..self.pending_ext_mandatory_len, 0);
+        self.pending_ext_mandatory_len -= taken_em;
+
+        let taken_ep = self
+            .frozen_external_proposals_len
+            .min(self.pending_external_proposals_len);
+        self.pending_external_proposals
+            .copy_within(taken_ep..self.pending_external_proposals_len, 0);
+        self.pending_external_proposals_len -= taken_ep;
+
+        self.frozen_feedback_len = 0;
+        self.frozen_events_len = 0;
+        self.frozen_invalidations_len = 0;
+        self.frozen_ext_mandatory_len = 0;
+        self.frozen_external_proposals_len = 0;
+        self.planned_tick = None;
+        self.min_next_tick = Tick(tick.0 + 1);
+
+        // 5. Stage 6: Incrementally maintain pure-data active IntentSlots in canonical
+        //    `(AgentId ASC, ChannelId ASC)` in `O(active_slots + W_accepted)` steady state.
+        let mut kept_len = 0usize;
+        let mut id_cursor = 0usize;
+        for i in 0..self.committed_slots_len {
+            let prev = self.committed_slots[i];
+            if let Some(idx) = id_map_find_monotonic(
+                &self.id_map[..self.live_agents],
+                &mut id_cursor,
+                prev.key.agent,
+            ) {
+                let flat = self.channel_flat_index(idx.0 as usize, prev.key.channel);
+                if let Some(exec) = self.channels[flat] {
+                    self.committed_slots[kept_len] =
+                        exec.intent_slot(prev.key.agent, prev.key.channel);
+                    kept_len += 1;
+                }
+            }
+        }
+        let mut total_slots = kept_len;
+        let mut kept_cursor = 0usize;
+        for i in 0..self.staged_local_winners_len {
+            let w = self.local_winners[i];
+            if !w.accepted() || w.is_same_pair_renewal {
+                continue;
+            }
+            let key = (w.proposal.agent, w.proposal.channel);
+            let mut found = false;
+            if kept_cursor < kept_len {
+                let ck = (
+                    self.committed_slots[kept_cursor].key.agent,
+                    self.committed_slots[kept_cursor].key.channel,
+                );
+                if ck == key {
+                    found = true;
+                    kept_cursor += 1;
+                } else if ck < key {
+                    let next = kept_cursor + 1;
+                    if next < kept_len {
+                        let nk = (
+                            self.committed_slots[next].key.agent,
+                            self.committed_slots[next].key.channel,
+                        );
+                        if nk == key {
+                            found = true;
+                            kept_cursor = next + 1;
+                        } else if nk < key {
+                            match self.committed_slots[next + 1..kept_len]
+                                .binary_search_by_key(&key, |s| (s.key.agent, s.key.channel))
+                            {
+                                Ok(rel) => {
+                                    found = true;
+                                    kept_cursor = next + 1 + rel + 1;
+                                }
+                                Err(rel) => {
+                                    kept_cursor = next + 1 + rel;
+                                }
+                            }
+                        } else {
+                            kept_cursor = next;
+                        }
+                    } else {
+                        kept_cursor = kept_len;
+                    }
+                }
+            }
+            if !found {
+                let dense = w.agent_idx.0 as usize;
+                let flat = self.channel_flat_index(dense, w.proposal.channel);
+                if let Some(exec) = self.channels[flat] {
+                    self.committed_slots[total_slots] =
+                        exec.intent_slot(w.proposal.agent, w.proposal.channel);
+                    total_slots += 1;
+                }
+            }
+        }
+        if total_slots > kept_len
+            && !self.committed_slots[..total_slots]
+                .is_sorted_by_key(|s| (s.key.agent, s.key.channel))
+        {
+            self.committed_slots[..total_slots]
+                .sort_unstable_by_key(|s| (s.key.agent, s.key.channel));
+        }
+        self.committed_slots_len = total_slots;
+
+        // 6. Flush observational worker traces in canonical order ONLY when enabled (`TraceOff == On`).
+        if trace.is_enabled() {
+            for wi in &self.work_list[..self.staged_work_len] {
+                trace.record(TraceEvent {
+                    tick,
+                    agent: wi.agent_id,
+                    stage_id: StageId::MandatoryInvalidations,
+                });
+            }
+            let mut tlen = 0usize;
+            for batch in batches {
+                if !batch.completed
+                    || batch.instance_id != self.instance_id
+                    || batch.plan_gen != stamp
+                {
+                    continue;
+                }
+                for i in 0..batch.trace_len {
+                    if tlen < self.trace_scratch.len() {
+                        self.trace_scratch[tlen] = batch.traces[i];
+                        tlen += 1;
+                    }
+                }
+            }
+            self.trace_scratch[..tlen].sort_unstable_by(|a, b| {
+                a.0.agent
+                    .cmp(&b.0.agent)
+                    .then_with(|| a.0.stage_id.cmp(&b.0.stage_id))
+                    .then_with(|| a.1.cmp(&b.1))
+            });
+            for i in 0..tlen {
+                trace.record(self.trace_scratch[i].0);
+            }
+            for i in 0..self.staged_work_len {
+                trace.record(TraceEvent {
+                    tick,
+                    agent: self.work_list[i].agent_id,
+                    stage_id: StageId::AtomicCommit,
+                });
+            }
+        }
+
+        let final_digest = if let Some(ref mut db) = digests {
+            let d = self.canonical_digest();
+            db.push(StageDigestEntry {
+                step_index: tick.0,
+                stage_id: StageId::AtomicCommit,
+                digest: d,
+            });
+            db.push(StageDigestEntry {
+                step_index: tick.0,
+                stage_id: StageId::IntentPublication,
+                digest: self.stage6_digest(tick),
+            });
+            Some(d)
+        } else {
+            None
+        };
+
+        TickCommitReport {
+            tick,
+            mandatory_count: prepared.mandatory_count,
+            optional_count: prepared.optional_count,
+            stale_feedback_count: prepared.stale_feedback_count,
+            quotas_granted: prepared.quotas_granted,
+            quotas_denied: prepared.quotas_denied,
+            quotas_renewed: prepared.quotas_renewed,
+            event_count: self.committed_events_len,
+            canonical_digest: final_digest,
+        }
+    }
+
+    /// Convenience single-participant commit executing `prepare_commit` then `publish_commit`.
+    pub fn commit_tick<T: TraceSink + ?Sized>(
+        &mut self,
+        plan: &TickPlan,
+        batches: &[BatchOutput<'_>],
+        trace: &mut T,
+        digests: Option<&mut StageDigestBuffer<'_>>,
+    ) -> Result<TickCommitReport, KrisixError> {
+        if digests.is_some() && !plan.record_digests {
+            return Err(KrisixError::InvalidInput);
+        }
+        let prepared = self.prepare_commit(plan, batches)?;
+        Ok(self.publish_commit(prepared, batches, trace, digests))
+    }
+
+    /// Convenience serial tick (`plan_tick` -> single `run_batch` -> `commit_tick`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn tick_all<W: WorldView + ?Sized, T: TraceSink + ?Sized>(
+        &mut self,
+        world: &W,
+        tick: Tick,
+        optional_budget: u32,
+        simd_mode: SimdMode,
+        scoring_mode: ScoringMode,
+        batch_out: &mut BatchOutput<'_>,
+        trace: &mut T,
+        mut digests: Option<&mut StageDigestBuffer<'_>>,
+    ) -> Result<TickCommitReport, KrisixError> {
+        let plan = self.plan_tick(world, tick, optional_budget, trace, digests.as_deref_mut())?;
+        batch_out.clear(trace.is_enabled());
+        self.run_batch(
+            &plan,
+            0..plan.work_count,
+            world,
+            simd_mode,
+            scoring_mode,
+            batch_out,
+        )?;
+        let prepared = self.prepare_commit(&plan, core::slice::from_ref(batch_out))?;
+        Ok(self.publish_commit(prepared, core::slice::from_ref(batch_out), trace, digests))
+    }
+
+    fn start_cooldown(&mut self, dense: usize, action: ActionId, tick: Tick) {
+        let i = usize::from(action.0);
+        let cd = self.brain.actions()[i].cooldown_ticks;
+        if cd.0 > 0 {
+            self.cooldowns[dense * self.brain.actions().len() + i] =
+                Tick(tick.0.saturating_add(u64::from(cd.0)));
+        }
+    }
+
+    // Stage 4 no longer needs its occupancy table. Reuse it to group outcomes
+    // by pool, including denied proposals superseded on their own channel.
+    fn update_waiting_ages(&mut self, dense: usize, range: Range<usize>) {
+        const GRANT: u32 = 1;
+        const DENIAL: u32 = 2;
+        let mut len = 0;
+        for w in &self.local_winners[range] {
+            if let Some(pool) = w.proposal.quota_pool
+                && !w.is_same_pair_renewal
+            {
+                self.lease_occupancy_scratch[len] = (
+                    LeaseKey { pool, slot: None },
+                    if w.accepted() { GRANT } else { DENIAL },
+                );
+                len += 1;
+            }
+        }
+        let outcomes = &mut self.lease_occupancy_scratch[..len];
+        outcomes.sort_unstable_by_key(|(k, _)| k.pool);
+        for pool in outcomes.chunk_by(|a, b| a.0.pool == b.0.pool) {
+            let index = dense * self.brain.quota_pools().len() + usize::from(pool[0].0.pool.0);
+            let age = &mut self.waiting_ages[index];
+            match pool.iter().fold(0, |flags, (_, flag)| flags | flag) {
+                GRANT => *age = 0,
+                DENIAL => *age = age.saturating_add(1),
+                _ => {} // Mixed outcomes preserve the previous age.
+            }
+        }
+    }
+
+    fn install_lease_slot(&mut self, slot: u32, record: LeaseRecord) {
+        let idx = slot as usize;
+        let was_active = self.leases[idx].active;
+        let old_id = self.leases[idx].lease_id;
+        self.leases[idx] = record;
+        if was_active
+            && let Ok(pos) =
+                self.active_lease_slots[..self.live_leases].binary_search_by_key(&old_id, |&s| {
+                    if s == slot {
+                        old_id
+                    } else {
+                        self.leases[s as usize].lease_id
+                    }
+                })
+        {
+            self.active_lease_slots
+                .copy_within(pos + 1..self.live_leases, pos);
+            self.live_leases -= 1;
+        }
+        // Insert `slot` into `active_lease_slots[..live_leases]` keeping `lease_id ASC` (`O(1)`
+        // fast path since new `lease_id` is strictly larger than all active leases).
+        let insert_pos = if self.live_leases == 0
+            || self.leases[self.active_lease_slots[self.live_leases - 1] as usize].lease_id
+                < record.lease_id
+        {
+            self.live_leases
+        } else {
+            self.active_lease_slots[..self.live_leases]
+                .binary_search_by_key(&record.lease_id, |&s| self.leases[s as usize].lease_id)
+                .unwrap_or_else(|p| p)
+        };
+        self.active_lease_slots
+            .copy_within(insert_pos..self.live_leases, insert_pos + 1);
+        self.active_lease_slots[insert_pos] = slot;
+        self.live_leases += 1;
+
+        let _ = self.lease_heap.upsert(
+            &mut self.lease_heap_nodes,
+            &mut self.lease_heap_pos,
+            DeadlineEntry {
+                deadline: record.expires_at,
+                handle: slot,
+                generation: record.lease_id,
+            },
+        );
+    }
+
+    pub(super) fn release_lease_if_matching(&mut self, slot: u32, expected_lease_id: u64) {
+        if slot == NO_LEASE_SLOT {
+            return;
+        }
+        let idx = slot as usize;
+        if idx < self.leases.len()
+            && self.leases[idx].active
+            && self.leases[idx].lease_id == expected_lease_id
+        {
+            self.release_lease_slot(slot);
+        }
+    }
+
+    fn release_lease_slot(&mut self, slot: u32) {
+        let idx = slot as usize;
+        if idx < self.leases.len() && self.leases[idx].active {
+            let lid = self.leases[idx].lease_id;
+            if let Ok(pos) = self.active_lease_slots[..self.live_leases]
+                .binary_search_by_key(&lid, |&s| self.leases[s as usize].lease_id)
+            {
+                self.active_lease_slots
+                    .copy_within(pos + 1..self.live_leases, pos);
+                self.live_leases -= 1;
+            }
+            self.leases[idx].active = false;
+            self.lease_heap
+                .remove(&mut self.lease_heap_nodes, &mut self.lease_heap_pos, slot);
+        }
+    }
+
+    fn push_committed_event(&mut self, event: IntentEvent) {
+        if self.committed_events_len < self.committed_events.len() {
+            self.committed_events[self.committed_events_len] = event;
+            self.committed_events_len += 1;
+        }
+    }
+
+    fn count_prior_matching_enter_edges(
+        &self,
+        agent_events_start: usize,
+        agent: AgentId,
+        action: ActionId,
+        target: TargetKey,
+    ) -> u32 {
+        let mut count = 0u32;
+        for i in agent_events_start..self.committed_events_len {
+            if let IntentEvent::Enter(slot, _) = self.committed_events[i]
+                && slot.key.agent == agent
+                && slot.action == action
+                && slot.target == target
+            {
+                count += 1;
+            }
+        }
+        count
+    }
+}

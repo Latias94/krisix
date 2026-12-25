@@ -1,0 +1,691 @@
+use super::*;
+
+impl<'b, 's> Kernel<'b, 's> {
+    /// Stages 3 & 4 (Prepare phase of the ADR-0007 joint publication barrier):
+    /// validates all worker and external proposals, resolves per-agent channels and atomic
+    /// `ResourceMask`s, arbitrates global `QuotaPool` leases (crediting self-preempted leases),
+    /// and validates output capacities.
+    ///
+    /// Retryable on failure: uses an isolated `prepare_gen` so a failed `prepare_commit` (or
+    /// sibling extension failure) never corrupts Stage 1 state or committed queues.
+    pub fn prepare_commit(
+        &mut self,
+        plan: &TickPlan,
+        batches: &[BatchOutput<'_>],
+    ) -> Result<PreparedCommit, KrisixError> {
+        if self.instance_id != plan.instance_id
+            || self.planned_tick != Some(plan.tick)
+            || self.plan_gen != plan.plan_gen
+        {
+            return Err(KrisixError::InvalidInput);
+        }
+        let stamp = plan.plan_gen;
+        let tick = plan.tick;
+
+        self.advance_prepare_generation();
+
+        // Validate batch plan bindings, completion status, and exact disjoint coverage of
+        // `0..self.staged_work_len` (zero allocations, independent of worker count or order).
+        let mut covered_work = 0usize;
+        for (bi, batch) in batches.iter().enumerate() {
+            if !batch.completed
+                || batch.instance_id != self.instance_id
+                || batch.tick != tick
+                || batch.plan_gen != stamp
+                || batch.range_start > batch.range_end
+                || batch.range_end > self.staged_work_len
+            {
+                return Err(KrisixError::InvalidInput);
+            }
+            let span = batch.range_end - batch.range_start;
+            if span == 0 {
+                continue;
+            }
+            covered_work = covered_work
+                .checked_add(span)
+                .ok_or(KrisixError::InvalidInput)?;
+            for other in &batches[..bi] {
+                if other.range_start < other.range_end
+                    && batch.range_end > other.range_start
+                    && other.range_end > batch.range_start
+                {
+                    return Err(KrisixError::InvalidInput);
+                }
+            }
+        }
+        if covered_work != self.staged_work_len {
+            return Err(KrisixError::InvalidInput);
+        }
+
+        // Gather and validate all worker and external proposals against bound `ActionDef`.
+        // External proposals that fail *structural* validation fail the batch, whereas temporal
+        // runtime ineligibility (agent despawned, active/same-tick cooldown, or Stage 1 scope
+        // transition removing the action) cleanly declines that proposal in arbitration so one
+        // agent's cooldown or scope switch never aborts the entire simulation tick.
+        let mut merged_len = 0usize;
+        for batch in batches {
+            for i in 0..batch.proposal_len {
+                let p = batch.proposals[i];
+                self.validate_proposal_static(&p)?;
+                if merged_len >= self.merged_proposals.len() {
+                    return Err(KrisixError::CapacityExceeded);
+                }
+                self.merged_proposals[merged_len] = p;
+                merged_len += 1;
+            }
+        }
+        let ext_prop_len = self.pending_external_proposals_len;
+        for i in 0..ext_prop_len {
+            let mut p = self.pending_external_proposals[i];
+            self.validate_proposal_static(&p)?;
+            if !self.external_proposal_eligible(&mut p, tick, stamp)? {
+                continue;
+            }
+            if merged_len >= self.merged_proposals.len() {
+                return Err(KrisixError::CapacityExceeded);
+            }
+            self.merged_proposals[merged_len] = p;
+            merged_len += 1;
+        }
+
+        // Strict canonical sort independent of worker count, split boundaries, or completion order.
+        let proposals = &mut self.merged_proposals[..merged_len];
+        if !proposals
+            .is_sorted_by(|a, b| a.agent.cmp(&b.agent).then_with(|| b.cmp_local(a)).is_le())
+        {
+            proposals.sort_unstable_by(|a, b| a.agent.cmp(&b.agent).then_with(|| b.cmp_local(a)));
+        }
+
+        let stage2_digest = if plan.record_digests {
+            Self::hash_merged_proposals(tick, &self.merged_proposals[..merged_len])
+        } else {
+            [0u8; 32]
+        };
+
+        // Keep a scratch row at the same index as each sorted proposal until the
+        // final verdicts are compacted. Each retry permanently excludes at least
+        // one denied proposal, bounding retries by the number of proposals.
+        let mut cursor = 0;
+        let mut id_cursor = 0;
+        while cursor < merged_len {
+            let agent = self.merged_proposals[cursor].agent;
+            let end = self.agent_end(cursor, merged_len);
+            let idx =
+                id_map_find_monotonic(&self.id_map[..self.live_agents], &mut id_cursor, agent)
+                    .ok_or(KrisixError::InvalidInput)?;
+            for row in &mut self.local_winners[cursor..end] {
+                row.decision = Decision::Blocked;
+            }
+            self.select_local(cursor..end, idx, tick, stamp);
+            cursor = end;
+        }
+        let stage3_digest = if plan.record_digests {
+            Self::hash_local_winners(tick, &self.local_winners[..merged_len])
+        } else {
+            [0; 32]
+        };
+
+        let mut quotas_denied = 0;
+        let (quotas_granted, quotas_renewed) = loop {
+            let (granted, renewed, denied) = self.resolve_quotas(merged_len, tick, stamp)?;
+            quotas_denied += denied;
+            if denied == 0 || !self.retry_denied_agents(merged_len, tick, stamp) {
+                break (granted, renewed);
+            }
+            // New local winners can change releases and the global priority order.
+            // Rebuild occupancy from the frozen state with fresh release tags.
+            self.advance_prepare_generation();
+        };
+        let mut winners_len = 0;
+        for i in 0..merged_len {
+            let w = self.local_winners[i];
+            if w.decision != Decision::Blocked {
+                self.local_winners[winners_len] = w;
+                winners_len += 1;
+            }
+        }
+
+        // Validate execution ID overflow, deadline arithmetic, and exact upper bound on events (`O(W)`).
+        let mut new_exec_count = 0u64;
+        let mut expected_events = 0usize;
+        for i in 0..self.staged_work_len {
+            let dense = self.work_list[i].agent_idx.0 as usize;
+            let ov = &self.staged_overrides[dense];
+            if ov.stamp == stamp {
+                expected_events += ov.exited_channel_mask.count_ones() as usize;
+            }
+        }
+        // Sort winners in canonical commit order now so we can compute exact per-agent union of
+        // preempted channels without double counting and prepare Stage 4 digest deterministically.
+        let winners_slice = &mut self.local_winners[..winners_len];
+        let order = |a: &LocalWinner, b: &LocalWinner| {
+            (a.proposal.agent, a.proposal.channel, !a.accepted())
+                .cmp(&(b.proposal.agent, b.proposal.channel, !b.accepted()))
+                .then_with(|| b.proposal.cmp_local(&a.proposal))
+        };
+        if !winners_slice.is_sorted_by(|a, b| order(a, b).is_le()) {
+            winners_slice.sort_unstable_by(order);
+        }
+        let mut wi = 0usize;
+        while wi < winners_len {
+            let agent = self.local_winners[wi].proposal.agent;
+            let mut agent_preempt_union = 0u32;
+            while wi < winners_len && self.local_winners[wi].proposal.agent == agent {
+                let w = self.local_winners[wi];
+                if w.accepted() && !w.is_same_pair_renewal {
+                    let action = &self.brain.actions()[usize::from(w.proposal.action.0)];
+                    if tick.checked_add(action.min_commit_ticks).is_none() {
+                        return Err(KrisixError::InvalidInput);
+                    }
+                    if let Some(md) = action.max_duration_ticks
+                        && tick.checked_add(md).is_none()
+                    {
+                        return Err(KrisixError::InvalidInput);
+                    }
+                    agent_preempt_union |= w.preempted_mask;
+                    new_exec_count += 1;
+                    expected_events += 1;
+                }
+                wi += 1;
+            }
+            expected_events += agent_preempt_union.count_ones() as usize;
+        }
+        if self.next_execution_id.checked_add(new_exec_count).is_none() {
+            return Err(KrisixError::CapacityExceeded);
+        }
+        if expected_events > self.committed_events.len() {
+            return Err(KrisixError::CapacityExceeded);
+        }
+
+        let stage4_digest = if plan.record_digests {
+            Self::hash_stage4_verdicts(tick, &self.local_winners[..winners_len])
+        } else {
+            [0u8; 32]
+        };
+        self.staged_local_winners_len = winners_len;
+        self.frozen_external_proposals_len = ext_prop_len;
+
+        Ok(PreparedCommit {
+            tick,
+            plan_gen: stamp,
+            prepare_gen: self.prepare_gen,
+            instance_id: self.instance_id,
+            stage0_digest: plan.stage0_digest,
+            stage1_digest: plan.stage1_digest,
+            mandatory_count: self.staged_mandatory_count,
+            optional_count: self.staged_optional_count,
+            stale_feedback_count: self.staged_stale_feedback,
+            quotas_granted,
+            quotas_denied,
+            quotas_renewed,
+            expected_events,
+            has_stage_digests: plan.record_digests,
+            stage2_digest,
+            stage3_digest,
+            stage4_digest,
+        })
+    }
+
+    fn advance_prepare_generation(&mut self) {
+        // Fresh prepare generation isolates Stage 3/4 release marks from Stage 1's `plan_gen`.
+        // Keep `prepare_gen` within `1..(1 << 62)` so bit 0 encodes released-free vs reassigned.
+        self.prepare_gen = self.prepare_gen.wrapping_add(1);
+        if self.prepare_gen == 0 || self.prepare_gen >= (1u64 << 62) {
+            self.prepare_lease_released_gen.fill(0);
+            self.prepare_gen = 1;
+        }
+    }
+
+    fn agent_end(&self, start: usize, len: usize) -> usize {
+        let agent = self.merged_proposals[start].agent;
+        let mut end = start + 1;
+        while end < len && self.merged_proposals[end].agent == agent {
+            end += 1;
+        }
+        end
+    }
+
+    fn retargets_during_cooldown(
+        &self,
+        retained: Option<ActiveExecution>,
+        p: &ActionProposal,
+    ) -> bool {
+        retained.is_some_and(|e| e.action == p.action && e.target != p.target)
+            && self.brain.actions()[usize::from(p.action.0)]
+                .cooldown_ticks
+                .0
+                > 0
+    }
+
+    // Stage 3. A provisional quota claim blocks conflicting proposals for one
+    // round only. Only unconditional winners can release retained executions.
+    fn select_local(&mut self, range: Range<usize>, idx: AgentIdx, tick: Tick, stamp: u64) {
+        let dense = idx.0 as usize;
+        let ov = &self.staged_overrides[dense];
+        let exited = if ov.stamp == stamp {
+            ov.exited_channel_mask
+        } else {
+            0
+        };
+        let mut decided = 0u32;
+        let mut resources = 0u32;
+        let mut preempted = 0u32;
+        'proposal: for i in range {
+            if self.local_winners[i].decision == Decision::Denied {
+                continue;
+            }
+            self.local_winners[i].decision = Decision::Blocked;
+            let p = self.merged_proposals[i];
+            let bit = 1u32 << p.channel.0;
+            if decided & bit != 0 || resources & p.resources.0 != 0 {
+                continue;
+            }
+            let retained = if exited & bit == 0 {
+                self.channels[self.channel_flat_index(dense, p.channel)]
+            } else {
+                None
+            };
+            let renewal = retained.filter(|e| e.action == p.action && e.target == p.target);
+            let mut mask = 0;
+            if renewal.is_some() {
+                if preempted & bit != 0 {
+                    continue;
+                }
+            } else {
+                if self.retargets_during_cooldown(retained, &p)
+                    || retained.is_some_and(|e| tick < e.commit_until && p.priority <= e.priority)
+                {
+                    continue;
+                }
+                if retained.is_some() {
+                    mask = bit;
+                }
+                for c in 0..self.brain.num_channels() {
+                    let other = 1u32 << c;
+                    if (bit | exited | preempted) & other != 0 {
+                        continue;
+                    }
+                    if let Some(exec) = self.channels[self.channel_flat_index(dense, ChannelId(c))]
+                        && exec.resources.0 & p.resources.0 != 0
+                    {
+                        if p.priority <= exec.priority {
+                            continue 'proposal;
+                        }
+                        mask |= other;
+                    }
+                }
+            }
+            decided |= bit;
+            resources |= p.resources.0;
+            let decision = if p.quota_pool.is_some() {
+                Decision::Provisional
+            } else {
+                preempted |= mask;
+                Decision::Accepted
+            };
+            self.local_winners[i] = LocalWinner {
+                proposal: p,
+                agent_idx: idx,
+                preempted_mask: mask,
+                decision,
+                is_same_pair_renewal: renewal.is_some(),
+                assigned_lease_slot: renewal.map_or(NO_LEASE_SLOT, |e| e.lease_slot),
+                assigned_lease_id: renewal.map_or(0, |e| e.lease_id),
+                assigned_lease_expires: Tick(0),
+            };
+        }
+    }
+
+    fn retry_denied_agents(&mut self, len: usize, tick: Tick, stamp: u64) -> bool {
+        let mut start = 0;
+        let mut retry = false;
+        while start < len {
+            let end = self.agent_end(start, len);
+            let group = &mut self.local_winners[start..end];
+            let mut denied = None;
+            let mut blocked = false;
+            for w in group {
+                match w.decision {
+                    Decision::Provisional => {
+                        w.decision = Decision::Denied;
+                        denied = Some(w.agent_idx);
+                    }
+                    Decision::Blocked => blocked = true,
+                    _ => {}
+                }
+            }
+            if blocked && let Some(idx) = denied {
+                self.select_local(start..end, idx, tick, stamp);
+                retry = true;
+            }
+            start = end;
+        }
+        retry
+    }
+
+    fn resolve_quotas(
+        &mut self,
+        winners_len: usize,
+        tick: Tick,
+        stamp: u64,
+    ) -> Result<(u32, u32, u32), KrisixError> {
+        let prep_gen = self.prepare_gen;
+        let prep_free_tag = prep_gen << 1;
+        let prep_taken_tag = prep_free_tag | 1;
+        let num_ch = self.brain.num_channels();
+        let pools = self.brain.quota_pools();
+        let mut quota_req_len = 0;
+        for (i, w) in self.local_winners[..winners_len].iter_mut().enumerate() {
+            if matches!(w.decision, Decision::Blocked | Decision::Denied) {
+                continue;
+            }
+            let p = w.proposal;
+            let Some(pool) = p.quota_pool else {
+                continue;
+            };
+            let dense = w.agent_idx.0 as usize;
+            let pool_index = usize::from(pool.0);
+            let key =
+                lease_key_for_proposal(pool, pools[pool_index].keyed_by_target_slot, p.target)
+                    .ok_or(KrisixError::InvalidInput)?;
+            w.decision = Decision::Provisional;
+            let renew_slot = if w.is_same_pair_renewal {
+                let slot = w.assigned_lease_slot as usize;
+                if !self
+                    .leases
+                    .get(slot)
+                    .is_some_and(|l| l.active && l.lease_id == w.assigned_lease_id)
+                    || self.stage1_lease_released_gen[slot] == stamp
+                {
+                    return Err(KrisixError::InvalidInput);
+                }
+                Some(w.assigned_lease_slot)
+            } else {
+                w.assigned_lease_slot = NO_LEASE_SLOT;
+                w.assigned_lease_id = 0;
+                w.assigned_lease_expires = Tick(0);
+                None
+            };
+            self.quota_requests[quota_req_len] = StagedQuotaRequest {
+                proposal_index: i as u32,
+                agent_id: p.agent,
+                agent_idx: w.agent_idx,
+                channel: p.channel,
+                action: p.action,
+                target: p.target,
+                priority: p.priority,
+                utility: p.utility,
+                key,
+                waiting_age: self.waiting_ages[dense * pools.len() + pool_index],
+                lease_ticks: p.quota_lease_ticks,
+                renew_slot,
+            };
+            quota_req_len += 1;
+        }
+        // Stage 4: Global ordered `QuotaPool` arbitration (`O((L + Q) log(L + Q))`).
+        // Mark leases released by finalized non-quota Stage 3 preemptions using `prep_gen`.
+        if self.live_leases > 0 {
+            for i in 0..winners_len {
+                let w = self.local_winners[i];
+                if w.accepted() && w.preempted_mask != 0 {
+                    let dense = w.agent_idx.0 as usize;
+                    for c in 0..num_ch {
+                        if (w.preempted_mask & (1u32 << c)) != 0
+                            && let Some(exec) =
+                                self.channels[self.channel_flat_index(dense, ChannelId(c))]
+                            && exec.lease_slot != NO_LEASE_SLOT
+                            && self.leases[exec.lease_slot as usize].active
+                            && self.leases[exec.lease_slot as usize].lease_id == exec.lease_id
+                        {
+                            self.prepare_lease_released_gen[exec.lease_slot as usize] =
+                                prep_free_tag;
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut quotas_renewed = 0u32;
+        let mut quotas_granted = 0u32;
+        let mut quotas_denied = 0u32;
+
+        if quota_req_len > 0 {
+            // Pre-populate occupancy table with ALL surviving lease keys + ALL quota_request keys,
+            // sort and coalesce ONCE (`O((L + Q) log(L + Q))`) so Stage 4 never uses O(N^2) shifts.
+            let mut occ_len = 0usize;
+            let mut surviving_lease_count = 0usize;
+            for &slot_u32 in &self.active_lease_slots[..self.live_leases] {
+                let slot = slot_u32 as usize;
+                let lease = self.leases[slot];
+                if lease.active
+                    && self.stage1_lease_released_gen[slot] != stamp
+                    && (self.prepare_lease_released_gen[slot] >> 1) != prep_gen
+                {
+                    surviving_lease_count += 1;
+                    self.lease_occupancy_scratch[occ_len] = (lease.key, 1);
+                    occ_len += 1;
+                }
+            }
+            for i in 0..quota_req_len {
+                self.lease_occupancy_scratch[occ_len] = (self.quota_requests[i].key, 0);
+                occ_len += 1;
+            }
+            if occ_len > 1 {
+                self.lease_occupancy_scratch[..occ_len].sort_unstable_by_key(|&(k, _)| k);
+                let mut write = 0usize;
+                for read in 1..occ_len {
+                    if self.lease_occupancy_scratch[read].0 == self.lease_occupancy_scratch[write].0
+                    {
+                        self.lease_occupancy_scratch[write].1 +=
+                            self.lease_occupancy_scratch[read].1;
+                    } else {
+                        write += 1;
+                        self.lease_occupancy_scratch[write] = self.lease_occupancy_scratch[read];
+                    }
+                }
+                occ_len = write + 1;
+            }
+
+            let mut staged_lease_id = self.next_lease_id;
+            let mut free_scan_cursor = 0usize;
+
+            // First process idempotent renewals (consume zero extra capacity).
+            for i in 0..quota_req_len {
+                let req = self.quota_requests[i];
+                if let Some(slot) = req.renew_slot {
+                    let expires = tick
+                        .checked_add(req.lease_ticks)
+                        .ok_or(KrisixError::InvalidInput)?;
+                    let w = &mut self.local_winners[req.proposal_index as usize];
+                    w.decision = Decision::Accepted;
+                    w.assigned_lease_slot = slot;
+                    w.assigned_lease_id = self.leases[slot as usize].lease_id;
+                    w.assigned_lease_expires = expires;
+                    quotas_renewed += 1;
+                }
+            }
+
+            // Sort new quota requests in strict ADR-0005 arbitration order.
+            self.quota_requests[..quota_req_len]
+                .sort_unstable_by(StagedQuotaRequest::cmp_arbitration_order);
+
+            for i in 0..quota_req_len {
+                let req = self.quota_requests[i];
+                if req.renew_slot.is_some() {
+                    continue;
+                }
+                let win_idx = req.proposal_index as usize;
+                let w_preempted = self.local_winners[win_idx].preempted_mask;
+                let dense = req.agent_idx.0 as usize;
+
+                // Credit any surviving leases on channels this requester itself would preempt (fixes
+                // capacity = 1 / max_leases self-lockout and frees capacity for later requests).
+                let mut self_freed_slots = [NO_LEASE_SLOT; 32];
+                let mut self_freed_len = 0usize;
+                let mut self_freed_same_key = 0u32;
+                if w_preempted != 0 {
+                    for c in 0..num_ch {
+                        if (w_preempted & (1u32 << c)) != 0
+                            && let Some(exec) =
+                                self.channels[self.channel_flat_index(dense, ChannelId(c))]
+                            && exec.lease_slot != NO_LEASE_SLOT
+                        {
+                            let s = exec.lease_slot as usize;
+                            let lease = self.leases[s];
+                            if lease.active
+                                && lease.lease_id == exec.lease_id
+                                && self.stage1_lease_released_gen[s] != stamp
+                                && (self.prepare_lease_released_gen[s] >> 1) != prep_gen
+                            {
+                                self_freed_slots[self_freed_len] = exec.lease_slot;
+                                self_freed_len += 1;
+                                if lease.key == req.key {
+                                    self_freed_same_key += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let pool_cap = self.brain.quota_pools()[usize::from(req.key.pool.0)].capacity;
+                let occ_pos = self.lease_occupancy_scratch[..occ_len]
+                    .binary_search_by_key(&req.key, |e| e.0)
+                    .expect("all request keys pre-inserted into occupancy table");
+                let effective_used = self.lease_occupancy_scratch[occ_pos]
+                    .1
+                    .saturating_sub(self_freed_same_key);
+                let effective_total = surviving_lease_count.saturating_sub(self_freed_len);
+
+                if effective_used < pool_cap && effective_total < self.leases.len() {
+                    let expires = tick
+                        .checked_add(req.lease_ticks)
+                        .ok_or(KrisixError::InvalidInput)?;
+
+                    // Release requester's own preempted leases immediately in staged Stage 4 state
+                    // and rewind `free_scan_cursor` so low freed slots are always visible to later
+                    // requests without layout dependence.
+                    for &freed_slot in &self_freed_slots[..self_freed_len] {
+                        let fs = freed_slot as usize;
+                        let fk = self.leases[fs].key;
+                        self.prepare_lease_released_gen[fs] = prep_free_tag;
+                        if fs < free_scan_cursor {
+                            free_scan_cursor = fs;
+                        }
+                        if let Ok(fpos) = self.lease_occupancy_scratch[..occ_len]
+                            .binary_search_by_key(&fk, |e| e.0)
+                        {
+                            self.lease_occupancy_scratch[fpos].1 =
+                                self.lease_occupancy_scratch[fpos].1.saturating_sub(1);
+                        }
+                        surviving_lease_count = surviving_lease_count.saturating_sub(1);
+                    }
+
+                    // Allocate the lowest available free or released lease slot and mark it
+                    // `prep_taken_tag` so it can never be double-assigned even after cursor rewind.
+                    let mut chosen_slot = NO_LEASE_SLOT;
+                    while free_scan_cursor < self.leases.len() {
+                        let s = free_scan_cursor;
+                        free_scan_cursor += 1;
+                        let tag = self.prepare_lease_released_gen[s];
+                        if tag != prep_taken_tag
+                            && (!self.leases[s].active
+                                || self.stage1_lease_released_gen[s] == stamp
+                                || tag == prep_free_tag)
+                        {
+                            self.prepare_lease_released_gen[s] = prep_taken_tag;
+                            chosen_slot = s as u32;
+                            break;
+                        }
+                    }
+                    if chosen_slot == NO_LEASE_SLOT {
+                        return Err(KrisixError::CapacityExceeded);
+                    }
+                    let next_id = staged_lease_id;
+                    staged_lease_id = staged_lease_id
+                        .checked_add(1)
+                        .ok_or(KrisixError::CapacityExceeded)?;
+
+                    self.lease_occupancy_scratch[occ_pos].1 += 1;
+                    surviving_lease_count += 1;
+
+                    let w = &mut self.local_winners[win_idx];
+                    w.decision = Decision::Accepted;
+                    w.assigned_lease_slot = chosen_slot;
+                    w.assigned_lease_id = next_id;
+                    w.assigned_lease_expires = expires;
+                    quotas_granted += 1;
+                } else {
+                    // Denied: provisional Stage 3 win does NOT commit (no mask, lease, or preemption).
+                    quotas_denied += 1;
+                }
+            }
+        }
+
+        Ok((quotas_granted, quotas_renewed, quotas_denied))
+    }
+
+    pub(super) fn validate_proposal_static(&self, p: &ActionProposal) -> Result<(), KrisixError> {
+        let Some(def) = self.brain.actions().get(usize::from(p.action.0)) else {
+            return Err(KrisixError::InvalidInput);
+        };
+        if p.channel != def.channel
+            || p.resources != def.resources
+            || p.priority != def.priority
+            || p.quota_pool != def.quota_pool
+            || p.quota_lease_ticks != def.quota_lease_ticks
+            || def.targeted != (p.target != TargetKey::None)
+            || p.utility == crate::score::UtilityValue::ZERO
+        {
+            return Err(KrisixError::InvalidInput);
+        }
+        if let Some(pool_id) = p.quota_pool {
+            let Some(pool_def) = self.brain.quota_pools().get(usize::from(pool_id.0)) else {
+                return Err(KrisixError::InvalidInput);
+            };
+            if lease_key_for_proposal(pool_id, pool_def.keyed_by_target_slot, p.target).is_none() {
+                return Err(KrisixError::InvalidInput);
+            }
+        }
+        Ok(())
+    }
+
+    /// Check temporal runtime eligibility of an external proposal at Stage 2 without aborting the
+    /// whole tick when an agent's cooldown or Stage 1 scope transition invalidates one proposal.
+    fn external_proposal_eligible(
+        &self,
+        p: &mut ActionProposal,
+        tick: Tick,
+        stamp: u64,
+    ) -> Result<bool, KrisixError> {
+        let Some(idx) = id_map_find(&self.id_map[..self.live_agents], p.agent) else {
+            return Ok(false);
+        };
+        let dense = idx.0 as usize;
+        let ac_stride = self.brain.actions().len();
+        if tick < self.cooldowns[dense * ac_stride + usize::from(p.action.0)] {
+            return Ok(false);
+        }
+        let ov = &self.staged_overrides[dense];
+        if self.agents[dense].sleeping && !(ov.stamp == stamp && ov.woken_mandatory) {
+            return Ok(false);
+        }
+        let (eff_scope, _, exited) = self.effective_agent_scope_and_exit(dense, stamp, p.channel);
+        if exited && self.exited_with_cooldown(dense, ov.exited_channel_mask, p.action) {
+            return Ok(false);
+        }
+        let retained = if exited {
+            None
+        } else {
+            self.channels[self.channel_flat_index(dense, p.channel)]
+        };
+        p.is_incumbent = retained.is_some_and(|e| e.action == p.action && e.target == p.target);
+        if self.retargets_during_cooldown(retained, p) {
+            return Ok(false);
+        }
+        let scope_acts = self.brain.scopes()[usize::from(eff_scope.0)]
+            .actions
+            .slice(self.brain.scope_actions())
+            .ok_or(KrisixError::InvalidBrain)?;
+        Ok(scope_acts.contains(&p.action))
+    }
+}

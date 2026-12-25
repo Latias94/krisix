@@ -69,7 +69,8 @@ fn reject_bad_directory() {
         (40, 0, WireError::Unsorted),
         (24, 63, WireError::Overlap),
         (48, 66, WireError::Overlap),
-        (48, 68, WireError::OutOfBounds),
+        (48, 68, WireError::Overlap),
+        (56, 3, WireError::OutOfBounds),
         (46, 2, WireError::InvalidFlags),
         (46, 1, WireError::UnknownRequired(SectionKind(99))),
         (20, 2, WireError::UnknownRequired(SectionKind::CORE)),
@@ -79,7 +80,29 @@ fn reject_bad_directory() {
         assert_eq!(failure(&bad), expected);
     }
     data[48..56].copy_from_slice(&u64::MAX.to_le_bytes());
-    assert_eq!(failure(&data), WireError::Overflow);
+    assert_eq!(failure(&data), WireError::Overlap);
+    data[48..56].copy_from_slice(&67u64.to_le_bytes());
+    data[56..64].copy_from_slice(&u64::MAX.to_le_bytes());
+    let limits = WireLimits {
+        max_section_bytes: u64::MAX,
+        ..WireLimits::default()
+    };
+    assert_eq!(
+        EnvelopeView::parse_with_limits(&data, &limits).unwrap_err(),
+        WireError::Overflow
+    );
+}
+
+#[test]
+fn contiguous_sections_and_exact_end_are_required() {
+    for magic in [KRISIXBN_MAGIC, KRISIXCP_MAGIC] {
+        let mut bytes = [0; 70];
+        let len = example(&mut bytes, magic).len();
+        assert_eq!(failure(&bytes), WireError::OutOfBounds);
+        bytes.copy_within(len - 2..len, len - 1);
+        bytes[HEADER + ENTRY + 8] += 1;
+        assert_eq!(failure(&bytes), WireError::Overlap);
+    }
 }
 
 #[test]

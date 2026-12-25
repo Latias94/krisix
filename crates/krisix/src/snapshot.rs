@@ -4,6 +4,7 @@ use crate::{
     brain::{CompiledBrain, SlotValue},
     buf::MutBuf,
     error::KrisixError,
+    identity::{CellKey, SlotId, TargetKey},
     intent::{ActionFeedback, IntentEvent},
     quota::{ActionProposal, LeaseRecord},
     scheduler::{AgentEvent, AgentInvalidation, ExtensionMandatoryItem, MandatoryLimits},
@@ -99,6 +100,35 @@ impl CanonicalHasher {
         self.0
             .update(&(field.len() as u64).to_le_bytes())
             .update(field);
+    }
+
+    /// Feed canonical encoding of a [TargetKey] into a [CanonicalHasher].
+    pub fn update_target_key(&mut self, target: TargetKey) {
+        match target {
+            TargetKey::None => self.update(&[0]),
+            TargetKey::Entity(id) => {
+                self.update(&[1]);
+                self.update(&id.to_le_bytes());
+            }
+            TargetKey::Cell(CellKey {
+                chunk_x,
+                chunk_y,
+                floor,
+                local_x,
+                local_y,
+            }) => {
+                self.update(&[2]);
+                self.update(&chunk_x.to_le_bytes());
+                self.update(&chunk_y.to_le_bytes());
+                self.update(&floor.to_le_bytes());
+                self.update(&local_x.to_le_bytes());
+                self.update(&local_y.to_le_bytes());
+            }
+            TargetKey::Slot(SlotId(id)) => {
+                self.update(&[3]);
+                self.update(&id.to_le_bytes());
+            }
+        }
     }
 
     /// Return the digest without consuming the hasher.
@@ -217,6 +247,8 @@ pub struct KrisixSnapshot<'s> {
     pub(crate) valid: bool,
     pub(crate) capture_gen: u64,
     pub(crate) brain_hash: [u8; 32],
+    pub(crate) max_leases: u32,
+    pub(crate) mandatory: MandatoryLimits,
     pub(crate) min_next_tick: Tick,
     pub(crate) next_activation_id: u64,
     pub(crate) next_execution_id: u64,
@@ -277,6 +309,8 @@ impl<'s> KrisixSnapshot<'s> {
             valid: false,
             capture_gen: 0,
             brain_hash: [0; 32],
+            max_leases: 0,
+            mandatory: MandatoryLimits::default(),
             min_next_tick: Tick(0),
             next_activation_id: 1,
             next_execution_id: 1,
@@ -375,6 +409,8 @@ impl KrisixSnapshot<'static> {
             valid: false,
             capture_gen: 0,
             brain_hash: [0; 32],
+            max_leases: 0,
+            mandatory: MandatoryLimits::default(),
             min_next_tick: Tick(0),
             next_activation_id: 1,
             next_execution_id: 1,
@@ -425,6 +461,8 @@ impl KrisixSnapshot<'static> {
 /// Token proving a snapshot passed full validation and can be infallibly published (ADR-0007).
 #[derive(Debug)]
 pub struct PreparedRestore {
+    pub(crate) instance_id: u64,
+    pub(crate) logical_config_hash: [u8; 32],
     pub(crate) capture_gen: u64,
     pub(crate) brain_hash: [u8; 32],
     pub(crate) min_next_tick: Tick,

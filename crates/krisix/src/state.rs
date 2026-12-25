@@ -42,7 +42,7 @@ impl Default for TransientSlotEntry {
 }
 
 /// Live execution occupying one orthogonal action channel.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy)]
 pub struct ActiveExecution {
     /// Simulation-unique generation of this execution.
     pub execution_id: ExecutionId,
@@ -67,6 +67,23 @@ pub struct ActiveExecution {
     /// Authoritative lease identifier (`0` if none).
     pub lease_id: u64,
 }
+
+// Snapshot restore may relocate a lease without changing its logical owner.
+impl PartialEq for ActiveExecution {
+    fn eq(&self, other: &Self) -> bool {
+        self.execution_id == other.execution_id
+            && self.activation_id == other.activation_id
+            && self.action == other.action
+            && self.target == other.target
+            && self.resources == other.resources
+            && self.priority == other.priority
+            && self.started_tick == other.started_tick
+            && self.commit_until == other.commit_until
+            && self.deadline == other.deadline
+            && self.lease_id == other.lease_id
+    }
+}
+impl Eq for ActiveExecution {}
 
 impl ActiveExecution {
     /// Build the exact [FeedbackKey] identifying this execution.
@@ -350,6 +367,7 @@ pub fn cmp_transition(
 pub(crate) enum TransitionFilter {
     /// Only `OnCompletion`.
     CompletionOnly,
+    AlwaysOnly,
     /// Only `OnEvent(code)` and `Always`.
     EventAndAlways,
     /// Non-completion non-event transitions (`OnInputThreshold`, `OnSlotEquals`, `Always`).
@@ -479,8 +497,8 @@ pub(crate) fn select_best_transition<W: WorldView + ?Sized>(
     active_scope: ScopeId,
     ctx: &TransitionContext<'_, W>,
     filter: TransitionFilter,
-) -> Result<Option<TransitionDef>, KrisixError> {
-    let mut best: Option<(TransitionDef, u16)> = None;
+) -> Result<Option<(u32, TransitionDef)>, KrisixError> {
+    let mut best: Option<(u32, TransitionDef, u16)> = None;
     let mut cursor = Some(active_scope);
 
     while let Some(scope_id) = cursor {
@@ -489,8 +507,9 @@ pub(crate) fn select_best_transition<W: WorldView + ?Sized>(
             .transitions
             .slice(brain.transitions())
             .ok_or(KrisixError::InvalidBrain)?;
-        for &tr in transitions {
+        for (offset, &tr) in transitions.iter().enumerate() {
             let eligible = match filter {
+                TransitionFilter::AlwaysOnly => matches!(tr.trigger, TransitionTrigger::Always),
                 TransitionFilter::CompletionOnly => {
                     matches!(tr.trigger, TransitionTrigger::OnCompletion { .. })
                 }
@@ -517,16 +536,16 @@ pub(crate) fn select_best_transition<W: WorldView + ?Sized>(
             }
             let replace = match best {
                 None => true,
-                Some((prev, prev_depth)) => {
+                Some((_, prev, prev_depth)) => {
                     cmp_transition(&tr, scope.depth, &prev, prev_depth) == Ordering::Greater
                 }
             };
             if replace {
-                best = Some((tr, scope.depth));
+                best = Some((scope.transitions.start + offset as u32, tr, scope.depth));
             }
         }
         cursor = scope.parent;
     }
 
-    Ok(best.map(|(tr, _)| tr))
+    Ok(best.map(|(index, tr, _)| (index, tr)))
 }
