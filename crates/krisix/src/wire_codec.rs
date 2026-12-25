@@ -23,8 +23,7 @@ use crate::{
     },
     error::KrisixError,
     identity::{
-        ActionId, ActivationId, AgentId, CellKey, ChannelId, ExecutionId, PhaseSlot, PoolId,
-        ScopeId, SlotId, TargetKey,
+        ActionId, ActivationId, AgentId, ChannelId, ExecutionId, PhaseSlot, PoolId, ScopeId, SlotId,
     },
     intent::{
         ActionFeedback, EffectDelivery, EffectId, ExitReason, FeedbackKey, IntentEvent, IntentSlot,
@@ -38,98 +37,14 @@ use crate::{
     tick::{Tick, TickDelta},
     wire::{
         EnvelopeView, KRISIXCP_MAGIC, KRISIXDL_MAGIC, SectionFlags, SectionKind, SectionWriter,
-        WireError, WireLimits,
+        WireError, WireLimits, WireReader, WireWriter,
     },
 };
 
 /// Frozen Core schema version for brains, checkpoints and deltas.
 pub const CORE_SCHEMA_VERSION: u16 = 1;
 
-/// Dual-mode little-endian writer: computes exact byte length when `dst` is `None`, or writes bytes.
-struct ByteWriter<'a> {
-    dst: Option<&'a mut [u8]>,
-    pos: usize,
-}
-
-impl<'a> ByteWriter<'a> {
-    fn sizing() -> Self {
-        Self { dst: None, pos: 0 }
-    }
-
-    fn writing(dst: &'a mut [u8]) -> Self {
-        Self {
-            dst: Some(dst),
-            pos: 0,
-        }
-    }
-
-    #[inline]
-    fn write_bytes(&mut self, src: &[u8]) -> Result<(), WireError> {
-        let end = self.pos.checked_add(src.len()).ok_or(WireError::Overflow)?;
-        if let Some(dst) = self.dst.as_deref_mut() {
-            let slice = dst.get_mut(self.pos..end).ok_or(WireError::OutOfBounds)?;
-            slice.copy_from_slice(src);
-        }
-        self.pos = end;
-        Ok(())
-    }
-
-    #[inline]
-    fn u8(&mut self, v: u8) -> Result<(), WireError> {
-        self.write_bytes(&[v])
-    }
-
-    #[inline]
-    fn bool(&mut self, v: bool) -> Result<(), WireError> {
-        self.u8(u8::from(v))
-    }
-
-    #[inline]
-    fn u16(&mut self, v: u16) -> Result<(), WireError> {
-        self.write_bytes(&v.to_le_bytes())
-    }
-
-    #[inline]
-    fn u32(&mut self, v: u32) -> Result<(), WireError> {
-        self.write_bytes(&v.to_le_bytes())
-    }
-
-    #[inline]
-    fn i32(&mut self, v: i32) -> Result<(), WireError> {
-        self.write_bytes(&v.to_le_bytes())
-    }
-
-    #[inline]
-    fn u64(&mut self, v: u64) -> Result<(), WireError> {
-        self.write_bytes(&v.to_le_bytes())
-    }
-
-    fn count(&mut self, n: usize) -> Result<(), WireError> {
-        self.u32(u32::try_from(n).map_err(|_| WireError::Overflow)?)
-    }
-
-    fn target(&mut self, tk: TargetKey) -> Result<(), WireError> {
-        match tk {
-            TargetKey::None => self.u8(0),
-            TargetKey::Entity(id) => {
-                self.u8(1)?;
-                self.u64(id)
-            }
-            TargetKey::Cell(c) => {
-                self.u8(2)?;
-                self.i32(c.chunk_x)?;
-                self.i32(c.chunk_y)?;
-                self.u16(c.floor)?;
-                self.u16(c.local_x)?;
-                self.u16(c.local_y)
-            }
-            TargetKey::Slot(s) => {
-                self.u8(3)?;
-                self.u32(s.0)
-            }
-        }
-    }
-
+impl WireWriter<'_> {
     fn slot_value(&mut self, v: SlotValue) -> Result<(), WireError> {
         match v {
             SlotValue::Bool(b) => {
@@ -190,114 +105,24 @@ impl<'a> ByteWriter<'a> {
     }
 }
 
-/// Bounds-checked, unaligned-safe little-endian reader.
-struct ByteReader<'a> {
-    src: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> ByteReader<'a> {
-    fn new(src: &'a [u8]) -> Self {
-        Self { src, pos: 0 }
-    }
-
-    #[inline]
-    fn bytes(&mut self, n: usize) -> Result<&'a [u8], KrisixError> {
-        let end = self.pos.checked_add(n).ok_or(WireError::Overflow)?;
-        let slice = self.src.get(self.pos..end).ok_or(WireError::OutOfBounds)?;
-        self.pos = end;
-        Ok(slice)
-    }
-
-    #[inline]
-    fn take<const N: usize>(&mut self) -> Result<[u8; N], KrisixError> {
-        let mut out = [0u8; N];
-        out.copy_from_slice(self.bytes(N)?);
-        Ok(out)
-    }
-
-    fn count(&mut self) -> Result<usize, KrisixError> {
-        usize::try_from(self.u32()?).map_err(|_| WireError::Overflow.into())
-    }
-
-    #[inline]
-    fn ensure_eof(&self) -> Result<(), KrisixError> {
-        if self.pos == self.src.len() {
-            Ok(())
-        } else {
-            Err(KrisixError::Wire(WireError::OutOfBounds))
-        }
-    }
-
-    #[inline]
-    fn u8(&mut self) -> Result<u8, KrisixError> {
-        Ok(self.take::<1>()?[0])
-    }
-
-    #[inline]
-    fn bool(&mut self) -> Result<bool, KrisixError> {
-        match self.u8()? {
-            0 => Ok(false),
-            1 => Ok(true),
-            _ => Err(KrisixError::Wire(WireError::InvalidFlags)),
-        }
-    }
-
-    #[inline]
-    fn u16(&mut self) -> Result<u16, KrisixError> {
-        Ok(u16::from_le_bytes(self.take::<2>()?))
-    }
-
-    #[inline]
-    fn u32(&mut self) -> Result<u32, KrisixError> {
-        Ok(u32::from_le_bytes(self.take::<4>()?))
-    }
-
-    #[inline]
-    fn i32(&mut self) -> Result<i32, KrisixError> {
-        Ok(i32::from_le_bytes(self.take::<4>()?))
-    }
-
-    #[inline]
-    fn u64(&mut self) -> Result<u64, KrisixError> {
-        Ok(u64::from_le_bytes(self.take::<8>()?))
+impl WireReader<'_> {
+    // Core brain and snapshot decoders historically report invalid scalar values
+    // separately from framing errors, including truncated fields.
+    fn score_input(&mut self) -> Result<f32, KrisixError> {
+        self.canon_nonneg_f32().map_err(|error| match error {
+            WireError::InvalidFlags => KrisixError::InvalidInput,
+            other => other.into(),
+        })
     }
 
     #[inline]
     fn normalized_score(&mut self) -> Result<NormalizedScore, KrisixError> {
-        let bits = self.u32()?;
-        let score = NormalizedScore::try_new(f32::from_bits(bits))?;
-        // Reject non-canonical wire bit patterns (e.g. `-0.0` or subnormals).
-        if score.to_bits() != bits {
-            return Err(KrisixError::InvalidInput);
-        }
-        Ok(score)
+        NormalizedScore::try_new(self.score_input()?)
     }
 
     #[inline]
     fn utility_value(&mut self) -> Result<UtilityValue, KrisixError> {
-        let bits = self.u32()?;
-        let val = UtilityValue::try_new(f32::from_bits(bits))?;
-        if val.to_bits() != bits {
-            return Err(KrisixError::InvalidInput);
-        }
-        Ok(val)
-    }
-
-    fn target(&mut self) -> Result<TargetKey, KrisixError> {
-        match self.u8()? {
-            0 => Ok(TargetKey::None),
-            1 => Ok(TargetKey::Entity(self.u64()?)),
-            2 => Ok(TargetKey::Cell(CellKey {
-                chunk_x: self.i32()?,
-                chunk_y: self.i32()?,
-                floor: self.u16()?,
-                local_x: self.u16()?,
-                local_y: self.u16()?,
-            })),
-            3 => Ok(TargetKey::Slot(SlotId(self.u32()?))),
-            _ => Err(KrisixError::Wire(WireError::InvalidFlags)),
-        }
+        UtilityValue::try_new(self.score_input()?)
     }
 
     fn slot_value(&mut self) -> Result<SlotValue, KrisixError> {
@@ -367,8 +192,8 @@ impl<'a> ByteReader<'a> {
 // KRISIXBN v1 — Core CompiledBrain payload codec
 // =========================================================================
 
-fn write_brain(brain: &CompiledBrain<'_>, w: &mut ByteWriter<'_>) -> Result<(), WireError> {
-    w.write_bytes(&brain.hash())?;
+fn write_brain(brain: &CompiledBrain<'_>, w: &mut WireWriter<'_>) -> Result<(), WireError> {
+    w.hash32(&brain.hash())?;
     w.u8(brain.num_channels())?;
     w.u16(brain.root_scope().0)?;
     w.u32(brain.default_cadence_period())?;
@@ -637,31 +462,31 @@ fn write_brain(brain: &CompiledBrain<'_>, w: &mut ByteWriter<'_>) -> Result<(), 
 
 /// Exact encoded byte length of a `SectionKind::CORE` payload for `brain`.
 pub fn brain_payload_len(brain: &CompiledBrain<'_>) -> Result<usize, WireError> {
-    let mut w = ByteWriter::sizing();
+    let mut w = WireWriter::sizing();
     write_brain(brain, &mut w)?;
-    Ok(w.pos)
+    Ok(w.finish())
 }
 
 /// Encode `brain` into a `SectionKind::CORE` payload slice (zero heap allocation).
 pub fn encode_brain_payload(brain: &CompiledBrain<'_>, dst: &mut [u8]) -> Result<usize, WireError> {
-    let mut w = ByteWriter::writing(dst);
+    let mut w = WireWriter::writing(dst);
     write_brain(brain, &mut w)?;
-    Ok(w.pos)
+    Ok(w.finish())
 }
 
 /// Decode and bind a `SectionKind::CORE` brain payload, verifying all invariants and `brain_hash`.
 #[cfg(feature = "alloc")]
 pub fn decode_brain_payload_owned(payload: &[u8]) -> Result<CompiledBrain<'static>, KrisixError> {
-    let mut r = ByteReader::new(payload);
-    let expected_hash = r.take::<32>()?;
+    let mut r = WireReader::new(payload);
+    let expected_hash = r.hash32()?;
     let num_channels = r.u8()?;
     let root_scope = ScopeId(r.u16()?);
     let default_cadence_period = r.u32()?;
 
-    let read_len = |r: &mut ByteReader<'_>, min_elem_bytes: usize| -> Result<usize, KrisixError> {
+    let read_len = |r: &mut WireReader<'_>, min_elem_bytes: usize| -> Result<usize, KrisixError> {
         let count =
             usize::try_from(r.u32()?).map_err(|_| KrisixError::Wire(WireError::Overflow))?;
-        let remaining = r.src.len().saturating_sub(r.pos);
+        let remaining = r.remaining();
         if count.saturating_mul(min_elem_bytes) > remaining {
             return Err(KrisixError::Wire(WireError::OutOfBounds));
         }
@@ -957,7 +782,7 @@ pub fn decode_brain_payload_owned(payload: &[u8]) -> Result<CompiledBrain<'stati
         });
     }
 
-    r.ensure_eof()?;
+    r.finish()?;
 
     let brain = CompiledBrain::bind_owned(OwnedBrainSpec {
         num_channels,
@@ -993,9 +818,7 @@ pub fn decode_brain_envelope_owned(
     }
     let (entry, payload) = view
         .section_entry(SectionKind::CORE)
-        .ok_or(KrisixError::Wire(WireError::UnknownRequired(
-            SectionKind::CORE,
-        )))?;
+        .ok_or(WireError::MissingSection(SectionKind::CORE))?;
     if entry.schema_version != CORE_SCHEMA_VERSION {
         return Err(KrisixError::Wire(WireError::UnknownRequired(
             SectionKind::CORE,
@@ -1008,7 +831,7 @@ pub fn decode_brain_envelope_owned(
 // KRISIXCP v1 — Core KrisixSnapshot portable checkpoint codec (zero-alloc!)
 // =========================================================================
 
-fn write_limits(snap: &KrisixSnapshot<'_>, w: &mut ByteWriter<'_>) -> Result<(), WireError> {
+fn write_limits(snap: &KrisixSnapshot<'_>, w: &mut WireWriter<'_>) -> Result<(), WireError> {
     w.u32(snap.max_leases)?;
     w.u32(snap.mandatory.max_feedback)?;
     w.u32(snap.mandatory.max_events_and_invalidations)?;
@@ -1017,7 +840,7 @@ fn write_limits(snap: &KrisixSnapshot<'_>, w: &mut ByteWriter<'_>) -> Result<(),
     w.u32(snap.mandatory.max_extension_mandatory)
 }
 
-fn read_limits(r: &mut ByteReader<'_>) -> Result<(u32, MandatoryLimits), KrisixError> {
+fn read_limits(r: &mut WireReader<'_>) -> Result<(u32, MandatoryLimits), KrisixError> {
     let max_leases = r.u32()?;
     let mandatory = MandatoryLimits {
         max_feedback: r.u32()?,
@@ -1114,7 +937,7 @@ fn agent_record<'a>(s: &'a KrisixSnapshot<'_>, i: usize) -> AgentRecord<'a> {
     }
 }
 
-fn write_agent(record: AgentRecord<'_>, w: &mut ByteWriter<'_>) -> Result<(), WireError> {
+fn write_agent(record: AgentRecord<'_>, w: &mut WireWriter<'_>) -> Result<(), WireError> {
     let a = record.header;
     w.u64(a.id.0)?;
     w.u32(a.phase_slot.0)?;
@@ -1162,7 +985,7 @@ fn write_agent(record: AgentRecord<'_>, w: &mut ByteWriter<'_>) -> Result<(), Wi
 }
 
 fn read_agent(
-    r: &mut ByteReader<'_>,
+    r: &mut WireReader<'_>,
     id: AgentId,
     dst: &mut KrisixSnapshot<'_>,
     i: usize,
@@ -1277,7 +1100,7 @@ fn changed_arrays(base: &KrisixSnapshot<'_>, target: &KrisixSnapshot<'_>) -> u8 
 fn write_arrays(
     snap: &KrisixSnapshot<'_>,
     flags: u8,
-    w: &mut ByteWriter<'_>,
+    w: &mut WireWriter<'_>,
 ) -> Result<(), WireError> {
     if flags & LEASES != 0 {
         w.count(snap.lease_count)?;
@@ -1373,11 +1196,11 @@ fn write_arrays(
 }
 
 fn read_array<T: Copy + Eq>(
-    r: &mut ByteReader<'_>,
+    r: &mut WireReader<'_>,
     dst: &mut [T],
     base: Option<&[T]>,
     changed: bool,
-    decode: impl Fn(&mut ByteReader<'_>) -> Result<T, KrisixError>,
+    decode: impl Fn(&mut WireReader<'_>) -> Result<T, KrisixError>,
 ) -> Result<usize, KrisixError> {
     if !changed {
         let src = base.ok_or(WireError::InvalidFlags)?;
@@ -1398,7 +1221,7 @@ fn read_array<T: Copy + Eq>(
 }
 
 fn read_arrays(
-    r: &mut ByteReader<'_>,
+    r: &mut WireReader<'_>,
     dst: &mut KrisixSnapshot<'_>,
     base: Option<&KrisixSnapshot<'_>>,
     flags: u8,
@@ -1526,12 +1349,12 @@ fn read_arrays(
     Ok(())
 }
 
-fn write_snapshot(snap: &KrisixSnapshot<'_>, w: &mut ByteWriter<'_>) -> Result<(), WireError> {
+fn write_snapshot(snap: &KrisixSnapshot<'_>, w: &mut WireWriter<'_>) -> Result<(), WireError> {
     if !snap.valid {
         return Err(WireError::InvalidFlags);
     }
-    w.write_bytes(&snap.brain_hash)?;
-    w.write_bytes(&snap.canonical_digest)?;
+    w.hash32(&snap.brain_hash)?;
+    w.hash32(&snap.canonical_digest)?;
     write_limits(snap, w)?;
     w.u64(snap.min_next_tick.0)?;
     w.u64(snap.next_activation_id)?;
@@ -1551,9 +1374,9 @@ fn write_snapshot(snap: &KrisixSnapshot<'_>, w: &mut ByteWriter<'_>) -> Result<(
 
 /// Exact encoded byte length of a `SectionKind::CORE` checkpoint payload for `snap`.
 pub fn snapshot_payload_len(snap: &KrisixSnapshot<'_>) -> Result<usize, WireError> {
-    let mut w = ByteWriter::sizing();
+    let mut w = WireWriter::sizing();
     write_snapshot(snap, &mut w)?;
-    Ok(w.pos)
+    Ok(w.finish())
 }
 
 /// Encode a captured `KrisixSnapshot` into a `SectionKind::CORE` checkpoint payload (zero-alloc).
@@ -1561,24 +1384,22 @@ pub fn encode_snapshot_payload(
     snap: &KrisixSnapshot<'_>,
     dst: &mut [u8],
 ) -> Result<usize, WireError> {
-    let mut w = ByteWriter::writing(dst);
+    let mut w = WireWriter::writing(dst);
     write_snapshot(snap, &mut w)?;
-    Ok(w.pos)
+    Ok(w.finish())
 }
 
 /// Encode a standalone single-section `KRISIXCP v1` envelope for Core `snap` (zero-alloc).
 pub fn encode_core_checkpoint<'a>(
-    snap: &KrisixSnapshot<'_>,
-    payload_scratch: &mut [u8],
-    envelope_dst: &'a mut [u8],
+    slot: &KrisixSnapshot<'_>,
+    out: &'a mut [u8],
 ) -> Result<&'a [u8], WireError> {
-    let n = encode_snapshot_payload(snap, payload_scratch)?;
-    let mut writer = SectionWriter::new(envelope_dst, KRISIXCP_MAGIC, 1)?;
-    writer.push(
+    let mut writer = SectionWriter::new(out, KRISIXCP_MAGIC, 1)?;
+    writer.push_with(
         SectionKind::CORE,
         CORE_SCHEMA_VERSION,
         SectionFlags::REQUIRED,
-        &payload_scratch[..n],
+        |dst| encode_snapshot_payload(slot, dst),
     )?;
     writer.finish()
 }
@@ -1592,10 +1413,10 @@ pub fn decode_snapshot_payload_into(
     dst: &mut KrisixSnapshot<'_>,
 ) -> Result<(), KrisixError> {
     dst.valid = false;
-    let mut r = ByteReader::new(payload);
+    let mut r = WireReader::new(payload);
 
-    let brain_hash = r.take::<32>()?;
-    let canonical_digest = r.take::<32>()?;
+    let brain_hash = r.hash32()?;
+    let canonical_digest = r.hash32()?;
     let (max_leases, mandatory) = read_limits(&mut r)?;
     let min_next_tick = Tick(r.u64()?);
     let next_activation_id = r.u64()?;
@@ -1609,7 +1430,7 @@ pub fn decode_snapshot_payload_into(
         waiting_ages: r.count()?,
     };
     let agent_count = r.count()?;
-    if agent_count > layout.capacity(dst) {
+    if !layout.matches_slot(dst) || agent_count > layout.capacity(dst) {
         return Err(KrisixError::CapacityExceeded);
     }
     for i in 0..agent_count {
@@ -1617,7 +1438,7 @@ pub fn decode_snapshot_payload_into(
         read_agent(&mut r, id, dst, i, layout)?;
     }
     read_arrays(&mut r, dst, None, ALL_ARRAYS)?;
-    r.ensure_eof()?;
+    r.finish()?;
 
     dst.brain_hash = brain_hash;
     dst.max_leases = max_leases;
@@ -1647,9 +1468,7 @@ pub fn decode_core_checkpoint_into(
     }
     let (entry, payload) = view
         .section_entry(SectionKind::CORE)
-        .ok_or(KrisixError::Wire(WireError::UnknownRequired(
-            SectionKind::CORE,
-        )))?;
+        .ok_or(WireError::MissingSection(SectionKind::CORE))?;
     if entry.schema_version != CORE_SCHEMA_VERSION {
         return Err(KrisixError::Wire(WireError::UnknownRequired(
             SectionKind::CORE,
@@ -1682,15 +1501,7 @@ pub fn encode_core_checkpoint_owned(snap: &KrisixSnapshot<'_>) -> Result<Vec<u8>
     let payload_len = snapshot_payload_len(snap)?;
     let total = SectionWriter::envelope_len(1, payload_len)?;
     let mut buf = alloc::vec![0u8; total];
-    let mut w = SectionWriter::new(&mut buf, KRISIXCP_MAGIC, 1)?;
-    w.push_with(
-        SectionKind::CORE,
-        CORE_SCHEMA_VERSION,
-        SectionFlags::REQUIRED,
-        |dst| encode_snapshot_payload(snap, dst),
-    )?;
-    let written = w.finish()?.len();
-    buf.truncate(written);
+    encode_core_checkpoint(snap, &mut buf)?;
     Ok(buf)
 }
 
@@ -1710,22 +1521,20 @@ fn validate_delta_snapshot(s: &KrisixSnapshot<'_>) -> Result<(), WireError> {
 
 // Backfill the count so each sparse list needs only one linear walk.
 fn write_counted(
-    w: &mut ByteWriter<'_>,
-    emit: impl FnOnce(&mut ByteWriter<'_>) -> Result<usize, WireError>,
+    w: &mut WireWriter<'_>,
+    emit: impl FnOnce(&mut WireWriter<'_>) -> Result<usize, WireError>,
 ) -> Result<(), WireError> {
-    let start = w.pos;
+    let start = w.pos();
     w.u32(0)?;
     let count = u32::try_from(emit(w)?).map_err(|_| WireError::Overflow)?;
-    if let Some(dst) = w.dst.as_deref_mut() {
-        dst[start..start + 4].copy_from_slice(&count.to_le_bytes());
-    }
+    w.backfill_u32(start, count);
     Ok(())
 }
 
 fn write_core_delta(
     base: &KrisixSnapshot<'_>,
     target: &KrisixSnapshot<'_>,
-    w: &mut ByteWriter<'_>,
+    w: &mut WireWriter<'_>,
 ) -> Result<(), WireError> {
     validate_delta_snapshot(base)?;
     validate_delta_snapshot(target)?;
@@ -1734,9 +1543,9 @@ fn write_core_delta(
     if base.brain_hash != target.brain_hash || AgentLayout::of(base) != AgentLayout::of(target) {
         return Err(WireError::InvalidFlags);
     }
-    w.write_bytes(&base.brain_hash)?;
-    w.write_bytes(&base.canonical_digest)?;
-    w.write_bytes(&target.canonical_digest)?;
+    w.hash32(&base.brain_hash)?;
+    w.hash32(&base.canonical_digest)?;
+    w.hash32(&target.canonical_digest)?;
     w.u8(target.num_channels)?;
     w.count(target.cooldown_stride)?;
     w.count(target.transient_stride)?;
@@ -1787,9 +1596,9 @@ pub fn core_delta_len(
     base: &KrisixSnapshot<'_>,
     target: &KrisixSnapshot<'_>,
 ) -> Result<usize, WireError> {
-    let mut w = ByteWriter::sizing();
+    let mut w = WireWriter::sizing();
     write_core_delta(base, target, &mut w)?;
-    Ok(w.pos)
+    Ok(w.finish())
 }
 
 /// Encode a sparse `KRISIXDL v1` Core payload into caller storage.
@@ -1798,9 +1607,9 @@ pub fn encode_core_delta(
     target: &KrisixSnapshot<'_>,
     out: &mut [u8],
 ) -> Result<usize, WireError> {
-    let mut w = ByteWriter::writing(out);
+    let mut w = WireWriter::writing(out);
     write_core_delta(base, target, &mut w)?;
-    Ok(w.pos)
+    Ok(w.finish())
 }
 
 fn copy_agent(src: AgentRecord<'_>, dst: &mut KrisixSnapshot<'_>, i: usize) {
@@ -1818,7 +1627,7 @@ fn copy_agent(src: AgentRecord<'_>, dst: &mut KrisixSnapshot<'_>, i: usize) {
 
 fn merge_agents(
     base: &KrisixSnapshot<'_>,
-    r: &mut ByteReader<'_>,
+    r: &mut WireReader<'_>,
     dst: &mut KrisixSnapshot<'_>,
 ) -> Result<(), KrisixError> {
     let layout = AgentLayout::of(base);
@@ -1887,13 +1696,13 @@ fn merge_agents(
 
 fn read_core_delta(
     base: &KrisixSnapshot<'_>,
-    r: &mut ByteReader<'_>,
+    r: &mut WireReader<'_>,
     dst: &mut KrisixSnapshot<'_>,
 ) -> Result<(), KrisixError> {
     validate_delta_snapshot(base)?;
-    let brain_hash = r.take::<32>()?;
-    let base_digest = r.take::<32>()?;
-    let target_digest = r.take::<32>()?;
+    let brain_hash = r.hash32()?;
+    let base_digest = r.hash32()?;
+    let target_digest = r.hash32()?;
     let layout = AgentLayout {
         channels: r.u8()?,
         cooldowns: r.count()?,
@@ -1904,9 +1713,11 @@ fn read_core_delta(
     if brain_hash != base.brain_hash
         || base_digest != base.canonical_digest
         || layout != AgentLayout::of(base)
-        || !layout.matches_slot(dst)
     {
         return Err(WireError::InvalidFlags.into());
+    }
+    if !layout.matches_slot(dst) {
+        return Err(KrisixError::CapacityExceeded);
     }
     dst.min_next_tick = Tick(r.u64()?);
     dst.next_activation_id = r.u64()?;
@@ -1920,7 +1731,7 @@ fn read_core_delta(
     layout.bind(dst);
     merge_agents(base, r, dst)?;
     read_arrays(r, dst, Some(base), flags)?;
-    r.ensure_eof()?;
+    r.finish()?;
     dst.brain_hash = brain_hash;
     dst.canonical_digest = target_digest;
     dst.capture_gen = dst.capture_gen.wrapping_add(1).max(1);
@@ -1928,18 +1739,19 @@ fn read_core_delta(
     Ok(())
 }
 
-/// Merge a Core delta into a preallocated slot. Any failure invalidates `dst`.
+/// Merge a Core delta into a preallocated slot. Insufficient storage returns
+/// [KrisixError::CapacityExceeded]. Malformed payloads return [KrisixError::Wire].
+/// Any failure invalidates `dst`.
 /// [crate::pipeline::Kernel::prepare_restore] verifies the reconstructed target digest.
 pub fn apply_core_delta_into(
     base: &KrisixSnapshot<'_>,
     payload: &[u8],
     dst: &mut KrisixSnapshot<'_>,
-) -> Result<(), WireError> {
+) -> Result<(), KrisixError> {
     dst.valid = false;
-    read_core_delta(base, &mut ByteReader::new(payload), dst).map_err(|error| match error {
-        KrisixError::Wire(e) => e,
-        KrisixError::CapacityExceeded => WireError::OutOfBounds,
-        _ => WireError::InvalidFlags,
+    read_core_delta(base, &mut WireReader::new(payload), dst).map_err(|error| match error {
+        KrisixError::InvalidInput => WireError::InvalidFlags.into(),
+        other => other,
     })
 }
 
@@ -1973,6 +1785,11 @@ pub fn apply_core_delta_envelope_into(
     }
     let payload = view
         .section(SectionKind::CORE)
-        .ok_or(WireError::UnknownRequired(SectionKind::CORE))?;
-    apply_core_delta_into(base, payload, dst)
+        .ok_or(WireError::MissingSection(SectionKind::CORE))?;
+    // Preserve the framing helper's WireError API. The payload API distinguishes capacity.
+    apply_core_delta_into(base, payload, dst).map_err(|error| match error {
+        KrisixError::Wire(e) => e,
+        KrisixError::CapacityExceeded => WireError::OutOfBounds,
+        _ => WireError::InvalidFlags,
+    })
 }

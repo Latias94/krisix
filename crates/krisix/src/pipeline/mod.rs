@@ -428,6 +428,7 @@ pub struct BatchOutput<'a> {
     pub(crate) proposal_len: usize,
     pub(crate) traces: MutBuf<'a, (TraceEvent, u32)>,
     pub(crate) trace_len: usize,
+    trace_dropped: usize,
     pub(crate) trace_enabled: bool,
 }
 
@@ -449,6 +450,7 @@ impl<'a> BatchOutput<'a> {
             proposal_len: 0,
             traces: MutBuf::borrowed(traces),
             trace_len: 0,
+            trace_dropped: 0,
             trace_enabled,
         }
     }
@@ -462,7 +464,18 @@ impl<'a> BatchOutput<'a> {
         self.completed = false;
         self.proposal_len = 0;
         self.trace_len = 0;
+        self.trace_dropped = 0;
         self.trace_enabled = trace_enabled;
+    }
+
+    /// Number of enabled trace events lost to insufficient storage since the last clear.
+    pub const fn dropped_traces(&self) -> usize {
+        self.trace_dropped
+    }
+
+    /// Whether the current batch exceeded its trace capacity.
+    pub const fn is_trace_truncated(&self) -> bool {
+        self.trace_dropped != 0
     }
 
     /// Borrow proposals produced in this batch.
@@ -484,6 +497,8 @@ impl<'a> BatchOutput<'a> {
             let seq = self.trace_len as u32;
             self.traces[self.trace_len] = (event, seq);
             self.trace_len += 1;
+        } else if self.trace_enabled {
+            self.trace_dropped += 1;
         }
     }
 }
@@ -511,6 +526,7 @@ impl BatchOutput<'static> {
             proposal_len: 0,
             traces: MutBuf::owned_filled(max_traces, dummy_trace),
             trace_len: 0,
+            trace_dropped: 0,
             trace_enabled,
         }
     }

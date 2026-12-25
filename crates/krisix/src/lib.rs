@@ -205,7 +205,7 @@ pub mod prelude {
         tick::{Tick, TickDelta},
         wire::{
             EnvelopeView, KRISIXBN_MAGIC, KRISIXCP_MAGIC, KRISIXDL_MAGIC, SectionFlags,
-            SectionKind, SectionWriter, WireError, WireLimits,
+            SectionKind, SectionWriter, WireError, WireLimits, WireReader, WireWriter,
         },
         world::{
             Candidate, CandidateBatch, NoopTrace, ProbeResult, SpatialProbe, TraceEvent, TraceSink,

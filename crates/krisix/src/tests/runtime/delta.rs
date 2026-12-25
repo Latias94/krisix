@@ -182,7 +182,7 @@ fn delta_rejects_corruption_and_preserves_spawn_despawn_activation_counters() {
     let mut dst = capture(&k);
     assert_eq!(
         apply_core_delta_into(&target, &bytes, &mut dst),
-        Err(WireError::InvalidFlags)
+        Err(KrisixError::Wire(WireError::InvalidFlags))
     );
     assert!(!dst.is_valid());
     // A bit flip in an otherwise legal phase slot passes framing but fails BLAKE3.
@@ -229,7 +229,7 @@ fn delta_checks_auxiliary_capacity_for_both_inherited_and_replaced_queues() {
         k.capture_snapshot(&mut dst).unwrap();
         assert_eq!(
             apply_core_delta_into(base, &bytes, &mut dst),
-            Err(WireError::OutOfBounds)
+            Err(KrisixError::CapacityExceeded)
         );
         assert!(!dst.is_valid());
     }

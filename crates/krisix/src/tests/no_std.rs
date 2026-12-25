@@ -397,9 +397,8 @@ fn pure_no_std_kernel_lifecycle_checkpoint_and_delta_roundtrip() {
     );
 
     // 1. Full KRISIXCP v1 stack roundtrip.
-    let mut cp_scratch = [0u8; 2048];
     let mut cp_env = [0u8; 2048];
-    let cp_bytes = encode_core_checkpoint(&base, &mut cp_scratch, &mut cp_env).unwrap();
+    let cp_bytes = encode_core_checkpoint(&base, &mut cp_env).unwrap();
     decode_core_checkpoint_into(cp_bytes, &WireLimits::default(), &mut restored).unwrap();
     let p_base = kernel.prepare_restore(&restored).unwrap();
     kernel.publish_restore(p_base);
