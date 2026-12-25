@@ -107,6 +107,38 @@ use krisix::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct FieldRevision(pub u64);
 
+impl FieldRevision {
+    fn checked_next(self) -> Result<Self, SpatialError> {
+        self.0
+            .checked_add(1)
+            .map(Self)
+            .ok_or(SpatialError::RevisionOverflow)
+    }
+}
+
+/// Stable logical identity shared by a field and its EQS queries across replay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FieldSourceId(pub u64);
+
+impl FieldSourceId {
+    fn derive(domain: &[u8], hash: &[u8; 32]) -> Self {
+        let mut h = CanonicalHasher::new(domain);
+        h.update(hash);
+        let mut bytes = [0; 8];
+        bytes.copy_from_slice(&h.finalize()[..8]);
+        Self(u64::from_le_bytes(bytes))
+    }
+}
+
+/// Identifies the candidate enumeration used to score a query.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SourceStamp {
+    /// Logical field identity.
+    pub source_id: FieldSourceId,
+    /// Committed revision of this field.
+    pub revision: FieldRevision,
+}
+
 /// A sample at a logical grid or graph location.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FieldSample {
@@ -119,7 +151,7 @@ pub struct FieldSample {
 /// Stable enumeration shared by grid and graph queries.
 pub trait CandidateSource {
     /// Borrow targets from a single field revision in canonical order.
-    fn candidates(&self) -> (FieldRevision, &[TargetKey]);
+    fn candidates(&self) -> (SourceStamp, &[TargetKey]);
 }
 
 /// When the field requests an update.
@@ -165,6 +197,8 @@ pub enum SpatialError {
     CapacityExceeded,
     /// Geometry or cadence failed validation.
     InvalidField,
+    /// Advancing this field would reuse an exhausted revision.
+    RevisionOverflow,
     /// Section failed validation.
     Wire(WireError),
 }
@@ -180,6 +214,7 @@ impl core::fmt::Display for SpatialError {
         match self {
             Self::CapacityExceeded => f.write_str("krisix-spatial preallocated capacity exceeded"),
             Self::InvalidField => f.write_str("krisix-spatial invalid field or geometry"),
+            Self::RevisionOverflow => f.write_str("krisix-spatial field revision overflow"),
             Self::Wire(e) => write!(f, "krisix-spatial wire error: {e}"),
         }
     }
@@ -204,7 +239,7 @@ pub mod wire_section;
 pub mod prelude {
     pub use crate::{
         CandidateSource, EqsQueryId, EqsStatus, FieldLayoutSkew, FieldRevision, FieldSample,
-        SpatialError, UpdatePolicy,
+        FieldSourceId, SourceStamp, SpatialError, UpdatePolicy,
         eqs::{EqsPool, EqsRequest, EqsRestartPolicy, EqsResult, EqsSnapshot},
         graph::{GraphConfig, GraphSnapshot, TacticalGraphField},
         grid::{ChunkedGridField, FloorPortal, GridConfig, GridSnapshot},

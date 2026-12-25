@@ -8,7 +8,7 @@ use krisix::{
     tick::Tick,
 };
 
-use crate::{EqsQueryId, EqsStatus, FieldRevision, SpatialError, eqs::EqsPool};
+use crate::{EqsQueryId, SourceStamp, SpatialError, eqs::EqsPool};
 
 /// Tactical cover position backed by a core exclusive reservation `SlotId`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,7 +69,7 @@ pub fn build_slot_reservation_proposal(
     })
 }
 
-/// Revalidate a visible, unexpired, revision-fresh `Ready` EQS query's Top-K finalists and convert
+/// Revalidate a visible, unexpired, source-matched `Ready` EQS query's Top-K finalists and convert
 /// the highest-ranked still-valid `TargetKey::Slot` finalist into a core reservation [ActionProposal].
 ///
 /// Enforces ADR-0009:
@@ -80,7 +80,7 @@ pub fn propose_reservation_from_eqs(
     pool: &EqsPool<'_>,
     query_id: EqsQueryId,
     now: Tick,
-    current_revision: FieldRevision,
+    source_stamp: SourceStamp,
     agent: AgentId,
     action_def: &ActionDef,
     is_incumbent: impl Fn(SlotId) -> bool,
@@ -93,13 +93,7 @@ pub fn propose_reservation_from_eqs(
     if state.agent != agent {
         return Err(SpatialError::InvalidField);
     }
-    match pool.status_at_revision(query_id, now, current_revision) {
-        Some(EqsStatus::Ready) => {}
-        Some(EqsStatus::InProgress | EqsStatus::Stale | EqsStatus::Failed) | None => {
-            return Ok(None);
-        }
-    }
-    let Some(best) = pool.revalidate_best(query_id, now, current_revision, |t| {
+    let Some(best) = pool.revalidate_best(query_id, now, source_stamp, |t| {
         matches!(t, TargetKey::Slot(_)) && is_still_valid(t)
     }) else {
         return Ok(None);
