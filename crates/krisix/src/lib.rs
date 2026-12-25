@@ -139,7 +139,7 @@
 //! // Joint prepare-then-publish rollback restores exact pre-tick canonical digest.
 //! let digest_before = snap.canonical_digest();
 //! let prepared = kernel.prepare_restore(&snap)?;
-//! kernel.publish_restore(&snap, prepared);
+//! kernel.publish_restore(prepared);
 //! assert_eq!(kernel.canonical_digest(), digest_before);
 //! Ok(())
 //! # }
@@ -204,8 +204,8 @@ pub mod prelude {
         },
         tick::{Tick, TickDelta},
         wire::{
-            EnvelopeView, KRISIXBN_MAGIC, KRISIXCP_MAGIC, SectionFlags, SectionKind, SectionWriter,
-            WireError, WireLimits,
+            EnvelopeView, KRISIXBN_MAGIC, KRISIXCP_MAGIC, KRISIXDL_MAGIC, SectionFlags,
+            SectionKind, SectionWriter, WireError, WireLimits,
         },
         world::{
             Candidate, CandidateBatch, NoopTrace, ProbeResult, SpatialProbe, TraceEvent, TraceSink,

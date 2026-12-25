@@ -459,8 +459,12 @@ impl KrisixSnapshot<'static> {
 }
 
 /// Token proving a snapshot passed full validation and can be infallibly published (ADR-0007).
+///
+/// Borrows the validated snapshot until [`crate::pipeline::Kernel::publish_restore`] consumes it,
+/// making slot/token substitution and mid-barrier snapshot mutation unrepresentable.
 #[derive(Debug)]
-pub struct PreparedRestore {
+pub struct PreparedRestore<'a, 'snap> {
+    pub(crate) slot: &'a KrisixSnapshot<'snap>,
     pub(crate) instance_id: u64,
     pub(crate) logical_config_hash: [u8; 32],
     pub(crate) capture_gen: u64,
@@ -471,7 +475,7 @@ pub struct PreparedRestore {
     pub(crate) canonical_digest: [u8; 32],
 }
 
-impl PreparedRestore {
+impl PreparedRestore<'_, '_> {
     /// Target minimum next tick validated by this restore token.
     pub const fn min_next_tick(&self) -> Tick {
         self.min_next_tick

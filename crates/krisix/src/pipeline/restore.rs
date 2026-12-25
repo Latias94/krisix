@@ -111,11 +111,12 @@ impl<'b, 's> Kernel<'b, 's> {
 
     /// Validate phase of atomic restore (ADR-0007).
     ///
-    /// Any error leaves live state and pending queues 100% untouched.
-    pub fn prepare_restore(
+    /// Any error leaves live state and pending queues 100% untouched. The returned token borrows
+    /// `slot` until [Kernel::publish_restore] consumes it, preventing mismatched-slot publication.
+    pub fn prepare_restore<'a, 'snap>(
         &self,
-        slot: &KrisixSnapshot<'_>,
-    ) -> Result<PreparedRestore, KrisixError> {
+        slot: &'a KrisixSnapshot<'snap>,
+    ) -> Result<PreparedRestore<'a, 'snap>, KrisixError> {
         if !slot.valid
             || slot.brain_hash != self.brain.hash()
             || slot.max_leases as usize != self.config.max_leases
@@ -352,6 +353,7 @@ impl<'b, 's> Kernel<'b, 's> {
         }
 
         Ok(PreparedRestore {
+            slot,
             instance_id: self.instance_id,
             logical_config_hash,
             capture_gen: slot.capture_gen,
@@ -363,10 +365,11 @@ impl<'b, 's> Kernel<'b, 's> {
         })
     }
 
-    /// Infallible publish phase of atomic restore (ADR-0007): installs validated snapshot state
-    /// and deterministically rebuilds all derived indexes (`id_map`, `SleepBitset`, `active_lease_slots`,
-    /// and deadline heaps).
-    pub fn publish_restore(&mut self, slot: &KrisixSnapshot<'_>, prepared: PreparedRestore) {
+    /// Infallible publish phase of atomic restore (ADR-0007): installs the exact snapshot borrowed
+    /// by `prepared` and deterministically rebuilds all derived indexes (`id_map`, `SleepBitset`,
+    /// `active_lease_slots`, and deadline heaps).
+    pub fn publish_restore(&mut self, prepared: PreparedRestore<'_, '_>) {
+        let slot = prepared.slot;
         assert!(slot.valid, "invalid KrisixSnapshot");
         assert_eq!(prepared.instance_id, self.instance_id);
         assert_eq!(prepared.brain_hash, self.brain.hash());
@@ -503,7 +506,7 @@ impl<'b, 's> Kernel<'b, 's> {
     /// Convenience single-participant restore (`prepare_restore` then `publish_restore`).
     pub fn restore_snapshot(&mut self, slot: &KrisixSnapshot<'_>) -> Result<(), KrisixError> {
         let prepared = self.prepare_restore(slot)?;
-        self.publish_restore(slot, prepared);
+        self.publish_restore(prepared);
         Ok(())
     }
 }

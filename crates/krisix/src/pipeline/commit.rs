@@ -116,10 +116,11 @@ impl<'b, 's> Kernel<'b, 's> {
             if ov.scope_changed {
                 self.agents[dense].active_scope = ov.new_scope;
                 self.agents[dense].activation_id = ov.new_activation;
-                for &(tr_idx, tr_act) in
-                    &ov.applied_transitions[..usize::from(ov.applied_transition_len)]
-                {
-                    if let Some(tr) = self.brain.transitions().get(tr_idx as usize)
+                let mut cursor = ov.first_transition;
+                while cursor != NO_STAGED_TRANSITION {
+                    let node = self.staged_transitions[cursor as usize];
+                    cursor = node.next;
+                    if let Some(tr) = self.brain.transitions().get(node.tr_idx as usize)
                         && let Some(writes) = tr.slot_writes.slice(self.brain.slot_writes())
                     {
                         let t_slice =
@@ -127,7 +128,8 @@ impl<'b, 's> Kernel<'b, 's> {
                         let p_slice =
                             &mut self.persistent_slots[dense * pe_stride..(dense + 1) * pe_stride];
                         for &w in writes {
-                            let _ = apply_slot_write(self.brain, tr_act, t_slice, p_slice, w);
+                            let _ =
+                                apply_slot_write(self.brain, node.activation, t_slice, p_slice, w);
                         }
                     }
                 }
@@ -214,10 +216,15 @@ impl<'b, 's> Kernel<'b, 's> {
                     continue;
                 }
 
-                // Start the new execution with a fresh monotonic ExecutionId.
-                let exec_id = ExecutionId(self.next_execution_id);
+                // Start the new execution with the exact pre-assigned monotonic ExecutionId.
+                let assigned = w
+                    .assigned_feedback_key
+                    .expect("accepted non-renewal winner has pre-assigned feedback key");
+                let exec_id = assigned.execution;
+                debug_assert_eq!(exec_id.0, self.next_execution_id);
                 self.next_execution_id += 1;
                 let agent_hdr = self.agents[dense];
+                debug_assert_eq!(assigned.activation, agent_hdr.activation_id);
                 let action_def = &self.brain.actions()[usize::from(prop.action.0)];
                 let commit_until = tick
                     .checked_add(action_def.min_commit_ticks)
