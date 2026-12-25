@@ -303,7 +303,7 @@ def scan(label: str, source: str, runtime: bool, root: bool = False) -> list[str
             if not re.search(rf"#!\s*\[\s*{attr}\s*\]", preamble):
                 errors.append(f"{label}: missing crate attribute {attr}")
     for reason, pattern in RULES.items():
-        if not runtime and reason != "unsafe code":
+        if not runtime and reason not in {"unsafe code", "unordered collection"}:
             continue
         for match in re.finditer(pattern, code):
             # verim takes three vector operands. Scalar mul_add takes two,
@@ -405,6 +405,8 @@ def self_test() -> None:
                 "fn prod(#[cfg(test)] _dbg: bool) { core::mem::forget(1); }"]:
         assert scan("bad", bad, True), bad
     assert scan("cook", "unsafe fn x() {}", False)
+    assert scan("cook", "use std::collections::HashMap;", False)
+    assert scan("cook", "use std::collections::HashSet;", False)
     assert len(scan("attrs", "// #![no_std]", True, True)) == 2
     assert scan("nested", "mod inner { #![no_std] #![forbid(unsafe_code)] }", True, True)
     assert PRIVATE.search("ssh" + " example")

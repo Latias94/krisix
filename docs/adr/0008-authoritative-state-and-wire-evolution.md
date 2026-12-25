@@ -60,19 +60,21 @@ Compare `StageDigestEntry` records by step and stage to locate divergence.
 
 Use preallocated `KrisixSnapshot` storage and tile copy-on-write for frequent
 local capture, restore and recycle. The portable `KRISIXCP v1` checkpoint
-carries equivalent semantics. `KRISIXBN v1` carries cooked brain definitions.
-Each representation must support the same future trajectory after binding
-its matching brain, host inputs and extensions.
+carries equivalent semantics (including multi-agent `HTN_PLANNER_SET`),
+`KRISIXDL v1` carries sparse Core and Grid delta frames over a known base, and
+`KRISIXBN v1` carries cooked asset bundles. Each representation must support
+the same future trajectory after binding its matching brain, host inputs and
+extensions.
 
-### Experimental M0 framing
+### Frozen Wire v1 framing
 
-M0 through M3 use experimental framing. The version field is already 1.
-M4 freezes v1 semantics after compatibility and recovery qualification.
-All integers are little-endian. Offsets below are relative to each record.
+Wire v1 framing is frozen for `v0.1.0` across `KRISIXBN`, `KRISIXCP`, and
+`KRISIXDL`. All integers are little-endian. Offsets below are relative to each
+record.
 
 | Header byte | Field | Encoding |
 | --- | --- | --- |
-| 0 | Magic | 8 ASCII bytes, `KRISIXBN` or `KRISIXCP` |
+| 0 | Magic | 8 ASCII bytes, `KRISIXBN`, `KRISIXCP`, or `KRISIXDL` |
 | 8 | Version | `u16` equal to 1 |
 | 10 | Reserved | `u16` equal to zero |
 | 12 | Section count | `u32` |

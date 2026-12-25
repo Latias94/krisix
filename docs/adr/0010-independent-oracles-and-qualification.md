@@ -80,8 +80,10 @@ correctness gates. Mark missing ISA evidence `Uncovered`.
 ### L7. Independent comparisons and visual review
 
 Use `shootout/` for pinned, task-specific comparisons with a common judge.
-Use `sandbox/` for browser WASM inspection of the 10,000-unit RTS and the
-32-agent squad, a trace inspector and a single-component Bevy example.
+Use `sandbox/` for browser WASM SIMD128 inspection of the 10,000-unit RTS and
+the 12-unit causal tactical squad, a hydrated trace inspector, a minimal
+single-component ECS integration example (`ecs_integration`), and the
+`krisix_diff` checkpoint diff CLI.
 Keep harness dependencies outside the published graph.
 
 ### Four release blockers

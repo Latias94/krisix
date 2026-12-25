@@ -40,15 +40,22 @@ pub extern "C" fn krisix_wasm_toggle_wall(gx: u32, gy: u32) {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn krisix_wasm_last_step_ok() -> u32 {
+    with_session_ref(|s| u32::from(s.last_step_ok))
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn krisix_wasm_rollback_replay(frames: u32) -> u32 {
-    with_session_mut(|s| s.rollback_and_replay(frames))
+    with_session_mut(|s| s.rollback_and_replay(clamp_rollback_frames(frames)))
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn krisix_wasm_run_squad(ticks: u32) -> u64 {
     let mut s = SquadSession::new();
-    for _ in 0..ticks.max(1) {
-        s.step();
+    for _ in 0..clamp_squad_ticks(ticks) {
+        if s.try_step_with_mode(SimdMode::Auto).is_err() {
+            break;
+        }
     }
     let digest = s.core_digest_prefix();
     SESSION.set(Some(s));
@@ -57,7 +64,7 @@ pub extern "C" fn krisix_wasm_run_squad(ticks: u32) -> u64 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn krisix_wasm_run_rts_10k(ticks: u32) -> u64 {
-    run_sandbox_scenario(10_000, u64::from(ticks.max(1)), 0).core_digest_prefix
+    run_sandbox_scenario(10_000, u64::from(clamp_rts_ticks(ticks)), 0).core_digest_prefix
 }
 
 #[unsafe(no_mangle)]

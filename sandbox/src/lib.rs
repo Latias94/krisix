@@ -28,7 +28,6 @@ pub const SQUAD_AGENT_COUNT: usize = 12;
 pub const SQUAD_GRID_CELLS: usize = SQUAD_GRID_DIM * SQUAD_GRID_DIM;
 /// Rollback ring depth (supports real 6-tick joint Core + Tile-CoW rewind & replay).
 const ROLLBACK_RING_SLOTS: usize = 8;
-const LAST_CELL: u32 = (SQUAD_GRID_DIM - 1) as u32;
 
 /// Four exclusive cover positions (`SlotId(1..=4)`) in milli-cells (`1000 == 1.0 cell`).
 pub const COVER_COORDS_MILLI: [(i32, i32); 4] = [
@@ -502,6 +501,48 @@ fn initial_units() -> [UnitKinematics; SQUAD_AGENT_COUNT] {
     out
 }
 
+/// Maximum pending interactive flare/wall actions queued before a tick.
+pub const MAX_PENDING_ACTIONS: usize = 64;
+/// Maximum ticks executed in one `krisix_wasm_run_squad` ABI call (guards JS `ToUint32` wraparound).
+pub const MAX_SQUAD_RUN_TICKS: u32 = 256;
+/// Maximum ticks executed in one `krisix_wasm_run_rts_10k` ABI call.
+pub const MAX_RTS_RUN_TICKS: u32 = 16;
+/// Maximum rollback window frames accepted by `krisix_wasm_rollback_replay`.
+pub const MAX_ROLLBACK_FRAMES: u32 = 6;
+
+/// Clamp a raw untrusted squad tick count from JS/WASM into `1..=MAX_SQUAD_RUN_TICKS`.
+pub const fn clamp_squad_ticks(ticks: u32) -> u32 {
+    if ticks == 0 {
+        1
+    } else if ticks > MAX_SQUAD_RUN_TICKS {
+        MAX_SQUAD_RUN_TICKS
+    } else {
+        ticks
+    }
+}
+
+/// Clamp a raw untrusted 10k-RTS tick count from JS/WASM into `1..=MAX_RTS_RUN_TICKS`.
+pub const fn clamp_rts_ticks(ticks: u32) -> u32 {
+    if ticks == 0 {
+        1
+    } else if ticks > MAX_RTS_RUN_TICKS {
+        MAX_RTS_RUN_TICKS
+    } else {
+        ticks
+    }
+}
+
+/// Clamp a raw untrusted rollback frame count from JS/WASM into `1..=MAX_ROLLBACK_FRAMES`.
+pub const fn clamp_rollback_frames(frames: u32) -> u32 {
+    if frames == 0 {
+        1
+    } else if frames > MAX_ROLLBACK_FRAMES {
+        MAX_ROLLBACK_FRAMES
+    } else {
+        frames
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HostAction {
     DropFlare(u8, u8),
@@ -537,6 +578,7 @@ pub struct SquadSession {
     pub last_rollback_status: u32, // 0=none, 1=match, 2=mismatch
     pub last_rollback_from: u32,
     pub last_rollback_to: u32,
+    pub last_step_ok: bool,
     pub grid_cells: [f32; SQUAD_GRID_CELLS],
     pub grid_walls: [u8; SQUAD_GRID_CELLS],
     /// Flat per-unit export (`13` u32s per unit):
@@ -604,6 +646,7 @@ impl SquadSession {
             last_rollback_status: 0,
             last_rollback_from: 0,
             last_rollback_to: 0,
+            last_step_ok: true,
             grid_cells: [0.0; SQUAD_GRID_CELLS],
             grid_walls: [1; SQUAD_GRID_CELLS],
             units_flat: [0; SQUAD_AGENT_COUNT * 13],
@@ -620,31 +663,55 @@ impl SquadSession {
         session
     }
 
+    /// Number of queued interactive clicks awaiting the next tick.
+    pub fn pending_action_count(&self) -> usize {
+        self.pending_actions.len()
+    }
+
     /// Preview a flare immediately, retaining the click for the next tick.
     pub fn drop_flare(&mut self, gx: u32, gy: u32) {
-        self.preview_action(HostAction::DropFlare(
-            gx.min(LAST_CELL) as u8,
-            gy.min(LAST_CELL) as u8,
-        ));
+        if gx >= SQUAD_GRID_DIM as u32 || gy >= SQUAD_GRID_DIM as u32 {
+            self.last_step_ok = false;
+            self.trace_utf8 = format!("Ignored out-of-bounds flare ({gx}, {gy})").into_bytes();
+            return;
+        }
+        self.preview_action(HostAction::DropFlare(gx as u8, gy as u8));
     }
 
     /// Toggle a barricade, leaving the four cover centers open.
     pub fn toggle_wall(&mut self, gx: u32, gy: u32) {
-        self.preview_action(HostAction::ToggleWall(
-            gx.min(LAST_CELL) as u8,
-            gy.min(LAST_CELL) as u8,
-        ));
+        if gx >= SQUAD_GRID_DIM as u32 || gy >= SQUAD_GRID_DIM as u32 {
+            self.last_step_ok = false;
+            self.trace_utf8 =
+                format!("Ignored out-of-bounds wall toggle ({gx}, {gy})").into_bytes();
+            return;
+        }
+        self.preview_action(HostAction::ToggleWall(gx as u8, gy as u8));
     }
 
     fn preview_action(&mut self, action: HostAction) {
         let _guard = DeterministicFpGuard::enter();
         self.last_rollback_status = 0;
+        if self.pending_actions.len() >= MAX_PENDING_ACTIONS {
+            self.last_step_ok = false;
+            self.trace_utf8 = format!(
+                "Pending action cap reached ({MAX_PENDING_ACTIONS}); step before queueing more edits"
+            )
+            .into_bytes();
+            return;
+        }
         let result = self.apply_action(action);
         self.refresh_unit_perceptions();
         self.refresh_exports();
         match result {
-            Ok(()) => self.pending_actions.push(action),
-            Err(err) => self.trace_utf8 = format!("Grid edit failed: {err}").into_bytes(),
+            Ok(()) => {
+                self.last_step_ok = true;
+                self.pending_actions.push(action);
+            }
+            Err(err) => {
+                self.last_step_ok = false;
+                self.trace_utf8 = format!("Grid edit failed: {err}").into_bytes();
+            }
         }
     }
 
@@ -865,8 +932,8 @@ impl SquadSession {
         }
     }
 
-    /// Advance the interactive squad by one deterministic tick with the requested `SimdMode`.
-    pub fn step_with_mode(&mut self, simd: SimdMode) -> u64 {
+    /// Advance the interactive squad by one deterministic tick, propagating any step error explicitly.
+    pub fn try_step_with_mode(&mut self, simd: SimdMode) -> Result<u64, String> {
         let _guard = DeterministicFpGuard::enter();
         self.last_rollback_status = 0;
         let t = self.tick;
@@ -874,16 +941,26 @@ impl SquadSession {
         if let Err(err) = self.step_internal(simd, &actions) {
             let recovery = self.restore_preview(t, &actions);
             self.pending_actions = actions;
+            self.last_step_ok = false;
             self.refresh_exports();
-            self.trace_utf8 = format!("Step failed: {err}. Recovery: {recovery:?}").into_bytes();
-            return self.tick;
+            let msg = format!("Step failed: {err}. Recovery: {recovery:?}");
+            self.trace_utf8 = msg.as_bytes().to_vec();
+            return Err(msg);
         }
+        self.last_step_ok = true;
         if !actions.is_empty() {
             self.event_history.push((t, actions));
         }
         let oldest = self.tick.saturating_sub(ROLLBACK_RING_SLOTS as u64 - 1);
         self.event_history.retain(|(tick, _)| *tick >= oldest);
         self.refresh_exports();
+        Ok(self.tick)
+    }
+
+    /// Advance the interactive squad by one deterministic tick with the requested `SimdMode`.
+    /// Check `self.last_step_ok` (or use [Self::try_step_with_mode]) to observe step failures.
+    pub fn step_with_mode(&mut self, simd: SimdMode) -> u64 {
+        let _ = self.try_step_with_mode(simd);
         self.tick
     }
 
@@ -909,7 +986,7 @@ impl SquadSession {
     pub fn rollback_and_replay(&mut self, frames: u32) -> u32 {
         let _guard = DeterministicFpGuard::enter();
         let cur_tick = self.tick;
-        let anchor_tick = cur_tick.saturating_sub(u64::from(frames.clamp(1, 6)));
+        let anchor_tick = cur_tick.saturating_sub(u64::from(clamp_rollback_frames(frames)));
         let before_core = self.kernel.canonical_digest();
         let before_grid = self.grid.canonical_digest();
         let before_units = self.units;

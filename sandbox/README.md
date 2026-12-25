@@ -1,6 +1,6 @@
 # Krisix Interactive Sandbox & Host Integration Examples
 
-This isolated workspace contains two deliverables outside the published crate graph (`ADR-0010 L7`):
+This isolated workspace contains three deliverables outside the published crate graph (`ADR-0010 L7`):
 
 1. **Bilingual (`EN / 简体中文`) Interactive Causal WASM SIMD128 Sandbox** (`src/lib.rs` + `web/index.html`):
    - Compiles cleanly to `wasm32-unknown-unknown +simd128` with zero JS bundler or `wasm-bindgen`.
@@ -9,6 +9,10 @@ This isolated workspace contains two deliverables outside the published crate gr
    - Build WASM:
      `RUSTFLAGS="-C target-feature=+simd128" cargo build --manifest-path sandbox/Cargo.toml --target wasm32-unknown-unknown --release --lib`
 2. **Minimal Single-Component `KrisixAgent` Host/ECS Integration** (`src/bin/ecs_integration.rs`):
-   - Demonstrates `decode_bundle`, `Kernel::prepared_verdict` joint Core + Spatial + HTN commit barriers, all three `EffectDelivery` modes (`Continuous`, `DeduplicatedEdge` `EffectId` ledger, `DeferredUntilSettlement`), zero-copy `SectionWriter::push_with` `KRISIXCP v1` save/load, and `DebugSymbolTable` trace hydration.
+   - Demonstrates `decode_bundle`, `Kernel::prepared_verdict` joint Core + Spatial + HTN commit barriers with `FeedbackKey` settlement identity, all three `EffectDelivery` modes (`Continuous`, `DeduplicatedEdge` `EffectId` ledger, `DeferredUntilSettlement`), zero-copy `SectionWriter::push_with` `KRISIXCP v1` save/load, and `DebugSymbolTable` trace hydration.
    - Run locally:
      `cargo run --manifest-path sandbox/Cargo.toml --bin ecs_integration`
+3. **Structural Checkpoint Diff CLI (`krisix_diff`)** (`src/bin/krisix_diff.rs`):
+   - Compares two `KRISIXCP v1` checkpoints structurally with optional `--bundle <path>` per-side `brain_hash`-verified symbol hydration, `--max-diffs`, and exit codes `0` (identical), `1` (different), `2` (error).
+   - Run locally:
+     `cargo run --manifest-path sandbox/Cargo.toml --bin krisix_diff -- left.krisixcp right.krisixcp`

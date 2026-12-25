@@ -1,8 +1,8 @@
 # Architecture decision records
 
 These ten decisions define the `v0.1.0` contracts. All ten are **Accepted**
-and implemented across `M0`–`M5`, with `KRISIXBN v1` and `KRISIXCP v1` frozen
-since `M4`.
+and implemented across `M0`–`M5`, with `KRISIXBN v1`, `KRISIXCP v1`, and
+`KRISIXDL v1` frozen since `M4`.
 
 | ADR | Decision | `v0.1.0` Status & Implementation Notes | Consult when changing |
 | --- | --- | --- | --- |
@@ -13,7 +13,7 @@ since `M4`.
 | [0005](0005-resource-masks-and-quota-pool.md) | Resource masks and quota pool | Implemented (indivisible masks, ordered leases, self-preempt slot reuse) | Claims, arbitration, renewal or expiry |
 | [0006](0006-rollback-feedback-and-effect-delivery.md) | Rollback, feedback and effect delivery | Implemented (`HostBranchEpoch` outside digests, 3 `EffectDelivery` modes) | Callback provenance, replay or settlement |
 | [0007](0007-extension-transaction-and-restore.md) | Extension transactions and atomic restore | Implemented (`Kernel::prepared_verdict`, joint prepare-then-publish) | Result visibility, rejection or joint publication |
-| [0008](0008-authoritative-state-and-wire-evolution.md) | Authoritative state and wire evolution | Frozen Wire v1 (`KRISIXBN v1` / `KRISIXCP v1`, single `HTN_PLANNER` per CP in `v0.1.0`) | Digest coverage, snapshots, sections or compatibility |
+| [0008](0008-authoritative-state-and-wire-evolution.md) | Authoritative state and wire evolution | Frozen Wire v1 (`KRISIXBN v1` / `KRISIXCP v1` / `KRISIXDL v1` + `HTN_PLANNER_SET`) | Digest coverage, snapshots, sections or compatibility |
 | [0009](0009-bounded-work-and-progress-guarantees.md) | Bounded work and progress guarantees | Implemented (chunk-direct SIMD grids, F+1 EQS, flat undo HTN) | Field updates, query restarts or planner limits |
 | [0010](0010-independent-oracles-and-qualification.md) | Independent oracles and release qualification | Implemented (`krisix-oracle`, B1–B12, D1–D11, L5 playtester, `soak20k`) | Regression evidence, behavioral checks or release blockers |
 

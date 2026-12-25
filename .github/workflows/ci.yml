@@ -60,8 +60,12 @@ jobs:
       - name: Boundary and source hygiene gate
         run: python3 ci/check_boundaries.py
 
-      - name: Check formatting
-        run: cargo fmt --all -- --check
+      - name: Check formatting (workspace and excluded workspaces)
+        run: |
+          cargo fmt --all -- --check
+          for ws in sandbox bench shootout fuzz; do
+            cargo fmt --manifest-path "$ws/Cargo.toml" --all -- --check
+          done
 
       - name: Check dependency policy
         run: cargo deny check
@@ -172,9 +176,6 @@ jobs:
       - name: Run full nextest suite (ci profile)
         run: cargo nextest run --locked --workspace --all-features --profile ci
 
-      - name: Run fast nextest profile
-        run: cargo nextest run --locked --workspace --profile fast
-
       - name: Run native SIMD parity report
         run: cargo test --locked -p krisix-oracle --test parity -- --nocapture
 
@@ -219,8 +220,11 @@ jobs:
           RUSTFLAGS: "-C target-feature=+simd128"
         run: cargo build --manifest-path sandbox/Cargo.toml --target wasm32-unknown-unknown --release --lib
 
-      - name: Execute live 32-bit Wasm128 SIMD parity and full oracle suites under wasmtime
+      - name: Execute live 32-bit Wasm128 SIMD unit and oracle suites under wasmtime
         run: |
+          RUSTFLAGS="-C target-feature=+simd128" CARGO_TARGET_WASM32_WASIP1_RUNNER="wasmtime -W simd=y" \
+            cargo test --locked --target wasm32-wasip1 --lib \
+            -p krisix -p krisix-spatial -p krisix-htn -p krisix-cook --all-features
           RUSTFLAGS="-C target-feature=+simd128" cargo test --locked --target wasm32-wasip1 -p krisix-oracle --no-run \
             --test contracts --test m2_spatial --test m3_htn --test m4_wire_and_cook \
             --test orthogonal_torture --test parity --test real_world_issues --test torture
@@ -322,6 +326,8 @@ jobs:
       - uses: actions/checkout@v4
 
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
       - name: Prune older rust-cache entries on main
         if: github.ref == 'refs/heads/main'
@@ -343,6 +349,12 @@ jobs:
             fuzz -> fuzz/target
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
+
+      - name: Clippy excluded workspaces
+        run: |
+          for ws in bench shootout fuzz sandbox; do
+            cargo clippy --manifest-path "$ws/Cargo.toml" --all-targets -- -D warnings
+          done
 
       - name: L5 synthetic playtester gate (4 controls + 4 mutants)
         run: cargo run --manifest-path bench/Cargo.toml --release --bin playtester
@@ -382,8 +394,12 @@ jobs:
         with:
           components: miri
 
-      - name: Run core wire unit tests under Miri
-        run: cargo miri test --locked -p krisix --lib
+      - name: Run core, spatial, HTN, and cooker unit tests under Miri
+        run: |
+          cargo miri test --locked -p krisix --lib --features alloc
+          cargo miri test --locked -p krisix-spatial --lib --features alloc
+          cargo miri test --locked -p krisix-htn --lib --features alloc
+          cargo miri test --locked -p krisix-cook --lib --all-features
 
       - name: Run small contract tests under Miri
         run: cargo miri test --locked -p krisix-oracle --test contracts
