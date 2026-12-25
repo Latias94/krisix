@@ -773,7 +773,7 @@ fn p0_2_feedback_and_event_host_push_order_invariance() {
                 None,
             )
             .unwrap();
-        (rep.canonical_digest, rep.stale_feedback_count)
+        (k.canonical_digest(), rep.stale_feedback_count)
     };
 
     assert_eq!(run(false), run(true));

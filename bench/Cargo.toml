@@ -1,0 +1,20 @@
+[workspace]
+
+[package]
+name = "krisix-bench"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+
+[dependencies]
+krisix = { path = "../crates/krisix", features = ["std"] }
+krisix-spatial = { path = "../crates/krisix-spatial", features = ["std"] }
+krisix-htn = { path = "../crates/krisix-htn", features = ["std"] }
+krisix-cook = { path = "../crates/krisix-cook", features = ["std", "spatial", "htn"] }
+verim = { version = "0.2", default-features = false }
+blake3 = { version = "1.8", default-features = false, features = ["pure"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

@@ -314,7 +314,7 @@ pub struct GridSnapshot<'s> {
     pub(crate) staged_completed_tick: u64,
     pub(crate) has_staged_commit: bool,
     pub(crate) portal_count: usize,
-    pub(crate) canonical_digest: [u8; 32],
+    pub(crate) canonical_digest: Option<[u8; 32]>,
     pub(crate) front_pages: MutBuf<'s, u32>,
     pub(crate) back_pages: MutBuf<'s, u32>,
     pub(crate) open_mask: MutBuf<'s, u8>,
@@ -357,7 +357,7 @@ impl<'s> GridSnapshot<'s> {
             staged_completed_tick: u64::MAX,
             has_staged_commit: false,
             portal_count: 0,
-            canonical_digest: [0; 32],
+            canonical_digest: None,
             front_pages: MutBuf::borrowed(fp),
             back_pages: MutBuf::borrowed(bp),
             open_mask: MutBuf::borrowed(om),
@@ -370,8 +370,8 @@ impl<'s> GridSnapshot<'s> {
         self.valid
     }
 
-    /// Captured canonical BLAKE3 digest.
-    pub const fn canonical_digest(&self) -> [u8; 32] {
+    /// Captured canonical BLAKE3 digest when captured via [ChunkedGridField::capture_with_digest].
+    pub const fn canonical_digest(&self) -> Option<[u8; 32]> {
         self.canonical_digest
     }
 
@@ -405,7 +405,7 @@ impl GridSnapshot<'static> {
             staged_completed_tick: u64::MAX,
             has_staged_commit: false,
             portal_count: 0,
-            canonical_digest: [0; 32],
+            canonical_digest: None,
             front_pages: MutBuf::owned_filled(req.tile_tables, NO_PAGE),
             back_pages: MutBuf::owned_filled(req.tile_tables, NO_PAGE),
             open_mask: MutBuf::owned_filled(req.cells_per_layer, 1u8),
@@ -1357,9 +1357,16 @@ impl<'s> ChunkedGridField<'s> {
         slot.staged_completed_tick = self.staged_completed_tick;
         slot.has_staged_commit = self.has_staged_commit;
         slot.portal_count = self.portal_count;
-        slot.canonical_digest = self.canonical_digest();
+        slot.canonical_digest = None;
         slot.valid = true;
         self.pool_epoch = self.pool_epoch.wrapping_add(1);
+        Ok(())
+    }
+
+    /// Capture Tile-CoW page handles AND eagerly compute the canonical BLAKE3 digest.
+    pub fn capture_with_digest(&mut self, slot: &mut GridSnapshot<'_>) -> Result<(), SpatialError> {
+        self.capture(slot)?;
+        slot.canonical_digest = Some(self.canonical_digest());
         Ok(())
     }
 

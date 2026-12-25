@@ -1,0 +1,24 @@
+[workspace]
+
+[package]
+name = "krisix-sandbox"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+krisix = { path = "../crates/krisix", default-features = false, features = ["alloc"] }
+krisix-spatial = { path = "../crates/krisix-spatial", default-features = false, features = ["alloc"] }
+krisix-htn = { path = "../crates/krisix-htn", default-features = false, features = ["alloc"] }
+krisix-cook = { path = "../crates/krisix-cook", default-features = false, features = ["alloc", "spatial", "htn"] }
+verim = { version = "0.2", default-features = false }
+
+[profile.release]
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+strip = "debuginfo"

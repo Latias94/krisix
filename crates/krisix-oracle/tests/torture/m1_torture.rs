@@ -587,7 +587,7 @@ fn d3_rollback_chaos_16_slot_ring_nested_1_to_8_frame_rewinds() {
         if let Some(ev) = event_schedule[t] {
             clean.push_event(ev).unwrap();
         }
-        let r = clean
+        let _ = clean
             .tick_all(
                 &worlds[t],
                 Tick(t as u64),
@@ -599,7 +599,7 @@ fn d3_rollback_chaos_16_slot_ring_nested_1_to_8_frame_rewinds() {
                 None,
             )
             .unwrap();
-        clean_digests.push(r.canonical_digest);
+        clean_digests.push(clean.canonical_digest());
     }
 
     // 2. Chaos run with a 16-slot caller-owned SnapshotRing, nested 1..=8 frame rewinds,
@@ -665,7 +665,7 @@ fn d3_rollback_chaos_16_slot_ring_nested_1_to_8_frame_rewinds() {
                 if let Some(ev) = event_schedule[step] {
                     chaos.push_event(ev).unwrap();
                 }
-                let rep = chaos
+                let _ = chaos
                     .tick_all(
                         &worlds[step],
                         Tick(step as u64),
@@ -678,7 +678,8 @@ fn d3_rollback_chaos_16_slot_ring_nested_1_to_8_frame_rewinds() {
                     )
                     .unwrap();
                 assert_eq!(
-                    rep.canonical_digest, clean_digests[step],
+                    chaos.canonical_digest(),
+                    clean_digests[step],
                     "replay divergence at step {step} after rewind from {t} to {rewind_to}"
                 );
             }
@@ -690,7 +691,7 @@ fn d3_rollback_chaos_16_slot_ring_nested_1_to_8_frame_rewinds() {
         if let Some(ev) = event_schedule[t] {
             chaos.push_event(ev).unwrap();
         }
-        let rep = chaos
+        let _ = chaos
             .tick_all(
                 &worlds[t],
                 Tick(t as u64),
@@ -703,7 +704,8 @@ fn d3_rollback_chaos_16_slot_ring_nested_1_to_8_frame_rewinds() {
             )
             .unwrap();
         assert_eq!(
-            rep.canonical_digest, clean_digests[t],
+            chaos.canonical_digest(),
+            clean_digests[t],
             "canonical digest diverged at tick {t}"
         );
     }

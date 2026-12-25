@@ -366,8 +366,10 @@ pub struct TickCommitReport {
     pub quotas_renewed: u32,
     /// Number of committed `IntentEvent`s published in Stage 6.
     pub event_count: usize,
-    /// Canonical BLAKE3 digest of all authoritative state after publication.
-    pub canonical_digest: [u8; 32],
+    /// Canonical BLAKE3 digest of all authoritative state when stage digests are enabled.
+    ///
+    /// Call [Kernel::canonical_digest] directly whenever a full-state digest is needed on demand.
+    pub canonical_digest: Option<[u8; 32]>,
 }
 
 /// Opaque per-agent Stage 1 scratch entry for caller-owned `#![no_std]` [KernelBuffers].
@@ -1232,6 +1234,7 @@ impl<'b, 's> Kernel<'b, 's> {
         });
 
         // Stage 0: Freeze & Validate feedback in canonical `(AgentId, ChannelId, status)` order.
+        let mut work_len = 0usize;
         for fi in 0..fb_len {
             let fb = self.feedback_scratch[fi];
             if fb.key.channel.0 >= self.brain.num_channels() {
@@ -1270,7 +1273,7 @@ impl<'b, 's> Kernel<'b, 's> {
                     if exec.lease_slot != NO_LEASE_SLOT {
                         self.stage1_lease_released_gen[exec.lease_slot as usize] = stamp;
                     }
-                    self.mark_mandatory_agent(dense, stamp);
+                    self.mark_mandatory_agent(dense, stamp, &mut work_len);
                     self.stage_completion_routing(
                         dense,
                         stamp,
@@ -1311,7 +1314,7 @@ impl<'b, 's> Kernel<'b, 's> {
                             lease.owner.channel,
                             ExitReason::Invalidated,
                         );
-                        self.mark_mandatory_agent(dense, stamp);
+                        self.mark_mandatory_agent(dense, stamp, &mut work_len);
                     }
                 }
             }
@@ -1344,7 +1347,7 @@ impl<'b, 's> Kernel<'b, 's> {
                 if exec.lease_slot != NO_LEASE_SLOT {
                     self.stage1_lease_released_gen[exec.lease_slot as usize] = stamp;
                 }
-                self.mark_mandatory_agent(dense, stamp);
+                self.mark_mandatory_agent(dense, stamp, &mut work_len);
             }
         }
 
@@ -1355,7 +1358,7 @@ impl<'b, 's> Kernel<'b, 's> {
                 continue;
             };
             let dense = idx.0 as usize;
-            self.mark_mandatory_agent(dense, stamp);
+            self.mark_mandatory_agent(dense, stamp, &mut work_len);
             match inv.channel {
                 Some(ch) if ch.0 < self.brain.num_channels() => {
                     let flat = self.channel_flat_index(dense, ch);
@@ -1397,7 +1400,7 @@ impl<'b, 's> Kernel<'b, 's> {
                 continue;
             };
             let dense = idx.0 as usize;
-            self.mark_mandatory_agent(dense, stamp);
+            self.mark_mandatory_agent(dense, stamp, &mut work_len);
             self.stage_transitions(
                 dense,
                 stamp,
@@ -1411,7 +1414,7 @@ impl<'b, 's> Kernel<'b, 's> {
         for i in 0..self.pending_ext_mandatory_len {
             let ext = self.pending_ext_mandatory[i];
             if let Some(idx) = id_map_find(&self.id_map[..self.live_agents], ext.agent) {
-                self.mark_mandatory_agent(idx.0 as usize, stamp);
+                self.mark_mandatory_agent(idx.0 as usize, stamp, &mut work_len);
             }
         }
 
@@ -1459,28 +1462,26 @@ impl<'b, 's> Kernel<'b, 's> {
 
             let take = opt_cand_len.min(optional_budget as usize);
             for i in 0..take {
-                let (_, _, idx) = self.optional_candidates[i];
-                let ov = self.ensure_override(idx.0 as usize, stamp);
+                let (_, id, idx) = self.optional_candidates[i];
+                let dense = idx.0 as usize;
+                let ov = self.ensure_override(dense, stamp);
+                let need_push = !ov.woken_mandatory && !ov.selected_optional;
                 ov.selected_optional = true;
+                if need_push {
+                    self.work_list[work_len] = WorkItem {
+                        agent_id: id,
+                        agent_idx: idx,
+                        is_mandatory: false,
+                        is_optional: true,
+                    };
+                    work_len += 1;
+                }
                 optional_selected += 1;
             }
         }
 
-        // Build deterministic work_list sorted by canonical `AgentId ASC`.
-        let mut work_len = 0usize;
-        for entry in &self.id_map[..self.live_agents] {
-            let dense = entry.idx.0 as usize;
-            let ov = &self.staged_overrides[dense];
-            if ov.stamp == stamp && (ov.woken_mandatory || ov.selected_optional) {
-                self.work_list[work_len] = WorkItem {
-                    agent_id: entry.id,
-                    agent_idx: entry.idx,
-                    is_mandatory: ov.woken_mandatory,
-                    is_optional: ov.selected_optional,
-                };
-                work_len += 1;
-            }
-        }
+        // Canonical `AgentId ASC` ordering in `O(W log W)` without scanning sleeping agents!
+        self.work_list[..work_len].sort_unstable_by_key(|w| w.agent_id);
 
         // Single pass of conditional/slot/Always transitions in canonical `AgentId ASC` order.
         for i in 0..work_len {
@@ -2127,11 +2128,11 @@ impl<'b, 's> Kernel<'b, 's> {
             }
         }
 
-        // Validate execution ID overflow, deadline arithmetic, and exact upper bound on events.
+        // Validate execution ID overflow, deadline arithmetic, and exact upper bound on events (`O(W)`).
         let mut new_exec_count = 0u64;
         let mut expected_events = 0usize;
-        for entry in &self.id_map[..self.live_agents] {
-            let dense = entry.idx.0 as usize;
+        for i in 0..self.staged_work_len {
+            let dense = self.work_list[i].agent_idx.0 as usize;
             let ov = &self.staged_overrides[dense];
             if ov.stamp == stamp {
                 expected_events += ov.exited_channel_mask.count_ones() as usize;
@@ -2256,10 +2257,10 @@ impl<'b, 's> Kernel<'b, 's> {
         }
 
         // 2. Apply Stage 1 exits, scope transitions, per-activation slot writes, wakeups,
-        //    and optional tick stamps in canonical `AgentId ASC` order.
-        for map_i in 0..self.live_agents {
-            let entry = self.id_map[map_i];
-            let dense = entry.idx.0 as usize;
+        //    and optional tick stamps in canonical `AgentId ASC` order (`O(W)` — zero sleeper scan!).
+        for wi_i in 0..self.staged_work_len {
+            let wi = self.work_list[wi_i];
+            let dense = wi.agent_idx.0 as usize;
             let ov = self.staged_overrides[dense];
             if ov.stamp != stamp {
                 continue;
@@ -2291,7 +2292,7 @@ impl<'b, 's> Kernel<'b, 's> {
                             self.cooldowns[dense * ac_stride + usize::from(exec.action.0)] = until;
                         }
                         self.push_committed_event(IntentEvent::Exit(
-                            exec.feedback_key(entry.id, ch),
+                            exec.feedback_key(wi.agent_id, ch),
                             ov.exit_reasons[usize::from(c)],
                         ));
                     }
@@ -2533,19 +2534,45 @@ impl<'b, 's> Kernel<'b, 's> {
         self.planned_tick = None;
         self.min_next_tick = Tick(tick.0.saturating_add(1));
 
-        // 5. Stage 6: Populate pure-data active IntentSlots in canonical `(AgentId ASC, ChannelId ASC)`.
-        self.committed_slots_len = 0;
-        for map_i in 0..self.live_agents {
-            let entry = self.id_map[map_i];
-            let dense = entry.idx.0 as usize;
-            for c in 0..num_ch {
-                let ch = ChannelId(c);
-                if let Some(exec) = self.channels[self.channel_flat_index(dense, ch)] {
-                    self.committed_slots[self.committed_slots_len] = exec.intent_slot(entry.id, ch);
-                    self.committed_slots_len += 1;
+        // 5. Stage 6: Incrementally maintain pure-data active IntentSlots in canonical
+        //    `(AgentId ASC, ChannelId ASC)` in `O(active_slots + W_accepted * log(active_slots))`!
+        let mut kept_len = 0usize;
+        for i in 0..self.committed_slots_len {
+            let prev = self.committed_slots[i];
+            if let Some(idx) = id_map_find(&self.id_map[..self.live_agents], prev.key.agent) {
+                let flat = self.channel_flat_index(idx.0 as usize, prev.key.channel);
+                if let Some(exec) = self.channels[flat] {
+                    self.committed_slots[kept_len] =
+                        exec.intent_slot(prev.key.agent, prev.key.channel);
+                    kept_len += 1;
                 }
             }
         }
+        let mut total_slots = kept_len;
+        for i in 0..self.staged_local_winners_len {
+            let w = self.local_winners[i];
+            if !w.accepted || w.is_same_pair_renewal {
+                continue;
+            }
+            let key = (w.proposal.agent, w.proposal.channel);
+            if self.committed_slots[..kept_len]
+                .binary_search_by_key(&key, |s| (s.key.agent, s.key.channel))
+                .is_err()
+            {
+                let dense = w.agent_idx.0 as usize;
+                let flat = self.channel_flat_index(dense, w.proposal.channel);
+                if let Some(exec) = self.channels[flat] {
+                    self.committed_slots[total_slots] =
+                        exec.intent_slot(w.proposal.agent, w.proposal.channel);
+                    total_slots += 1;
+                }
+            }
+        }
+        if total_slots > kept_len {
+            self.committed_slots[..total_slots]
+                .sort_unstable_by_key(|s| (s.key.agent, s.key.channel));
+        }
+        self.committed_slots_len = total_slots;
 
         // 6. Flush observational worker traces in canonical order ONLY when enabled (`TraceOff == On`).
         if trace.is_enabled() {
@@ -2576,19 +2603,22 @@ impl<'b, 's> Kernel<'b, 's> {
             }
         }
 
-        let final_digest = self.canonical_digest();
-        if let Some(ref mut db) = digests {
+        let final_digest = if let Some(ref mut db) = digests {
+            let d = self.canonical_digest();
             db.push(StageDigestEntry {
                 step_index: tick.0,
                 stage_id: StageId::AtomicCommit,
-                digest: final_digest,
+                digest: d,
             });
             db.push(StageDigestEntry {
                 step_index: tick.0,
                 stage_id: StageId::IntentPublication,
                 digest: self.stage6_digest(tick),
             });
-        }
+            Some(d)
+        } else {
+            None
+        };
 
         TickCommitReport {
             tick,
@@ -3660,9 +3690,20 @@ impl<'b, 's> Kernel<'b, 's> {
         ov
     }
 
-    fn mark_mandatory_agent(&mut self, dense: usize, stamp: u64) {
+    fn mark_mandatory_agent(&mut self, dense: usize, stamp: u64, work_len: &mut usize) {
+        let agent_id = self.agents[dense].id;
         let ov = self.ensure_override(dense, stamp);
+        let need_push = !ov.woken_mandatory && !ov.selected_optional;
         ov.woken_mandatory = true;
+        if need_push {
+            self.work_list[*work_len] = WorkItem {
+                agent_id,
+                agent_idx: AgentIdx(dense as u32),
+                is_mandatory: true,
+                is_optional: false,
+            };
+            *work_len += 1;
+        }
     }
 
     fn stage_channel_exit(&mut self, dense: usize, stamp: u64, ch: ChannelId, reason: ExitReason) {

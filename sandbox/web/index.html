@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Krisix WASM Sandbox &amp; Trace Inspector</title>
+  <style>
+    :root { color-scheme: dark; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    body { margin: 0; padding: 24px; background: #0f1117; color: #e6edf3; }
+    h1 { margin: 0 0 8px; font-size: 20px; }
+    p { margin: 0 0 16px; color: #9aa4b2; font-size: 13px; }
+    .controls { display: flex; gap: 12px; margin-bottom: 16px; flex-wrap: wrap; }
+    button { background: #238636; color: #fff; border: 0; border-radius: 6px; padding: 8px 14px; cursor: pointer; font: inherit; }
+    button:hover { background: #2ea043; }
+    pre { background: #161b22; border: 1px solid #30363d; border-radius: 8px; padding: 14px; overflow: auto; font-size: 13px; }
+  </style>
+</head>
+<body>
+  <h1>Krisix Deterministic AI — WASM SIMD128 Sandbox</h1>
+  <p>Loads <code>krisix_sandbox.wasm</code> compiled with <code>wasm32-unknown-unknown +simd128</code> and prints bit-exact canonical BLAKE3 digest prefixes.</p>
+  <div class="controls">
+    <button id="run-squad">Run 32-Agent Tactical Squad (6 ticks)</button>
+    <button id="run-rts">Run 10,000-Unit RTS (2 ticks)</button>
+  </div>
+  <pre id="out">Build krisix_sandbox.wasm and serve this directory over HTTP to run interactively.</pre>
+  <script type="module">
+    const out = document.getElementById("out");
+    let exports = null;
+    try {
+      const resp = await fetch("./krisix_sandbox.wasm");
+      if (resp.ok) {
+        const { instance } = await WebAssembly.instantiateStreaming(resp, {});
+        exports = instance.exports;
+        out.textContent = "Loaded krisix_sandbox.wasm (ready). Click a scenario above.";
+      }
+    } catch (err) {
+      out.textContent = "WASM module not loaded yet: " + err;
+    }
+    const fmt = (v) => "0x" + BigInt.asUintN(64, v).toString(16).padStart(16, "0");
+    document.getElementById("run-squad").onclick = () => {
+      if (!exports) return;
+      const t0 = performance.now();
+      const digest = exports.krisix_wasm_run_squad(6);
+      out.textContent = `[32-Agent Squad | 6 ticks]\ncore_digest_prefix = ${fmt(digest)}\nwall_ms = ${(performance.now() - t0).toFixed(2)} ms`;
+    };
+    document.getElementById("run-rts").onclick = () => {
+      if (!exports) return;
+      const t0 = performance.now();
+      const digest = exports.krisix_wasm_run_rts_10k(2);
+      out.textContent = `[10,000-Unit RTS | 2 ticks]\ncore_digest_prefix = ${fmt(digest)}\nwall_ms = ${(performance.now() - t0).toFixed(2)} ms`;
+    };
+  </script>
+</body>
+</html>

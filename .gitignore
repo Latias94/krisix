@@ -1,4 +1,8 @@
 /target
+/bench/Cargo.lock
+/fuzz/Cargo.lock
+/shootout/Cargo.lock
+/sandbox/Cargo.lock
 Cargo.lock.bak
 *.profraw
 *.profdata
