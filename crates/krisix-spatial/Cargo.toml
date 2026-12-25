@@ -1,6 +1,10 @@
 [package]
 name = "krisix-spatial"
 description = "Bounded spatial fields and query contracts for Krisix"
+readme = "README.md"
+documentation = "https://docs.rs/krisix-spatial"
+keywords = ["game-ai", "influence-map", "eqs", "deterministic", "no-std"]
+categories = ["game-development", "game-engines", "simulation", "no-std"]
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

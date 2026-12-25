@@ -1,6 +1,10 @@
 [package]
 name = "krisix-cook"
 description = "Offline brain cooking for Krisix"
+readme = "README.md"
+documentation = "https://docs.rs/krisix-cook"
+keywords = ["game-ai", "utility-ai", "htn", "deterministic", "serialization"]
+categories = ["game-development", "game-engines", "simulation"]
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

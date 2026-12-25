@@ -1,6 +1,10 @@
 [package]
 name = "krisix"
 description = "Deterministic game AI decision kernel and wire contracts"
+readme = "README.md"
+documentation = "https://docs.rs/krisix"
+keywords = ["game-ai", "utility-ai", "deterministic", "no-std", "rollback"]
+categories = ["game-development", "game-engines", "simulation", "no-std"]
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -1,6 +1,10 @@
 [package]
 name = "krisix-htn"
 description = "Bounded hierarchical task planning contracts for Krisix"
+readme = "README.md"
+documentation = "https://docs.rs/krisix-htn"
+keywords = ["game-ai", "htn", "planning", "deterministic", "no-std"]
+categories = ["game-development", "game-engines", "algorithms", "no-std"]
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

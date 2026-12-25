@@ -2,9 +2,8 @@
 
 Krisix is a pure-Rust game AI microkernel. The host owns the world, time,
 workers, rollback history and effect delivery. The kernel decides which
-executions may advance together. M0 implements the public data contracts,
-experimental framing, digest helpers and scalar reference scaffolding.
-The pipeline and extension algorithms below are accepted design contracts.
+executions may advance together across the core decision kernel, spatial
+fields/EQS, bounded HTN planner, and offline Wire v1 cooker.
 
 ## Package ownership
 
@@ -24,10 +23,10 @@ The fifth workspace member, `krisix-oracle` (`publish = false`), owns
 independent scalar specifications and differential integration tests.
 Production types belong in test adapters outside the reference interpreter.
 
-Four excluded workspaces will maintain separate lockfiles. `bench/` owns
+Four excluded workspaces maintain separate lockfiles. `bench/` owns
 qualification workloads, `shootout/` shared-task comparisons, `fuzz/`
-stateful and wire input generation, and `sandbox/` interactive integration.
-Only the [benchmark contract](bench/README.md) exists in these areas at M0.
+stateful and wire input generation, and `sandbox/` interactive WASM32 integration.
+See the [benchmark contract](bench/README.md) for qualification gates.
 
 ## One transition per tick
 
@@ -59,8 +58,8 @@ state independently of physical storage and callback registration epochs.
 A fixed header precedes a sorted section directory. Core checks framing and
 core sections. Extensions own their payload validation, binding, encoding
 and restore. Reject unknown required sections and bounds-check optional
-sections before skipping them. The [state inventory and experimental layout](docs/adr/0008-authoritative-state-and-wire-evolution.md)
-remain open to revision until the M4 freeze.
+sections before skipping them. The [authoritative state inventory and Wire v1 format](docs/adr/0008-authoritative-state-and-wire-evolution.md)
+are frozen with checked-in compatibility fixtures for `v0.1.0`.
 
 ## Path to v0.1.0
 

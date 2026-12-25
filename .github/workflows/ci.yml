@@ -1,0 +1,272 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  merge_group:
+  workflow_dispatch:
+    inputs:
+      include_macos:
+        description: Include macOS jobs
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUST_BACKTRACE: "1"
+
+jobs:
+  hygiene:
+    name: Hygiene, Boundaries & Docs
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - uses: taiki-e/install-action@cargo-deny
+
+      - name: Prune older rust-cache entries on main
+        if: github.ref == 'refs/heads/main'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh cache list --limit 100 --json id,key,createdAt \
+            --jq '.[] | select(.key | startswith("v0-rust-ci-hygiene-")) | .id' \
+            | tail -n +3 | xargs -r -n1 gh cache delete || true
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "ci-hygiene"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
+
+      - name: Boundary gate self-test
+        run: python3 ci/check_boundaries.py --self-test
+
+      - name: Boundary and source hygiene gate
+        run: python3 ci/check_boundaries.py
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Check dependency policy
+        run: cargo deny check
+
+      - name: Check rustdoc warnings
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --locked --workspace --no-deps --all-features
+
+      - name: Run doc tests
+        run: cargo test --locked --workspace --doc --all-features
+
+  msrv:
+    name: MSRV (1.88)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@1.88.0
+
+      - name: Prune older rust-cache entries on main
+        if: github.ref == 'refs/heads/main'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh cache list --limit 100 --json id,key,createdAt \
+            --jq '.[] | select(.key | startswith("v0-rust-ci-msrv-")) | .id' \
+            | tail -n +3 | xargs -r -n1 gh cache delete || true
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "ci-msrv"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
+
+      - name: Workspace check under MSRV
+        run: cargo check --locked --workspace --all-targets --all-features
+
+      - name: Standalone no-default-features checks under MSRV
+        run: |
+          for pkg in krisix krisix-spatial krisix-htn krisix-cook; do
+            cargo check --locked -p "$pkg" --no-default-features
+          done
+
+  test:
+    name: Test & Parity (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.include_macos && '["ubuntu-latest", "windows-latest", "macos-latest"]' || '["ubuntu-latest", "windows-latest"]') }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: taiki-e/install-action@nextest
+
+      - name: Prune older rust-cache entries on main
+        if: github.ref == 'refs/heads/main'
+        shell: bash
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh cache list --limit 100 --json id,key,createdAt \
+            --jq '.[] | select(.key | startswith("v0-rust-ci-'${{ runner.os }}'-")) | .id' \
+            | tail -n +3 | xargs -r -n1 gh cache delete || true
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "ci-${{ runner.os }}"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
+
+      - name: Clippy workspace (all targets and features)
+        run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+
+      - name: Clippy standalone crates (no default features)
+        shell: bash
+        run: |
+          for pkg in krisix krisix-spatial krisix-htn krisix-cook; do
+            cargo clippy --locked -p "$pkg" --no-default-features -- -D warnings
+          done
+
+      - name: Run full nextest suite (ci profile)
+        run: cargo nextest run --locked --workspace --all-features --profile ci
+
+      - name: Run fast nextest profile
+        run: cargo nextest run --locked --workspace --profile fast
+
+      - name: Run native SIMD parity report
+        run: cargo test --locked -p krisix-oracle --test parity -- --nocapture
+
+  wasm:
+    name: WASM32 & Wasmtime SIMD128 Parity
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown,wasm32-wasip1
+
+      - uses: taiki-e/install-action@wasmtime
+
+      - name: Prune older rust-cache entries on main
+        if: github.ref == 'refs/heads/main'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh cache list --limit 100 --json id,key,createdAt \
+            --jq '.[] | select(.key | startswith("v0-rust-ci-wasm-")) | .id' \
+            | tail -n +3 | xargs -r -n1 gh cache delete || true
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "ci-wasm"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
+
+      - name: Check no_std runtime crates on wasm32-unknown-unknown
+        run: |
+          cargo check --locked --target wasm32-unknown-unknown -p krisix --no-default-features
+          cargo check --locked --target wasm32-unknown-unknown -p krisix-spatial --no-default-features
+          cargo check --locked --target wasm32-unknown-unknown -p krisix-htn --no-default-features
+          RUSTFLAGS="-C target-feature=+simd128" cargo check --locked --target wasm32-unknown-unknown -p krisix --no-default-features
+
+      - name: Build browser sandbox crate for wasm32 +simd128
+        env:
+          RUSTFLAGS: "-C target-feature=+simd128"
+        run: cargo build --manifest-path sandbox/Cargo.toml --target wasm32-unknown-unknown --release
+
+      - name: Execute live Wasm128 SIMD parity under wasmtime
+        run: |
+          RUSTFLAGS="-C target-feature=+simd128" cargo test --locked --target wasm32-wasip1 -p krisix-oracle --test parity --no-run
+          WASM_BIN=$(find target/wasm32-wasip1/debug -name 'parity-*.wasm' -print0 | xargs -0 ls -t | head -n 1)
+          test -n "$WASM_BIN"
+          wasmtime -W simd=y "$WASM_BIN" --nocapture
+
+  qualification:
+    name: Qualification, Playtester, Soak & Fuzz Smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Prune older rust-cache entries on main
+        if: github.ref == 'refs/heads/main'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh cache list --limit 100 --json id,key,createdAt \
+            --jq '.[] | select(.key | startswith("v0-rust-ci-qual-")) | .id' \
+            | tail -n +3 | xargs -r -n1 gh cache delete || true
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "ci-qual"
+          workspaces: |
+            . -> target
+            bench -> bench/target
+            shootout -> shootout/target
+            fuzz -> fuzz/target
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
+
+      - name: L5 synthetic playtester gate (4 controls + 4 mutants)
+        run: cargo run --manifest-path bench/Cargo.toml --release --bin playtester
+
+      - name: B1-B12 quick qualification suite
+        run: cargo run --manifest-path bench/Cargo.toml --release --bin krisix_bench -- --quick
+
+      - name: Zero-alloc churn soak (2,000 ticks)
+        run: cargo run --manifest-path bench/Cargo.toml --release --bin soak20k -- --ticks 2000
+
+      - name: Fair common-judge shootout
+        run: cargo run --manifest-path shootout/Cargo.toml --release
+
+      - name: Deterministic wire and lifecycle fuzz smoke
+        run: cargo run --manifest-path fuzz/Cargo.toml --release -- --iters 1000
+
+  miri:
+    name: Miri Small-Model Contract Check
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri
+
+      - name: Run core wire unit tests under Miri
+        run: cargo miri test --locked -p krisix --lib
+
+      - name: Run small contract tests under Miri
+        run: cargo miri test --locked -p krisix-oracle --test contracts
