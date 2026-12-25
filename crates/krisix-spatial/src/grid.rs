@@ -1,1 +1,1874 @@
-//! Chunked grid fields, masked stencils and tile snapshots for M2.
+//! 2.5D `ChunkedGridField` with zero-flux Neumann `verim` SIMD stencil, portals, `OriginRebase`,
+//! configurable stride skew (excluded from wire/digests), and `#![no_std]` Tile-CoW snapshots.
+
+use core::sync::atomic::{AtomicU64, Ordering};
+
+use krisix::{
+    identity::{CellKey, TargetKey},
+    score::{NormalizedScore, UtilityValue},
+    snapshot::CanonicalHasher,
+    tick::Tick,
+};
+use verim::{
+    math::canonicalize_zero_f32,
+    simd::{MAX_SIMD_LANES, Simd, SimdDispatch, SimdLevel, SimdMode, dispatch_simd},
+};
+
+use crate::{
+    CandidateSource, FieldLayoutSkew, FieldRevision, FieldSample, SpatialError, UpdatePolicy,
+    buf::MutBuf,
+};
+
+/// Sentinel page index for unallocated tiles.
+const NO_PAGE: u32 = u32::MAX;
+
+/// Monotonic non-digest instance identity guarding Tile-CoW snapshot ownership.
+static NEXT_POOL_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Flush true IEEE-754 binary32 subnormals and `-0.0` to `+0.0` (matching `krisix::score`).
+#[inline(always)]
+fn canon_nonneg_f32(x: f32) -> f32 {
+    if x.is_nan() || x <= 0.0 || (x.to_bits() & 0x7F80_0000) == 0 {
+        0.0
+    } else if x >= f32::MAX || x.is_infinite() {
+        f32::MAX
+    } else {
+        canonicalize_zero_f32(x)
+    }
+}
+
+#[inline(always)]
+fn flush_subnormal_exact_simd<S: Simd>(s: S, x: S::F32s) -> S::F32s {
+    let exp_bits = s.bit_and_u32(s.f32_to_bits(x), s.splat_u32(0x7F80_0000));
+    let zero_or_sub = s.cmp_eq_u32(exp_bits, s.splat_u32(0));
+    s.select(zero_or_sub, s.splat_f32(0.0), x)
+}
+
+/// Directed 2.5D portal transferring influence between two open cells (e.g. stairs/bridges).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FloorPortal {
+    /// Source cell.
+    pub from: CellKey,
+    /// Destination cell.
+    pub to: CellKey,
+    /// Transfer coupling weight in `[0, 1]`.
+    pub weight: NormalizedScore,
+}
+
+impl Default for FloorPortal {
+    fn default() -> Self {
+        Self {
+            from: CellKey {
+                chunk_x: 0,
+                chunk_y: 0,
+                floor: 0,
+                local_x: 0,
+                local_y: 0,
+            },
+            to: CellKey {
+                chunk_x: 0,
+                chunk_y: 0,
+                floor: 0,
+                local_x: 0,
+                local_y: 0,
+            },
+            weight: NormalizedScore::ZERO,
+        }
+    }
+}
+
+/// Configuration for a [ChunkedGridField].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GridConfig {
+    /// Cells per chunk side (`2..=256`).
+    pub chunk_size: u16,
+    /// Number of active chunks along X (`>= 1`).
+    pub chunks_x: u16,
+    /// Number of active chunks along Y (`>= 1`).
+    pub chunks_y: u16,
+    /// Number of 2.5D discrete elevation floors (`>= 1`).
+    pub floors: u16,
+    /// Number of independent influence layers (`1..=16`).
+    pub layers: u8,
+    /// Initial logical chunk X origin.
+    pub origin_chunk_x: i32,
+    /// Initial logical chunk Y origin.
+    pub origin_chunk_y: i32,
+    /// Update scheduling policy (`EveryTick`, `Periodic`, `DirtyEvent`).
+    pub update_policy: UpdatePolicy,
+    /// Diffusion coupling rate in `[0.0, 1.0]`.
+    pub diffusion: f32,
+    /// Per-step decay rate in `[0.0, 1.0]`.
+    pub decay: f32,
+    /// Physical stride skew in bytes (rounded up to 4-byte `f32` words; excluded from wire/digest).
+    pub layout_skew: FieldLayoutSkew,
+    /// Maximum registered 2.5D portals.
+    pub max_portals: usize,
+    /// Total physical Tile-CoW pages reserved (must be `>= 2 * total_tiles` plus snapshot headroom).
+    pub tile_pool_pages: usize,
+}
+
+/// Exact caller-supplied buffer lengths for `#![no_std]` [ChunkedGridField::from_buffers].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GridRequirements {
+    /// Length required for `page_data` (`tile_pool_pages * tile_stride_f32`).
+    pub page_data: usize,
+    /// Length required for `page_refs` (`tile_pool_pages`).
+    pub page_refs: usize,
+    /// Length required for `front_pages` and `back_pages` (`total_tiles`).
+    pub tile_tables: usize,
+    /// Length required for `open_mask` and `candidate_keys` (`total_cells_per_layer`).
+    pub cells_per_layer: usize,
+    /// Length required for `portals` (`max_portals.max(1)`).
+    pub portals: usize,
+    /// Length required for each SIMD scratch row (`width + MAX_SIMD_LANES`).
+    pub row_scratch: usize,
+}
+
+/// Caller-supplied mutable slices for pure `#![no_std]` [ChunkedGridField::from_buffers].
+#[derive(Debug)]
+pub struct GridBuffers<'s> {
+    /// Physical Tile-CoW page storage.
+    pub page_data: &'s mut [f32],
+    /// Per-page reference counts.
+    pub page_refs: &'s mut [u32],
+    /// Live readable front tile table.
+    pub front_pages: &'s mut [u32],
+    /// Staged back tile table.
+    pub back_pages: &'s mut [u32],
+    /// Per-cell openness mask (`1` = open, `0` = wall).
+    pub open_mask: &'s mut [u8],
+    /// Registered 2.5D portal storage.
+    pub portals: &'s mut [FloorPortal],
+    /// SIMD scratch row: center values.
+    pub row_center: &'s mut [f32],
+    /// SIMD scratch row: north values.
+    pub row_north: &'s mut [f32],
+    /// SIMD scratch row: south values.
+    pub row_south: &'s mut [f32],
+    /// SIMD scratch row: west values.
+    pub row_west: &'s mut [f32],
+    /// SIMD scratch row: east values.
+    pub row_east: &'s mut [f32],
+    /// SIMD scratch row: openness mask.
+    pub row_open: &'s mut [f32],
+    /// SIMD scratch row: output values.
+    pub row_out: &'s mut [f32],
+    /// Canonical in-bounds cell candidate list.
+    pub candidate_keys: &'s mut [TargetKey],
+}
+
+/// Caller-supplied mutable slices for pure `#![no_std]` [GridSnapshot::from_buffers].
+#[derive(Debug)]
+pub struct GridSnapshotBuffers<'s> {
+    /// Front tile handle table (`requirements.tile_tables`).
+    pub front_pages: &'s mut [u32],
+    /// Back tile handle table (`requirements.tile_tables`).
+    pub back_pages: &'s mut [u32],
+    /// Open cell mask (`requirements.cells_per_layer`).
+    pub open_mask: &'s mut [u8],
+    /// Registered portals (`requirements.portals`).
+    pub portals: &'s mut [FloorPortal],
+}
+
+impl GridConfig {
+    /// Validate geometry, numerical parameters, origin range, and update cadence.
+    pub fn validate(&self) -> Result<(), SpatialError> {
+        if self.chunk_size < 2
+            || self.chunk_size > 256
+            || self.chunks_x == 0
+            || self.chunks_y == 0
+            || self.floors == 0
+            || self.layers == 0
+            || self.layers > 16
+        {
+            return Err(SpatialError::InvalidField);
+        }
+        if self
+            .origin_chunk_x
+            .checked_add(i32::from(self.chunks_x - 1))
+            .is_none()
+            || self
+                .origin_chunk_y
+                .checked_add(i32::from(self.chunks_y - 1))
+                .is_none()
+        {
+            return Err(SpatialError::InvalidField);
+        }
+        if !self.diffusion.is_finite()
+            || !(0.0..=1.0).contains(&self.diffusion)
+            || !self.decay.is_finite()
+            || !(0.0..=1.0).contains(&self.decay)
+        {
+            return Err(SpatialError::InvalidField);
+        }
+        if let UpdatePolicy::Periodic { period } = self.update_policy
+            && period == 0
+        {
+            return Err(SpatialError::InvalidField);
+        }
+        let total_tiles = self.total_tiles()?;
+        let min_pages = total_tiles
+            .checked_mul(2)
+            .ok_or(SpatialError::CapacityExceeded)?;
+        if self.tile_pool_pages < min_pages || self.tile_pool_pages >= NO_PAGE as usize {
+            return Err(SpatialError::CapacityExceeded);
+        }
+        let _ = self.total_cells_per_layer()?;
+        let _ = self.tile_stride_f32()?;
+        Ok(())
+    }
+
+    /// Return a copy with `diffusion` and `decay` canonicalized (true subnormals flushed to `0.0`).
+    fn canonicalized(mut self) -> Self {
+        self.diffusion = canon_nonneg_f32(self.diffusion);
+        self.decay = canon_nonneg_f32(self.decay);
+        self
+    }
+
+    /// Compute exact buffer lengths for `#![no_std]` construction.
+    pub fn requirements(&self) -> Result<GridRequirements, SpatialError> {
+        self.validate()?;
+        let tile_stride = self.tile_stride_f32()?;
+        let total_tiles = self.total_tiles()?;
+        let cells_per_layer = self.total_cells_per_layer()?;
+        let page_data = self
+            .tile_pool_pages
+            .checked_mul(tile_stride)
+            .ok_or(SpatialError::CapacityExceeded)?;
+        let row_scratch = self
+            .width()
+            .checked_add(MAX_SIMD_LANES)
+            .ok_or(SpatialError::CapacityExceeded)?;
+        Ok(GridRequirements {
+            page_data,
+            page_refs: self.tile_pool_pages,
+            tile_tables: total_tiles,
+            cells_per_layer,
+            portals: self.max_portals.max(1),
+            row_scratch,
+        })
+    }
+
+    /// Total cells along X (`chunks_x * chunk_size`).
+    pub const fn width(&self) -> usize {
+        (self.chunks_x as usize) * (self.chunk_size as usize)
+    }
+
+    /// Total cells along Y (`chunks_y * chunk_size`).
+    pub const fn height(&self) -> usize {
+        (self.chunks_y as usize) * (self.chunk_size as usize)
+    }
+
+    /// Logical cells per chunk tile (`chunk_size * chunk_size`).
+    pub const fn tile_cells(&self) -> usize {
+        (self.chunk_size as usize) * (self.chunk_size as usize)
+    }
+
+    /// Physical `f32` stride per tile including cache-aliasing `layout_skew`.
+    pub fn tile_stride_f32(&self) -> Result<usize, SpatialError> {
+        let skew_words = (self.layout_skew.0 as usize).div_ceil(4);
+        self.tile_cells()
+            .checked_add(skew_words)
+            .ok_or(SpatialError::CapacityExceeded)
+    }
+
+    /// Number of tiles across one floor of one layer (`chunks_x * chunks_y`).
+    pub const fn tiles_per_floor(&self) -> usize {
+        (self.chunks_x as usize) * (self.chunks_y as usize)
+    }
+
+    /// Total tiles across all layers and floors.
+    pub fn total_tiles(&self) -> Result<usize, SpatialError> {
+        (self.layers as usize)
+            .checked_mul(self.floors as usize)
+            .and_then(|v| v.checked_mul(self.tiles_per_floor()))
+            .ok_or(SpatialError::CapacityExceeded)
+    }
+
+    /// Total cells across all floors of a single layer (`floors * width * height`).
+    pub fn total_cells_per_layer(&self) -> Result<usize, SpatialError> {
+        (self.floors as usize)
+            .checked_mul(self.width())
+            .and_then(|v| v.checked_mul(self.height()))
+            .ok_or(SpatialError::CapacityExceeded)
+    }
+}
+
+/// Reusable Tile-CoW snapshot slot for [ChunkedGridField].
+///
+/// Captures only the small tile-page handle table (`O(num_tiles)`) and retains refcounted
+/// pages until recycled — zero pixel copying for unchanged cold tiles.
+#[derive(Debug)]
+pub struct GridSnapshot<'s> {
+    pub(crate) valid: bool,
+    pub(crate) owner_pool_id: Option<u64>,
+    pub(crate) capture_gen: u64,
+    pub(crate) config_hash: [u8; 32],
+    pub(crate) revision: FieldRevision,
+    pub(crate) origin_chunk_x: i32,
+    pub(crate) origin_chunk_y: i32,
+    pub(crate) dirty: bool,
+    pub(crate) slice_in_progress: bool,
+    pub(crate) slice_cursor: usize,
+    pub(crate) staged_completed_tick: u64,
+    pub(crate) has_staged_commit: bool,
+    pub(crate) portal_count: usize,
+    pub(crate) canonical_digest: [u8; 32],
+    pub(crate) front_pages: MutBuf<'s, u32>,
+    pub(crate) back_pages: MutBuf<'s, u32>,
+    pub(crate) open_mask: MutBuf<'s, u8>,
+    pub(crate) portals: MutBuf<'s, FloorPortal>,
+}
+
+impl<'s> GridSnapshot<'s> {
+    /// Construct a `#![no_std]` reusable Tile-CoW snapshot slot from caller-owned slices.
+    pub fn from_buffers(
+        config: GridConfig,
+        buffers: GridSnapshotBuffers<'s>,
+    ) -> Result<Self, SpatialError> {
+        let req = config.requirements()?;
+        if buffers.front_pages.len() < req.tile_tables
+            || buffers.back_pages.len() < req.tile_tables
+            || buffers.open_mask.len() < req.cells_per_layer
+            || buffers.portals.len() < req.portals
+        {
+            return Err(SpatialError::CapacityExceeded);
+        }
+        let fp = &mut buffers.front_pages[..req.tile_tables];
+        fp.fill(NO_PAGE);
+        let bp = &mut buffers.back_pages[..req.tile_tables];
+        bp.fill(NO_PAGE);
+        let om = &mut buffers.open_mask[..req.cells_per_layer];
+        om.fill(1u8);
+        let pt = &mut buffers.portals[..req.portals];
+        pt.fill(FloorPortal::default());
+        Ok(Self {
+            valid: false,
+            owner_pool_id: None,
+            capture_gen: 0,
+            config_hash: [0; 32],
+            revision: FieldRevision(0),
+            origin_chunk_x: config.origin_chunk_x,
+            origin_chunk_y: config.origin_chunk_y,
+            dirty: false,
+            slice_in_progress: false,
+            slice_cursor: 0,
+            staged_completed_tick: u64::MAX,
+            has_staged_commit: false,
+            portal_count: 0,
+            canonical_digest: [0; 32],
+            front_pages: MutBuf::borrowed(fp),
+            back_pages: MutBuf::borrowed(bp),
+            open_mask: MutBuf::borrowed(om),
+            portals: MutBuf::borrowed(pt),
+        })
+    }
+
+    /// Return whether this slot currently holds a valid captured snapshot.
+    pub const fn is_valid(&self) -> bool {
+        self.valid
+    }
+
+    /// Captured canonical BLAKE3 digest.
+    pub const fn canonical_digest(&self) -> [u8; 32] {
+        self.canonical_digest
+    }
+
+    /// Captured field revision.
+    pub const fn revision(&self) -> FieldRevision {
+        self.revision
+    }
+
+    /// Corrupt config hash for atomic joint-restore failure testing.
+    pub fn set_config_hash_for_test(&mut self, hash: [u8; 32]) {
+        self.config_hash = hash;
+    }
+}
+
+#[cfg(feature = "alloc")]
+impl GridSnapshot<'static> {
+    /// Preallocate a reusable Tile-CoW snapshot slot for `config`.
+    pub fn new_owned(config: GridConfig) -> Result<Self, SpatialError> {
+        let req = config.requirements()?;
+        Ok(Self {
+            valid: false,
+            owner_pool_id: None,
+            capture_gen: 0,
+            config_hash: [0; 32],
+            revision: FieldRevision(0),
+            origin_chunk_x: config.origin_chunk_x,
+            origin_chunk_y: config.origin_chunk_y,
+            dirty: false,
+            slice_in_progress: false,
+            slice_cursor: 0,
+            staged_completed_tick: u64::MAX,
+            has_staged_commit: false,
+            portal_count: 0,
+            canonical_digest: [0; 32],
+            front_pages: MutBuf::owned_filled(req.tile_tables, NO_PAGE),
+            back_pages: MutBuf::owned_filled(req.tile_tables, NO_PAGE),
+            open_mask: MutBuf::owned_filled(req.cells_per_layer, 1u8),
+            portals: MutBuf::owned_filled(req.portals, FloorPortal::default()),
+        })
+    }
+}
+
+/// Validated prepare token for infallible Stage 5 spatial publication (ADR-0007).
+#[derive(Debug)]
+pub struct PreparedGridCommit {
+    pub(crate) pool_id: u64,
+    pub(crate) commit_epoch: u64,
+    pub(crate) publish_staged: bool,
+    pub(crate) next_revision: FieldRevision,
+}
+
+/// Validated restore token for infallible joint spatial restore (ADR-0007).
+#[derive(Debug)]
+pub struct PreparedGridRestore {
+    pub(crate) pool_id: u64,
+    pub(crate) capture_gen: u64,
+    pub(crate) config_hash: [u8; 32],
+    pub(crate) revision: FieldRevision,
+}
+
+/// Concrete 2.5D chunked influence field with Tile-CoW page pool and `verim` SIMD diffusion.
+#[derive(Debug)]
+pub struct ChunkedGridField<'s> {
+    config: GridConfig,
+    config_hash: [u8; 32],
+    tile_stride: usize,
+    total_tiles: usize,
+    revision: FieldRevision,
+    origin_chunk_x: i32,
+    origin_chunk_y: i32,
+    dirty: bool,
+    slice_in_progress: bool,
+    slice_cursor: usize,
+    staged_completed_tick: u64,
+    has_staged_commit: bool,
+    portal_count: usize,
+
+    // Non-digest runtime bookkeeping:
+    pool_id: u64,
+    commit_epoch: u64,
+    next_capture_gen: u64,
+    alloc_hint: usize,
+    cow_copy_count: u64,
+
+    /// Preallocated physical page storage (`tile_pool_pages * tile_stride`).
+    page_data: MutBuf<'s, f32>,
+    /// Reference counts per physical page (`0` = free, `1` = exclusive, `> 1` = CoW shared).
+    page_refs: MutBuf<'s, u32>,
+    /// Live readable tile handles (`total_tiles`).
+    front_pages: MutBuf<'s, u32>,
+    /// Double-buffered staging tile handles (`total_tiles`).
+    back_pages: MutBuf<'s, u32>,
+    /// Open cell mask (`1` = passable, `0` = wall) indexed by `(floor, gy, gx)`.
+    open_mask: MutBuf<'s, u8>,
+    /// Registered 2.5D portals.
+    portals: MutBuf<'s, FloorPortal>,
+    /// Scratch row buffers for SIMD horizontal stencil (`width + MAX_SIMD_LANES`).
+    row_center: MutBuf<'s, f32>,
+    row_north: MutBuf<'s, f32>,
+    row_south: MutBuf<'s, f32>,
+    row_west: MutBuf<'s, f32>,
+    row_east: MutBuf<'s, f32>,
+    row_open: MutBuf<'s, f32>,
+    row_out: MutBuf<'s, f32>,
+    /// Canonical `CandidateSource` cell list (`floors * width * height`).
+    candidate_keys: MutBuf<'s, TargetKey>,
+    candidate_len: usize,
+}
+
+#[cfg(feature = "alloc")]
+impl ChunkedGridField<'static> {
+    /// Preallocate a fixed-capacity owned [ChunkedGridField] using `alloc`.
+    pub fn new_owned(config: GridConfig) -> Result<Self, SpatialError> {
+        config.validate()?;
+        let config = config.canonicalized();
+        let req = config.requirements()?;
+        let tile_stride = config.tile_stride_f32()?;
+        let total_tiles = req.tile_tables;
+
+        let mut page_refs = MutBuf::owned_filled(req.page_refs, 0u32);
+        let mut front_pages = MutBuf::owned_filled(total_tiles, NO_PAGE);
+        let mut back_pages = MutBuf::owned_filled(total_tiles, NO_PAGE);
+
+        for t in 0..total_tiles {
+            front_pages[t] = t as u32;
+            page_refs[t] = 1;
+            back_pages[t] = (total_tiles + t) as u32;
+            page_refs[total_tiles + t] = 1;
+        }
+
+        let mut field = Self {
+            config,
+            config_hash: compute_grid_config_hash(&config),
+            tile_stride,
+            total_tiles,
+            revision: FieldRevision(0),
+            origin_chunk_x: config.origin_chunk_x,
+            origin_chunk_y: config.origin_chunk_y,
+            dirty: false,
+            slice_in_progress: false,
+            slice_cursor: 0,
+            staged_completed_tick: u64::MAX,
+            has_staged_commit: false,
+            portal_count: 0,
+            pool_id: NEXT_POOL_ID.fetch_add(1, Ordering::Relaxed),
+            commit_epoch: 1,
+            next_capture_gen: 1,
+            alloc_hint: 0,
+            cow_copy_count: 0,
+            page_data: MutBuf::owned_filled(req.page_data, 0.0_f32),
+            page_refs,
+            front_pages,
+            back_pages,
+            open_mask: MutBuf::owned_filled(req.cells_per_layer, 1u8),
+            portals: MutBuf::owned_filled(req.portals, FloorPortal::default()),
+            row_center: MutBuf::owned_filled(req.row_scratch, 0.0_f32),
+            row_north: MutBuf::owned_filled(req.row_scratch, 0.0_f32),
+            row_south: MutBuf::owned_filled(req.row_scratch, 0.0_f32),
+            row_west: MutBuf::owned_filled(req.row_scratch, 0.0_f32),
+            row_east: MutBuf::owned_filled(req.row_scratch, 0.0_f32),
+            row_open: MutBuf::owned_filled(req.row_scratch, 0.0_f32),
+            row_out: MutBuf::owned_filled(req.row_scratch, 0.0_f32),
+            candidate_keys: MutBuf::owned_filled(req.cells_per_layer, TargetKey::None),
+            candidate_len: 0,
+        };
+        field.rebuild_candidate_keys();
+        Ok(field)
+    }
+
+    /// Allocate a matching reusable Tile-CoW snapshot slot.
+    pub fn alloc_snapshot(&self) -> Result<GridSnapshot<'static>, SpatialError> {
+        GridSnapshot::new_owned(self.config)
+    }
+}
+
+impl<'s> ChunkedGridField<'s> {
+    /// Construct a pure `#![no_std]` zero-`alloc` [ChunkedGridField] from caller-owned slices.
+    pub fn from_buffers(
+        config: GridConfig,
+        buffers: GridBuffers<'s>,
+    ) -> Result<Self, SpatialError> {
+        config.validate()?;
+        let config = config.canonicalized();
+        let req = config.requirements()?;
+        if buffers.page_data.len() < req.page_data
+            || buffers.page_refs.len() < req.page_refs
+            || buffers.front_pages.len() < req.tile_tables
+            || buffers.back_pages.len() < req.tile_tables
+            || buffers.open_mask.len() < req.cells_per_layer
+            || buffers.portals.len() < req.portals
+            || buffers.row_center.len() < req.row_scratch
+            || buffers.row_north.len() < req.row_scratch
+            || buffers.row_south.len() < req.row_scratch
+            || buffers.row_west.len() < req.row_scratch
+            || buffers.row_east.len() < req.row_scratch
+            || buffers.row_open.len() < req.row_scratch
+            || buffers.row_out.len() < req.row_scratch
+            || buffers.candidate_keys.len() < req.cells_per_layer
+        {
+            return Err(SpatialError::CapacityExceeded);
+        }
+        let tile_stride = config.tile_stride_f32()?;
+        let total_tiles = req.tile_tables;
+
+        let page_data = &mut buffers.page_data[..req.page_data];
+        page_data.fill(0.0_f32);
+        let page_refs = &mut buffers.page_refs[..req.page_refs];
+        page_refs.fill(0u32);
+        let front_pages = &mut buffers.front_pages[..total_tiles];
+        front_pages.fill(NO_PAGE);
+        let back_pages = &mut buffers.back_pages[..total_tiles];
+        back_pages.fill(NO_PAGE);
+        for t in 0..total_tiles {
+            front_pages[t] = t as u32;
+            page_refs[t] = 1;
+            back_pages[t] = (total_tiles + t) as u32;
+            page_refs[total_tiles + t] = 1;
+        }
+        let open_mask = &mut buffers.open_mask[..req.cells_per_layer];
+        open_mask.fill(1u8);
+        let portals = &mut buffers.portals[..req.portals];
+        portals.fill(FloorPortal::default());
+        let row_center = &mut buffers.row_center[..req.row_scratch];
+        row_center.fill(0.0_f32);
+        let row_north = &mut buffers.row_north[..req.row_scratch];
+        row_north.fill(0.0_f32);
+        let row_south = &mut buffers.row_south[..req.row_scratch];
+        row_south.fill(0.0_f32);
+        let row_west = &mut buffers.row_west[..req.row_scratch];
+        row_west.fill(0.0_f32);
+        let row_east = &mut buffers.row_east[..req.row_scratch];
+        row_east.fill(0.0_f32);
+        let row_open = &mut buffers.row_open[..req.row_scratch];
+        row_open.fill(0.0_f32);
+        let row_out = &mut buffers.row_out[..req.row_scratch];
+        row_out.fill(0.0_f32);
+        let candidate_keys = &mut buffers.candidate_keys[..req.cells_per_layer];
+        candidate_keys.fill(TargetKey::None);
+
+        let mut field = Self {
+            config,
+            config_hash: compute_grid_config_hash(&config),
+            tile_stride,
+            total_tiles,
+            revision: FieldRevision(0),
+            origin_chunk_x: config.origin_chunk_x,
+            origin_chunk_y: config.origin_chunk_y,
+            dirty: false,
+            slice_in_progress: false,
+            slice_cursor: 0,
+            staged_completed_tick: u64::MAX,
+            has_staged_commit: false,
+            portal_count: 0,
+            pool_id: NEXT_POOL_ID.fetch_add(1, Ordering::Relaxed),
+            commit_epoch: 1,
+            next_capture_gen: 1,
+            alloc_hint: 0,
+            cow_copy_count: 0,
+            page_data: MutBuf::borrowed(page_data),
+            page_refs: MutBuf::borrowed(page_refs),
+            front_pages: MutBuf::borrowed(front_pages),
+            back_pages: MutBuf::borrowed(back_pages),
+            open_mask: MutBuf::borrowed(open_mask),
+            portals: MutBuf::borrowed(portals),
+            row_center: MutBuf::borrowed(row_center),
+            row_north: MutBuf::borrowed(row_north),
+            row_south: MutBuf::borrowed(row_south),
+            row_west: MutBuf::borrowed(row_west),
+            row_east: MutBuf::borrowed(row_east),
+            row_open: MutBuf::borrowed(row_open),
+            row_out: MutBuf::borrowed(row_out),
+            candidate_keys: MutBuf::borrowed(candidate_keys),
+            candidate_len: 0,
+        };
+        field.rebuild_candidate_keys();
+        Ok(field)
+    }
+
+    /// Grid configuration.
+    pub const fn config(&self) -> GridConfig {
+        self.config
+    }
+
+    /// Current committed [FieldRevision].
+    pub const fn revision(&self) -> FieldRevision {
+        self.revision
+    }
+
+    /// Current logical origin chunk `(origin_chunk_x, origin_chunk_y)`.
+    pub const fn origin_chunk(&self) -> (i32, i32) {
+        (self.origin_chunk_x, self.origin_chunk_y)
+    }
+
+    /// Whether a multi-frame sliced diffusion pass is currently in progress.
+    pub const fn is_slice_in_progress(&self) -> bool {
+        self.slice_in_progress
+    }
+
+    /// Whether a completed diffusion pass is staged awaiting `F+1` publication.
+    pub const fn has_staged_commit(&self) -> bool {
+        self.has_staged_commit
+    }
+
+    /// Number of Copy-on-Write page copies performed so far (diagnostic metric outside digests).
+    pub const fn cow_copy_count(&self) -> u64 {
+        self.cow_copy_count
+    }
+
+    /// Mark the field dirty for [UpdatePolicy::DirtyEvent].
+    pub fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
+
+    /// Map a logical [CellKey] into local grid coordinates `(floor, gy, gx)` if inside bounds.
+    pub fn cell_to_local(&self, cell: CellKey) -> Option<(usize, usize, usize)> {
+        if cell.floor >= self.config.floors
+            || cell.local_x >= self.config.chunk_size
+            || cell.local_y >= self.config.chunk_size
+        {
+            return None;
+        }
+        let rel_cx = cell.chunk_x.checked_sub(self.origin_chunk_x)?;
+        let rel_cy = cell.chunk_y.checked_sub(self.origin_chunk_y)?;
+        if rel_cx < 0
+            || rel_cy < 0
+            || rel_cx >= i32::from(self.config.chunks_x)
+            || rel_cy >= i32::from(self.config.chunks_y)
+        {
+            return None;
+        }
+        let cs = usize::from(self.config.chunk_size);
+        let gx = (rel_cx as usize) * cs + usize::from(cell.local_x);
+        let gy = (rel_cy as usize) * cs + usize::from(cell.local_y);
+        Some((usize::from(cell.floor), gy, gx))
+    }
+
+    /// Construct the logical [CellKey] for local coordinates `(floor, gy, gx)`.
+    pub fn local_to_cell(&self, floor: usize, gy: usize, gx: usize) -> Option<CellKey> {
+        if floor >= usize::from(self.config.floors)
+            || gx >= self.config.width()
+            || gy >= self.config.height()
+        {
+            return None;
+        }
+        let cs = usize::from(self.config.chunk_size);
+        let cx = self.origin_chunk_x.checked_add((gx / cs) as i32)?;
+        let cy = self.origin_chunk_y.checked_add((gy / cs) as i32)?;
+        Some(CellKey {
+            chunk_x: cx,
+            chunk_y: cy,
+            floor: floor as u16,
+            local_x: (gx % cs) as u16,
+            local_y: (gy % cs) as u16,
+        })
+    }
+
+    /// Shift the logical chunk origin by `(delta_chunks_x, delta_chunks_y)` while keeping every
+    /// overlapping cell's logical [CellKey] and influence values invariant (ADR-0009).
+    ///
+    /// Cells shifted out of the active window are dropped; newly exposed cells start open and zero.
+    /// Fails closed with zero mutation if origin arithmetic overflows or CoW pages are exhausted.
+    pub fn shift_origin(
+        &mut self,
+        delta_chunks_x: i32,
+        delta_chunks_y: i32,
+    ) -> Result<(), SpatialError> {
+        if delta_chunks_x == 0 && delta_chunks_y == 0 {
+            return Ok(());
+        }
+        let new_ox = self
+            .origin_chunk_x
+            .checked_add(delta_chunks_x)
+            .ok_or(SpatialError::InvalidField)?;
+        let new_oy = self
+            .origin_chunk_y
+            .checked_add(delta_chunks_y)
+            .ok_or(SpatialError::InvalidField)?;
+        if new_ox
+            .checked_add(i32::from(self.config.chunks_x - 1))
+            .is_none()
+            || new_oy
+                .checked_add(i32::from(self.config.chunks_y - 1))
+                .is_none()
+        {
+            return Err(SpatialError::InvalidField);
+        }
+
+        // Pre-check exact CoW page availability for all back tiles before mutating anything.
+        let needed_cow = (0..self.total_tiles)
+            .filter(|&t| self.page_refs[self.back_pages[t] as usize] > 1)
+            .count();
+        if needed_cow > self.count_free_pages() {
+            return Err(SpatialError::CapacityExceeded);
+        }
+
+        let cx_n = usize::from(self.config.chunks_x);
+        let cy_n = usize::from(self.config.chunks_y);
+        let floors = usize::from(self.config.floors);
+        let layers = usize::from(self.config.layers);
+        let cs = usize::from(self.config.chunk_size);
+        let width = self.config.width();
+        let height = self.config.height();
+
+        for layer in 0..layers {
+            for floor in 0..floors {
+                let base = (layer * floors + floor) * self.config.tiles_per_floor();
+                for ny in 0..cy_n {
+                    for nx in 0..cx_n {
+                        let old_cx = (nx as i64) + i64::from(delta_chunks_x);
+                        let old_cy = (ny as i64) + i64::from(delta_chunks_y);
+                        let dst_slot = base + ny * cx_n + nx;
+                        let dst_page = self.ensure_unique_back_page(dst_slot)?;
+                        let dst_off = (dst_page as usize) * self.tile_stride;
+                        if old_cx >= 0
+                            && old_cy >= 0
+                            && (old_cx as usize) < cx_n
+                            && (old_cy as usize) < cy_n
+                        {
+                            let src_slot = base + (old_cy as usize) * cx_n + (old_cx as usize);
+                            let src_page = self.front_pages[src_slot] as usize;
+                            let src_off = src_page * self.tile_stride;
+                            let len = self.config.tile_cells();
+                            for k in 0..len {
+                                self.page_data[dst_off + k] = self.page_data[src_off + k];
+                            }
+                        } else {
+                            let len = self.config.tile_cells();
+                            self.page_data[dst_off..dst_off + len].fill(0.0);
+                        }
+                    }
+                }
+            }
+        }
+        for t in 0..self.total_tiles {
+            let tmp = self.front_pages[t];
+            self.front_pages[t] = self.back_pages[t];
+            self.back_pages[t] = tmp;
+        }
+
+        let dy_cells = i64::from(delta_chunks_y) * (cs as i64);
+        let dx_cells = i64::from(delta_chunks_x) * (cs as i64);
+        for floor in 0..floors {
+            let fbase = floor * width * height;
+            let y_forward = dy_cells >= 0;
+            let x_forward = dx_cells >= 0;
+            for yi in 0..height {
+                let ny = if y_forward { yi } else { height - 1 - yi };
+                let oy = (ny as i64) + dy_cells;
+                for xi in 0..width {
+                    let nx = if x_forward { xi } else { width - 1 - xi };
+                    let ox = (nx as i64) + dx_cells;
+                    let val =
+                        if ox >= 0 && oy >= 0 && (ox as usize) < width && (oy as usize) < height {
+                            self.open_mask[fbase + (oy as usize) * width + (ox as usize)]
+                        } else {
+                            1u8
+                        };
+                    self.open_mask[fbase + ny * width + nx] = val;
+                }
+            }
+        }
+
+        self.origin_chunk_x = new_ox;
+        self.origin_chunk_y = new_oy;
+        self.on_front_mutated();
+
+        let mut write = 0usize;
+        for read in 0..self.portal_count {
+            let p = self.portals[read];
+            if self.cell_to_local(p.from).is_some() && self.cell_to_local(p.to).is_some() {
+                self.portals[write] = p;
+                write += 1;
+            }
+        }
+        self.portal_count = write;
+        self.rebuild_candidate_keys();
+        Ok(())
+    }
+
+    /// Set whether `cell` is blocked (wall = `true`) or open (`false`).
+    ///
+    /// Blocked cells are zeroed on every layer so walls can never store or emit influence.
+    /// Invalidates any in-flight/staged diffusion slice and bumps [FieldRevision].
+    pub fn set_wall(&mut self, cell: CellKey, blocked: bool) -> Result<(), SpatialError> {
+        let (floor, gy, gx) = self.cell_to_local(cell).ok_or(SpatialError::InvalidField)?;
+        if blocked {
+            let layers = usize::from(self.config.layers);
+            let mut needed = 0usize;
+            for layer in 0..layers {
+                let (tile, _) = self.tile_and_local(layer, floor, gy, gx);
+                if self.page_refs[self.front_pages[tile] as usize] > 1 {
+                    needed += 1;
+                }
+            }
+            if needed > self.count_free_pages() {
+                return Err(SpatialError::CapacityExceeded);
+            }
+            for layer in 0..layers {
+                self.write_front_cell(layer, floor, gy, gx, 0.0)?;
+            }
+        }
+        let mask_idx = self.mask_index(floor, gy, gx);
+        self.open_mask[mask_idx] = u8::from(!blocked);
+        self.on_front_mutated();
+        Ok(())
+    }
+
+    /// Query whether `cell` is open (not blocked and within bounds).
+    pub fn is_open(&self, cell: CellKey) -> bool {
+        let Some((floor, gy, gx)) = self.cell_to_local(cell) else {
+            return false;
+        };
+        self.open_mask[self.mask_index(floor, gy, gx)] != 0
+    }
+
+    /// Register a unique directed 2.5D portal connecting two valid in-bounds cells.
+    ///
+    /// Duplicate `(from, to)` portals are rejected to preserve order-independent diffusion.
+    pub fn add_portal(&mut self, portal: FloorPortal) -> Result<(), SpatialError> {
+        if self.portal_count >= self.config.max_portals {
+            return Err(SpatialError::CapacityExceeded);
+        }
+        if self.cell_to_local(portal.from).is_none()
+            || self.cell_to_local(portal.to).is_none()
+            || portal.from == portal.to
+        {
+            return Err(SpatialError::InvalidField);
+        }
+        if self.portals[..self.portal_count]
+            .iter()
+            .any(|p| p.from == portal.from && p.to == portal.to)
+        {
+            return Err(SpatialError::InvalidField);
+        }
+        self.portals[self.portal_count] = portal;
+        self.portal_count += 1;
+        self.portals[..self.portal_count].sort_unstable_by(|a, b| {
+            a.to.cmp(&b.to)
+                .then_with(|| a.from.cmp(&b.from))
+                .then_with(|| a.weight.cmp(&b.weight))
+        });
+        self.on_front_mutated();
+        Ok(())
+    }
+
+    /// Write an influence value into one open cell on `layer` (triggers Tile-CoW if shared).
+    ///
+    /// Invalidates any in-flight/staged diffusion slice and bumps [FieldRevision].
+    pub fn set_cell(
+        &mut self,
+        layer: u8,
+        cell: CellKey,
+        value: UtilityValue,
+    ) -> Result<(), SpatialError> {
+        if layer >= self.config.layers {
+            return Err(SpatialError::InvalidField);
+        }
+        let (floor, gy, gx) = self.cell_to_local(cell).ok_or(SpatialError::InvalidField)?;
+        if self.open_mask[self.mask_index(floor, gy, gx)] == 0 {
+            return Ok(());
+        }
+        self.write_front_cell(usize::from(layer), floor, gy, gx, value.get())?;
+        self.on_front_mutated();
+        Ok(())
+    }
+
+    /// Fill every open cell on `layer` with a uniform value (useful for Neumann wall invariance tests).
+    ///
+    /// Fails closed with zero mutation if CoW page pool capacity is insufficient.
+    pub fn fill_open_layer(&mut self, layer: u8, value: UtilityValue) -> Result<(), SpatialError> {
+        if layer >= self.config.layers {
+            return Err(SpatialError::InvalidField);
+        }
+        let l = usize::from(layer);
+        let floors = usize::from(self.config.floors);
+        let tpf = self.config.tiles_per_floor();
+        let cs = usize::from(self.config.chunk_size);
+        let cx_n = usize::from(self.config.chunks_x);
+        let cy_n = usize::from(self.config.chunks_y);
+
+        // Pre-check exact distinct shared tiles containing at least one open cell.
+        let mut needed = 0usize;
+        for floor in 0..floors {
+            for cy in 0..cy_n {
+                for cx in 0..cx_n {
+                    let tile = (l * floors + floor) * tpf + cy * cx_n + cx;
+                    if self.page_refs[self.front_pages[tile] as usize] <= 1 {
+                        continue;
+                    }
+                    let mut has_open = false;
+                    'scan: for ly in 0..cs {
+                        for lx in 0..cs {
+                            if self.open_mask[self.mask_index(floor, cy * cs + ly, cx * cs + lx)]
+                                != 0
+                            {
+                                has_open = true;
+                                break 'scan;
+                            }
+                        }
+                    }
+                    if has_open {
+                        needed += 1;
+                    }
+                }
+            }
+        }
+        if needed > self.count_free_pages() {
+            return Err(SpatialError::CapacityExceeded);
+        }
+
+        for floor in 0..floors {
+            for gy in 0..self.config.height() {
+                for gx in 0..self.config.width() {
+                    if self.open_mask[self.mask_index(floor, gy, gx)] != 0 {
+                        self.write_front_cell(l, floor, gy, gx, value.get())?;
+                    }
+                }
+            }
+        }
+        self.on_front_mutated();
+        Ok(())
+    }
+
+    /// Splat a bounded linear-falloff Manhattan stamp around `center` using checked integer
+    /// radius arithmetic (immune to signed/unsigned radius overflow).
+    ///
+    /// Fails closed with zero mutation if CoW page pool capacity is insufficient.
+    pub fn splat_stamp(
+        &mut self,
+        layer: u8,
+        center: CellKey,
+        radius: u16,
+        intensity: UtilityValue,
+    ) -> Result<(), SpatialError> {
+        if layer >= self.config.layers {
+            return Err(SpatialError::InvalidField);
+        }
+        let (floor, cy, cx) = self
+            .cell_to_local(center)
+            .ok_or(SpatialError::InvalidField)?;
+        if intensity == UtilityValue::ZERO {
+            return Ok(());
+        }
+        let r = usize::from(radius);
+        let y_min = cy.saturating_sub(r);
+        let y_max = cy.saturating_add(r).min(self.config.height() - 1);
+        let x_min = cx.saturating_sub(r);
+        let x_max = cx.saturating_add(r).min(self.config.width() - 1);
+        let l = usize::from(layer);
+
+        // Pre-check exact distinct shared tiles touched by open cells inside Manhattan footprint.
+        let cs = usize::from(self.config.chunk_size);
+        let t_x_min = x_min / cs;
+        let t_x_max = x_max / cs;
+        let t_y_min = y_min / cs;
+        let t_y_max = y_max / cs;
+        let floors = usize::from(self.config.floors);
+        let tpf = self.config.tiles_per_floor();
+        let cx_n = usize::from(self.config.chunks_x);
+
+        let mut needed = 0usize;
+        for ty in t_y_min..=t_y_max {
+            let gy0 = (ty * cs).max(y_min);
+            let gy1 = (ty * cs + cs - 1).min(y_max);
+            for tx in t_x_min..=t_x_max {
+                let tile = (l * floors + floor) * tpf + ty * cx_n + tx;
+                if self.page_refs[self.front_pages[tile] as usize] <= 1 {
+                    continue;
+                }
+                let gx0 = (tx * cs).max(x_min);
+                let gx1 = (tx * cs + cs - 1).min(x_max);
+                let mut touched = false;
+                'tile_scan: for gy in gy0..=gy1 {
+                    let dy = gy.abs_diff(cy);
+                    for gx in gx0..=gx1 {
+                        if self.open_mask[self.mask_index(floor, gy, gx)] != 0
+                            && gx.abs_diff(cx).saturating_add(dy) <= r
+                        {
+                            touched = true;
+                            break 'tile_scan;
+                        }
+                    }
+                }
+                if touched {
+                    needed += 1;
+                }
+            }
+        }
+        if needed > self.count_free_pages() {
+            return Err(SpatialError::CapacityExceeded);
+        }
+
+        let inv_r = if r == 0 {
+            0.0_f32
+        } else {
+            1.0_f32 / ((r as f32) + 1.0_f32)
+        };
+        for gy in y_min..=y_max {
+            let dy = gy.abs_diff(cy);
+            for gx in x_min..=x_max {
+                if self.open_mask[self.mask_index(floor, gy, gx)] == 0 {
+                    continue;
+                }
+                let dx = gx.abs_diff(cx);
+                let dist = dx.saturating_add(dy);
+                if dist > r {
+                    continue;
+                }
+                let falloff = if r == 0 {
+                    1.0_f32
+                } else {
+                    1.0_f32 - ((dist as f32) * inv_r)
+                };
+                let add = canon_nonneg_f32(intensity.get() * falloff);
+                let cur = self.read_front_cell(l, floor, gy, gx);
+                let next = canon_nonneg_f32(cur + add);
+                self.write_front_cell(l, floor, gy, gx, next)?;
+            }
+        }
+        self.on_front_mutated();
+        Ok(())
+    }
+
+    /// Sample one cell from the committed front buffer with its [FieldRevision].
+    pub fn sample(&self, layer: u8, cell: CellKey) -> Option<FieldSample> {
+        if layer >= self.config.layers {
+            return None;
+        }
+        let (floor, gy, gx) = self.cell_to_local(cell)?;
+        let raw = self.read_front_cell(usize::from(layer), floor, gy, gx);
+        let value = UtilityValue::try_new(canon_nonneg_f32(raw)).ok()?;
+        Some(FieldSample {
+            revision: self.revision,
+            value,
+        })
+    }
+
+    /// Return whether an update should start on `tick` under `config.update_policy`.
+    pub const fn should_start_update(&self, tick: Tick) -> bool {
+        if self.slice_in_progress {
+            return true;
+        }
+        match self.config.update_policy {
+            UpdatePolicy::EveryTick => true,
+            UpdatePolicy::Periodic { period } => tick.0.is_multiple_of(period as u64),
+            UpdatePolicy::DirtyEvent => self.dirty,
+        }
+    }
+
+    /// Advance diffusion work by at most `max_cells` cells (deterministic work units, ADR-0009).
+    ///
+    /// Uses the zero-flux Neumann wall-masked `verim::simd::Simd` stencil. Results are written
+    /// only into the staged back buffer and become readable at `F+1` via `prepare_commit` /
+    /// `publish_commit`. Fails closed with zero mutation if CoW pages are exhausted.
+    pub fn step_slice(
+        &mut self,
+        tick: Tick,
+        max_cells: u32,
+        simd_mode: SimdMode,
+    ) -> Result<u32, SpatialError> {
+        if max_cells == 0 || self.has_staged_commit {
+            return Ok(0);
+        }
+        if !self.should_start_update(tick) {
+            return Ok(0);
+        }
+
+        let layers = usize::from(self.config.layers);
+        let floors = usize::from(self.config.floors);
+        let width = self.config.width();
+        let height = self.config.height();
+        let cells_per_floor = width * height;
+        let total_work = layers * floors * cells_per_floor;
+
+        let start_cursor = if self.slice_in_progress {
+            self.slice_cursor
+        } else {
+            0
+        };
+        let remaining = total_work.saturating_sub(start_cursor);
+        let take = remaining.min(max_cells as usize);
+        let end_cursor = start_cursor + take;
+        let completes_pass = end_cursor >= total_work;
+
+        // Pre-check exact distinct shared back tiles touched by this slice + final portal pass.
+        let needed_cow = self.count_slice_cow_pages(start_cursor, end_cursor, completes_pass);
+        if needed_cow > self.count_free_pages() {
+            return Err(SpatialError::CapacityExceeded);
+        }
+
+        if !self.slice_in_progress {
+            self.slice_in_progress = true;
+            self.slice_cursor = 0;
+        }
+
+        let level = SimdLevel::resolve(simd_mode);
+        let diffusion = self.config.diffusion;
+        let retain = 1.0_f32 - self.config.decay;
+
+        let mut cursor = start_cursor;
+        while cursor < end_cursor {
+            let layer = cursor / (floors * cells_per_floor);
+            let rem_l = cursor % (floors * cells_per_floor);
+            let floor = rem_l / cells_per_floor;
+            let rem_f = rem_l % cells_per_floor;
+            let gy = rem_f / width;
+            let gx_start = rem_f % width;
+            let row_rem = width - gx_start;
+            let span = row_rem.min(end_cursor - cursor);
+
+            let y_n = gy.saturating_sub(1);
+            let y_s = (gy + 1).min(height - 1);
+            for i in 0..span {
+                let gx = gx_start + i;
+                let x_w = gx.saturating_sub(1);
+                let x_e = (gx + 1).min(width - 1);
+                let c_open = self.open_mask[self.mask_index(floor, gy, gx)] != 0;
+                let c_val = if c_open {
+                    self.read_front_cell(layer, floor, gy, gx)
+                } else {
+                    0.0
+                };
+                self.row_open[i] = if c_open { 1.0 } else { 0.0 };
+                self.row_center[i] = c_val;
+                self.row_north[i] =
+                    if c_open && self.open_mask[self.mask_index(floor, y_n, gx)] != 0 {
+                        self.read_front_cell(layer, floor, y_n, gx)
+                    } else {
+                        c_val
+                    };
+                self.row_south[i] =
+                    if c_open && self.open_mask[self.mask_index(floor, y_s, gx)] != 0 {
+                        self.read_front_cell(layer, floor, y_s, gx)
+                    } else {
+                        c_val
+                    };
+                self.row_west[i] = if c_open && self.open_mask[self.mask_index(floor, gy, x_w)] != 0
+                {
+                    self.read_front_cell(layer, floor, gy, x_w)
+                } else {
+                    c_val
+                };
+                self.row_east[i] = if c_open && self.open_mask[self.mask_index(floor, gy, x_e)] != 0
+                {
+                    self.read_front_cell(layer, floor, gy, x_e)
+                } else {
+                    c_val
+                };
+            }
+            for pad in span..span + MAX_SIMD_LANES {
+                self.row_open[pad] = 0.0;
+                self.row_center[pad] = 0.0;
+                self.row_north[pad] = 0.0;
+                self.row_south[pad] = 0.0;
+                self.row_west[pad] = 0.0;
+                self.row_east[pad] = 0.0;
+            }
+
+            dispatch_simd(
+                level,
+                NeumannRowKernel {
+                    span,
+                    diffusion,
+                    retain,
+                    center: &self.row_center,
+                    north: &self.row_north,
+                    south: &self.row_south,
+                    west: &self.row_west,
+                    east: &self.row_east,
+                    open: &self.row_open,
+                    out: &mut self.row_out,
+                },
+            );
+
+            for i in 0..span {
+                self.write_back_cell(layer, floor, gy, gx_start + i, self.row_out[i])?;
+            }
+            cursor += span;
+        }
+
+        self.slice_cursor = end_cursor;
+        if completes_pass {
+            self.apply_portals_to_back(diffusion, retain)?;
+            self.slice_in_progress = false;
+            self.slice_cursor = 0;
+            self.has_staged_commit = true;
+            // Strict F+1 visibility boundary (`tick.0 > staged_completed_tick`, safe even at u64::MAX).
+            self.staged_completed_tick = tick.0;
+            self.commit_epoch = self.commit_epoch.wrapping_add(1);
+        }
+
+        Ok(take as u32)
+    }
+
+    /// Validate phase of joint commit (ADR-0007). Publishes staged updates once `tick > completed_tick`.
+    pub fn prepare_commit(&self, tick: Tick) -> Result<PreparedGridCommit, SpatialError> {
+        let publish_staged = self.has_staged_commit && tick.0 > self.staged_completed_tick;
+        let next_revision = if publish_staged {
+            FieldRevision(self.revision.0.saturating_add(1))
+        } else {
+            self.revision
+        };
+        Ok(PreparedGridCommit {
+            pool_id: self.pool_id,
+            commit_epoch: self.commit_epoch,
+            publish_staged,
+            next_revision,
+        })
+    }
+
+    /// Infallible publish phase of joint commit (ADR-0007).
+    pub fn publish_commit(&mut self, prepared: PreparedGridCommit) {
+        assert_eq!(
+            prepared.pool_id, self.pool_id,
+            "PreparedGridCommit belongs to a different ChunkedGridField"
+        );
+        assert_eq!(
+            prepared.commit_epoch, self.commit_epoch,
+            "stale PreparedGridCommit token"
+        );
+        if prepared.publish_staged {
+            assert!(self.has_staged_commit, "staged commit missing");
+            for t in 0..self.total_tiles {
+                let tmp = self.front_pages[t];
+                self.front_pages[t] = self.back_pages[t];
+                self.back_pages[t] = tmp;
+            }
+            self.revision = prepared.next_revision;
+            self.has_staged_commit = false;
+            self.staged_completed_tick = u64::MAX;
+            self.dirty = false;
+            self.commit_epoch = self.commit_epoch.wrapping_add(1);
+        }
+    }
+
+    /// Capture logical state + Tile-CoW page handles into `slot` without copying cold pixels.
+    pub fn capture(&mut self, slot: &mut GridSnapshot<'_>) -> Result<(), SpatialError> {
+        if slot.valid && slot.owner_pool_id != Some(self.pool_id) {
+            return Err(SpatialError::InvalidField);
+        }
+        if slot.front_pages.len() < self.total_tiles
+            || slot.back_pages.len() < self.total_tiles
+            || slot.open_mask.len() < self.open_mask.len()
+            || slot.portals.len() < self.portal_count
+        {
+            return Err(SpatialError::CapacityExceeded);
+        }
+        // Pre-check refcount overflow before recycling/mutating anything.
+        for t in 0..self.total_tiles {
+            let fp = self.front_pages[t] as usize;
+            let bp = self.back_pages[t] as usize;
+            if self.page_refs[fp] >= u32::MAX - 1 || self.page_refs[bp] >= u32::MAX - 1 {
+                return Err(SpatialError::CapacityExceeded);
+            }
+        }
+        if slot.valid {
+            self.try_recycle(slot)?;
+        }
+        for t in 0..self.total_tiles {
+            let fp = self.front_pages[t];
+            let bp = self.back_pages[t];
+            slot.front_pages[t] = fp;
+            slot.back_pages[t] = bp;
+            self.page_refs[fp as usize] += 1;
+            self.page_refs[bp as usize] += 1;
+        }
+        slot.open_mask[..self.open_mask.len()].copy_from_slice(&self.open_mask);
+        slot.portals[..self.portal_count].copy_from_slice(&self.portals[..self.portal_count]);
+        slot.owner_pool_id = Some(self.pool_id);
+        slot.capture_gen = self.next_capture_gen;
+        self.next_capture_gen = self.next_capture_gen.wrapping_add(1).max(1);
+        slot.config_hash = self.config_hash;
+        slot.revision = self.revision;
+        slot.origin_chunk_x = self.origin_chunk_x;
+        slot.origin_chunk_y = self.origin_chunk_y;
+        slot.dirty = self.dirty;
+        slot.slice_in_progress = self.slice_in_progress;
+        slot.slice_cursor = self.slice_cursor;
+        slot.staged_completed_tick = self.staged_completed_tick;
+        slot.has_staged_commit = self.has_staged_commit;
+        slot.portal_count = self.portal_count;
+        slot.canonical_digest = self.canonical_digest();
+        slot.valid = true;
+        Ok(())
+    }
+
+    /// Validate phase of joint atomic restore (ADR-0007).
+    pub fn prepare_restore(
+        &self,
+        slot: &GridSnapshot<'_>,
+    ) -> Result<PreparedGridRestore, SpatialError> {
+        let total_work = usize::from(self.config.layers)
+            * usize::from(self.config.floors)
+            * self.config.width()
+            * self.config.height();
+        if !slot.valid
+            || slot.owner_pool_id != Some(self.pool_id)
+            || slot.config_hash != self.config_hash
+            || slot.front_pages.len() < self.total_tiles
+            || slot.back_pages.len() < self.total_tiles
+            || slot.open_mask.len() < self.open_mask.len()
+            || slot.portal_count > self.config.max_portals
+            || slot.portals.len() < slot.portal_count
+            || slot.slice_cursor > total_work
+            || slot
+                .origin_chunk_x
+                .checked_add(i32::from(self.config.chunks_x - 1))
+                .is_none()
+            || slot
+                .origin_chunk_y
+                .checked_add(i32::from(self.config.chunks_y - 1))
+                .is_none()
+        {
+            return Err(SpatialError::InvalidField);
+        }
+        for t in 0..self.total_tiles {
+            let fp = slot.front_pages[t] as usize;
+            let bp = slot.back_pages[t] as usize;
+            if fp >= self.page_refs.len()
+                || bp >= self.page_refs.len()
+                || self.page_refs[fp] == 0
+                || self.page_refs[bp] == 0
+                || self.page_refs[fp] >= u32::MAX - 1
+                || self.page_refs[bp] >= u32::MAX - 1
+            {
+                return Err(SpatialError::InvalidField);
+            }
+        }
+        Ok(PreparedGridRestore {
+            pool_id: self.pool_id,
+            capture_gen: slot.capture_gen,
+            config_hash: slot.config_hash,
+            revision: slot.revision,
+        })
+    }
+
+    /// Infallible publish phase of joint atomic restore (ADR-0007).
+    pub fn publish_restore(&mut self, slot: &GridSnapshot<'_>, prepared: PreparedGridRestore) {
+        assert_eq!(
+            prepared.pool_id, self.pool_id,
+            "foreign PreparedGridRestore"
+        );
+        assert!(
+            slot.valid && slot.owner_pool_id == Some(self.pool_id),
+            "invalid or foreign GridSnapshot"
+        );
+        assert_eq!(
+            prepared.capture_gen, slot.capture_gen,
+            "GridSnapshot mutated or recycled after prepare_restore"
+        );
+        assert_eq!(prepared.config_hash, self.config_hash);
+        assert_eq!(prepared.revision, slot.revision);
+
+        for t in 0..self.total_tiles {
+            let new_fp = slot.front_pages[t];
+            let new_bp = slot.back_pages[t];
+            let old_fp = self.front_pages[t];
+            let old_bp = self.back_pages[t];
+            if new_fp != old_fp {
+                self.page_refs[new_fp as usize] += 1;
+                self.page_refs[old_fp as usize] -= 1;
+                self.front_pages[t] = new_fp;
+            }
+            if new_bp != old_bp {
+                self.page_refs[new_bp as usize] += 1;
+                self.page_refs[old_bp as usize] -= 1;
+                self.back_pages[t] = new_bp;
+            }
+        }
+        let mask_len = self.open_mask.len();
+        self.open_mask.copy_from_slice(&slot.open_mask[..mask_len]);
+        self.portals[..slot.portal_count].copy_from_slice(&slot.portals[..slot.portal_count]);
+        self.portal_count = slot.portal_count;
+        self.revision = slot.revision;
+        self.origin_chunk_x = slot.origin_chunk_x;
+        self.origin_chunk_y = slot.origin_chunk_y;
+        self.dirty = slot.dirty;
+        self.slice_in_progress = slot.slice_in_progress;
+        self.slice_cursor = slot.slice_cursor;
+        self.staged_completed_tick = slot.staged_completed_tick;
+        self.has_staged_commit = slot.has_staged_commit;
+        self.commit_epoch = self.commit_epoch.wrapping_add(1);
+        self.rebuild_candidate_keys();
+    }
+
+    /// Checked release of Tile-CoW page references owned by `slot`, rejecting foreign snapshots.
+    pub fn try_recycle(&mut self, slot: &mut GridSnapshot<'_>) -> Result<(), SpatialError> {
+        if !slot.valid {
+            return Ok(());
+        }
+        if slot.owner_pool_id != Some(self.pool_id)
+            || slot.front_pages.len() < self.total_tiles
+            || slot.back_pages.len() < self.total_tiles
+        {
+            return Err(SpatialError::InvalidField);
+        }
+        for t in 0..self.total_tiles {
+            let fp = slot.front_pages[t] as usize;
+            let bp = slot.back_pages[t] as usize;
+            if fp < self.page_refs.len() && self.page_refs[fp] > 0 {
+                self.page_refs[fp] -= 1;
+            }
+            if bp < self.page_refs.len() && self.page_refs[bp] > 0 {
+                self.page_refs[bp] -= 1;
+            }
+            slot.front_pages[t] = NO_PAGE;
+            slot.back_pages[t] = NO_PAGE;
+        }
+        slot.valid = false;
+        slot.owner_pool_id = None;
+        slot.capture_gen = 0;
+        Ok(())
+    }
+
+    /// Release all Tile-CoW page references owned by `slot` back to this pool.
+    ///
+    /// Safely ignores foreign snapshots without corrupting refcounts or panicking.
+    pub fn recycle(&mut self, slot: &mut GridSnapshot<'_>) {
+        let _ = self.try_recycle(slot);
+    }
+
+    /// Canonical BLAKE3 digest of ALL authoritative logical grid state (ADR-0008).
+    ///
+    /// Strictly excludes `FieldLayoutSkew`, physical page handles, `pool_id`, and `cow_copy_count`.
+    pub fn canonical_digest(&self) -> [u8; 32] {
+        let mut h = CanonicalHasher::new(b"spatial.grid.v1");
+        h.update(&self.config_hash);
+        h.update(&self.revision.0.to_le_bytes());
+        h.update(&self.origin_chunk_x.to_le_bytes());
+        h.update(&self.origin_chunk_y.to_le_bytes());
+        h.update(&[
+            u8::from(self.dirty),
+            u8::from(self.slice_in_progress),
+            u8::from(self.has_staged_commit),
+        ]);
+        if self.slice_in_progress {
+            h.update(&(self.slice_cursor as u64).to_le_bytes());
+        }
+        if self.has_staged_commit {
+            h.update(&self.staged_completed_tick.to_le_bytes());
+        }
+        h.update(&self.open_mask);
+
+        let layers = usize::from(self.config.layers);
+        let floors = usize::from(self.config.floors);
+        let width = self.config.width();
+        let height = self.config.height();
+        let mut linear = 0usize;
+        for layer in 0..layers {
+            for floor in 0..floors {
+                for gy in 0..height {
+                    for gx in 0..width {
+                        let fv = canon_nonneg_f32(self.read_front_cell(layer, floor, gy, gx));
+                        h.update(&fv.to_bits().to_le_bytes());
+                        if self.has_staged_commit
+                            || (self.slice_in_progress && linear < self.slice_cursor)
+                        {
+                            let bv = canon_nonneg_f32(self.read_back_cell(layer, floor, gy, gx));
+                            h.update(&bv.to_bits().to_le_bytes());
+                        }
+                        linear += 1;
+                    }
+                }
+            }
+        }
+
+        h.update(&(self.portal_count as u64).to_le_bytes());
+        for p in &self.portals[..self.portal_count] {
+            hash_cell_key(p.from, &mut h);
+            hash_cell_key(p.to, &mut h);
+            h.update(&p.weight.to_bits().to_le_bytes());
+        }
+        h.finalize()
+    }
+
+    // ---- Internal helpers ----
+
+    #[inline]
+    fn on_front_mutated(&mut self) {
+        self.slice_in_progress = false;
+        self.slice_cursor = 0;
+        self.has_staged_commit = false;
+        self.staged_completed_tick = u64::MAX;
+        self.dirty = true;
+        self.revision = FieldRevision(self.revision.0.saturating_add(1));
+        self.commit_epoch = self.commit_epoch.wrapping_add(1);
+    }
+
+    #[inline]
+    fn count_free_pages(&self) -> usize {
+        self.page_refs.iter().filter(|&&r| r == 0).count()
+    }
+
+    /// Exact count of distinct shared back tiles touched by `start_cursor..end_cursor` plus
+    /// (when `completes_pass`) any open portal destinations.
+    fn count_slice_cow_pages(
+        &self,
+        start_cursor: usize,
+        end_cursor: usize,
+        completes_pass: bool,
+    ) -> usize {
+        let floors = usize::from(self.config.floors);
+        let width = self.config.width();
+        let height = self.config.height();
+        let cells_per_floor = width * height;
+        let cs = usize::from(self.config.chunk_size);
+        let cx_n = usize::from(self.config.chunks_x);
+        let tpf = self.config.tiles_per_floor();
+        let mut needed = 0usize;
+
+        for tile in 0..self.total_tiles {
+            if self.page_refs[self.back_pages[tile] as usize] <= 1 {
+                continue;
+            }
+            let layer = tile / (floors * tpf);
+            let rem_l = tile % (floors * tpf);
+            let floor = rem_l / tpf;
+            let rem_f = rem_l % tpf;
+            let ty = rem_f / cx_n;
+            let tx = rem_f % cx_n;
+
+            let floor_base = (layer * floors + floor) * cells_per_floor;
+            let mut touched = false;
+            if start_cursor < end_cursor {
+                let first_gy = ty * cs;
+                let last_gy = first_gy + cs - 1;
+                let tile_min_c = floor_base + first_gy * width + tx * cs;
+                let tile_max_c = floor_base + last_gy * width + (tx * cs + cs - 1);
+                if end_cursor > tile_min_c && start_cursor <= tile_max_c {
+                    for ly in 0..cs {
+                        let row_start = floor_base + (first_gy + ly) * width + tx * cs;
+                        let row_end = row_start + cs;
+                        if start_cursor < row_end && end_cursor > row_start {
+                            touched = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if !touched && completes_pass && self.portal_count > 0 {
+                for p in &self.portals[..self.portal_count] {
+                    if let (Some((ff, fy, fx)), Some((tf, ty_c, tx_c))) =
+                        (self.cell_to_local(p.from), self.cell_to_local(p.to))
+                        && tf == floor
+                        && ty_c / cs == ty
+                        && tx_c / cs == tx
+                        && self.open_mask[self.mask_index(ff, fy, fx)] != 0
+                        && self.open_mask[self.mask_index(tf, ty_c, tx_c)] != 0
+                    {
+                        touched = true;
+                        break;
+                    }
+                }
+            }
+            if touched {
+                needed += 1;
+            }
+        }
+        needed
+    }
+
+    #[inline(always)]
+    fn mask_index(&self, floor: usize, gy: usize, gx: usize) -> usize {
+        (floor * self.config.height() + gy) * self.config.width() + gx
+    }
+
+    #[inline(always)]
+    fn tile_and_local(&self, layer: usize, floor: usize, gy: usize, gx: usize) -> (usize, usize) {
+        let cs = usize::from(self.config.chunk_size);
+        let cx = gx / cs;
+        let cy = gy / cs;
+        let lx = gx % cs;
+        let ly = gy % cs;
+        let tile = (layer * usize::from(self.config.floors) + floor)
+            * self.config.tiles_per_floor()
+            + cy * usize::from(self.config.chunks_x)
+            + cx;
+        let local = ly * cs + lx;
+        (tile, local)
+    }
+
+    #[inline(always)]
+    fn read_front_cell(&self, layer: usize, floor: usize, gy: usize, gx: usize) -> f32 {
+        let (tile, local) = self.tile_and_local(layer, floor, gy, gx);
+        let page = self.front_pages[tile] as usize;
+        self.page_data[page * self.tile_stride + local]
+    }
+
+    #[inline(always)]
+    fn read_back_cell(&self, layer: usize, floor: usize, gy: usize, gx: usize) -> f32 {
+        let (tile, local) = self.tile_and_local(layer, floor, gy, gx);
+        let page = self.back_pages[tile] as usize;
+        self.page_data[page * self.tile_stride + local]
+    }
+
+    fn alloc_free_page(&mut self) -> Result<u32, SpatialError> {
+        let n = self.page_refs.len();
+        let start = self.alloc_hint % n;
+        for step in 0..n {
+            let i = (start + step) % n;
+            if self.page_refs[i] == 0 {
+                self.page_refs[i] = 1;
+                self.alloc_hint = (i + 1) % n;
+                return Ok(i as u32);
+            }
+        }
+        Err(SpatialError::CapacityExceeded)
+    }
+
+    fn ensure_unique_front_page(&mut self, tile: usize) -> Result<u32, SpatialError> {
+        let page = self.front_pages[tile];
+        if self.page_refs[page as usize] <= 1 {
+            return Ok(page);
+        }
+        let fresh = self.alloc_free_page()?;
+        let src_off = (page as usize) * self.tile_stride;
+        let dst_off = (fresh as usize) * self.tile_stride;
+        let len = self.config.tile_cells();
+        for k in 0..len {
+            self.page_data[dst_off + k] = self.page_data[src_off + k];
+        }
+        self.page_refs[page as usize] -= 1;
+        self.front_pages[tile] = fresh;
+        self.cow_copy_count += 1;
+        Ok(fresh)
+    }
+
+    fn ensure_unique_back_page(&mut self, tile: usize) -> Result<u32, SpatialError> {
+        let page = self.back_pages[tile];
+        if self.page_refs[page as usize] <= 1 {
+            return Ok(page);
+        }
+        let fresh = self.alloc_free_page()?;
+        let src_off = (page as usize) * self.tile_stride;
+        let dst_off = (fresh as usize) * self.tile_stride;
+        let len = self.config.tile_cells();
+        for k in 0..len {
+            self.page_data[dst_off + k] = self.page_data[src_off + k];
+        }
+        self.page_refs[page as usize] -= 1;
+        self.back_pages[tile] = fresh;
+        self.cow_copy_count += 1;
+        Ok(fresh)
+    }
+
+    fn write_front_cell(
+        &mut self,
+        layer: usize,
+        floor: usize,
+        gy: usize,
+        gx: usize,
+        value: f32,
+    ) -> Result<(), SpatialError> {
+        let (tile, local) = self.tile_and_local(layer, floor, gy, gx);
+        let page = self.ensure_unique_front_page(tile)? as usize;
+        self.page_data[page * self.tile_stride + local] = canon_nonneg_f32(value);
+        Ok(())
+    }
+
+    fn write_back_cell(
+        &mut self,
+        layer: usize,
+        floor: usize,
+        gy: usize,
+        gx: usize,
+        value: f32,
+    ) -> Result<(), SpatialError> {
+        let (tile, local) = self.tile_and_local(layer, floor, gy, gx);
+        let page = self.ensure_unique_back_page(tile)? as usize;
+        self.page_data[page * self.tile_stride + local] = canon_nonneg_f32(value);
+        Ok(())
+    }
+
+    fn apply_portals_to_back(&mut self, diffusion: f32, retain: f32) -> Result<(), SpatialError> {
+        if self.portal_count == 0 {
+            return Ok(());
+        }
+        let layers = usize::from(self.config.layers);
+        for layer in 0..layers {
+            for pi in 0..self.portal_count {
+                let portal = self.portals[pi];
+                let Some((ff, fy, fx)) = self.cell_to_local(portal.from) else {
+                    continue;
+                };
+                let Some((tf, ty, tx)) = self.cell_to_local(portal.to) else {
+                    continue;
+                };
+                if self.open_mask[self.mask_index(ff, fy, fx)] == 0
+                    || self.open_mask[self.mask_index(tf, ty, tx)] == 0
+                {
+                    continue;
+                }
+                let src_v = self.read_front_cell(layer, ff, fy, fx);
+                let dst_v = self.read_front_cell(layer, tf, ty, tx);
+                let delta = ((src_v - dst_v) * (portal.weight.get() * diffusion)) * 0.25_f32;
+                let cur_back = self.read_back_cell(layer, tf, ty, tx);
+                let updated = canon_nonneg_f32(cur_back + (delta * retain));
+                self.write_back_cell(layer, tf, ty, tx, updated)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn rebuild_candidate_keys(&mut self) {
+        let mut out = 0usize;
+        for floor in 0..usize::from(self.config.floors) {
+            for gy in 0..self.config.height() {
+                for gx in 0..self.config.width() {
+                    if let Some(cell) = self.local_to_cell(floor, gy, gx) {
+                        self.candidate_keys[out] = TargetKey::Cell(cell);
+                        out += 1;
+                    }
+                }
+            }
+        }
+        self.candidate_len = out;
+    }
+}
+
+impl CandidateSource for ChunkedGridField<'_> {
+    fn candidates(&self) -> (FieldRevision, &[TargetKey]) {
+        (self.revision, &self.candidate_keys[..self.candidate_len])
+    }
+}
+
+struct NeumannRowKernel<'a> {
+    span: usize,
+    diffusion: f32,
+    retain: f32,
+    center: &'a [f32],
+    north: &'a [f32],
+    south: &'a [f32],
+    west: &'a [f32],
+    east: &'a [f32],
+    open: &'a [f32],
+    out: &'a mut [f32],
+}
+
+impl SimdDispatch for NeumannRowKernel<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn call<S: Simd>(self, s: S) {
+        let quarter = s.splat_f32(0.25_f32);
+        let diff = s.splat_f32(self.diffusion);
+        let ret = s.splat_f32(self.retain);
+        let zero = s.splat_f32(0.0_f32);
+        let mut i = 0usize;
+        while i < self.span {
+            let c = s.load_f32s(&self.center[i..]);
+            let n = s.load_f32s(&self.north[i..]);
+            let so = s.load_f32s(&self.south[i..]);
+            let w = s.load_f32s(&self.west[i..]);
+            let e = s.load_f32s(&self.east[i..]);
+            let op = s.load_f32s(&self.open[i..]);
+
+            // Distribute `0.25` BEFORE summing: overflow-free up to `f32::MAX` (prevents `+inf * 0 = NaN`).
+            let avg = s.add(
+                s.add(s.mul(n, quarter), s.mul(so, quarter)),
+                s.add(s.mul(e, quarter), s.mul(w, quarter)),
+            );
+            let blended = s.add(c, s.mul(s.sub(avg, c), diff));
+            let decayed = s.mul(blended, ret);
+            let is_open = s.cmp_gt(op, zero);
+            let masked = s.select(is_open, s.max_zero(decayed), zero);
+            let canonical = flush_subnormal_exact_simd(s, masked);
+            s.store_f32s(canonical, &mut self.out[i..]);
+            i += S::LANES;
+        }
+    }
+}
+
+fn hash_cell_key(c: CellKey, h: &mut CanonicalHasher) {
+    h.update(&c.chunk_x.to_le_bytes());
+    h.update(&c.chunk_y.to_le_bytes());
+    h.update(&c.floor.to_le_bytes());
+    h.update(&c.local_x.to_le_bytes());
+    h.update(&c.local_y.to_le_bytes());
+}
+
+/// Hash logical grid geometry and physics parameters ONLY (strictly excludes `layout_skew`!).
+fn compute_grid_config_hash(c: &GridConfig) -> [u8; 32] {
+    let mut h = CanonicalHasher::new(b"spatial.grid.cfg.v1");
+    h.update(&c.chunk_size.to_le_bytes());
+    h.update(&c.chunks_x.to_le_bytes());
+    h.update(&c.chunks_y.to_le_bytes());
+    h.update(&c.floors.to_le_bytes());
+    h.update(&[c.layers]);
+    match c.update_policy {
+        UpdatePolicy::EveryTick => h.update(&[0]),
+        UpdatePolicy::Periodic { period } => {
+            h.update(&[1]);
+            h.update(&period.to_le_bytes());
+        }
+        UpdatePolicy::DirtyEvent => h.update(&[2]),
+    }
+    h.update(&canon_nonneg_f32(c.diffusion).to_bits().to_le_bytes());
+    h.update(&canon_nonneg_f32(c.decay).to_bits().to_le_bytes());
+    h.finalize()
+}

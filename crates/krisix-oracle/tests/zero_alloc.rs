@@ -9,10 +9,10 @@ use krisix::{
     brain::{ActionDeliveryPolicy, InputSource, ResponseCurve, SlotValue},
     error::KrisixError,
     iaus::ScoringMode,
-    identity::{ActionId, AgentId, ChannelId, InputKey, PhaseSlot, SlotId, TargetKey},
+    identity::{ActionId, AgentId, CellKey, ChannelId, InputKey, PhaseSlot, SlotId, TargetKey},
     intent::{ActionFeedback, ResourceMask, TaskStatus, UnhandledCompletionPolicy},
     pipeline::{BatchOutput, Kernel, KernelConfig, StageDigestBuffer},
-    scheduler::{AgentEvent, AgentInvalidation, MandatoryLimits},
+    scheduler::{AgentEvent, AgentInvalidation, ExtensionMandatoryItem, MandatoryLimits},
     score::{NormalizedScore, UtilityValue},
     snapshot::{SnapshotContract, StageDigestEntry},
     tick::{Tick, TickDelta},
@@ -20,6 +20,13 @@ use krisix::{
     world::{Candidate, CandidateBatch, TraceEvent, TraceSink, WorldView},
 };
 use krisix_cook::builder::{ActionDraft, BrainBuilder};
+use krisix_spatial::{
+    FieldLayoutSkew, UpdatePolicy,
+    eqs::{EqsPool, EqsRequest, EqsRestartPolicy},
+    graph::{GraphConfig, TacticalGraphField},
+    grid::{ChunkedGridField, GridConfig},
+    reservation::propose_reservation_from_eqs,
+};
 use std::alloc::System;
 use verim::simd::SimdMode;
 
@@ -176,6 +183,47 @@ fn steady_state_ticks_snapshots_and_error_paths_allocate_nothing() {
     };
     let mut trace = CountingTrace(0);
 
+    // M2 spatial cold setup (preallocated once before the measured region).
+    let gcfg = GridConfig {
+        chunk_size: 4,
+        chunks_x: 2,
+        chunks_y: 2,
+        floors: 1,
+        layers: 1,
+        origin_chunk_x: 0,
+        origin_chunk_y: 0,
+        update_policy: UpdatePolicy::EveryTick,
+        diffusion: 0.5,
+        decay: 0.05,
+        layout_skew: FieldLayoutSkew(64),
+        max_portals: 2,
+        tile_pool_pages: 32,
+    };
+    let mut grid = ChunkedGridField::new_owned(gcfg).unwrap();
+    let mut g_snap = grid.alloc_snapshot().unwrap();
+    let grcfg = GraphConfig {
+        layers: 1,
+        update_policy: UpdatePolicy::EveryTick,
+        diffusion: 0.5,
+        decay: 0.05,
+    };
+    let g_nodes = [TargetKey::Slot(SlotId(1)), TargetKey::Slot(SlotId(2))];
+    let mut graph = TacticalGraphField::new_owned(
+        grcfg,
+        &g_nodes,
+        &[0, 1, 2],
+        &[1, 0],
+        &[NormalizedScore::ONE, NormalizedScore::ONE],
+    )
+    .unwrap();
+    let mut gr_snap = graph.alloc_snapshot();
+    let mut eqs = EqsPool::new_owned(4, 2).unwrap();
+    let mut eqs_snap = eqs.alloc_snapshot();
+    let mut wakes = [ExtensionMandatoryItem {
+        agent: AgentId(0),
+        tag: 0,
+    }; 4];
+
     // ===== MEASURED HOT REGION: ZERO HEAP ALLOCATIONS PERMITTED =====
     let before = CALLS.load(Ordering::SeqCst);
 
@@ -251,6 +299,77 @@ fn steady_state_ticks_snapshots_and_error_paths_allocate_nothing() {
         }),
         Err(KrisixError::MandatoryOverload)
     );
+
+    // 5. M2 spatial diffusion, Tile-CoW snapshot/restore/recycle, graph diffusion, and EQS allocate nothing.
+    grid.splat_stamp(
+        0,
+        CellKey {
+            chunk_x: 0,
+            chunk_y: 0,
+            floor: 0,
+            local_x: 1,
+            local_y: 1,
+        },
+        2,
+        UtilityValue::try_new(5.0).unwrap(),
+    )
+    .unwrap();
+    grid.capture(&mut g_snap).unwrap();
+    let _ = grid.step_slice(Tick(0), 64, SimdMode::Auto).unwrap();
+    let g_prep = grid.prepare_commit(Tick(1)).unwrap();
+    grid.publish_commit(g_prep);
+    black_box(grid.canonical_digest());
+    let g_rprep = grid.prepare_restore(&g_snap).unwrap();
+    grid.publish_restore(&g_snap, g_rprep);
+    grid.recycle(&mut g_snap);
+
+    graph
+        .set_node_value(0, 0, UtilityValue::try_new(4.0).unwrap())
+        .unwrap();
+    graph.capture(&mut gr_snap).unwrap();
+    let _ = graph.step_slice(Tick(0), 16).unwrap();
+    let gr_prep = graph.prepare_commit(Tick(1)).unwrap();
+    graph.publish_commit(gr_prep);
+    let gr_rprep = graph.prepare_restore(&gr_snap).unwrap();
+    graph.publish_restore(&gr_snap, gr_rprep);
+
+    let qid = eqs
+        .submit(
+            EqsRequest {
+                agent: AgentId(1),
+                top_k: 2,
+                restart_policy: EqsRestartPolicy::FailOnChange,
+                timeout: TickDelta(5),
+            },
+            graph.revision(),
+            Tick(0),
+        )
+        .unwrap();
+    eqs.capture(&mut eqs_snap).unwrap();
+    let _ = eqs
+        .step_queries(
+            Tick(0),
+            16,
+            &graph,
+            |_, _| Some(UtilityValue::try_new(0.75).unwrap()),
+            &mut wakes,
+        )
+        .unwrap();
+    let _ = black_box(
+        propose_reservation_from_eqs(
+            &eqs,
+            qid,
+            Tick(1),
+            graph.revision(),
+            AgentId(1),
+            &built.brain.actions()[0],
+            |_| false,
+            |_| true,
+        )
+        .unwrap(),
+    );
+    let e_rprep = eqs.prepare_restore(&eqs_snap).unwrap();
+    eqs.publish_restore(&eqs_snap, e_rprep);
 
     let after = CALLS.load(Ordering::SeqCst);
     assert_eq!(

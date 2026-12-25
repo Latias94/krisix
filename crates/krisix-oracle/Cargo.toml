@@ -10,9 +10,9 @@ repository.workspace = true
 publish = false
 
 [dependencies]
-krisix.workspace = true
-krisix-spatial.workspace = true
-krisix-htn.workspace = true
+krisix = { workspace = true, features = ["alloc"] }
+krisix-spatial = { workspace = true, features = ["alloc"] }
+krisix-htn = { workspace = true, features = ["alloc"] }
 krisix-cook = { workspace = true, features = ["std", "spatial", "htn"] }
 verim.workspace = true
 blake3.workspace = true

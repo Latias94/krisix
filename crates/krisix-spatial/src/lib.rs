@@ -2,6 +2,11 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "alloc")]
+extern crate alloc;
+
+mod buf;
+
 use krisix::{identity::TargetKey, score::UtilityValue, wire::WireError};
 
 /// Logical version of the committed field.
@@ -9,7 +14,7 @@ use krisix::{identity::TargetKey, score::UtilityValue, wire::WireError};
 pub struct FieldRevision(pub u64);
 
 /// A sample at a logical grid or graph location.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FieldSample {
     /// Source revision.
     pub revision: FieldRevision,
@@ -42,20 +47,21 @@ pub enum UpdatePolicy {
 pub struct FieldLayoutSkew(pub u32);
 
 /// Replayable query handle.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct EqsQueryId(pub u64);
 
 /// Lifecycle of a sliced environment query.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
 pub enum EqsStatus {
     /// Awaiting more work.
-    InProgress,
+    InProgress = 0,
     /// Results available for revalidation.
-    Ready,
+    Ready = 1,
     /// Revision or deadline expired.
-    Stale,
+    Stale = 2,
     /// Query could not produce a result.
-    Failed,
+    Failed = 3,
 }
 
 /// Fallible spatial operations.

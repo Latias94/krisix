@@ -224,3 +224,106 @@ fn m1_iaus_and_kernel_are_bit_exact_across_simd_modes_and_partial_tails() {
     assert_eq!(run_mode(SimdMode::Wide4), d_scalar);
     assert_eq!(run_mode(SimdMode::Auto), d_scalar);
 }
+
+#[test]
+fn m2_grid_simd_stencil_is_bit_exact_across_modes_and_partial_widths() {
+    use krisix::identity::CellKey;
+    use krisix_spatial::{
+        FieldLayoutSkew, UpdatePolicy,
+        grid::{ChunkedGridField, FloorPortal, GridConfig},
+    };
+
+    let _guard = DeterministicFpGuard::enter();
+    // Test multiple chunk sizes (covers partial SIMD tails across W4 and W8 lanes!).
+    for chunk_size in [2u16, 3, 5, 7, 9, 13] {
+        let cfg = GridConfig {
+            chunk_size,
+            chunks_x: 2,
+            chunks_y: 2,
+            floors: 2,
+            layers: 2,
+            origin_chunk_x: 0,
+            origin_chunk_y: 0,
+            update_policy: UpdatePolicy::EveryTick,
+            diffusion: 0.65,
+            decay: 0.07,
+            layout_skew: FieldLayoutSkew(128),
+            max_portals: 2,
+            tile_pool_pages: 64,
+        };
+        let run_grid = |mode: SimdMode| -> [u8; 32] {
+            let mut g = ChunkedGridField::new_owned(cfg).unwrap();
+            let wall = CellKey {
+                chunk_x: 0,
+                chunk_y: 0,
+                floor: 0,
+                local_x: chunk_size - 1,
+                local_y: 0,
+            };
+            g.set_wall(wall, true).unwrap();
+            g.add_portal(FloorPortal {
+                from: CellKey {
+                    chunk_x: 0,
+                    chunk_y: 0,
+                    floor: 0,
+                    local_x: 0,
+                    local_y: 1,
+                },
+                to: CellKey {
+                    chunk_x: 1,
+                    chunk_y: 1,
+                    floor: 1,
+                    local_x: 0,
+                    local_y: 0,
+                },
+                weight: NormalizedScore::try_new(0.7).unwrap(),
+            })
+            .unwrap();
+            g.splat_stamp(
+                0,
+                CellKey {
+                    chunk_x: 0,
+                    chunk_y: 0,
+                    floor: 0,
+                    local_x: 0,
+                    local_y: 0,
+                },
+                chunk_size,
+                UtilityValue::try_new(11.25).unwrap(),
+            )
+            .unwrap();
+            g.splat_stamp(
+                1,
+                CellKey {
+                    chunk_x: 1,
+                    chunk_y: 0,
+                    floor: 1,
+                    local_x: 1,
+                    local_y: 1,
+                },
+                3,
+                UtilityValue::try_new(1e-36).unwrap(),
+            )
+            .unwrap();
+            for step in 0..5u64 {
+                let t = Tick(step * 2);
+                let _ = g.step_slice(t, u32::MAX, mode).unwrap();
+                let prep = g.prepare_commit(Tick(t.0 + 1)).unwrap();
+                g.publish_commit(prep);
+            }
+            g.canonical_digest()
+        };
+
+        let expected = run_grid(SimdMode::Scalar4);
+        assert_eq!(
+            run_grid(SimdMode::Wide4),
+            expected,
+            "chunk_size={chunk_size}"
+        );
+        assert_eq!(
+            run_grid(SimdMode::Auto),
+            expected,
+            "chunk_size={chunk_size}"
+        );
+    }
+}
