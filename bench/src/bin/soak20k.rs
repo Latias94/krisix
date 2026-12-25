@@ -265,7 +265,7 @@ fn main() {
                     restart_policy: EqsRestartPolicy::FailOnChange,
                     timeout: TickDelta(5),
                 },
-                graph.revision(),
+                graph.source_stamp(),
                 Tick(sim_tick),
             )
         {
@@ -303,10 +303,10 @@ fn main() {
             let pg = grid.prepare_restore(&g_snap).unwrap();
             let pe = eqs.prepare_restore(&e_snap).unwrap();
             let ph = htn.prepare_restore(&h_snap).unwrap();
-            k.publish_restore(&k_snap, pk);
-            grid.publish_restore(&g_snap, pg);
-            eqs.publish_restore(&e_snap, pe);
-            htn.publish_restore(&h_snap, ph);
+            k.publish_restore(pk);
+            grid.publish_restore(pg);
+            eqs.publish_restore(pe);
+            htn.publish_restore(ph);
             assert_eq!(
                 (
                     k.canonical_digest(),

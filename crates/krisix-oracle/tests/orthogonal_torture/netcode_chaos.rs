@@ -308,8 +308,8 @@ fn client_server_rollback_sparse_ring_late_join_and_effect_delivery() {
     // Rewind to tick 0!
     let pk0 = cli_k.prepare_restore(&frame0_core).unwrap();
     let pg0 = cli_g.prepare_restore(&frame0_grid).unwrap();
-    cli_k.publish_restore(&frame0_core, pk0);
-    cli_g.publish_restore(&frame0_grid, pg0);
+    cli_k.publish_restore(pk0);
+    cli_g.publish_restore(pg0);
     host_branch_epoch += 1;
     retired_ghost_callbacks.append(&mut active_callbacks);
     cli_deferred_pending.clear();
@@ -358,8 +358,8 @@ fn client_server_rollback_sparse_ring_late_join_and_effect_delivery() {
             let rewind_tick = anchor.tick;
             let pk = cli_k.prepare_restore(&anchor.core).unwrap();
             let pg = cli_g.prepare_restore(&anchor.grid).unwrap();
-            cli_k.publish_restore(&anchor.core, pk);
-            cli_g.publish_restore(&anchor.grid, pg);
+            cli_k.publish_restore(pk);
+            cli_g.publish_restore(pg);
             host_branch_epoch += 1;
 
             // Retire abandoned callbacks, rebind surviving ones; drop speculative deferred effects!
@@ -496,7 +496,7 @@ fn client_server_rollback_sparse_ring_late_join_and_effect_delivery() {
     let pk = lj_k.prepare_restore(&lj_ks).unwrap();
     let pg =
         prepare_grid_wire_restore(&lj_g, view.section(SectionKind::SPATIAL_GRID).unwrap()).unwrap();
-    lj_k.publish_restore(&lj_ks, pk);
+    lj_k.publish_restore(pk);
     publish_grid_wire_restore(&mut lj_g, pg);
     assert_eq!(lj_k.canonical_digest(), srv_core_digests[59]);
     assert_eq!(lj_g.canonical_digest(), srv_grid_digests[59]);
@@ -558,7 +558,7 @@ fn bevy_ggrs_restore_does_not_amplify_dirty_flags_or_eqs_restarts() {
                 restart_policy: EqsRestartPolicy::RestartOnChange { max_restarts: 1 },
                 timeout: TickDelta(6),
             },
-            graph.revision(),
+            graph.source_stamp(),
             Tick(0),
         )
         .unwrap();

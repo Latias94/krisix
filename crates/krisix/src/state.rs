@@ -382,8 +382,10 @@ pub(crate) struct TransitionContext<'a, W: WorldView + ?Sized> {
     pub event_code: Option<u32>,
     pub transient: &'a [TransientSlotEntry],
     pub persistent: &'a [SlotValue],
-    /// Staged `(transition_index, transition_activation_id)` pairs already applied in Stage 1.
-    pub staged_transitions: &'a [(u32, ActivationId)],
+    /// Intrusive staged transition pool for Stage 1 transition writes already applied this tick.
+    pub staged_transitions_pool: &'a [crate::pipeline::StagedTransitionNode],
+    /// Head index in `staged_transitions_pool` (`NO_STAGED_TRANSITION` if empty).
+    pub staged_transitions_head: u32,
     pub world: &'a W,
 }
 
@@ -404,7 +406,14 @@ pub(crate) fn read_effective_slot<W: WorldView + ?Sized>(
         read_transient_slot(brain, ctx.activation, ctx.transient, slot_index)
             .ok_or(KrisixError::InvalidBrain)?
     };
-    for &(tr_idx, tr_act) in ctx.staged_transitions {
+    let mut cursor = ctx.staged_transitions_head;
+    while cursor != crate::pipeline::NO_STAGED_TRANSITION {
+        let Some(&node) = ctx.staged_transitions_pool.get(cursor as usize) else {
+            break;
+        };
+        cursor = node.next;
+        let tr_idx = node.tr_idx;
+        let tr_act = node.activation;
         if !persistent && tr_act != ctx.activation {
             continue;
         }

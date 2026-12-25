@@ -4,6 +4,7 @@ use krisix::{
     identity::{AgentId, TargetKey},
     scheduler::ExtensionMandatoryItem,
     score::{NormalizedScore, UtilityValue},
+    snapshot::CanonicalHasher,
     tick::{Tick, TickDelta},
 };
 use verim::{fp_guard::DeterministicFpGuard, simd::SimdMode};
@@ -32,6 +33,12 @@ fn logical_config_omits_page_pool_but_bounds_and_hashes_portals() {
     cfg.tile_pool_pages = 0;
     assert!(cfg.validate().is_err());
     cfg.validate_logical().unwrap();
+    let field = ChunkedGridField::new_owned(config()).unwrap();
+    assert_eq!(cfg.logical_config_hash().unwrap(), field.config_hash());
+    assert_eq!(
+        field.source_id(),
+        expected_source_id(b"spatial.source.grid.v1", &field.config_hash())
+    );
     let mut bytes = [0; 30];
     assert_eq!(encode_grid_config(&cfg, &mut bytes).unwrap(), 30);
     assert_eq!(
@@ -43,6 +50,7 @@ fn logical_config_omits_page_pool_but_bounds_and_hashes_portals() {
     cfg.max_portals = u32::MAX as usize;
     cfg.chunks_x = 512; // More than u32::MAX directed pairs, still too many bytes.
     assert!(cfg.validate_logical().is_err());
+    assert!(cfg.logical_config_hash().is_err());
     let a = ChunkedGridField::new_owned(config()).unwrap();
     let b = ChunkedGridField::new_owned(GridConfig {
         max_portals: 3,
@@ -74,6 +82,12 @@ fn wire_restore_reserves_only_the_shared_back_tiles_in_the_slice() {
     dst.recycle(&mut old);
 }
 
+fn expected_source_id(domain: &[u8], hash: &[u8; 32]) -> FieldSourceId {
+    let mut h = CanonicalHasher::new(domain);
+    h.update(hash);
+    FieldSourceId(u64::from_le_bytes(h.finalize()[..8].try_into().unwrap()))
+}
+
 fn value(x: f32) -> UtilityValue {
     UtilityValue::try_new(x).unwrap()
 }
@@ -83,14 +97,29 @@ fn both_grid_kernels_preserve_uniform_lanes_and_clamp_before_decay() {
     let _guard = DeterministicFpGuard::enter();
     let tiny = f32::from_bits(0x0080_0001);
     for masked in [false, true] {
-        for (center, background, decay, expected) in [
-            (tiny, tiny, 0.0, tiny),
-            (f32::from_bits(0x73c0_0000), f32::MAX, 0.5, f32::MAX * 0.5),
-            (f32::from_bits(0x73c0_0000), f32::MAX, 1.0, 0.0),
+        for (center, background, diffusion, decay, expected) in [
+            (tiny, tiny, 1.0, 0.0, tiny),
+            (tiny, tiny, 0.37, 0.0, tiny),
+            (f32::MAX, f32::MAX, 1.0, 0.0, f32::MAX),
+            (f32::MAX, 1.0, 1.0, 0.0, 1.0),
+            (8.0, 4.0, 0.25, 0.5, 3.5),
+            (
+                f32::from_bits(0x73c0_0000),
+                f32::MAX,
+                1.0,
+                0.5,
+                f32::MAX * 0.5,
+            ),
+            (f32::from_bits(0x73c0_0000), f32::MAX, 1.0, 1.0, 0.0),
         ] {
             let mut reference = None;
             for mode in [SimdMode::Scalar4, SimdMode::Wide4, SimdMode::Auto] {
-                let mut g = ChunkedGridField::new_owned(GridConfig { decay, ..config() }).unwrap();
+                let mut g = ChunkedGridField::new_owned(GridConfig {
+                    diffusion,
+                    decay,
+                    ..config()
+                })
+                .unwrap();
                 let cell = g.local_to_cell(0, 8, 8).unwrap();
                 g.fill_open_layer(0, value(background)).unwrap();
                 g.set_cell(0, cell, value(center)).unwrap();
@@ -103,6 +132,16 @@ fn both_grid_kernels_preserve_uniform_lanes_and_clamp_before_decay() {
                     g.sample(0, cell).unwrap().value.to_bits(),
                     expected.to_bits()
                 );
+                if center == background {
+                    for &key in g.candidates().1 {
+                        let TargetKey::Cell(cell) = key else { panic!() };
+                        let expected = if g.is_open(cell) { center } else { 0.0 };
+                        assert_eq!(
+                            g.sample(0, cell).unwrap().value.to_bits(),
+                            expected.to_bits()
+                        );
+                    }
+                }
                 let digest = g.canonical_digest();
                 assert_eq!(*reference.get_or_insert(digest), digest);
             }
@@ -164,7 +203,7 @@ fn graph_clamps_before_decay_and_rejects_inconsistent_wire_state() {
         match case {
             0 => snap.slice_edge_cursor = 1,
             1 => snap.slice_w_sum = 1.0,
-            2 => snap.slice_diff_acc = -1.0,
+            2 => snap.slice_val_sum = 1.0,
             _ => snap.open_nodes[0] = 0,
         }
         let mut bytes = vec![0; graph_checkpoint_len(&snap).unwrap()];
@@ -174,11 +213,258 @@ fn graph_clamps_before_decay_and_rejects_inconsistent_wire_state() {
     }
 }
 
+fn hub() -> TacticalGraphField<'static> {
+    TacticalGraphField::new_owned(
+        GraphConfig {
+            layers: 1,
+            update_policy: UpdatePolicy::EveryTick,
+            diffusion: 1.0,
+            decay: 0.0,
+        },
+        &[0, 1, 2, 3].map(TargetKey::Entity),
+        &[0, 3, 4, 4, 4],
+        &[1, 2, 3, 0],
+        &[NormalizedScore::ONE; 4],
+    )
+    .unwrap()
+}
+
+#[test]
+fn graph_extremes_and_uniform_values_survive_mid_row_wire_restore() {
+    let _guard = DeterministicFpGuard::enter();
+    let tiny = f32::from_bits(0x0080_0001);
+    for (center, neighbors, expected) in [
+        (
+            0.0,
+            [f32::MAX, f32::MAX, 0.0],
+            (2.0 * f64::from(f32::MAX) / 3.0) as f32,
+        ),
+        (f32::MAX, [1.0; 3], 1.0),
+        (tiny, [tiny; 3], tiny),
+        (f32::MAX, [f32::MAX; 3], f32::MAX),
+    ] {
+        let mut g = hub();
+        g.set_node_value(0, 0, value(center)).unwrap();
+        for (i, v) in neighbors.into_iter().enumerate() {
+            g.set_node_value(0, i + 1, value(v)).unwrap();
+        }
+        assert_eq!(g.step_slice(Tick(0), 2), Ok(2));
+        let mut snap = g.alloc_snapshot();
+        g.capture(&mut snap).unwrap();
+        assert_eq!(
+            g.source_id(),
+            expected_source_id(b"spatial.source.graph.v1", &snap.topology_hash)
+        );
+        assert_eq!(snap.slice_w_sum, 2.0);
+        assert_eq!(snap.slice_val_sum, 2.0 * f64::from(neighbors[0]));
+        assert_eq!(snap.slice_any_diff, center != neighbors[0]);
+        let mut bytes = vec![0; graph_checkpoint_len(&snap).unwrap()];
+        encode_graph_checkpoint(&snap, &mut bytes).unwrap();
+        let mut resumed = hub();
+        let mut decoded = resumed.alloc_snapshot();
+        decode_graph_checkpoint_into(&bytes, &mut decoded).unwrap();
+        resumed.restore(&decoded).unwrap();
+        assert_eq!(resumed.canonical_digest(), g.canonical_digest());
+        for field in [&mut g, &mut resumed] {
+            field.step_slice(Tick(0), u32::MAX).unwrap();
+            field.commit(Tick(1)).unwrap();
+            assert_eq!(
+                field.sample_node(0, 0).unwrap().value.to_bits(),
+                expected.to_bits()
+            );
+        }
+        assert_eq!(resumed.canonical_digest(), g.canonical_digest());
+    }
+}
+
+#[test]
+fn graph_reflects_blocked_neighbors_and_blends_before_decay() {
+    let _guard = DeterministicFpGuard::enter();
+    let half = NormalizedScore::try_new(0.5).unwrap();
+    let mut g = TacticalGraphField::new_owned(
+        GraphConfig {
+            layers: 1,
+            update_policy: UpdatePolicy::EveryTick,
+            diffusion: 0.25,
+            decay: 0.5,
+        },
+        &[0, 1, 2].map(TargetKey::Entity),
+        &[0, 2, 3, 3],
+        &[1, 2, 0],
+        &[half, NormalizedScore::ONE, NormalizedScore::ZERO],
+    )
+    .unwrap();
+    g.set_node_value(0, 0, value(8.0)).unwrap();
+    g.set_node_value(0, 1, value(2.0)).unwrap();
+    g.set_node_blocked(2, true).unwrap();
+    for _ in 0..4 {
+        assert_eq!(g.step_slice(Tick(0), 1), Ok(1));
+    }
+    g.commit(Tick(1)).unwrap();
+    // The reflected edge contributes 8, giving (2 * 0.5 + 8) / 1.5 = 6.
+    assert_eq!(g.sample_node(0, 0).unwrap().value, value(3.75));
+    assert_eq!(g.sample_node(0, 1).unwrap().value, UtilityValue::ONE);
+    assert_eq!(g.sample_node(0, 2).unwrap().value, UtilityValue::ZERO);
+}
+
+// Recompute the test digest so a mismatch cannot mask missing cursor validation.
+fn rehash_unstaged_graph(s: &mut GraphSnapshot<'_>) {
+    assert!(!s.has_staged_commit);
+    let mut h = CanonicalHasher::new(b"spatial.graph.v1");
+    h.update(&s.topology_hash);
+    h.update(&s.revision.0.to_le_bytes());
+    h.update(&[u8::from(s.dirty), u8::from(s.slice_in_progress), 0]);
+    if s.slice_in_progress {
+        h.update(&(s.slice_cursor as u64).to_le_bytes());
+        h.update(&(s.slice_edge_cursor as u64).to_le_bytes());
+        h.update(&s.slice_w_sum.to_le_bytes());
+        h.update(&s.slice_val_sum.to_le_bytes());
+        h.update(&[u8::from(s.slice_any_diff)]);
+    }
+    h.update(&s.open_nodes);
+    for v in s
+        .front_values
+        .iter()
+        .chain(&s.back_values[..s.slice_cursor])
+    {
+        h.update(&v.to_le_bytes());
+    }
+    s.canonical_digest = h.finalize();
+}
+
+#[test]
+fn graph_rejects_accumulators_before_first_edge_and_nonzero_blocked_back_values() {
+    let mut g = hub();
+    let mut snap = g.alloc_snapshot();
+    let mut dst = g.alloc_snapshot();
+    g.step_slice(Tick(0), 3).unwrap(); // At the start of another open, nonempty row.
+    for (w, val, different) in [(1.0, 0.0, false), (0.0, 1.0, false), (0.0, 0.0, true)] {
+        g.capture(&mut snap).unwrap();
+        assert_eq!((snap.slice_cursor, snap.slice_edge_cursor), (1, 0));
+        snap.slice_w_sum = w;
+        snap.slice_val_sum = val;
+        snap.slice_any_diff = different;
+        rehash_unstaged_graph(&mut snap);
+        assert_eq!(g.restore(&snap), Err(SpatialError::InvalidField));
+        let mut bytes = vec![0; graph_checkpoint_len(&snap).unwrap()];
+        encode_graph_checkpoint(&snap, &mut bytes).unwrap();
+        assert_eq!(
+            decode_graph_checkpoint_into(&bytes, &mut dst),
+            Err(SpatialError::InvalidField)
+        );
+    }
+    g.set_node_blocked(0, true).unwrap();
+    g.step_slice(Tick(0), 1).unwrap();
+    g.capture(&mut snap).unwrap();
+    snap.back_values[0] = 1.0;
+    let mut bytes = vec![0; graph_checkpoint_len(&snap).unwrap()];
+    encode_graph_checkpoint(&snap, &mut bytes).unwrap();
+    assert_eq!(
+        decode_graph_checkpoint_into(&bytes, &mut dst),
+        Err(SpatialError::InvalidField)
+    );
+    assert!(!dst.is_valid());
+}
+
+#[test]
+fn graph_rejects_noncanonical_f64_accumulators_mid_row() {
+    let mut g = hub();
+    g.step_slice(Tick(0), 1).unwrap();
+    let mut snap = g.alloc_snapshot();
+    g.capture(&mut snap).unwrap();
+    let mut bytes = vec![0; graph_checkpoint_len(&snap).unwrap()];
+    encode_graph_checkpoint(&snap, &mut bytes).unwrap();
+    let mut dst = g.alloc_snapshot();
+    const SUM_OFFSET: usize = 32 + 32 + 8 + 2 + 8 + 8;
+    for offset in [SUM_OFFSET, SUM_OFFSET + 8] {
+        for bad in [-0.0, -1.0, f64::INFINITY, f64::NAN] {
+            let mut malformed = bytes.clone();
+            malformed[offset..offset + 8].copy_from_slice(&bad.to_le_bytes());
+            assert_eq!(
+                decode_graph_checkpoint_into(&malformed, &mut dst),
+                Err(SpatialError::InvalidField)
+            );
+        }
+    }
+}
+
+#[test]
+fn revision_overflow_leaves_front_and_staged_state_unchanged() {
+    let _guard = DeterministicFpGuard::enter();
+    let mut grid = ChunkedGridField::new_owned(GridConfig {
+        tile_pool_pages: 4,
+        ..config()
+    })
+    .unwrap();
+    let from = grid.local_to_cell(0, 1, 1).unwrap();
+    let to = grid.local_to_cell(0, 1, 2).unwrap();
+    let portal = FloorPortal {
+        from,
+        to,
+        weight: NormalizedScore::ONE,
+    };
+    grid.add_portal(portal).unwrap();
+    let mut meta = grid.metadata();
+    meta.revision = FieldRevision(u64::MAX - 1);
+    grid.install_wire_metadata(meta, None, 1);
+    grid.set_cell(0, from, UtilityValue::ONE).unwrap();
+    grid.step_slice(Tick(0), u32::MAX, SimdMode::Auto).unwrap();
+    let mut pinned = grid.alloc_snapshot().unwrap();
+    grid.capture(&mut pinned).unwrap();
+    let before = grid.canonical_digest();
+    let copies = grid.cow_copy_count();
+    let overflow = SpatialError::RevisionOverflow;
+    assert_eq!(grid.commit(Tick(0)), Ok(FieldRevision(u64::MAX)));
+    assert_eq!(grid.commit(Tick(1)), Err(overflow));
+    assert_eq!(grid.set_cell(0, from, UtilityValue::ZERO), Err(overflow));
+    assert_eq!(
+        grid.splat_stamp(0, from, 2, UtilityValue::ONE),
+        Err(overflow)
+    );
+    assert_eq!(grid.fill_open_layer(0, UtilityValue::ZERO), Err(overflow));
+    assert_eq!(grid.set_wall(from, true), Err(overflow));
+    assert_eq!(
+        grid.add_portal(FloorPortal {
+            from: to,
+            to: from,
+            ..portal
+        }),
+        Err(overflow)
+    );
+    assert_eq!(grid.clear_portals(), Err(overflow));
+    assert_eq!(grid.shift_origin(1, 0), Err(overflow));
+    assert_eq!(grid.cow_copy_count(), copies);
+    assert_eq!(grid.canonical_digest(), before);
+    grid.recycle(&mut pinned);
+
+    let mut g = graph();
+    let mut snap = g.alloc_snapshot();
+    g.capture(&mut snap).unwrap();
+    snap.revision = FieldRevision(u64::MAX - 1);
+    rehash_unstaged_graph(&mut snap);
+    g.restore(&snap).unwrap();
+    g.set_node_value(0, 0, UtilityValue::ONE).unwrap();
+    g.step_slice(Tick(0), u32::MAX).unwrap();
+    let before = g.canonical_digest();
+    assert_eq!(g.commit(Tick(0)), Ok(FieldRevision(u64::MAX)));
+    assert_eq!(g.commit(Tick(1)), Err(overflow));
+    assert_eq!(g.set_node_value(0, 0, UtilityValue::ZERO), Err(overflow));
+    assert_eq!(g.set_node_blocked(0, true), Err(overflow));
+    assert_eq!(g.canonical_digest(), before);
+}
+
+fn stamp(revision: u64) -> SourceStamp {
+    SourceStamp {
+        source_id: FieldSourceId(42),
+        revision: FieldRevision(revision),
+    }
+}
+
 struct Source;
 impl CandidateSource for Source {
-    fn candidates(&self) -> (FieldRevision, &[TargetKey]) {
+    fn candidates(&self) -> (SourceStamp, &[TargetKey]) {
         (
-            FieldRevision(1),
+            stamp(1),
             &[
                 TargetKey::Entity(1),
                 TargetKey::Entity(2),
@@ -197,7 +483,7 @@ fn submit(pool: &mut EqsPool<'_>, agent: u64) -> EqsQueryId {
             timeout: TickDelta(10),
             restart_policy: EqsRestartPolicy::FailOnChange,
         },
-        FieldRevision(1),
+        stamp(1),
         Tick(0),
     )
     .unwrap()
@@ -214,6 +500,94 @@ fn roundtrip(pool: &mut EqsPool<'static>) {
     other.restore(&dst).unwrap();
     assert_eq!(other.canonical_digest(), pool.canonical_digest());
     *pool = other;
+}
+
+#[test]
+fn equal_revisions_do_not_splice_rankings_or_expire_other_sources() {
+    let mut a = graph().with_source_id(FieldSourceId(11));
+    let mut b = ChunkedGridField::new_owned(config())
+        .unwrap()
+        .with_source_id(FieldSourceId(22));
+    let cell = b.local_to_cell(0, 0, 0).unwrap();
+    for _ in 0..7 {
+        a.set_node_value(0, 0, UtilityValue::ONE).unwrap();
+        b.set_cell(0, cell, UtilityValue::ONE).unwrap();
+    }
+    assert_eq!(a.revision(), FieldRevision(7));
+    assert_eq!(b.revision(), a.revision());
+    let sa = a.source_stamp();
+    let sb = b.source_stamp();
+    let mut pool = EqsPool::new_owned(2, 2).unwrap();
+    let request = EqsRequest {
+        agent: AgentId(1),
+        top_k: 2,
+        timeout: TickDelta(5),
+        restart_policy: EqsRestartPolicy::FailOnChange,
+    };
+    let qa = pool.submit(request, sa, Tick(0)).unwrap();
+    let qb = pool.submit(request, sb, Tick(0)).unwrap();
+    let score = |_, _| Some(UtilityValue::ONE);
+    assert_eq!(
+        pool.step_queries(Tick(0), 1, &a, score, &mut []),
+        Ok((1, 0))
+    );
+    let partial = pool.query_state(qa).unwrap();
+    assert_eq!(partial.source_stamp(), sa);
+    assert_eq!(partial.cursor, 1);
+    assert_eq!(
+        pool.step_queries(Tick(0), 4, &b, score, &mut []),
+        Ok((4, 0))
+    );
+    assert_eq!(pool.query_state(qa), Some(partial));
+    roundtrip(&mut pool);
+    let other = pool.query_state(qb).unwrap();
+    assert_eq!(other.source_stamp(), sb);
+    assert_eq!(other.cursor, 4);
+    assert_eq!(
+        pool.step_queries(Tick(1), 8, &a, score, &mut []),
+        Ok((1, 0))
+    );
+    assert!(pool.ready_results_for_stamp(qa, sa).is_none());
+    assert!(
+        pool.revalidate_best(qa, Tick(2), sb, |_| panic!())
+            .is_none()
+    );
+    assert!(pool.revalidate_best(qa, Tick(2), sa, |_| true).is_some());
+    pool.step_queries(Tick(2), 0, &a, score, &mut []).unwrap();
+    roundtrip(&mut pool);
+    let results = pool.ready_results_for_stamp(qa, sa).unwrap();
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0].target, TargetKey::Entity(1));
+    assert_eq!(results[1].target, TargetKey::Entity(2));
+    assert!(pool.ready_results_for_stamp(qa, sb).is_none());
+    a.set_node_blocked(0, true).unwrap();
+    assert!(pool.ready_results_for_stamp(qa, a.source_stamp()).is_none());
+    // The expired B query must neither consume wake capacity nor be marked stale by A.
+    assert_eq!(
+        pool.step_queries(Tick(5), 0, &a, score, &mut []),
+        Ok((0, 0))
+    );
+    assert_eq!(pool.query_state(qa).unwrap().status, EqsStatus::Stale);
+    assert_eq!(pool.query_state(qb), Some(other));
+    let mut wakes = [ExtensionMandatoryItem {
+        agent: AgentId(0),
+        tag: 0,
+    }];
+    assert_eq!(
+        pool.step_queries(Tick(5), 0, &b, score, &mut wakes),
+        Ok((0, 1))
+    );
+    assert_eq!(wakes[0].tag, qb.0 as u32);
+}
+
+#[test]
+fn eqs_snapshot_digest_binds_source_identity() {
+    let mut pool = EqsPool::new_owned(1, 1).unwrap();
+    submit(&mut pool, 1);
+    let mut snap = pool.alloc_snapshot();
+    pool.capture(&mut snap).unwrap();
+    snap.slots[0].source_id = FieldSourceId(100);
+    assert_eq!(pool.restore(&snap), Err(SpatialError::InvalidField));
 }
 
 #[test]
@@ -250,7 +624,7 @@ fn expired_work_is_visibly_stale_even_before_a_successful_wake() {
     let mut pool = EqsPool::new_owned(1, 1).unwrap();
     let id = submit(&mut pool, 7);
     assert_eq!(
-        pool.status_at_revision(id, Tick(1), FieldRevision(2)),
+        pool.status_at_stamp(id, Tick(1), stamp(2)),
         Some(EqsStatus::Stale)
     );
     assert_eq!(pool.status_at(id, Tick(9)), Some(EqsStatus::InProgress));
@@ -321,14 +695,11 @@ fn eqs_restore_tokens_cannot_cross_instances() {
     let mut snap = pool.alloc_snapshot();
     pool.capture(&mut snap).unwrap();
     let token = pool.prepare_restore(&snap).unwrap();
-    EqsPool::new_owned(2, 1)
-        .unwrap()
-        .publish_restore(&snap, token);
+    EqsPool::new_owned(2, 1).unwrap().publish_restore(token);
 }
 
 #[test]
-#[should_panic(expected = "snapshot digest changed")]
-fn graph_restore_rejects_a_different_snapshot_at_the_same_revision() {
+fn graph_restore_publishes_the_prepared_snapshot_at_the_same_revision() {
     let mut g = graph();
     let mut a = g.alloc_snapshot();
     let mut b = g.alloc_snapshot();
@@ -336,7 +707,10 @@ fn graph_restore_rejects_a_different_snapshot_at_the_same_revision() {
     g.step_slice(Tick(0), 1).unwrap();
     g.capture(&mut b).unwrap();
     let token = g.prepare_restore(&a).unwrap();
-    g.publish_restore(&b, token);
+    assert_eq!(a.revision, b.revision);
+    assert_ne!(a.canonical_digest(), b.canonical_digest());
+    g.publish_restore(token);
+    assert_eq!(g.canonical_digest(), a.canonical_digest());
 }
 
 #[test]
@@ -370,18 +744,18 @@ fn revision_changes_are_stale_only_after_restart_allowance_is_spent() {
                 timeout: TickDelta(10),
                 restart_policy: EqsRestartPolicy::RestartOnChange { max_restarts: 1 },
             },
-            FieldRevision(0),
+            stamp(0),
             Tick(0),
         )
         .unwrap();
     assert_eq!(
-        pool.status_at_revision(id, Tick(1), FieldRevision(1)),
+        pool.status_at_stamp(id, Tick(1), stamp(1)),
         Some(EqsStatus::InProgress)
     );
     pool.step_queries(Tick(1), 0, &Source, |_, _| None, &mut [])
         .unwrap();
     assert_eq!(
-        pool.status_at_revision(id, Tick(2), FieldRevision(2)),
+        pool.status_at_stamp(id, Tick(2), stamp(2)),
         Some(EqsStatus::Stale)
     );
 }

@@ -13,8 +13,8 @@ use verim::{
 };
 
 use crate::{
-    CandidateSource, FieldLayoutSkew, FieldRevision, FieldSample, SpatialError, UpdatePolicy,
-    buf::MutBuf,
+    CandidateSource, FieldLayoutSkew, FieldRevision, FieldSample, FieldSourceId, SourceStamp,
+    SpatialError, UpdatePolicy, buf::MutBuf,
 };
 
 /// Sentinel page index for unallocated tiles.
@@ -215,6 +215,12 @@ impl GridConfig {
         crate::buf::check_layout::<FloorPortal>(self.max_portals.max(1))
     }
 
+    /// Hash the validated logical configuration independently of local storage and origin.
+    pub fn logical_config_hash(&self) -> Result<[u8; 32], SpatialError> {
+        self.validate_logical()?;
+        Ok(compute_grid_config_hash(self))
+    }
+
     /// Validate the logical configuration and local Tile-CoW storage.
     pub fn validate(&self) -> Result<(), SpatialError> {
         self.validate_logical()?;
@@ -326,7 +332,6 @@ impl GridConfig {
 pub struct GridSnapshot<'s> {
     pub(crate) valid: bool,
     pub(crate) owner_pool_id: Option<u64>,
-    pub(crate) capture_gen: u64,
     pub(crate) config_hash: [u8; 32],
     pub(crate) revision: FieldRevision,
     pub(crate) origin_chunk_x: i32,
@@ -422,7 +427,6 @@ impl<'s> GridSnapshot<'s> {
         Ok(Self {
             valid: false,
             owner_pool_id: None,
-            capture_gen: 0,
             config_hash: [0; 32],
             revision: FieldRevision(0),
             origin_chunk_x: config.origin_chunk_x,
@@ -477,7 +481,6 @@ impl GridSnapshot<'static> {
         Ok(Self {
             valid: false,
             owner_pool_id: None,
-            capture_gen: 0,
             config_hash: [0; 32],
             revision: FieldRevision(0),
             origin_chunk_x: config.origin_chunk_x,
@@ -507,12 +510,20 @@ pub struct PreparedGridCommit {
 }
 
 /// Validated restore token for infallible joint spatial restore (ADR-0007).
+/// The snapshot stays borrowed until publication.
+///
+/// ```compile_fail,E0502
+/// use krisix_spatial::prelude::*;
+/// fn invalid(grid: &mut ChunkedGridField<'_>, snap: &mut GridSnapshot<'_>) {
+///     let prepared = grid.prepare_restore(snap).unwrap();
+///     grid.recycle(snap);
+///     grid.publish_restore(prepared);
+/// }
+/// ```
 #[derive(Debug)]
-pub struct PreparedGridRestore {
-    pub(crate) pool_id: u64,
-    pub(crate) capture_gen: u64,
-    pub(crate) config_hash: [u8; 32],
-    pub(crate) revision: FieldRevision,
+pub struct PreparedGridRestore<'a, 'snap> {
+    pool_id: u64,
+    slot: &'a GridSnapshot<'snap>,
 }
 
 /// Concrete 2.5D chunked influence field with Tile-CoW page pool and `verim` SIMD diffusion.
@@ -522,6 +533,7 @@ pub struct ChunkedGridField<'s> {
     config_hash: [u8; 32],
     tile_stride: usize,
     total_tiles: usize,
+    source_id: FieldSourceId,
     revision: FieldRevision,
     origin_chunk_x: i32,
     origin_chunk_y: i32,
@@ -536,7 +548,6 @@ pub struct ChunkedGridField<'s> {
     pool_id: u64,
     pool_epoch: u64,
     commit_epoch: u64,
-    next_capture_gen: u64,
     alloc_hint: usize,
     cow_copy_count: u64,
 
@@ -586,9 +597,11 @@ impl ChunkedGridField<'static> {
             page_refs[total_tiles + t] = 1;
         }
 
+        let config_hash = compute_grid_config_hash(&config);
         let mut field = Self {
             config,
-            config_hash: compute_grid_config_hash(&config),
+            config_hash,
+            source_id: FieldSourceId::derive(b"spatial.source.grid.v1", &config_hash),
             tile_stride,
             total_tiles,
             revision: FieldRevision(0),
@@ -603,7 +616,6 @@ impl ChunkedGridField<'static> {
             pool_id: crate::next_instance_id(),
             pool_epoch: 1,
             commit_epoch: 1,
-            next_capture_gen: 1,
             alloc_hint: 0,
             cow_copy_count: 0,
             page_data: MutBuf::owned_filled(req.page_data, 0.0_f32),
@@ -696,9 +708,11 @@ impl<'s> ChunkedGridField<'s> {
         let candidate_keys = &mut buffers.candidate_keys[..req.cells_per_layer];
         candidate_keys.fill(TargetKey::None);
 
+        let config_hash = compute_grid_config_hash(&config);
         let mut field = Self {
             config,
-            config_hash: compute_grid_config_hash(&config),
+            config_hash,
+            source_id: FieldSourceId::derive(b"spatial.source.grid.v1", &config_hash),
             tile_stride,
             total_tiles,
             revision: FieldRevision(0),
@@ -713,7 +727,6 @@ impl<'s> ChunkedGridField<'s> {
             pool_id: crate::next_instance_id(),
             pool_epoch: 1,
             commit_epoch: 1,
-            next_capture_gen: 1,
             alloc_hint: 0,
             cow_copy_count: 0,
             page_data: MutBuf::borrowed(page_data),
@@ -744,6 +757,26 @@ impl<'s> ChunkedGridField<'s> {
     /// Current committed [FieldRevision].
     pub const fn revision(&self) -> FieldRevision {
         self.revision
+    }
+
+    /// Logical EQS identity, derived from the field configuration by default.
+    pub const fn source_id(&self) -> FieldSourceId {
+        self.source_id
+    }
+
+    /// Identity and committed revision for EQS submission and revalidation.
+    pub const fn source_stamp(&self) -> SourceStamp {
+        SourceStamp {
+            source_id: self.source_id,
+            revision: self.revision,
+        }
+    }
+
+    /// Bind a stable host ID before submitting queries. Use distinct IDs for independent
+    /// fields with identical defaults and repeat this binding when loading a checkpoint.
+    pub fn with_source_id(mut self, id: FieldSourceId) -> Self {
+        self.source_id = id;
+        self
     }
 
     /// Current logical origin chunk `(origin_chunk_x, origin_chunk_y)`.
@@ -848,6 +881,7 @@ impl<'s> ChunkedGridField<'s> {
             return Err(SpatialError::InvalidField);
         }
 
+        let next_revision = self.revision.checked_next()?;
         // Pre-check exact CoW page availability for all back tiles before mutating anything.
         let needed_cow = (0..self.total_tiles)
             .filter(|&t| self.page_refs[self.back_pages[t] as usize] > 1)
@@ -924,7 +958,7 @@ impl<'s> ChunkedGridField<'s> {
 
         self.origin_chunk_x = new_ox;
         self.origin_chunk_y = new_oy;
-        self.on_front_mutated();
+        self.on_front_mutated(next_revision);
 
         let mut write = 0usize;
         for read in 0..self.portal_count {
@@ -945,6 +979,7 @@ impl<'s> ChunkedGridField<'s> {
     /// Invalidates any in-flight/staged diffusion slice and bumps [FieldRevision].
     pub fn set_wall(&mut self, cell: CellKey, blocked: bool) -> Result<(), SpatialError> {
         let (floor, gy, gx) = self.cell_to_local(cell).ok_or(SpatialError::InvalidField)?;
+        let next_revision = self.revision.checked_next()?;
         if blocked {
             let layers = usize::from(self.config.layers);
             let mut needed = 0usize;
@@ -963,7 +998,7 @@ impl<'s> ChunkedGridField<'s> {
         }
         let mask_idx = self.mask_index(floor, gy, gx);
         self.open_mask[mask_idx] = u8::from(!blocked);
-        self.on_front_mutated();
+        self.on_front_mutated(next_revision);
         Ok(())
     }
 
@@ -994,6 +1029,7 @@ impl<'s> ChunkedGridField<'s> {
         {
             return Err(SpatialError::InvalidField);
         }
+        let next_revision = self.revision.checked_next()?;
         self.portals[self.portal_count] = portal;
         self.portal_count += 1;
         self.portals[..self.portal_count].sort_unstable_by(|a, b| {
@@ -1001,7 +1037,17 @@ impl<'s> ChunkedGridField<'s> {
                 .then_with(|| a.from.cmp(&b.from))
                 .then_with(|| a.weight.cmp(&b.weight))
         });
-        self.on_front_mutated();
+        self.on_front_mutated(next_revision);
+        Ok(())
+    }
+
+    /// Remove all directed portals and invalidate pending diffusion if any were present.
+    pub fn clear_portals(&mut self) -> Result<(), SpatialError> {
+        if self.portal_count != 0 {
+            let next_revision = self.revision.checked_next()?;
+            self.portal_count = 0;
+            self.on_front_mutated(next_revision);
+        }
         Ok(())
     }
 
@@ -1021,8 +1067,9 @@ impl<'s> ChunkedGridField<'s> {
         if self.open_mask[self.mask_index(floor, gy, gx)] == 0 {
             return Ok(());
         }
+        let next_revision = self.revision.checked_next()?;
         self.write_front_cell(usize::from(layer), floor, gy, gx, value.get())?;
-        self.on_front_mutated();
+        self.on_front_mutated(next_revision);
         Ok(())
     }
 
@@ -1040,6 +1087,7 @@ impl<'s> ChunkedGridField<'s> {
         let cx_n = usize::from(self.config.chunks_x);
         let cy_n = usize::from(self.config.chunks_y);
 
+        let next_revision = self.revision.checked_next()?;
         // Pre-check exact distinct shared tiles containing at least one open cell.
         let mut needed = 0usize;
         for floor in 0..floors {
@@ -1079,7 +1127,7 @@ impl<'s> ChunkedGridField<'s> {
                 }
             }
         }
-        self.on_front_mutated();
+        self.on_front_mutated(next_revision);
         Ok(())
     }
 
@@ -1103,6 +1151,7 @@ impl<'s> ChunkedGridField<'s> {
         if intensity == UtilityValue::ZERO {
             return Ok(());
         }
+        let next_revision = self.revision.checked_next()?;
         let r = usize::from(radius);
         let y_min = cy.saturating_sub(r);
         let y_max = cy.saturating_add(r).min(self.config.height() - 1);
@@ -1179,7 +1228,7 @@ impl<'s> ChunkedGridField<'s> {
                 self.write_front_cell(l, floor, gy, gx, next)?;
             }
         }
-        self.on_front_mutated();
+        self.on_front_mutated(next_revision);
         Ok(())
     }
 
@@ -1473,7 +1522,7 @@ impl<'s> ChunkedGridField<'s> {
     pub fn prepare_commit(&self, tick: Tick) -> Result<PreparedGridCommit, SpatialError> {
         let publish_staged = self.has_staged_commit && tick.0 > self.staged_completed_tick;
         let next_revision = if publish_staged {
-            FieldRevision(self.revision.0.saturating_add(1))
+            self.revision.checked_next()?
         } else {
             self.revision
         };
@@ -1525,7 +1574,7 @@ impl<'s> ChunkedGridField<'s> {
     /// Convenience standalone restore (`prepare_restore` + `publish_restore`).
     pub fn restore(&mut self, slot: &GridSnapshot<'_>) -> Result<(), SpatialError> {
         let prepared = self.prepare_restore(slot)?;
-        self.publish_restore(slot, prepared);
+        self.publish_restore(prepared);
         Ok(())
     }
 
@@ -1563,8 +1612,6 @@ impl<'s> ChunkedGridField<'s> {
         slot.open_mask[..self.open_mask.len()].copy_from_slice(&self.open_mask);
         slot.portals[..self.portal_count].copy_from_slice(&self.portals[..self.portal_count]);
         slot.owner_pool_id = Some(self.pool_id);
-        slot.capture_gen = self.next_capture_gen;
-        self.next_capture_gen = self.next_capture_gen.wrapping_add(1).max(1);
         slot.config_hash = self.config_hash;
         slot.revision = self.revision;
         slot.origin_chunk_x = self.origin_chunk_x;
@@ -1589,10 +1636,10 @@ impl<'s> ChunkedGridField<'s> {
     }
 
     /// Validate phase of joint atomic restore (ADR-0007).
-    pub fn prepare_restore(
+    pub fn prepare_restore<'a, 'snap>(
         &self,
-        slot: &GridSnapshot<'_>,
-    ) -> Result<PreparedGridRestore, SpatialError> {
+        slot: &'a GridSnapshot<'snap>,
+    ) -> Result<PreparedGridRestore<'a, 'snap>, SpatialError> {
         let total_work = usize::from(self.config.layers)
             * usize::from(self.config.floors)
             * self.config.width()
@@ -1632,29 +1679,17 @@ impl<'s> ChunkedGridField<'s> {
         }
         Ok(PreparedGridRestore {
             pool_id: self.pool_id,
-            capture_gen: slot.capture_gen,
-            config_hash: slot.config_hash,
-            revision: slot.revision,
+            slot,
         })
     }
 
-    /// Infallible publish phase of joint atomic restore (ADR-0007).
-    pub fn publish_restore(&mut self, slot: &GridSnapshot<'_>, prepared: PreparedGridRestore) {
+    /// Publish the validated snapshot. Panics if prepared for another instance.
+    pub fn publish_restore(&mut self, prepared: PreparedGridRestore<'_, '_>) {
         assert_eq!(
             prepared.pool_id, self.pool_id,
             "foreign PreparedGridRestore"
         );
-        assert!(
-            slot.valid && slot.owner_pool_id == Some(self.pool_id),
-            "invalid or foreign GridSnapshot"
-        );
-        assert_eq!(
-            prepared.capture_gen, slot.capture_gen,
-            "GridSnapshot mutated or recycled after prepare_restore"
-        );
-        assert_eq!(prepared.config_hash, self.config_hash);
-        assert_eq!(prepared.revision, slot.revision);
-
+        let slot = prepared.slot;
         for t in 0..self.total_tiles {
             let new_fp = slot.front_pages[t];
             let new_bp = slot.back_pages[t];
@@ -1713,7 +1748,6 @@ impl<'s> ChunkedGridField<'s> {
         }
         slot.valid = false;
         slot.owner_pool_id = None;
-        slot.capture_gen = 0;
         self.pool_epoch = self.pool_epoch.wrapping_add(1);
         Ok(())
     }
@@ -1937,13 +1971,13 @@ impl<'s> ChunkedGridField<'s> {
     }
 
     #[inline]
-    fn on_front_mutated(&mut self) {
+    fn on_front_mutated(&mut self, next_revision: FieldRevision) {
         self.slice_in_progress = false;
         self.slice_cursor = 0;
         self.has_staged_commit = false;
         self.staged_completed_tick = u64::MAX;
         self.dirty = true;
-        self.revision = FieldRevision(self.revision.0.saturating_add(1));
+        self.revision = next_revision;
         self.commit_epoch = self.commit_epoch.wrapping_add(1);
         self.pool_epoch = self.pool_epoch.wrapping_add(1);
     }
@@ -2197,8 +2231,11 @@ impl<'s> ChunkedGridField<'s> {
 }
 
 impl CandidateSource for ChunkedGridField<'_> {
-    fn candidates(&self) -> (FieldRevision, &[TargetKey]) {
-        (self.revision, &self.candidate_keys[..self.candidate_len])
+    fn candidates(&self) -> (SourceStamp, &[TargetKey]) {
+        (
+            self.source_stamp(),
+            &self.candidate_keys[..self.candidate_len],
+        )
     }
 }
 
@@ -2221,8 +2258,8 @@ fn diffuse_lane_values<S: Simd>(
         s.mask_and(s.cmp_eq(n, c), s.cmp_eq(so, c)),
         s.mask_and(s.cmp_eq(e, c), s.cmp_eq(w, c)),
     );
-    let blended = s.select(uniform, c, s.add(c, s.mul(s.sub(avg, c), diff)));
-    // The rounded difference can overflow when added back to c.
+    let keep = s.sub(s.splat_f32(1.0), diff);
+    let blended = s.select(uniform, c, s.add(s.mul(c, keep), s.mul(avg, diff)));
     s.mul(s.min(s.max_zero(blended), s.splat_f32(f32::MAX)), retain)
 }
 

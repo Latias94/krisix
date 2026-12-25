@@ -139,7 +139,7 @@ impl<'a> Walk<'a, '_> {
         let counts = self.count(&format!("{name}.len"))?;
         self.indexed(name, counts, body)
     }
-    fn feedback_key(&mut self, key: &str) -> ResultWire {
+    pub(super) fn feedback_key(&mut self, key: &str) -> ResultWire {
         self.field(format_args!("{key}agent"), Reader::u64)?;
         self.field(format_args!("{key}activation"), Reader::u64)?;
         self.field(format_args!("{key}channel"), Reader::u8)?;

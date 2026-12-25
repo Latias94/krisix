@@ -17,9 +17,10 @@ use krisix::{
 };
 
 use crate::{
-    EqsQueryId, EqsStatus, FieldLayoutSkew, FieldRevision, SpatialError, UpdatePolicy,
-    eqs::{EqsRestartPolicy, EqsResult, EqsSlotState, EqsSnapshot},
-    graph::{GraphSnapshot, canon_nonneg_f32, canon_signed_f32},
+    EqsQueryId, EqsStatus, FieldLayoutSkew, FieldRevision, FieldSourceId, SpatialError,
+    UpdatePolicy,
+    eqs::{EqsQuerySlot, EqsRestartPolicy, EqsResult, EqsSnapshot},
+    graph::{GraphSnapshot, canon_nonneg_f64, validate_edge_state},
     grid::{self, ChunkedGridField, FloorPortal, GridConfig, GridMetadata, GridSnapshot},
 };
 
@@ -670,8 +671,9 @@ fn write_graph_checkpoint(
     w.bool(snap.slice_in_progress)?;
     w.u64(snap.slice_cursor as u64)?;
     w.u64(snap.slice_edge_cursor as u64)?;
-    w.u32(canon_nonneg_f32(snap.slice_w_sum).to_bits())?;
-    w.u32(canon_signed_f32(snap.slice_diff_acc).to_bits())?;
+    w.u64(canon_nonneg_f64(snap.slice_w_sum).to_bits())?;
+    w.u64(canon_nonneg_f64(snap.slice_val_sum).to_bits())?;
+    w.bool(snap.slice_any_diff)?;
     w.bool(snap.has_staged_commit)?;
     w.u64(if snap.has_staged_commit {
         snap.staged_completed_tick
@@ -738,19 +740,18 @@ pub fn decode_graph_checkpoint_into(
         usize::try_from(r.u64()?).map_err(|_| SpatialError::Wire(WireError::Overflow))?;
     let slice_edge_cursor =
         usize::try_from(r.u64()?).map_err(|_| SpatialError::Wire(WireError::Overflow))?;
-    let w_sum_bits = r.u32()?;
-    let slice_w_sum = f32::from_bits(w_sum_bits);
-    let diff_acc_bits = r.u32()?;
-    let slice_diff_acc = f32::from_bits(diff_acc_bits);
-    if w_sum_bits != canon_nonneg_f32(slice_w_sum).to_bits()
-        || diff_acc_bits != canon_signed_f32(slice_diff_acc).to_bits()
-    {
-        return Err(SpatialError::InvalidField);
-    }
+    let slice_w_sum = f64::from_bits(r.u64()?);
+    let slice_val_sum = f64::from_bits(r.u64()?);
+    let slice_any_diff = r.bool()?;
+    validate_edge_state(
+        slice_edge_cursor,
+        slice_w_sum,
+        slice_val_sum,
+        slice_any_diff,
+    )?;
     let has_staged_commit = r.bool()?;
     let staged_completed_tick = r.u64()?;
-    if (!slice_in_progress
-        && (slice_cursor != 0 || slice_edge_cursor != 0 || w_sum_bits != 0 || diff_acc_bits != 0))
+    if (!slice_in_progress && (slice_cursor != 0 || slice_edge_cursor != 0))
         || (slice_in_progress && has_staged_commit)
         || (!has_staged_commit && staged_completed_tick != u64::MAX)
     {
@@ -790,15 +791,17 @@ pub fn decode_graph_checkpoint_into(
     }
 
     dst.open_nodes.copy_from_slice(open_slice);
-    for i in 0..val_count {
-        let value = r.canon_nonneg_f32()?;
-        if open_slice[i % node_count] == 0 && value != 0.0 {
-            return Err(SpatialError::InvalidField);
+    for values in [
+        &mut dst.front_values[..val_count],
+        &mut dst.back_values[..back_count],
+    ] {
+        for (i, out) in values.iter_mut().enumerate() {
+            let value = r.canon_nonneg_f32()?;
+            if open_slice[i % node_count] == 0 && value != 0.0 {
+                return Err(SpatialError::InvalidField);
+            }
+            *out = value;
         }
-        dst.front_values[i] = value;
-    }
-    for i in 0..back_count {
-        dst.back_values[i] = r.canon_nonneg_f32()?;
     }
     dst.back_values[back_count..].fill(0.0);
     r.ensure_eof()?;
@@ -811,10 +814,10 @@ pub fn decode_graph_checkpoint_into(
     dst.slice_cursor = slice_cursor;
     dst.slice_edge_cursor = slice_edge_cursor;
     dst.slice_w_sum = slice_w_sum;
-    dst.slice_diff_acc = slice_diff_acc;
+    dst.slice_val_sum = slice_val_sum;
+    dst.slice_any_diff = slice_any_diff;
     dst.has_staged_commit = has_staged_commit;
     dst.staged_completed_tick = staged_completed_tick;
-    dst.capture_gen = dst.capture_gen.wrapping_add(1).max(1);
     dst.valid = true;
     Ok(())
 }
@@ -842,6 +845,7 @@ fn write_eqs_checkpoint(
         w.u64(s.id.0)?;
         w.u64(s.agent.0)?;
         w.u8(s.status as u8)?;
+        w.u64(s.source_id.0)?;
         w.u64(s.source_revision.0)?;
         w.u64(s.cursor as u64)?;
         w.u16(s.top_k_cap)?;
@@ -856,6 +860,9 @@ fn write_eqs_checkpoint(
         }
         w.u64(s.deadline.0)?;
         w.u64(s.completed_at_tick.0)?;
+        if s.status == EqsStatus::Ready {
+            w.bool(s.visible)?;
+        }
         let base = idx * snap.max_top_k;
         for res in &snap.results[base..base + usize::from(s.top_k_len)] {
             w.target(res.target)?;
@@ -908,7 +915,7 @@ pub fn decode_eqs_checkpoint_into(
     if round_robin_after_id >= next_query_id {
         return Err(SpatialError::InvalidField);
     }
-    dst.slots.fill(EqsSlotState::default());
+    dst.slots.fill(EqsQuerySlot::default());
     dst.results.fill(EqsResult::default());
 
     let mut prev_id = 0u64;
@@ -926,6 +933,7 @@ pub fn decode_eqs_checkpoint_into(
             3 => EqsStatus::Failed,
             _ => return Err(SpatialError::Wire(WireError::InvalidFlags)),
         };
+        let source_id = FieldSourceId(r.u64()?);
         let source_revision = FieldRevision(r.u64()?);
         let cursor =
             usize::try_from(r.u64()?).map_err(|_| SpatialError::Wire(WireError::Overflow))?;
@@ -941,11 +949,12 @@ pub fn decode_eqs_checkpoint_into(
         };
         let deadline = Tick(r.u64()?);
         let completed_at_tick = Tick(r.u64()?);
-        dst.slots[slot_idx] = EqsSlotState {
+        dst.slots[slot_idx] = EqsQuerySlot {
             active: true,
             id,
             agent,
             status,
+            source_id,
             source_revision,
             cursor,
             top_k_cap,
@@ -954,6 +963,7 @@ pub fn decode_eqs_checkpoint_into(
             restart_policy,
             deadline,
             completed_at_tick,
+            visible: status == EqsStatus::Ready && r.bool()?,
         };
         dst.slots[slot_idx].validate(max_top_k)?;
         let base = slot_idx * max_top_k;
@@ -981,7 +991,6 @@ pub fn decode_eqs_checkpoint_into(
     dst.next_query_id = next_query_id;
     dst.round_robin_after_id = round_robin_after_id;
     dst.canonical_digest = canonical_digest;
-    dst.capture_gen = dst.capture_gen.wrapping_add(1).max(1);
     dst.valid = true;
     Ok(())
 }

@@ -1,4 +1,8 @@
 use super::*;
+use krisix::{
+    identity::{ActivationId, ExecutionId},
+    intent::FeedbackKey,
+};
 use krisix_oracle::reference::{RefWireError, wire_with_support};
 
 #[test]
@@ -204,7 +208,16 @@ fn htn_planner_set_multi_agent_roundtrip_and_rejection() {
                 p.step_plan(Tick(t), 4);
             }
             let outcome = if p.current_step().is_some() {
-                StepCommitOutcome::StepCompleted
+                if let Some(key) = p.active_step_key() {
+                    StepCommitOutcome::StepCompleted(key)
+                } else {
+                    StepCommitOutcome::AcceptedInFlight(FeedbackKey {
+                        agent: p.agent(),
+                        activation: ActivationId(1),
+                        channel: ChannelId(0),
+                        execution: ExecutionId(t + 1),
+                    })
+                }
             } else {
                 StepCommitOutcome::None
             };
@@ -373,7 +386,7 @@ fn krisixdl_v1_core_and_grid_delta_envelope_roundtrip_and_compression() {
     apply_core_delta_into(&base, c, &mut dst).unwrap();
     let pk = peer.prepare_restore(&dst).unwrap();
     let pg = prepare_grid_delta_restore(&receiver, g).unwrap();
-    peer.publish_restore(&dst, pk);
+    peer.publish_restore(pk);
     publish_grid_delta_restore(&mut receiver, pg);
     assert_eq!(receiver.cow_copy_count(), 2);
     assert_eq!(peer.canonical_digest(), live.canonical_digest());

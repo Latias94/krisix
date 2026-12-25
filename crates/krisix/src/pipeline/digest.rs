@@ -119,12 +119,13 @@ impl<'b, 's> Kernel<'b, 's> {
                         h.update(&[ov.exit_reasons[usize::from(c)] as u8]);
                     }
                 }
-                h.update(&[ov.applied_transition_len]);
-                for (index, activation) in
-                    &ov.applied_transitions[..usize::from(ov.applied_transition_len)]
-                {
-                    h.update(&index.to_le_bytes());
-                    h.update(&activation.0.to_le_bytes());
+                h.update(&ov.applied_transition_len.to_le_bytes());
+                let mut cursor = ov.first_transition;
+                while cursor != NO_STAGED_TRANSITION {
+                    let node = self.staged_transitions[cursor as usize];
+                    h.update(&node.tr_idx.to_le_bytes());
+                    h.update(&node.activation.0.to_le_bytes());
+                    cursor = node.next;
                 }
             }
         }

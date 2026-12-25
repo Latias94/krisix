@@ -299,6 +299,16 @@ impl fmt::Debug for Float {
     }
 }
 
+#[cfg(feature = "spatial")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Float64(u64);
+#[cfg(feature = "spatial")]
+impl fmt::Debug for Float64 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "0x{:016x} ({})", self.0, f64::from_bits(self.0))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Value {
     Bool(bool),
@@ -338,6 +348,10 @@ impl<'a> Reader<'a> {
     }
     fn float(&mut self) -> ResultWire<Float> {
         Ok(Float(self.u32()?))
+    }
+    #[cfg(feature = "spatial")]
+    fn float64(&mut self) -> ResultWire<Float64> {
+        Ok(Float64(self.u64()?))
     }
     fn flag(&mut self) -> ResultWire<bool> {
         match self.u8()? {
@@ -955,7 +969,7 @@ mod tests {
                     restart_policy,
                     timeout: TickDelta(5),
                 },
-                graph.revision(),
+                graph.source_stamp(),
                 Tick(0),
             )
             .unwrap();

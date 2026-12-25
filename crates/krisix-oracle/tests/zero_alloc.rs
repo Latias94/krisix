@@ -9,8 +9,11 @@ use krisix::{
     brain::{ActionDeliveryPolicy, InputSource, ResponseCurve, SlotValue},
     error::KrisixError,
     iaus::ScoringMode,
-    identity::{ActionId, AgentId, CellKey, ChannelId, InputKey, PhaseSlot, SlotId, TargetKey},
-    intent::{ActionFeedback, ResourceMask, TaskStatus, UnhandledCompletionPolicy},
+    identity::{
+        ActionId, ActivationId, AgentId, CellKey, ChannelId, ExecutionId, InputKey, PhaseSlot,
+        SlotId, TargetKey,
+    },
+    intent::{ActionFeedback, FeedbackKey, ResourceMask, TaskStatus, UnhandledCompletionPolicy},
     pipeline::{BatchOutput, Kernel, KernelConfig, StageDigestBuffer},
     scheduler::{AgentEvent, AgentInvalidation, ExtensionMandatoryItem, MandatoryLimits},
     score::{NormalizedScore, UtilityValue},
@@ -447,7 +450,7 @@ fn steady_state_ticks_snapshots_and_error_paths_allocate_nothing() {
     grid.publish_commit(g_prep);
     black_box(grid.canonical_digest());
     let g_rprep = grid.prepare_restore(&g_snap).unwrap();
-    grid.publish_restore(&g_snap, g_rprep);
+    grid.publish_restore(g_rprep);
     grid.recycle(&mut g_snap);
 
     graph
@@ -458,7 +461,7 @@ fn steady_state_ticks_snapshots_and_error_paths_allocate_nothing() {
     let gr_prep = graph.prepare_commit(Tick(1)).unwrap();
     graph.publish_commit(gr_prep);
     let gr_rprep = graph.prepare_restore(&gr_snap).unwrap();
-    graph.publish_restore(&gr_snap, gr_rprep);
+    graph.publish_restore(gr_rprep);
 
     let request = EqsRequest {
         agent: AgentId(1),
@@ -467,10 +470,10 @@ fn steady_state_ticks_snapshots_and_error_paths_allocate_nothing() {
         timeout: TickDelta(5),
     };
     let ids: [_; 4] =
-        core::array::from_fn(|_| eqs.submit(request, graph.revision(), Tick(0)).unwrap());
+        core::array::from_fn(|_| eqs.submit(request, graph.source_stamp(), Tick(0)).unwrap());
     let full = eqs.canonical_digest();
     assert_eq!(
-        eqs.submit(request, graph.revision(), Tick(0)),
+        eqs.submit(request, graph.source_stamp(), Tick(0)),
         Err(krisix_spatial::SpatialError::CapacityExceeded)
     );
     assert_eq!(eqs.canonical_digest(), full);
@@ -507,7 +510,7 @@ fn steady_state_ticks_snapshots_and_error_paths_allocate_nothing() {
                 restart_policy: EqsRestartPolicy::FailOnChange,
                 timeout: TickDelta(5),
             },
-            graph.revision(),
+            graph.source_stamp(),
             Tick(0),
         )
         .unwrap();
@@ -526,7 +529,7 @@ fn steady_state_ticks_snapshots_and_error_paths_allocate_nothing() {
             &eqs,
             qid,
             Tick(1),
-            graph.revision(),
+            graph.source_stamp(),
             AgentId(1),
             &built.brain.actions()[0],
             |_| false,
@@ -535,7 +538,7 @@ fn steady_state_ticks_snapshots_and_error_paths_allocate_nothing() {
         .unwrap(),
     );
     let e_rprep = eqs.prepare_restore(&eqs_snap).unwrap();
-    eqs.publish_restore(&eqs_snap, e_rprep);
+    eqs.publish_restore(e_rprep);
 
     // 6. M3 HTN planning, proposal building, commit, digest, and snapshot/restore allocate nothing.
     impossible
@@ -568,13 +571,23 @@ fn steady_state_ticks_snapshots_and_error_paths_allocate_nothing() {
         )
         .unwrap(),
     );
+    let htn_key = FeedbackKey {
+        agent: AgentId(1),
+        activation: ActivationId(1),
+        channel: ChannelId(0),
+        execution: ExecutionId(1),
+    };
+    let hp_acc = htn
+        .prepare_commit(Tick(2), StepCommitOutcome::AcceptedInFlight(htn_key))
+        .unwrap();
+    htn.publish_commit(hp_acc);
     let hp2 = htn
-        .prepare_commit(Tick(2), StepCommitOutcome::StepCompleted)
+        .prepare_commit(Tick(3), StepCommitOutcome::StepCompleted(htn_key))
         .unwrap();
     htn.publish_commit(hp2);
     black_box(htn.canonical_digest());
     let h_rprep = htn.prepare_restore(&htn_snap).unwrap();
-    htn.publish_restore(&htn_snap, h_rprep);
+    htn.publish_restore(h_rprep);
 
     // 7. M4 portable Wire v1 config + checkpoint encode/decode + full prepare/publish across ALL 5 subsystems allocate nothing!
     let gcfg_val = grid.config();
@@ -599,19 +612,19 @@ fn steady_state_ticks_snapshots_and_error_paths_allocate_nothing() {
     assert_eq!(grn, graph_checkpoint_len(&gr_snap).unwrap());
     decode_graph_checkpoint_into(&cp_scratch[..grn], &mut gr_snap).unwrap();
     let gr_wp = graph.prepare_restore(&gr_snap).unwrap();
-    graph.publish_restore(&gr_snap, gr_wp);
+    graph.publish_restore(gr_wp);
 
     let en = encode_eqs_checkpoint(&eqs_snap, &mut cp_scratch).unwrap();
     assert_eq!(en, eqs_checkpoint_len(&eqs_snap).unwrap());
     decode_eqs_checkpoint_into(&cp_scratch[..en], &mut eqs_snap).unwrap();
     let eq_wp = eqs.prepare_restore(&eqs_snap).unwrap();
-    eqs.publish_restore(&eqs_snap, eq_wp);
+    eqs.publish_restore(eq_wp);
 
     let hn = encode_htn_checkpoint(&htn_snap, &mut cp_scratch).unwrap();
     assert_eq!(hn, htn_checkpoint_len(&htn_snap).unwrap());
     decode_htn_checkpoint_into(&cp_scratch[..hn], &mut htn_snap).unwrap();
     let h_wp = htn.prepare_restore(&htn_snap).unwrap();
-    htn.publish_restore(&htn_snap, h_wp);
+    htn.publish_restore(h_wp);
 
     let after = CALLS.load(Ordering::SeqCst);
     assert_eq!(

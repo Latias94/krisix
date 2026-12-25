@@ -166,13 +166,23 @@ impl<'b, 's> Kernel<'b, 's> {
         if !winners_slice.is_sorted_by(|a, b| order(a, b).is_le()) {
             winners_slice.sort_unstable_by(order);
         }
+        let mut next_exec_id = self.next_execution_id;
         let mut wi = 0usize;
         while wi < winners_len {
             let agent = self.local_winners[wi].proposal.agent;
+            let dense = self.local_winners[wi].agent_idx.0 as usize;
             let mut agent_preempt_union = 0u32;
             while wi < winners_len && self.local_winners[wi].proposal.agent == agent {
-                let w = self.local_winners[wi];
-                if w.accepted() && !w.is_same_pair_renewal {
+                let w = &mut self.local_winners[wi];
+                if !w.accepted() {
+                    w.assigned_feedback_key = None;
+                } else if w.is_same_pair_renewal {
+                    let flat = dense * usize::from(self.brain.num_channels())
+                        + usize::from(w.proposal.channel.0);
+                    let incumbent = self.channels[flat].ok_or(KrisixError::InvalidInput)?;
+                    w.assigned_feedback_key =
+                        Some(incumbent.feedback_key(agent, w.proposal.channel));
+                } else {
                     let action = &self.brain.actions()[usize::from(w.proposal.action.0)];
                     if tick.checked_add(action.min_commit_ticks).is_none() {
                         return Err(KrisixError::InvalidInput);
@@ -182,6 +192,22 @@ impl<'b, 's> Kernel<'b, 's> {
                     {
                         return Err(KrisixError::InvalidInput);
                     }
+                    let ov = &self.staged_overrides[dense];
+                    let eff_act = if ov.stamp == stamp && ov.scope_changed {
+                        ov.new_activation
+                    } else {
+                        self.agents[dense].activation_id
+                    };
+                    let exec_id = ExecutionId(next_exec_id);
+                    next_exec_id = next_exec_id
+                        .checked_add(1)
+                        .ok_or(KrisixError::CapacityExceeded)?;
+                    w.assigned_feedback_key = Some(FeedbackKey {
+                        agent,
+                        activation: eff_act,
+                        channel: w.proposal.channel,
+                        execution: exec_id,
+                    });
                     agent_preempt_union |= w.preempted_mask;
                     new_exec_count += 1;
                     expected_events += 1;
@@ -332,6 +358,7 @@ impl<'b, 's> Kernel<'b, 's> {
                 assigned_lease_slot: renewal.map_or(NO_LEASE_SLOT, |e| e.lease_slot),
                 assigned_lease_id: renewal.map_or(0, |e| e.lease_id),
                 assigned_lease_expires: Tick(0),
+                assigned_feedback_key: None,
             };
         }
     }

@@ -7,8 +7,11 @@ use krisix::{
     brain::{ActionDeliveryPolicy, Aggregation, InputSource, ResponseCurve},
     error::KrisixError,
     iaus::ScoringMode,
-    identity::{ActionId, AgentId, ChannelId, InputKey, PhaseSlot, SlotId, TargetKey},
-    intent::{ActionFeedback, IntentEvent, TaskStatus, UnhandledCompletionPolicy},
+    identity::{
+        ActionId, ActivationId, AgentId, ChannelId, ExecutionId, InputKey, PhaseSlot, SlotId,
+        TargetKey,
+    },
+    intent::{ActionFeedback, FeedbackKey, IntentEvent, TaskStatus, UnhandledCompletionPolicy},
     pipeline::{BatchOutput, Kernel, KernelConfig},
     quota::ActionProposal,
     scheduler::AgentEvent,
@@ -781,10 +784,16 @@ fn extra_check_htn_rejection_cancellation_rewind() -> (bool, String) {
 
     // Inject Rejected, Cancelled, and Rewind: committed `step` MUST remain 0 (zero speculative leak!)
     // and match a freshly rebuilt planner from committed facts!
-    for outcome in [StepCommitOutcome::Rejected, StepCommitOutcome::Cancelled] {
+    let step_key = FeedbackKey {
+        agent: AgentId(1),
+        activation: ActivationId(1),
+        channel: ChannelId(0),
+        execution: ExecutionId(1),
+    };
+    {
         let pr = p.prepare_restore(&snap).unwrap();
-        p.publish_restore(&snap, pr);
-        let c = p.prepare_commit(Tick(2), outcome).unwrap();
+        p.publish_restore(pr);
+        let c = p.prepare_commit(Tick(2), StepCommitOutcome::Rejected).unwrap();
         p.publish_commit(c);
         assert_eq!(
             p.committed_facts()[usize::from(f_step.0.0)],
@@ -793,11 +802,33 @@ fn extra_check_htn_rejection_cancellation_rewind() -> (bool, String) {
         assert_eq!(p.active_cursor(), 0);
         assert_eq!(p.active_plan().len(), 2);
     }
-    // Rewind + complete step 1 -> committed `step` advances to 1, matching fresh planner rebuilt from facts.
+    {
+        let pr = p.prepare_restore(&snap).unwrap();
+        p.publish_restore(pr);
+        let c_acc = p
+            .prepare_commit(Tick(2), StepCommitOutcome::AcceptedInFlight(step_key))
+            .unwrap();
+        p.publish_commit(c_acc);
+        let c = p
+            .prepare_commit(Tick(3), StepCommitOutcome::Cancelled(step_key))
+            .unwrap();
+        p.publish_commit(c);
+        assert_eq!(
+            p.committed_facts()[usize::from(f_step.0.0)],
+            FactValue::Integer(0)
+        );
+        assert_eq!(p.active_cursor(), 0);
+        assert_eq!(p.active_plan().len(), 2);
+    }
+    // Rewind + accept + complete step 1 -> committed `step` advances to 1.
     let pr = p.prepare_restore(&snap).unwrap();
-    p.publish_restore(&snap, pr);
+    p.publish_restore(pr);
+    let c_acc = p
+        .prepare_commit(Tick(2), StepCommitOutcome::AcceptedInFlight(step_key))
+        .unwrap();
+    p.publish_commit(c_acc);
     let c1 = p
-        .prepare_commit(Tick(2), StepCommitOutcome::StepCompleted)
+        .prepare_commit(Tick(3), StepCommitOutcome::StepCompleted(step_key))
         .unwrap();
     p.publish_commit(c1);
     assert_eq!(

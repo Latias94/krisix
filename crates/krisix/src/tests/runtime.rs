@@ -356,7 +356,7 @@ fn restore_token_is_kernel_specific() {
     let mut snap = k.alloc_snapshot().unwrap();
     k.capture_snapshot(&mut snap).unwrap();
     let prepared = k.prepare_restore(&snap).unwrap();
-    peer.publish_restore(&snap, prepared);
+    peer.publish_restore(prepared);
 }
 
 #[derive(Default)]
@@ -565,6 +565,110 @@ fn external_incumbent_claim_is_derived_from_the_live_pair() {
     k.push_external_proposal(proposal(actions[1])).unwrap();
     assert_eq!(tick(&mut k, 1, 0, &EMPTY).event_count, 0);
     assert_eq!(k.active_execution(AGENT, ChannelId(0)), Some(original));
+}
+
+#[test]
+fn prepared_verdict_exposes_exact_feedback_key_for_new_and_renewed_winners() {
+    let _guard = DeterministicFpGuard::enter();
+    let actions = [action(0, 0, 1, 0, None)];
+    let scopes = [ScopeDef {
+        actions: IndexRange::new(0, 1),
+        ..ROOT[0]
+    }];
+    let brain = CompiledBrain::bind(BrainSpec {
+        actions: &actions,
+        scope_actions: &IDS[..1],
+        ..spec(&scopes, &[])
+    })
+    .unwrap();
+    let mut k = kernel(&brain, 0);
+    let mut batch = k.alloc_batch_output(false);
+    let mut trace = NoopTrace;
+
+    // Tick 0: fresh execution gets pre-assigned key matching published active_execution.
+    let plan0 = k.plan_tick(&EMPTY, Tick(0), 1, &mut trace, None).unwrap();
+    k.run_batch(
+        &plan0,
+        0..plan0.work_count,
+        &EMPTY,
+        SimdMode::Scalar4,
+        ScoringMode::Pruned,
+        &mut batch,
+    )
+    .unwrap();
+    let prep0 = k.prepare_commit(&plan0, &[batch]).unwrap();
+    let verdict0 = k
+        .prepared_verdict(&prep0, AGENT, ChannelId(0))
+        .unwrap()
+        .unwrap();
+    assert!(verdict0.accepted && !verdict0.is_same_pair_renewal);
+    let key0 = verdict0
+        .feedback_key
+        .expect("accepted winner has pre-assigned key");
+    let mut batch_holder = k.alloc_batch_output(false);
+    let _ = k.publish_commit(prep0, &[], &mut trace, None);
+    let live0 = k.active_execution(AGENT, ChannelId(0)).unwrap();
+    assert_eq!(key0, live0.feedback_key(AGENT, ChannelId(0)));
+
+    // Tick 1: same-pair renewal exposes the exact incumbent FeedbackKey.
+    let plan1 = k.plan_tick(&EMPTY, Tick(1), 1, &mut trace, None).unwrap();
+    k.run_batch(
+        &plan1,
+        0..plan1.work_count,
+        &EMPTY,
+        SimdMode::Scalar4,
+        ScoringMode::Pruned,
+        &mut batch_holder,
+    )
+    .unwrap();
+    let prep1 = k.prepare_commit(&plan1, &[batch_holder]).unwrap();
+    let verdict1 = k
+        .prepared_verdict(&prep1, AGENT, ChannelId(0))
+        .unwrap()
+        .unwrap();
+    assert!(verdict1.accepted && verdict1.is_same_pair_renewal);
+    assert_eq!(verdict1.feedback_key, Some(key0));
+    let _ = k.publish_commit(prep1, &[], &mut trace, None);
+    assert_eq!(
+        k.active_execution(AGENT, ChannelId(0))
+            .unwrap()
+            .feedback_key(AGENT, ChannelId(0)),
+        key0
+    );
+}
+
+#[test]
+fn legal_queued_events_above_sixteen_never_wedge_kernel() {
+    let _guard = DeterministicFpGuard::enter();
+    let scopes = [scope(0, 0, 1), scope(1, 1, 1)];
+    let edges = [
+        TransitionDef {
+            trigger: TransitionTrigger::OnEvent(9),
+            priority: 10,
+            ..edge(0, 1)
+        },
+        TransitionDef {
+            trigger: TransitionTrigger::OnEvent(9),
+            priority: 10,
+            ..edge(1, 0)
+        },
+    ];
+    let brain = CompiledBrain::bind(spec(&scopes, &edges)).unwrap();
+    let mut cfg = KernelConfig::for_brain(&brain, 2, 2);
+    cfg.mandatory.max_events_and_invalidations = 25;
+    let mut k = Kernel::new_owned(&brain, cfg).unwrap();
+    k.spawn_agent(AGENT, PhaseSlot(0)).unwrap();
+    for _ in 0..25 {
+        k.push_event(AgentEvent {
+            agent: AGENT,
+            event_code: 9,
+        })
+        .unwrap();
+    }
+    tick(&mut k, 0, 0, &EMPTY);
+    // 25 alternating ping-pong transitions: 0 -> 1 -> 0 ... -> 1, activation advances by 25.
+    assert_eq!(k.agent_scope(AGENT), Some((ScopeId(1), ActivationId(26))));
+    assert_eq!(k.pending_events_len(), 0);
 }
 
 mod delta;

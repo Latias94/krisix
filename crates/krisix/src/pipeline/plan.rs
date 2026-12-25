@@ -32,6 +32,7 @@ impl<'b, 's> Kernel<'b, 's> {
         self.staged_next_activation_id = self.next_activation_id;
         self.staged_work_len = 0;
         self.staged_stale_feedback = 0;
+        self.staged_transitions_len = 0;
 
         // Collect due execution deadlines and expiring leases WITHOUT mutating the heaps.
         let max_dl = self.config.mandatory.max_due_deadlines as usize;
@@ -634,6 +635,8 @@ impl<'b, 's> Kernel<'b, 's> {
             ov.new_scope = ScopeId(0);
             ov.new_activation = ActivationId(0);
             ov.exited_channel_mask = 0;
+            ov.first_transition = NO_STAGED_TRANSITION;
+            ov.last_transition = NO_STAGED_TRANSITION;
             ov.applied_transition_len = 0;
         }
         ov
@@ -720,11 +723,24 @@ impl<'b, 's> Kernel<'b, 's> {
         ov.new_scope = to_scope;
         ov.new_activation = new_act;
         if let Some(tr_idx) = transition_idx {
-            let slot = usize::from(ov.applied_transition_len);
-            if slot >= MAX_STAGED_TRANSITIONS_PER_TICK {
+            let node_idx = self.staged_transitions_len;
+            if node_idx >= self.staged_transitions.len() {
                 return Err(KrisixError::CapacityExceeded);
             }
-            ov.applied_transitions[slot] = (tr_idx, new_act);
+            self.staged_transitions[node_idx] = StagedTransitionNode {
+                tr_idx,
+                activation: new_act,
+                next: NO_STAGED_TRANSITION,
+            };
+            self.staged_transitions_len = node_idx + 1;
+            let idx_u32 = node_idx as u32;
+            let ov = &mut self.staged_overrides[dense];
+            if ov.last_transition == NO_STAGED_TRANSITION {
+                ov.first_transition = idx_u32;
+            } else {
+                self.staged_transitions[ov.last_transition as usize].next = idx_u32;
+            }
+            ov.last_transition = idx_u32;
             ov.applied_transition_len += 1;
         }
         Ok(new_act)
@@ -744,7 +760,7 @@ impl<'b, 's> Kernel<'b, 's> {
     ) -> Result<(), KrisixError> {
         let tr_stride = self.brain.transient_slots().len();
         let pe_stride = self.brain.persistent_slots().len();
-        let staged_slice = self.staged_transitions_slice(dense, stamp);
+        let head = self.staged_transitions_head(dense, stamp);
         let ctx = TransitionContext {
             agent: self.agents[dense].id,
             activation: eff_act,
@@ -752,7 +768,8 @@ impl<'b, 's> Kernel<'b, 's> {
             event_code: None,
             transient: &self.transient_slots[dense * tr_stride..(dense + 1) * tr_stride],
             persistent: &self.persistent_slots[dense * pe_stride..(dense + 1) * pe_stride],
-            staged_transitions: staged_slice,
+            staged_transitions_pool: &self.staged_transitions[..self.staged_transitions_len],
+            staged_transitions_head: head,
             world,
         };
         if let Some((tr_idx, tr)) = select_best_transition(
@@ -789,12 +806,12 @@ impl<'b, 's> Kernel<'b, 's> {
     ) -> Result<(), KrisixError> {
         let tr_stride = self.brain.transient_slots().len();
         let pe_stride = self.brain.persistent_slots().len();
-        // Every taken edge consumes a bounded slot in stage_scope_entry. Check for
-        // another edge even at the limit so we never publish a partial chain.
+        // Bound zero-time `Always` chains per trigger without capping distinct queued events.
+        let mut always_hops = 0usize;
         loop {
             let (eff_scope, eff_act, _) =
                 self.effective_agent_scope_and_exit(dense, stamp, ChannelId(0));
-            let staged_slice = self.staged_transitions_slice(dense, stamp);
+            let head = self.staged_transitions_head(dense, stamp);
             let ctx = TransitionContext {
                 agent: self.agents[dense].id,
                 activation: eff_act,
@@ -802,13 +819,20 @@ impl<'b, 's> Kernel<'b, 's> {
                 event_code,
                 transient: &self.transient_slots[dense * tr_stride..(dense + 1) * tr_stride],
                 persistent: &self.persistent_slots[dense * pe_stride..(dense + 1) * pe_stride],
-                staged_transitions: staged_slice,
+                staged_transitions_pool: &self.staged_transitions[..self.staged_transitions_len],
+                staged_transitions_head: head,
                 world,
             };
             let Some((tr_idx, tr)) = select_best_transition(self.brain, eff_scope, &ctx, filter)?
             else {
                 return Ok(());
             };
+            if matches!(tr.trigger, TransitionTrigger::Always) {
+                if always_hops >= MAX_STAGED_TRANSITIONS_PER_TICK {
+                    return Err(KrisixError::CapacityExceeded);
+                }
+                always_hops += 1;
+            }
             self.stage_scope_entry(dense, stamp, tr.to, Some(tr_idx))?;
             if !matches!(tr.trigger, TransitionTrigger::Always) {
                 event_code = None;
@@ -817,12 +841,12 @@ impl<'b, 's> Kernel<'b, 's> {
         }
     }
 
-    fn staged_transitions_slice(&self, dense: usize, stamp: u64) -> &[(u32, ActivationId)] {
+    fn staged_transitions_head(&self, dense: usize, stamp: u64) -> u32 {
         let ov = &self.staged_overrides[dense];
         if ov.stamp == stamp {
-            &ov.applied_transitions[..usize::from(ov.applied_transition_len)]
+            ov.first_transition
         } else {
-            &[]
+            NO_STAGED_TRANSITION
         }
     }
 }

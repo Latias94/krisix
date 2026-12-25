@@ -1,6 +1,6 @@
 //! Spatial v1 uses interleaved grid values and separate graph value arrays.
 use super::*;
-use krisix_spatial::{FieldLayoutSkew, UpdatePolicy, grid::GridConfig, wire_section};
+use krisix_spatial::{FieldLayoutSkew, grid::GridConfig, wire_section};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Geometry {
@@ -14,29 +14,9 @@ impl DiffOptions {
     /// Resolve local grid coordinates when both checkpoint hashes match this
     /// logical configuration. Physical page counts and layout skew are ignored.
     pub fn with_grid_config(mut self, cfg: &GridConfig) -> Result<Self, CookError> {
-        cfg.validate_logical()?;
-        // Mirror grid::compute_grid_config_hash. Origin belongs to checkpoint
-        // metadata and may have shifted since the bundle was authored.
-        let mut h = CanonicalHasher::new(b"spatial.grid.cfg.v1");
-        for n in [cfg.chunk_size, cfg.chunks_x, cfg.chunks_y, cfg.floors] {
-            h.update(&n.to_le_bytes());
-        }
-        h.update(&[cfg.layers]);
-        h.update(&(cfg.max_portals as u64).to_le_bytes());
-        match cfg.update_policy {
-            UpdatePolicy::EveryTick => h.update(&[0]),
-            UpdatePolicy::Periodic { period } => {
-                h.update(&[1]);
-                h.update(&period.to_le_bytes());
-            }
-            UpdatePolicy::DirtyEvent => h.update(&[2]),
-        }
-        for n in [cfg.diffusion, cfg.decay] {
-            let bits = if n.is_normal() { n.to_bits() } else { 0 };
-            h.update(&bits.to_le_bytes());
-        }
+        let hash = cfg.logical_config_hash()?;
         self.grid = Some(Geometry {
-            hash: h.finalize(),
+            hash,
             width: cfg.width(),
             height: cfg.height(),
             per_layer: cfg.total_cells_per_layer()?,
@@ -151,8 +131,9 @@ impl Walk<'_, '_> {
         self.field("slice_in_progress", Reader::flag)?;
         self.field("slice_cursor", Reader::u64)?;
         self.field("slice_edge_cursor", Reader::u64)?;
-        self.field("slice_w_sum", Reader::float)?;
-        self.field("slice_diff_acc", Reader::float)?;
+        self.field("slice_w_sum", Reader::float64)?;
+        self.field("slice_val_sum", Reader::float64)?;
+        self.field("slice_any_diff", Reader::flag)?;
         self.field("has_staged_commit", Reader::flag)?;
         self.field("staged_completed_tick", Reader::u64)?;
         let nodes = self.count("node_count")?;
@@ -172,9 +153,10 @@ impl Walk<'_, '_> {
         self.keyed("query", "EqsQueryId", counts, Reader::u64, |w| {
             w.read(Reader::u64)?;
             w.field("agent", Reader::u64)?;
-            w.field("status", |r| {
+            let status = w.field("status", |r| {
                 r.label(&["InProgress", "Ready", "Stale", "Failed"])
             })?;
+            w.field("source_id", Reader::u64)?;
             w.field("source_revision", Reader::u64)?;
             w.field("cursor", Reader::u64)?;
             w.field("top_k_cap", Reader::u16)?;
@@ -191,6 +173,10 @@ impl Walk<'_, '_> {
             })?;
             w.field("deadline", Reader::u64)?;
             w.field("completed_at_tick", Reader::u64)?;
+            w.branch(status.map(|s| s == Some("Ready")), |w| {
+                w.field("visible", Reader::flag)?;
+                Ok(())
+            })?;
             w.indexed("top_k", k, |w| {
                 w.field("target", Reader::target)?;
                 w.field("score", Reader::float)?;

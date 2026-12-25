@@ -9,7 +9,10 @@ use krisix::{
 };
 use verim::math::canonicalize_zero_f32;
 
-use crate::{CandidateSource, FieldRevision, FieldSample, SpatialError, UpdatePolicy, buf::MutBuf};
+use crate::{
+    CandidateSource, FieldRevision, FieldSample, FieldSourceId, SourceStamp, SpatialError,
+    UpdatePolicy, buf::MutBuf,
+};
 
 #[inline(always)]
 pub(crate) fn canon_nonneg_f32(x: f32) -> f32 {
@@ -22,19 +25,41 @@ pub(crate) fn canon_nonneg_f32(x: f32) -> f32 {
     }
 }
 
-#[inline(always)]
-pub(crate) fn canon_signed_f32(x: f32) -> f32 {
-    if x.is_nan() || x == 0.0 || (x.to_bits() & 0x7F80_0000) == 0 {
-        0.0
-    } else if x.is_infinite() {
-        if x.is_sign_positive() {
-            f32::MAX
-        } else {
-            -f32::MAX
-        }
+// The smallest nonzero product of two canonical f32 inputs is normal in f64.
+pub(crate) fn canon_nonneg_f64(x: f64) -> f64 {
+    if x.is_normal() && x.is_sign_positive() {
+        x
     } else {
-        canonicalize_zero_f32(x)
+        0.0
     }
+}
+
+pub(crate) fn validate_edge_state(
+    cursor: usize,
+    weight: f64,
+    value: f64,
+    any_diff: bool,
+) -> Result<(), SpatialError> {
+    if weight.to_bits() != canon_nonneg_f64(weight).to_bits()
+        || value.to_bits() != canon_nonneg_f64(value).to_bits()
+        || (cursor == 0 && (weight != 0.0 || value != 0.0 || any_diff))
+    {
+        return Err(SpatialError::InvalidField);
+    }
+    Ok(())
+}
+
+fn hash_edge_state(
+    h: &mut CanonicalHasher,
+    cursor: usize,
+    weight: f64,
+    value: f64,
+    any_diff: bool,
+) {
+    h.update(&(cursor as u64).to_le_bytes());
+    h.update(&canon_nonneg_f64(weight).to_le_bytes());
+    h.update(&canon_nonneg_f64(value).to_le_bytes());
+    h.update(&[u8::from(any_diff)]);
 }
 
 /// Static configuration of a sparse [TacticalGraphField].
@@ -158,15 +183,15 @@ impl GraphConfig {
 #[derive(Debug)]
 pub struct GraphSnapshot<'s> {
     pub(crate) valid: bool,
-    pub(crate) capture_gen: u64,
     pub(crate) topology_hash: [u8; 32],
     pub(crate) revision: FieldRevision,
     pub(crate) dirty: bool,
     pub(crate) slice_in_progress: bool,
     pub(crate) slice_cursor: usize,
     pub(crate) slice_edge_cursor: usize,
-    pub(crate) slice_w_sum: f32,
-    pub(crate) slice_diff_acc: f32,
+    pub(crate) slice_w_sum: f64,
+    pub(crate) slice_val_sum: f64,
+    pub(crate) slice_any_diff: bool,
     pub(crate) has_staged_commit: bool,
     pub(crate) staged_completed_tick: u64,
     pub(crate) canonical_digest: [u8; 32],
@@ -197,7 +222,6 @@ impl<'s> GraphSnapshot<'s> {
         on.fill(1u8);
         Ok(Self {
             valid: false,
-            capture_gen: 0,
             topology_hash: [0; 32],
             revision: FieldRevision(0),
             dirty: false,
@@ -205,7 +229,8 @@ impl<'s> GraphSnapshot<'s> {
             slice_cursor: 0,
             slice_edge_cursor: 0,
             slice_w_sum: 0.0,
-            slice_diff_acc: 0.0,
+            slice_val_sum: 0.0,
+            slice_any_diff: false,
             has_staged_commit: false,
             staged_completed_tick: u64::MAX,
             canonical_digest: [0; 32],
@@ -233,7 +258,6 @@ impl GraphSnapshot<'static> {
         let req = config.requirements(node_count, 0)?;
         Ok(Self {
             valid: false,
-            capture_gen: 0,
             topology_hash: [0; 32],
             revision: FieldRevision(0),
             dirty: false,
@@ -241,7 +265,8 @@ impl GraphSnapshot<'static> {
             slice_cursor: 0,
             slice_edge_cursor: 0,
             slice_w_sum: 0.0,
-            slice_diff_acc: 0.0,
+            slice_val_sum: 0.0,
+            slice_any_diff: false,
             has_staged_commit: false,
             staged_completed_tick: u64::MAX,
             canonical_digest: [0; 32],
@@ -263,12 +288,9 @@ pub struct PreparedGraphCommit {
 
 /// Validated restore token for infallible graph restore (ADR-0007).
 #[derive(Debug)]
-pub struct PreparedGraphRestore {
+pub struct PreparedGraphRestore<'a, 'snap> {
     instance_id: u64,
-    snapshot_digest: [u8; 32],
-    pub(crate) capture_gen: u64,
-    pub(crate) topology_hash: [u8; 32],
-    pub(crate) revision: FieldRevision,
+    slot: &'a GraphSnapshot<'snap>,
 }
 
 /// Sparse CSR tactical influence graph for nav-nodes, rooms, lanes, and chokepoints.
@@ -278,13 +300,15 @@ pub struct TacticalGraphField<'s> {
     config: GraphConfig,
     topology_hash: [u8; 32],
     node_count: usize,
+    source_id: FieldSourceId,
     revision: FieldRevision,
     dirty: bool,
     slice_in_progress: bool,
     slice_cursor: usize,
     slice_edge_cursor: usize,
-    slice_w_sum: f32,
-    slice_diff_acc: f32,
+    slice_w_sum: f64,
+    slice_val_sum: f64,
+    slice_any_diff: bool,
     has_staged_commit: bool,
     staged_completed_tick: u64,
     commit_epoch: u64,
@@ -375,6 +399,7 @@ impl TacticalGraphField<'static> {
         Ok(Self {
             config,
             topology_hash,
+            source_id: FieldSourceId::derive(b"spatial.source.graph.v1", &topology_hash),
             node_count: req.nodes,
             revision: FieldRevision(0),
             dirty: false,
@@ -382,7 +407,8 @@ impl TacticalGraphField<'static> {
             slice_cursor: 0,
             slice_edge_cursor: 0,
             slice_w_sum: 0.0,
-            slice_diff_acc: 0.0,
+            slice_val_sum: 0.0,
+            slice_any_diff: false,
             has_staged_commit: false,
             staged_completed_tick: u64::MAX,
             instance_id: crate::next_instance_id(),
@@ -402,7 +428,6 @@ impl TacticalGraphField<'static> {
     pub fn alloc_snapshot(&self) -> GraphSnapshot<'static> {
         GraphSnapshot {
             valid: false,
-            capture_gen: 0,
             topology_hash: [0; 32],
             revision: FieldRevision(0),
             dirty: false,
@@ -410,7 +435,8 @@ impl TacticalGraphField<'static> {
             slice_cursor: 0,
             slice_edge_cursor: 0,
             slice_w_sum: 0.0,
-            slice_diff_acc: 0.0,
+            slice_val_sum: 0.0,
+            slice_any_diff: false,
             has_staged_commit: false,
             staged_completed_tick: u64::MAX,
             canonical_digest: [0; 32],
@@ -469,6 +495,7 @@ impl<'s> TacticalGraphField<'s> {
         Ok(Self {
             config,
             topology_hash,
+            source_id: FieldSourceId::derive(b"spatial.source.graph.v1", &topology_hash),
             node_count: req.nodes,
             revision: FieldRevision(0),
             dirty: false,
@@ -476,7 +503,8 @@ impl<'s> TacticalGraphField<'s> {
             slice_cursor: 0,
             slice_edge_cursor: 0,
             slice_w_sum: 0.0,
-            slice_diff_acc: 0.0,
+            slice_val_sum: 0.0,
+            slice_any_diff: false,
             has_staged_commit: false,
             staged_completed_tick: u64::MAX,
             instance_id: crate::next_instance_id(),
@@ -495,6 +523,26 @@ impl<'s> TacticalGraphField<'s> {
     /// Current committed revision.
     pub const fn revision(&self) -> FieldRevision {
         self.revision
+    }
+
+    /// Logical EQS identity, derived from the graph topology hash by default.
+    pub const fn source_id(&self) -> FieldSourceId {
+        self.source_id
+    }
+
+    /// Identity and committed revision for EQS submission and revalidation.
+    pub const fn source_stamp(&self) -> SourceStamp {
+        SourceStamp {
+            source_id: self.source_id,
+            revision: self.revision,
+        }
+    }
+
+    /// Bind a stable host ID before submitting queries. Use distinct IDs for independent
+    /// fields with identical defaults and repeat this binding when loading a checkpoint.
+    pub fn with_source_id(mut self, id: FieldSourceId) -> Self {
+        self.source_id = id;
+        self
     }
 
     /// Number of nodes in the CSR graph.
@@ -518,13 +566,14 @@ impl<'s> TacticalGraphField<'s> {
         if node_index >= self.node_count {
             return Err(SpatialError::InvalidField);
         }
+        let next_revision = self.revision.checked_next()?;
         self.open_nodes[node_index] = u8::from(!blocked);
         if blocked {
             for layer in 0..usize::from(self.config.layers) {
                 self.front_values[layer * self.node_count + node_index] = 0.0;
             }
         }
-        self.on_front_mutated();
+        self.on_front_mutated(next_revision);
         Ok(())
     }
 
@@ -543,9 +592,10 @@ impl<'s> TacticalGraphField<'s> {
         if self.open_nodes[node_index] == 0 {
             return Ok(());
         }
+        let next_revision = self.revision.checked_next()?;
         self.front_values[usize::from(layer) * self.node_count + node_index] =
             canon_nonneg_f32(value.get());
-        self.on_front_mutated();
+        self.on_front_mutated(next_revision);
         Ok(())
     }
 
@@ -572,7 +622,7 @@ impl<'s> TacticalGraphField<'s> {
         self.sample_node(layer, idx)
     }
 
-    /// Advance zero-flux difference-form CSR diffusion charging strict deterministic work units.
+    /// Advance zero-flux weighted CSR diffusion charging strict deterministic work units.
     ///
     /// Never exceeds `max_edge_visits` even on high-degree hub nodes (intra-node edge slicing).
     /// Staged updates become visible at `F+1` via `prepare_commit` / `publish_commit`.
@@ -592,9 +642,7 @@ impl<'s> TacticalGraphField<'s> {
         if !self.slice_in_progress {
             self.slice_in_progress = true;
             self.slice_cursor = 0;
-            self.slice_edge_cursor = 0;
-            self.slice_w_sum = 0.0;
-            self.slice_diff_acc = 0.0;
+            self.reset_edges();
             self.dirty = false;
         }
 
@@ -612,25 +660,12 @@ impl<'s> TacticalGraphField<'s> {
             let end = self.row_offsets[u + 1] as usize;
             let base = layer * self.node_count;
 
-            if self.open_nodes[u] == 0 {
-                self.back_values[base + u] = 0.0;
-                self.slice_cursor += 1;
-                self.slice_edge_cursor = 0;
-                self.slice_w_sum = 0.0;
-                self.slice_diff_acc = 0.0;
-                budget_left -= 1;
-                spent += 1;
-                continue;
-            }
-
             let c = self.front_values[base + u];
             let deg = end - start;
-            if deg == 0 {
+            if self.open_nodes[u] == 0 || deg == 0 {
+                // Blocked nodes already have zero front values and cannot have partial edges.
                 self.back_values[base + u] = canon_nonneg_f32(c * retain);
                 self.slice_cursor += 1;
-                self.slice_edge_cursor = 0;
-                self.slice_w_sum = 0.0;
-                self.slice_diff_acc = 0.0;
                 budget_left -= 1;
                 spent += 1;
                 continue;
@@ -641,46 +676,47 @@ impl<'s> TacticalGraphField<'s> {
             for k in 0..take {
                 let e = start + self.slice_edge_cursor + k;
                 let nb = self.col_indices[e] as usize;
-                let w = self.edge_weights[e].get();
-                self.slice_w_sum = canon_nonneg_f32(self.slice_w_sum + w);
-                if self.open_nodes[nb] != 0 {
-                    // Difference-form flux: zero-flux on uniform fields (`nb_val - c == 0.0`)
-                    // and blocked neighbors (`c - c == 0.0`) with zero ULP drift!
+                let w = f64::from(self.edge_weights[e].get());
+                // Reflect closed neighbors at the center. Widen before multiplying so even
+                // a full CSR row of maximum finite influences fits without saturation.
+                let eff_nb = if self.open_nodes[nb] != 0 {
                     let nb_val = self.front_values[base + nb];
-                    self.slice_diff_acc = canon_signed_f32(self.slice_diff_acc + (nb_val - c) * w);
-                }
+                    self.slice_any_diff |= nb_val.to_bits() != c.to_bits();
+                    nb_val
+                } else {
+                    c
+                };
+                self.slice_w_sum += w;
+                self.slice_val_sum += f64::from(eff_nb) * w;
             }
             self.slice_edge_cursor += take;
             budget_left -= take as u32;
             spent += take as u32;
 
             if self.slice_edge_cursor >= deg {
-                let blended = if self.slice_w_sum > 0.0 && diff > 0.0 {
-                    let flux = (self.slice_diff_acc / self.slice_w_sum) * diff;
-                    if flux.is_finite() {
-                        c + flux
-                    } else if flux.is_sign_positive() {
+                let blended = if !self.slice_any_diff || self.slice_w_sum == 0.0 || diff == 0.0 {
+                    c
+                } else {
+                    let avg = self.slice_val_sum / self.slice_w_sum;
+                    let diff = f64::from(diff);
+                    let blended = f64::from(c) * (1.0 - diff) + avg * diff;
+                    // Nonnegative inputs and coefficients give a nonnegative result.
+                    if blended >= f64::from(f32::MAX) {
                         f32::MAX
                     } else {
-                        0.0
+                        blended as f32
                     }
-                } else {
-                    c
                 };
-                self.back_values[base + u] = canon_nonneg_f32(canon_nonneg_f32(blended) * retain);
+                self.back_values[base + u] = canon_nonneg_f32(blended * retain);
                 self.slice_cursor += 1;
-                self.slice_edge_cursor = 0;
-                self.slice_w_sum = 0.0;
-                self.slice_diff_acc = 0.0;
+                self.reset_edges();
             }
         }
 
         if self.slice_cursor >= total_nodes {
             self.slice_in_progress = false;
             self.slice_cursor = 0;
-            self.slice_edge_cursor = 0;
-            self.slice_w_sum = 0.0;
-            self.slice_diff_acc = 0.0;
+            self.reset_edges();
             self.has_staged_commit = true;
             self.staged_completed_tick = tick.0;
             self.commit_epoch = self.commit_epoch.wrapping_add(1);
@@ -693,7 +729,7 @@ impl<'s> TacticalGraphField<'s> {
     pub fn prepare_commit(&self, tick: Tick) -> Result<PreparedGraphCommit, SpatialError> {
         let publish_staged = self.has_staged_commit && tick.0 > self.staged_completed_tick;
         let next_revision = if publish_staged {
-            FieldRevision(self.revision.0.saturating_add(1))
+            self.revision.checked_next()?
         } else {
             self.revision
         };
@@ -750,7 +786,7 @@ impl<'s> TacticalGraphField<'s> {
     /// Convenience standalone restore (`prepare_restore` + `publish_restore`).
     pub fn restore(&mut self, slot: &GraphSnapshot<'_>) -> Result<(), SpatialError> {
         let prepared = self.prepare_restore(slot)?;
-        self.publish_restore(slot, prepared);
+        self.publish_restore(prepared);
         Ok(())
     }
 
@@ -765,7 +801,6 @@ impl<'s> TacticalGraphField<'s> {
         slot.front_values.copy_from_slice(&self.front_values);
         slot.back_values.copy_from_slice(&self.back_values);
         slot.open_nodes.copy_from_slice(&self.open_nodes);
-        slot.capture_gen = slot.capture_gen.wrapping_add(1).max(1);
         slot.topology_hash = self.topology_hash;
         slot.revision = self.revision;
         slot.dirty = self.dirty;
@@ -773,7 +808,8 @@ impl<'s> TacticalGraphField<'s> {
         slot.slice_cursor = self.slice_cursor;
         slot.slice_edge_cursor = self.slice_edge_cursor;
         slot.slice_w_sum = self.slice_w_sum;
-        slot.slice_diff_acc = self.slice_diff_acc;
+        slot.slice_val_sum = self.slice_val_sum;
+        slot.slice_any_diff = self.slice_any_diff;
         slot.has_staged_commit = self.has_staged_commit;
         slot.staged_completed_tick = self.staged_completed_tick;
         slot.canonical_digest = self.canonical_digest();
@@ -782,10 +818,10 @@ impl<'s> TacticalGraphField<'s> {
     }
 
     /// Validate phase of joint atomic restore.
-    pub fn prepare_restore(
+    pub fn prepare_restore<'a, 'snap>(
         &self,
-        slot: &GraphSnapshot<'_>,
-    ) -> Result<PreparedGraphRestore, SpatialError> {
+        slot: &'a GraphSnapshot<'snap>,
+    ) -> Result<PreparedGraphRestore<'a, 'snap>, SpatialError> {
         let total_nodes = usize::from(self.config.layers) * self.node_count;
         if !slot.valid
             || slot.topology_hash != self.topology_hash
@@ -802,32 +838,24 @@ impl<'s> TacticalGraphField<'s> {
                 return Err(SpatialError::InvalidField);
             }
         }
+        validate_edge_state(
+            slot.slice_edge_cursor,
+            slot.slice_w_sum,
+            slot.slice_val_sum,
+            slot.slice_any_diff,
+        )?;
         if slot.slice_in_progress {
             if slot.slice_cursor >= total_nodes {
                 return Err(SpatialError::InvalidField);
             }
-            if slot.slice_w_sum.to_bits() != canon_nonneg_f32(slot.slice_w_sum).to_bits()
-                || slot.slice_diff_acc.to_bits() != canon_signed_f32(slot.slice_diff_acc).to_bits()
+            let u = slot.slice_cursor % self.node_count;
+            let deg = (self.row_offsets[u + 1] - self.row_offsets[u]) as usize;
+            if slot.slice_edge_cursor != 0
+                && (slot.open_nodes[u] == 0 || slot.slice_edge_cursor >= deg)
             {
                 return Err(SpatialError::InvalidField);
             }
-            let u = slot.slice_cursor % self.node_count;
-            let deg = (self.row_offsets[u + 1] - self.row_offsets[u]) as usize;
-            if slot.open_nodes[u] == 0 || deg == 0 {
-                if slot.slice_edge_cursor != 0
-                    || slot.slice_w_sum.to_bits() != 0
-                    || slot.slice_diff_acc.to_bits() != 0
-                {
-                    return Err(SpatialError::InvalidField);
-                }
-            } else if slot.slice_edge_cursor >= deg {
-                return Err(SpatialError::InvalidField);
-            }
-        } else if slot.slice_cursor != 0
-            || slot.slice_edge_cursor != 0
-            || slot.slice_w_sum.to_bits() != 0
-            || slot.slice_diff_acc.to_bits() != 0
-        {
+        } else if slot.slice_cursor != 0 || slot.slice_edge_cursor != 0 {
             return Err(SpatialError::InvalidField);
         }
 
@@ -843,12 +871,12 @@ impl<'s> TacticalGraphField<'s> {
         ]);
         if slot.slice_in_progress {
             h.update(&(slot.slice_cursor as u64).to_le_bytes());
-            h.update(&(slot.slice_edge_cursor as u64).to_le_bytes());
-            h.update(&canon_nonneg_f32(slot.slice_w_sum).to_bits().to_le_bytes());
-            h.update(
-                &canon_signed_f32(slot.slice_diff_acc)
-                    .to_bits()
-                    .to_le_bytes(),
+            hash_edge_state(
+                &mut h,
+                slot.slice_edge_cursor,
+                slot.slice_w_sum,
+                slot.slice_val_sum,
+                slot.slice_any_diff,
             );
         }
         if slot.has_staged_commit {
@@ -889,32 +917,17 @@ impl<'s> TacticalGraphField<'s> {
 
         Ok(PreparedGraphRestore {
             instance_id: self.instance_id,
-            snapshot_digest: slot.canonical_digest,
-            capture_gen: slot.capture_gen,
-            topology_hash: slot.topology_hash,
-            revision: slot.revision,
+            slot,
         })
     }
 
-    /// Infallible publish phase of joint atomic restore.
-    pub fn publish_restore(&mut self, slot: &GraphSnapshot<'_>, prepared: PreparedGraphRestore) {
-        assert!(slot.valid, "invalid GraphSnapshot");
+    /// Publish the validated snapshot. Panics if prepared for another instance.
+    pub fn publish_restore(&mut self, prepared: PreparedGraphRestore<'_, '_>) {
         assert_eq!(
             prepared.instance_id, self.instance_id,
             "foreign graph token"
         );
-        assert_eq!(
-            prepared.snapshot_digest, slot.canonical_digest,
-            "snapshot digest changed"
-        );
-        assert_eq!(prepared.topology_hash, slot.topology_hash);
-        assert_eq!(
-            prepared.capture_gen, slot.capture_gen,
-            "GraphSnapshot mutated after prepare_restore"
-        );
-        assert_eq!(prepared.topology_hash, self.topology_hash);
-        assert_eq!(prepared.revision, slot.revision);
-
+        let slot = prepared.slot;
         let front_len = self.front_values.len();
         let back_len = self.back_values.len();
         self.front_values
@@ -929,7 +942,8 @@ impl<'s> TacticalGraphField<'s> {
         self.slice_cursor = slot.slice_cursor;
         self.slice_edge_cursor = slot.slice_edge_cursor;
         self.slice_w_sum = slot.slice_w_sum;
-        self.slice_diff_acc = slot.slice_diff_acc;
+        self.slice_val_sum = slot.slice_val_sum;
+        self.slice_any_diff = slot.slice_any_diff;
         self.has_staged_commit = slot.has_staged_commit;
         self.staged_completed_tick = slot.staged_completed_tick;
         self.commit_epoch = self.commit_epoch.wrapping_add(1);
@@ -947,12 +961,12 @@ impl<'s> TacticalGraphField<'s> {
         ]);
         if self.slice_in_progress {
             h.update(&(self.slice_cursor as u64).to_le_bytes());
-            h.update(&(self.slice_edge_cursor as u64).to_le_bytes());
-            h.update(&canon_nonneg_f32(self.slice_w_sum).to_bits().to_le_bytes());
-            h.update(
-                &canon_signed_f32(self.slice_diff_acc)
-                    .to_bits()
-                    .to_le_bytes(),
+            hash_edge_state(
+                &mut h,
+                self.slice_edge_cursor,
+                self.slice_w_sum,
+                self.slice_val_sum,
+                self.slice_any_diff,
             );
         }
         if self.has_staged_commit {
@@ -974,24 +988,29 @@ impl<'s> TacticalGraphField<'s> {
         h.finalize()
     }
 
-    #[inline]
-    fn on_front_mutated(&mut self) {
-        self.slice_in_progress = false;
-        self.slice_cursor = 0;
+    fn reset_edges(&mut self) {
         self.slice_edge_cursor = 0;
         self.slice_w_sum = 0.0;
-        self.slice_diff_acc = 0.0;
+        self.slice_val_sum = 0.0;
+        self.slice_any_diff = false;
+    }
+
+    #[inline]
+    fn on_front_mutated(&mut self, next_revision: FieldRevision) {
+        self.slice_in_progress = false;
+        self.slice_cursor = 0;
+        self.reset_edges();
         self.has_staged_commit = false;
         self.staged_completed_tick = u64::MAX;
         self.dirty = true;
-        self.revision = FieldRevision(self.revision.0.saturating_add(1));
+        self.revision = next_revision;
         self.commit_epoch = self.commit_epoch.wrapping_add(1);
     }
 }
 
 impl CandidateSource for TacticalGraphField<'_> {
-    fn candidates(&self) -> (FieldRevision, &[TargetKey]) {
-        (self.revision, &self.nodes)
+    fn candidates(&self) -> (SourceStamp, &[TargetKey]) {
+        (self.source_stamp(), &self.nodes)
     }
 }
 

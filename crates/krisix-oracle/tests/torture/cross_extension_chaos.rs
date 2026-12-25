@@ -242,7 +242,7 @@ fn factorio_heavy_mode_every_tick_snapshot_and_wire_v1_zero_drift() {
                             restart_policy: EqsRestartPolicy::RestartOnChange { max_restarts: 2 },
                             timeout: TickDelta(6),
                         },
-                        rig.graph.revision(),
+                        rig.graph.source_stamp(),
                         Tick(t),
                     )
                     .unwrap(),
@@ -284,7 +284,7 @@ fn factorio_heavy_mode_every_tick_snapshot_and_wire_v1_zero_drift() {
         if let Some(id) = rig.query {
             let status = rig
                 .eqs
-                .status_at_revision(id, Tick(t), rig.graph.revision())
+                .status_at_stamp(id, Tick(t), rig.graph.source_stamp())
                 .unwrap();
             if status != EqsStatus::InProgress {
                 if status == EqsStatus::Ready {
@@ -301,7 +301,7 @@ fn factorio_heavy_mode_every_tick_snapshot_and_wire_v1_zero_drift() {
 
         let mut proposed = None;
         if let Some(step) = rig.htn.current_step()
-            && !rig.htn.is_step_in_flight()
+            && !rig.htn.is_active_step_in_flight()
             && let Some(prop) = rig
                 .htn
                 .propose_current_step(
@@ -343,12 +343,14 @@ fn factorio_heavy_mode_every_tick_snapshot_and_wire_v1_zero_drift() {
                 .unwrap()
             {
                 Some(v) if v.accepted && v.action == step.action && v.target == step.target => {
-                    StepCommitOutcome::AcceptedInFlight
+                    StepCommitOutcome::AcceptedInFlight(v.feedback_key.unwrap())
                 }
                 _ => StepCommitOutcome::Rejected,
             }
-        } else if rig.htn.is_step_in_flight() && t % 3 == 2 {
-            StepCommitOutcome::StepCompleted
+        } else if let Some(key) = rig.htn.active_step_key()
+            && t % 3 == 2
+        {
+            StepCommitOutcome::StepCompleted(key)
         } else {
             StepCommitOutcome::None
         };
@@ -477,11 +479,11 @@ fn factorio_heavy_mode_every_tick_snapshot_and_wire_v1_zero_drift() {
         let pgr = fresh.graph.prepare_restore(&wgr).unwrap();
         let peq = fresh.eqs.prepare_restore(&weq).unwrap();
         let ph = fresh.htn.prepare_restore(&wht).unwrap();
-        fresh.k.publish_restore(&wk, pk);
+        fresh.k.publish_restore(pk);
         publish_grid_wire_restore(&mut fresh.grid, pg);
-        fresh.graph.publish_restore(&wgr, pgr);
-        fresh.eqs.publish_restore(&weq, peq);
-        fresh.htn.publish_restore(&wht, ph);
+        fresh.graph.publish_restore(pgr);
+        fresh.eqs.publish_restore(peq);
+        fresh.htn.publish_restore(ph);
         fresh.query = rig_wire.query;
         rig_wire = fresh;
         for rig in [&rig_clean, &rig_snap, &rig_wire] {
@@ -788,7 +790,7 @@ fn combined_arms_eqs_abort_portal_rebase_and_htn_rejection_fault_matrix() {
                 restart_policy: EqsRestartPolicy::FailOnChange,
                 timeout: TickDelta(5),
             },
-            graph.revision(),
+            graph.source_stamp(),
             Tick(0),
         )
         .unwrap();
@@ -800,7 +802,7 @@ fn combined_arms_eqs_abort_portal_rebase_and_htn_rejection_fault_matrix() {
                 restart_policy: EqsRestartPolicy::FailOnChange,
                 timeout: TickDelta(5),
             },
-            graph.revision(),
+            graph.source_stamp(),
             Tick(0),
         )
         .unwrap();
@@ -832,7 +834,7 @@ fn combined_arms_eqs_abort_portal_rebase_and_htn_rejection_fault_matrix() {
     assert!(eqs.ready_results(q_fallback, Tick(0)).is_none());
     // Invalidate #1 (SlotId(1)) at commit revalidation -> MUST fall back to #2 (SlotId(2))!
     let picked = eqs
-        .revalidate_best(q_fallback, Tick(1), graph.revision(), |t| {
+        .revalidate_best(q_fallback, Tick(1), graph.source_stamp(), |t| {
             t != TargetKey::Slot(SlotId(1))
         })
         .expect("must fall back to #2 when #1 is invalidated at commit");
@@ -919,9 +921,15 @@ fn combined_arms_eqs_abort_portal_rebase_and_htn_rejection_fault_matrix() {
     assert_eq!(htn.fact(f_s0.0), Some(FactValue::Bool(false)));
     assert_eq!(htn.active_plan_remaining().len(), 3);
     // Accept & complete Step 0 -> f_s0 flips true, cursor advances to 1!
-    htn.commit(Tick(3), StepCommitOutcome::AcceptedInFlight)
+    let k0 = FeedbackKey {
+        agent: AgentId(1),
+        activation: ActivationId(1),
+        channel: ChannelId(0),
+        execution: ExecutionId(1),
+    };
+    htn.commit(Tick(3), StepCommitOutcome::AcceptedInFlight(k0))
         .unwrap();
-    htn.commit(Tick(4), StepCommitOutcome::StepCompleted)
+    htn.commit(Tick(4), StepCommitOutcome::StepCompleted(k0))
         .unwrap();
     assert_eq!(htn.fact(f_s0.0), Some(FactValue::Bool(true)));
     assert_eq!(htn.active_plan_remaining().len(), 2);
@@ -948,9 +956,9 @@ fn combined_arms_eqs_abort_portal_rebase_and_htn_rejection_fault_matrix() {
     htn.cancel_plan();
     let digest_h_before = htn.canonical_digest();
     assert_eq!(
-        htn.prepare_commit(Tick(7), StepCommitOutcome::StepCompleted)
+        htn.prepare_commit(Tick(7), StepCommitOutcome::StepCompleted(k0))
             .unwrap_err(),
-        HtnError::InvalidDomain
+        HtnError::InvalidSettlement
     );
     assert_eq!(htn.canonical_digest(), digest_h_before);
 }

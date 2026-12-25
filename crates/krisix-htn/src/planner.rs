@@ -10,6 +10,7 @@ use core::{
 use krisix::{
     brain::ActionDef,
     identity::{AgentId, TargetKey},
+    intent::FeedbackKey,
     quota::ActionProposal,
     scheduler::ExtensionMandatoryItem,
     score::UtilityValue,
@@ -87,18 +88,30 @@ pub struct SearchFrame {
 /// Core arbitration settlement passed by the host into `HtnPlanner::prepare_commit` (ADR-0007).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StepCommitOutcome {
-    /// No step completed or rejected this tick (idle or step still in flight).
+    /// No step started or settled this tick. Any in-flight execution continues.
     None,
-    /// Core accepted and started/continued the step (still executing, not yet completed).
-    AcceptedInFlight,
-    /// The active step finished executing: advance cursor and apply `PlanAndExecute` effects.
-    StepCompleted,
-    /// Core arbitration declined the proposed step (lost channel/mask/quota).
-    ///
-    /// Strictly leaves `plan_cursor`, `committed_facts`, and `active_mtr` unchanged.
+    /// Core started the current step or renewed the same execution.
+    AcceptedInFlight(FeedbackKey),
+    /// The matching execution completed. Apply `PlanAndExecute` effects and advance the cursor.
+    StepCompleted(FeedbackKey),
+    /// Core declined the proposal before execution started. Preserve cursor, facts and MTR.
     Rejected,
-    /// Execution was cancelled before completion (no cursor advance, no `PlanAndExecute` effects).
-    Cancelled,
+    /// The matching execution was cancelled, preempted or failed. Preserve cursor, facts and MTR.
+    Cancelled(FeedbackKey),
+}
+
+fn valid_step_key(key: FeedbackKey, agent: AgentId) -> bool {
+    key.agent == agent && key.activation.0 != 0 && key.execution.0 != 0
+}
+
+fn hash_step_key(key: Option<FeedbackKey>, h: &mut CanonicalHasher) {
+    h.update(&[u8::from(key.is_some())]);
+    if let Some(key) = key {
+        h.update(&key.agent.0.to_le_bytes());
+        h.update(&key.activation.0.to_le_bytes());
+        h.update(&[key.channel.0]);
+        h.update(&key.execution.0.to_le_bytes());
+    }
 }
 
 /// Exact buffer lengths for pure `#![no_std]` [HtnPlanner::from_buffers] and [HtnSnapshot::from_buffers].
@@ -198,7 +211,6 @@ pub struct HtnSnapshot<'s> {
     // Local schema for checking decoded primitive bindings.
     tasks: RoBuf<'s, TaskDef>,
     pub(crate) valid: bool,
-    pub(crate) capture_gen: u64,
     pub(crate) domain_hash: [u8; 32],
     pub(crate) limits: PlannerLimits,
     pub(crate) agent: AgentId,
@@ -233,7 +245,7 @@ pub struct HtnSnapshot<'s> {
     pub(crate) active_mtr_len: usize,
     pub(crate) active_is_paused: bool,
     pub(crate) active_pause_tail_len: usize,
-    pub(crate) active_step_in_flight: bool,
+    pub(crate) active_step_key: Option<FeedbackKey>,
     pub(crate) active_invalidated_awaiting_settlement: bool,
     pub(crate) last_outcome: Option<PlanOutcome>,
 
@@ -276,11 +288,9 @@ impl<'s> HtnSnapshot<'s> {
             h.update(&self.active_root.0.to_le_bytes());
             h.update(&(self.active_plan_len as u64).to_le_bytes());
             h.update(&(self.active_cursor as u64).to_le_bytes());
-            h.update(&[
-                u8::from(self.active_is_paused),
-                u8::from(self.active_step_in_flight),
-                u8::from(self.active_invalidated_awaiting_settlement),
-            ]);
+            h.update(&[u8::from(self.active_is_paused)]);
+            hash_step_key(self.active_step_key, &mut h);
+            h.update(&[u8::from(self.active_invalidated_awaiting_settlement)]);
             for s in &self.active_plan[..self.active_plan_len] {
                 hash_plan_step(*s, &mut h);
             }
@@ -395,7 +405,12 @@ impl<'s> HtnSnapshot<'s> {
             || self.staged_plan_len > self.limits.max_plan_steps as usize
             || self.active_plan_len > self.limits.max_plan_steps as usize
             || self.active_cursor > self.active_plan_len
-            || (self.active_invalidated_awaiting_settlement && !self.active_step_in_flight)
+            || (self.active_invalidated_awaiting_settlement && self.active_step_key.is_none())
+            || self.active_step_key.is_some_and(|key| {
+                !self.has_active_plan
+                    || self.active_cursor >= self.active_plan_len
+                    || !valid_step_key(key, self.agent)
+            })
             || (self.staged_preserves_active_mtr
                 && !(self.has_staged_plan
                     && self.has_active_plan
@@ -427,12 +442,11 @@ impl<'s> HtnSnapshot<'s> {
                     || self.active_cursor != 0
                     || self.active_mtr_len != 0
                     || self.active_is_paused
-                    || self.active_pause_tail_len != 0
-                    || self.active_step_in_flight))
+                    || self.active_pause_tail_len != 0))
             || (!self.active_is_paused && self.active_pause_tail_len != 0)
             || (self.has_active_plan
-                && ((self.active_cursor >= self.active_plan_len && !self.active_is_paused)
-                    || (self.active_step_in_flight && self.active_cursor >= self.active_plan_len)))
+                && self.active_cursor >= self.active_plan_len
+                && !self.active_is_paused)
         {
             return Err(HtnError::InvalidDomain);
         }
@@ -557,7 +571,6 @@ impl<'s> HtnSnapshot<'s> {
 
         Ok(Self {
             valid: false,
-            capture_gen: 0,
             tasks: RoBuf::borrowed(domain.tasks()),
             domain_hash: domain.hash(),
             limits,
@@ -589,7 +602,7 @@ impl<'s> HtnSnapshot<'s> {
             active_mtr_len: 0,
             active_is_paused: false,
             active_pause_tail_len: 0,
-            active_step_in_flight: false,
+            active_step_key: None,
             active_invalidated_awaiting_settlement: false,
             last_outcome: None,
             committed_facts: MutBuf::borrowed(cf),
@@ -635,7 +648,6 @@ impl HtnSnapshot<'static> {
     ) -> Self {
         Self {
             valid: false,
-            capture_gen: 0,
             tasks: domain.snapshot_tasks(),
             domain_hash: domain.hash(),
             limits,
@@ -666,7 +678,7 @@ impl HtnSnapshot<'static> {
             active_mtr_len: 0,
             active_is_paused: false,
             active_pause_tail_len: 0,
-            active_step_in_flight: false,
+            active_step_key: None,
             active_invalidated_awaiting_settlement: false,
             last_outcome: None,
             canonical_digest: [0; 32],
@@ -699,15 +711,22 @@ pub struct PreparedHtnCommit {
     pub(crate) invalidate_active: bool,
 }
 
-/// Validated restore token for infallible joint HTN restore (ADR-0007).
+/// A validated snapshot borrowed until joint HTN restore publication (ADR-0007).
+///
+/// The slot cannot be overwritten between preparation and publication.
+///
+/// ```compile_fail,E0502
+/// use krisix_htn::prelude::*;
+/// fn overwrite(planner: &mut HtnPlanner<'_, '_>, slot: &mut HtnSnapshot<'_>) {
+///     let prepared = planner.prepare_restore(slot).unwrap();
+///     planner.capture(slot).unwrap();
+///     planner.publish_restore(prepared);
+/// }
+/// ```
 #[derive(Debug)]
-pub struct PreparedHtnRestore {
+pub struct PreparedHtnRestore<'a, 'snap> {
     instance_id: u64,
-    limits: PlannerLimits,
-    pub(crate) capture_gen: u64,
-    pub(crate) domain_hash: [u8; 32],
-    pub(crate) agent: AgentId,
-    pub(crate) canonical_digest: [u8; 32],
+    slot: &'a HtnSnapshot<'snap>,
 }
 
 /// Bounded total-order HTN planner for one agent bound to a [CompiledDomain].
@@ -749,7 +768,7 @@ pub struct HtnPlanner<'d, 's> {
     active_mtr_len: usize,
     active_is_paused: bool,
     active_pause_tail_len: usize,
-    active_step_in_flight: bool,
+    active_step_key: Option<FeedbackKey>,
     active_invalidated_awaiting_settlement: bool,
     last_outcome: Option<PlanOutcome>,
 
@@ -820,7 +839,7 @@ impl<'d> HtnPlanner<'d, 'static> {
             active_mtr_len: 0,
             active_is_paused: false,
             active_pause_tail_len: 0,
-            active_step_in_flight: false,
+            active_step_key: None,
             active_invalidated_awaiting_settlement: false,
             last_outcome: None,
             instance_id: NEXT_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
@@ -936,7 +955,7 @@ impl<'d, 's> HtnPlanner<'d, 's> {
             active_mtr_len: 0,
             active_is_paused: false,
             active_pause_tail_len: 0,
-            active_step_in_flight: false,
+            active_step_key: None,
             active_invalidated_awaiting_settlement: false,
             last_outcome: None,
             instance_id: NEXT_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
@@ -1039,9 +1058,14 @@ impl<'d, 's> HtnPlanner<'d, 's> {
         self.active_cursor
     }
 
-    /// Whether the active plan is currently marked in-flight in Core.
-    pub const fn is_step_in_flight(&self) -> bool {
-        self.active_step_in_flight
+    /// Core execution awaiting completion or cancellation for the current step.
+    pub const fn active_step_key(&self) -> Option<FeedbackKey> {
+        self.active_step_key
+    }
+
+    /// Whether Core is executing the current step.
+    pub const fn is_active_step_in_flight(&self) -> bool {
+        self.active_step_key.is_some()
     }
 
     /// Borrow the bound [CompiledDomain].
@@ -1456,34 +1480,42 @@ impl<'d, 's> HtnPlanner<'d, 's> {
 
     /// Validate phase of joint Stage 5 commit (ADR-0007).
     ///
-    /// Rejects `AcceptedInFlight` / `StepCompleted` when no active step exists, and holds any
-    /// staged replacement plan until an in-flight active step settles (`StepCompleted`,
-    /// `Rejected`, or `Cancelled`).
+    /// An in-flight execution holds any staged replacement until matching completion
+    /// or cancellation. Conflicting outcomes return [HtnError::InvalidSettlement].
     pub fn prepare_commit(
         &self,
         tick: Tick,
         step_outcome: StepCommitOutcome,
     ) -> Result<PreparedHtnCommit, HtnError> {
-        if matches!(
-            step_outcome,
-            StepCommitOutcome::AcceptedInFlight | StepCommitOutcome::StepCompleted
-        ) && self.current_step().is_none()
-        {
-            return Err(HtnError::InvalidDomain);
-        }
-        let still_in_flight = self.has_active_plan
-            && match step_outcome {
-                StepCommitOutcome::AcceptedInFlight => true,
-                StepCommitOutcome::None => self.active_step_in_flight,
-                StepCommitOutcome::Rejected
-                | StepCommitOutcome::Cancelled
-                | StepCommitOutcome::StepCompleted => false,
-            };
+        let still_in_flight = match step_outcome {
+            StepCommitOutcome::None => self.is_active_step_in_flight(),
+            StepCommitOutcome::AcceptedInFlight(key) => {
+                if self.current_step().is_none()
+                    || !valid_step_key(key, self.agent)
+                    || self.active_step_key.is_some_and(|active| active != key)
+                {
+                    return Err(HtnError::InvalidSettlement);
+                }
+                true
+            }
+            StepCommitOutcome::StepCompleted(key) | StepCommitOutcome::Cancelled(key) => {
+                if self.active_step_key != Some(key) || self.current_step().is_none() {
+                    return Err(HtnError::InvalidSettlement);
+                }
+                false
+            }
+            StepCommitOutcome::Rejected => {
+                if self.is_active_step_in_flight() {
+                    return Err(HtnError::InvalidSettlement);
+                }
+                false
+            }
+        };
         let publish_staged =
             self.has_staged_plan && tick.0 > self.staged_completed_tick && !still_in_flight;
         let invalidate_active = !publish_staged
             && self.has_active_plan
-            && !matches!(step_outcome, StepCommitOutcome::StepCompleted)
+            && !matches!(step_outcome, StepCommitOutcome::StepCompleted(_))
             && !self.executing_conditions_hold();
         Ok(PreparedHtnCommit {
             instance_id: self.instance_id,
@@ -1505,7 +1537,7 @@ impl<'d, 's> HtnPlanner<'d, 's> {
     /// Convenience standalone restore (`prepare_restore` + `publish_restore`).
     pub fn restore(&mut self, slot: &HtnSnapshot<'_>) -> Result<(), HtnError> {
         let prepared = self.prepare_restore(slot)?;
-        self.publish_restore(slot, prepared);
+        self.publish_restore(prepared);
         Ok(())
     }
 
@@ -1522,31 +1554,19 @@ impl<'d, 's> HtnPlanner<'d, 's> {
             "stale PreparedHtnCommit token"
         );
 
-        // 1. Settle current active step outcome BEFORE publishing any replacement staged plan.
-        if self.has_active_plan {
-            match prepared.step_outcome {
-                StepCommitOutcome::None => {}
-                StepCommitOutcome::AcceptedInFlight => {
-                    self.active_step_in_flight = true;
-                }
-                StepCommitOutcome::Rejected => {
-                    // Strictly preserve cursor, committed facts, and active MTR!
-                    self.active_step_in_flight = false;
-                    self.last_outcome = Some(PlanOutcome::Rejected);
-                }
-                StepCommitOutcome::Cancelled => {
-                    self.active_step_in_flight = false;
-                }
-                StepCommitOutcome::StepCompleted => {
-                    self.active_step_in_flight = false;
-                    if self.active_cursor < self.active_plan_len {
-                        let step = self.active_plan[self.active_cursor];
-                        self.apply_committed_step_effects(step.task);
-                        self.active_cursor += 1;
-                        if self.active_cursor >= self.active_plan_len && !self.active_is_paused {
-                            self.clear_active_plan();
-                        }
-                    }
+        // Settle the current execution before publishing any staged replacement.
+        match prepared.step_outcome {
+            StepCommitOutcome::None => {}
+            StepCommitOutcome::AcceptedInFlight(key) => self.active_step_key = Some(key),
+            StepCommitOutcome::Rejected => self.last_outcome = Some(PlanOutcome::Rejected),
+            StepCommitOutcome::Cancelled(_) => self.active_step_key = None,
+            StepCommitOutcome::StepCompleted(_) => {
+                self.active_step_key = None;
+                let step = self.active_plan[self.active_cursor];
+                self.apply_committed_step_effects(step.task);
+                self.active_cursor += 1;
+                if self.active_cursor >= self.active_plan_len && !self.active_is_paused {
+                    self.clear_active_plan();
                 }
             }
         }
@@ -1556,11 +1576,11 @@ impl<'d, 's> HtnPlanner<'d, 's> {
         if self.has_active_plan
             && (self.active_invalidated_awaiting_settlement
                 || prepared.invalidate_active
-                || (prepared.step_outcome == StepCommitOutcome::StepCompleted
+                || (matches!(prepared.step_outcome, StepCommitOutcome::StepCompleted(_))
                     && !prepared.publish_staged
                     && !self.executing_conditions_hold()))
         {
-            if self.active_step_in_flight {
+            if self.is_active_step_in_flight() {
                 self.active_invalidated_awaiting_settlement = true;
             } else {
                 self.clear_active_plan();
@@ -1568,7 +1588,7 @@ impl<'d, 's> HtnPlanner<'d, 's> {
             self.last_outcome = Some(PlanOutcome::Invalidated);
         }
 
-        // 3. Publish F+1 staged plan (if ready).
+        // Publish F+1 staged plan (if ready).
         if prepared.publish_staged {
             assert!(self.has_staged_plan, "staged HTN plan missing");
             let plen = self.staged_plan_len;
@@ -1587,7 +1607,7 @@ impl<'d, 's> HtnPlanner<'d, 's> {
                 self.active_cursor = 0;
                 self.active_is_paused = self.staged_is_paused;
                 self.active_pause_tail_len = tlen;
-                self.active_step_in_flight = false;
+                self.active_step_key = None;
                 self.has_active_plan = true;
             } else {
                 self.clear_active_plan();
@@ -1646,7 +1666,6 @@ impl<'d, 's> HtnPlanner<'d, 's> {
         slot.active_pause_tail[..self.active_pause_tail_len]
             .copy_from_slice(&self.active_pause_tail[..self.active_pause_tail_len]);
 
-        slot.capture_gen = slot.capture_gen.wrapping_add(1).max(1);
         slot.limits = self.limits;
         slot.agent = self.agent;
         slot.search_active = self.search_active;
@@ -1675,7 +1694,7 @@ impl<'d, 's> HtnPlanner<'d, 's> {
         slot.active_mtr_len = self.active_mtr_len;
         slot.active_is_paused = self.active_is_paused;
         slot.active_pause_tail_len = self.active_pause_tail_len;
-        slot.active_step_in_flight = self.active_step_in_flight;
+        slot.active_step_key = self.active_step_key;
         slot.active_invalidated_awaiting_settlement = self.active_invalidated_awaiting_settlement;
         slot.last_outcome = self.last_outcome;
         slot.canonical_digest = self.canonical_digest();
@@ -1684,7 +1703,10 @@ impl<'d, 's> HtnPlanner<'d, 's> {
     }
 
     /// Strict validation phase of joint atomic restore (guards against corrupt/wire snapshots).
-    pub fn prepare_restore(&self, slot: &HtnSnapshot<'_>) -> Result<PreparedHtnRestore, HtnError> {
+    pub fn prepare_restore<'a, 'snap>(
+        &self,
+        slot: &'a HtnSnapshot<'snap>,
+    ) -> Result<PreparedHtnRestore<'a, 'snap>, HtnError> {
         if !slot.valid
             || slot.domain_hash != self.domain.hash()
             || slot.limits != self.limits
@@ -1741,29 +1763,18 @@ impl<'d, 's> HtnPlanner<'d, 's> {
 
         Ok(PreparedHtnRestore {
             instance_id: self.instance_id,
-            limits: self.limits,
-            capture_gen: slot.capture_gen,
-            domain_hash: slot.domain_hash,
-            agent: slot.agent,
-            canonical_digest: slot.canonical_digest,
+            slot,
         })
     }
 
-    /// Infallible publish phase of joint atomic restore (ADR-0007).
-    pub fn publish_restore(&mut self, slot: &HtnSnapshot<'_>, prepared: PreparedHtnRestore) {
-        assert!(slot.valid, "invalid HtnSnapshot");
+    /// Publish the snapshot validated by [Self::prepare_restore] (ADR-0007).
+    ///
+    /// # Panics
+    ///
+    /// Panics if another planner prepared the restore.
+    pub fn publish_restore(&mut self, prepared: PreparedHtnRestore<'_, '_>) {
         assert_eq!(prepared.instance_id, self.instance_id, "foreign HTN token");
-        assert_eq!(prepared.limits, self.limits);
-        assert_eq!(prepared.limits, slot.limits);
-        assert_eq!(prepared.domain_hash, slot.domain_hash);
-        assert_eq!(prepared.agent, slot.agent);
-        assert_eq!(
-            prepared.capture_gen, slot.capture_gen,
-            "HtnSnapshot mutated after prepare_restore"
-        );
-        assert_eq!(prepared.domain_hash, self.domain.hash());
-        assert_eq!(prepared.agent, self.agent);
-        assert_eq!(prepared.canonical_digest, slot.canonical_digest);
+        let slot = prepared.slot;
 
         self.committed_facts
             .copy_from_slice(&slot.committed_facts[..self.req.facts]);
@@ -1818,7 +1829,7 @@ impl<'d, 's> HtnPlanner<'d, 's> {
         self.active_mtr_len = slot.active_mtr_len;
         self.active_is_paused = slot.active_is_paused;
         self.active_pause_tail_len = slot.active_pause_tail_len;
-        self.active_step_in_flight = slot.active_step_in_flight;
+        self.active_step_key = slot.active_step_key;
         self.active_invalidated_awaiting_settlement = slot.active_invalidated_awaiting_settlement;
         self.last_outcome = slot.last_outcome;
         self.commit_epoch = self.commit_epoch.wrapping_add(1);
@@ -1845,11 +1856,9 @@ impl<'d, 's> HtnPlanner<'d, 's> {
             h.update(&self.active_root.0.to_le_bytes());
             h.update(&(self.active_plan_len as u64).to_le_bytes());
             h.update(&(self.active_cursor as u64).to_le_bytes());
-            h.update(&[
-                u8::from(self.active_is_paused),
-                u8::from(self.active_step_in_flight),
-                u8::from(self.active_invalidated_awaiting_settlement),
-            ]);
+            h.update(&[u8::from(self.active_is_paused)]);
+            hash_step_key(self.active_step_key, &mut h);
+            h.update(&[u8::from(self.active_invalidated_awaiting_settlement)]);
             for s in &self.active_plan[..self.active_plan_len] {
                 hash_plan_step(*s, &mut h);
             }
@@ -1956,7 +1965,7 @@ impl<'d, 's> HtnPlanner<'d, 's> {
         self.active_mtr_len = 0;
         self.active_is_paused = false;
         self.active_pause_tail_len = 0;
-        self.active_step_in_flight = false;
+        self.active_step_key = None;
         self.active_invalidated_awaiting_settlement = false;
         // A mid-search completion removes the incumbent used for strict MTR comparison.
         self.search_strict_mtr = false;

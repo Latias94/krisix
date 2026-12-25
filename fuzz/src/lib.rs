@@ -252,7 +252,7 @@ pub fn fuzz_wire_krisixcp(data: &[u8]) {
     if decode_snapshot_payload_into(data, &mut ks).is_ok()
         && let Ok(pk) = k.prepare_restore(&ks)
     {
-        k.publish_restore(&ks, pk);
+        k.publish_restore(pk);
         assert_eq!(k.canonical_digest(), ks.canonical_digest());
     }
     if let Ok(pg) = prepare_grid_wire_restore(&grid, data) {
@@ -261,17 +261,17 @@ pub fn fuzz_wire_krisixcp(data: &[u8]) {
     if decode_graph_checkpoint_into(data, &mut grs).is_ok()
         && let Ok(pgr) = graph.prepare_restore(&grs)
     {
-        graph.publish_restore(&grs, pgr);
+        graph.publish_restore(pgr);
     }
     if decode_eqs_checkpoint_into(data, &mut eqs_s).is_ok()
         && let Ok(pe) = eqs.prepare_restore(&eqs_s)
     {
-        eqs.publish_restore(&eqs_s, pe);
+        eqs.publish_restore(pe);
     }
     if decode_htn_checkpoint_into(data, &mut hs).is_ok()
         && let Ok(ph) = htn.prepare_restore(&hs)
     {
-        htn.publish_restore(&hs, ph);
+        htn.publish_restore(ph);
     }
 
     // Envelope-level KRISIXCP v1 parse.
@@ -289,7 +289,7 @@ pub fn fuzz_wire_krisixcp(data: &[u8]) {
             && decode_snapshot_payload_into(p, &mut ks).is_ok()
             && let Ok(pk) = k.prepare_restore(&ks)
         {
-            k.publish_restore(&ks, pk);
+            k.publish_restore(pk);
         }
         if let Some((_, p)) = view.section_entry(SectionKind::SPATIAL_GRID)
             && let Ok(pg) = prepare_grid_wire_restore(&grid, p)
@@ -407,8 +407,8 @@ pub fn fuzz_stateful_lifecycle(ops: &[u8]) {
                 // Rewind cleanly to captured snapshot!
                 let pk = k.prepare_restore(&snap_k).unwrap();
                 let pg = grid.prepare_restore(&snap_g).unwrap();
-                k.publish_restore(&snap_k, pk);
-                grid.publish_restore(&snap_g, pg);
+                k.publish_restore(pk);
+                grid.publish_restore(pg);
                 tick = snap_tick;
             }
             _ => {

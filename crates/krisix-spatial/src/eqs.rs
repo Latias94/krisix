@@ -10,7 +10,10 @@ use krisix::{
     tick::{Tick, TickDelta},
 };
 
-use crate::{CandidateSource, EqsQueryId, EqsStatus, FieldRevision, SpatialError, buf::MutBuf};
+use crate::{
+    CandidateSource, EqsQueryId, EqsStatus, FieldRevision, FieldSourceId, SourceStamp,
+    SpatialError, buf::MutBuf,
+};
 
 /// Policy when the source [FieldRevision] changes while an EQS query is `InProgress`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,7 +71,7 @@ pub struct EqsRequest {
 
 /// Internal authoritative state of one query slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct EqsSlotState {
+pub struct EqsQuerySlot {
     /// Whether this slot is occupied.
     pub active: bool,
     /// Replay-stable handle.
@@ -77,6 +80,8 @@ pub struct EqsSlotState {
     pub agent: AgentId,
     /// Current lifecycle status.
     pub status: EqsStatus,
+    /// Stable logical identity of the candidate source.
+    pub source_id: FieldSourceId,
     /// Field revision bound at start or latest restart.
     pub source_revision: FieldRevision,
     /// Next unprocessed candidate index.
@@ -94,9 +99,19 @@ pub struct EqsSlotState {
     pub deadline: Tick,
     /// Tick on which scoring completed successfully or failed (visible iff `now > completed_at_tick`, strict F+1).
     pub completed_at_tick: Tick,
+    /// Ready results were visible on the last successful step of this source.
+    pub(crate) visible: bool,
 }
 
-impl EqsSlotState {
+impl EqsQuerySlot {
+    /// Current source binding, including any restart on a newer revision.
+    pub const fn source_stamp(&self) -> SourceStamp {
+        SourceStamp {
+            source_id: self.source_id,
+            revision: self.source_revision,
+        }
+    }
+
     fn can_restart(&self) -> bool {
         matches!(self.restart_policy, EqsRestartPolicy::RestartOnChange { max_restarts } if self.restarts_used < max_restarts)
     }
@@ -113,6 +128,7 @@ impl EqsSlotState {
             EqsRestartPolicy::FailOnChange => 0,
         };
         if !valid_status
+            || (self.visible && self.status != EqsStatus::Ready)
             || self.restarts_used > allowed
             || self.top_k_cap == 0
             || usize::from(self.top_k_cap) > max_top_k
@@ -124,13 +140,14 @@ impl EqsSlotState {
     }
 }
 
-impl Default for EqsSlotState {
+impl Default for EqsQuerySlot {
     fn default() -> Self {
         Self {
             active: false,
             id: EqsQueryId(0),
             agent: AgentId(0),
             status: EqsStatus::Failed,
+            source_id: FieldSourceId(0),
             source_revision: FieldRevision(0),
             cursor: 0,
             top_k_cap: 0,
@@ -139,6 +156,7 @@ impl Default for EqsSlotState {
             restart_policy: EqsRestartPolicy::FailOnChange,
             deadline: Tick(0),
             completed_at_tick: Tick(u64::MAX),
+            visible: false,
         }
     }
 }
@@ -156,7 +174,7 @@ pub struct EqsRequirements {
 #[derive(Debug)]
 pub struct EqsBuffers<'s> {
     /// Query slot storage (`requirements.slots`).
-    pub slots: &'s mut [EqsSlotState],
+    pub slots: &'s mut [EqsQuerySlot],
     /// Ranked Top-K finalist storage (`requirements.results`).
     pub results: &'s mut [EqsResult],
     /// Canonical `EqsQueryId ASC` active slot index table (`requirements.slots`).
@@ -167,7 +185,7 @@ pub struct EqsBuffers<'s> {
 #[derive(Debug)]
 pub struct EqsSnapshotBuffers<'s> {
     /// Query slot storage (`requirements.slots`).
-    pub slots: &'s mut [EqsSlotState],
+    pub slots: &'s mut [EqsQuerySlot],
     /// Ranked Top-K finalist storage (`requirements.results`).
     pub results: &'s mut [EqsResult],
 }
@@ -185,7 +203,7 @@ impl EqsRequirements {
         let results = max_queries
             .checked_mul(max_top_k)
             .ok_or(SpatialError::CapacityExceeded)?;
-        crate::buf::check_layout::<EqsSlotState>(max_queries)?;
+        crate::buf::check_layout::<EqsQuerySlot>(max_queries)?;
         crate::buf::check_layout::<u32>(max_queries)?;
         crate::buf::check_layout::<EqsResult>(results)?;
         Ok(Self {
@@ -199,13 +217,12 @@ impl EqsRequirements {
 #[derive(Debug)]
 pub struct EqsSnapshot<'s> {
     pub(crate) valid: bool,
-    pub(crate) capture_gen: u64,
     pub(crate) max_queries: usize,
     pub(crate) max_top_k: usize,
     pub(crate) next_query_id: u64,
     pub(crate) round_robin_after_id: u64,
     pub(crate) canonical_digest: [u8; 32],
-    pub(crate) slots: MutBuf<'s, EqsSlotState>,
+    pub(crate) slots: MutBuf<'s, EqsQuerySlot>,
     pub(crate) results: MutBuf<'s, EqsResult>,
 }
 
@@ -254,12 +271,11 @@ impl<'s> EqsSnapshot<'s> {
             return Err(SpatialError::CapacityExceeded);
         }
         let slots = &mut buffers.slots[..req.slots];
-        slots.fill(EqsSlotState::default());
+        slots.fill(EqsQuerySlot::default());
         let results = &mut buffers.results[..req.results];
         results.fill(EqsResult::default());
         Ok(Self {
             valid: false,
-            capture_gen: 0,
             max_queries,
             max_top_k,
             next_query_id: 1,
@@ -288,13 +304,12 @@ impl EqsSnapshot<'static> {
         let req = EqsRequirements::compute(max_queries, max_top_k)?;
         Ok(Self {
             valid: false,
-            capture_gen: 0,
             max_queries,
             max_top_k,
             next_query_id: 1,
             round_robin_after_id: 0,
             canonical_digest: [0; 32],
-            slots: MutBuf::owned_filled(req.slots, EqsSlotState::default()),
+            slots: MutBuf::owned_filled(req.slots, EqsQuerySlot::default()),
             results: MutBuf::owned_filled(req.results, EqsResult::default()),
         })
     }
@@ -302,12 +317,9 @@ impl EqsSnapshot<'static> {
 
 /// Validated restore token for [EqsPool] (ADR-0007).
 #[derive(Debug)]
-pub struct PreparedEqsRestore {
+pub struct PreparedEqsRestore<'a, 'snap> {
     instance_id: u64,
-    snapshot_digest: [u8; 32],
-    pub(crate) capture_gen: u64,
-    pub(crate) max_queries: usize,
-    pub(crate) max_top_k: usize,
+    slot: &'a EqsSnapshot<'snap>,
 }
 
 /// Bounded fixed-capacity pool of deterministic time-sliced environment queries.
@@ -318,7 +330,7 @@ pub struct EqsPool<'s> {
     max_top_k: usize,
     next_query_id: u64,
     round_robin_after_id: u64,
-    slots: MutBuf<'s, EqsSlotState>,
+    slots: MutBuf<'s, EqsQuerySlot>,
     results: MutBuf<'s, EqsResult>,
     /// Active slot indices maintained strictly sorted by `slots[idx].id ASC` (`O(active)` scans).
     active_order: MutBuf<'s, u32>,
@@ -335,7 +347,7 @@ impl EqsPool<'static> {
             max_top_k,
             next_query_id: 1,
             round_robin_after_id: 0,
-            slots: MutBuf::owned_filled(req.slots, EqsSlotState::default()),
+            slots: MutBuf::owned_filled(req.slots, EqsQuerySlot::default()),
             results: MutBuf::owned_filled(req.results, EqsResult::default()),
             active_order: MutBuf::owned_filled(req.slots, 0u32),
             instance_id: crate::next_instance_id(),
@@ -347,13 +359,12 @@ impl EqsPool<'static> {
     pub fn alloc_snapshot(&self) -> EqsSnapshot<'static> {
         EqsSnapshot {
             valid: false,
-            capture_gen: 0,
             max_queries: self.max_queries,
             max_top_k: self.max_top_k,
             next_query_id: 1,
             round_robin_after_id: 0,
             canonical_digest: [0; 32],
-            slots: MutBuf::owned_filled(self.max_queries, EqsSlotState::default()),
+            slots: MutBuf::owned_filled(self.max_queries, EqsQuerySlot::default()),
             results: MutBuf::owned_filled(self.results.len(), EqsResult::default()),
         }
     }
@@ -374,7 +385,7 @@ impl<'s> EqsPool<'s> {
             return Err(SpatialError::CapacityExceeded);
         }
         let slots = &mut buffers.slots[..req.slots];
-        slots.fill(EqsSlotState::default());
+        slots.fill(EqsQuerySlot::default());
         let results = &mut buffers.results[..req.results];
         results.fill(EqsResult::default());
         let active_order = &mut buffers.active_order[..req.slots];
@@ -392,11 +403,11 @@ impl<'s> EqsPool<'s> {
         })
     }
 
-    /// Submit a new sliced environment query bound to `source_revision` at `now`.
+    /// Submit a new sliced environment query bound to `source_stamp` at `now`.
     pub fn submit(
         &mut self,
         request: EqsRequest,
-        source_revision: FieldRevision,
+        source_stamp: SourceStamp,
         now: Tick,
     ) -> Result<EqsQueryId, SpatialError> {
         if request.top_k == 0
@@ -417,12 +428,13 @@ impl<'s> EqsPool<'s> {
             .checked_add(1)
             .ok_or(SpatialError::CapacityExceeded)?;
 
-        self.slots[slot_idx] = EqsSlotState {
+        self.slots[slot_idx] = EqsQuerySlot {
             active: true,
             id,
             agent: request.agent,
             status: EqsStatus::InProgress,
-            source_revision,
+            source_id: source_stamp.source_id,
+            source_revision: source_stamp.revision,
             cursor: 0,
             top_k_cap: request.top_k,
             top_k_len: 0,
@@ -430,6 +442,7 @@ impl<'s> EqsPool<'s> {
             restart_policy: request.restart_policy,
             deadline,
             completed_at_tick: Tick(u64::MAX),
+            visible: false,
         };
         // `id` is strictly greater than all existing active IDs -> O(1) append preserves ASC order!
         self.active_order[self.active_len] = slot_idx as u32;
@@ -478,50 +491,47 @@ impl<'s> EqsPool<'s> {
         Some(effective_status(&s, now, None))
     }
 
-    /// Inspect current status of `id` at `now` against the live `current_revision` of its source.
-    pub fn status_at_revision(
+    /// Inspect current status of `id` at `now` against the live `source_stamp` of its source.
+    pub fn status_at_stamp(
         &self,
         id: EqsQueryId,
         now: Tick,
-        current_revision: FieldRevision,
+        source_stamp: SourceStamp,
     ) -> Option<EqsStatus> {
         let slot_idx = self.find_active_slot(id)?;
         let s = self.slots[slot_idx];
-        Some(effective_status(&s, now, Some(current_revision)))
+        Some(effective_status(&s, now, Some(source_stamp)))
     }
 
     /// Read full query metadata for diagnostics or tests (`O(log active)`).
-    pub fn query_state(&self, id: EqsQueryId) -> Option<EqsSlotState> {
+    pub fn query_state(&self, id: EqsQueryId) -> Option<EqsQuerySlot> {
         let slot_idx = self.find_active_slot(id)?;
         Some(self.slots[slot_idx])
     }
 
-    /// Borrow ranked Top-K finalists ONLY if the query is `Ready`, strictly past F+1
-    /// (`now > completed_at_tick`), and not past its deadline (`now <= deadline`).
+    /// Read finalists by time alone. Use a source stamp for live revalidation.
     pub fn ready_results(&self, id: EqsQueryId, now: Tick) -> Option<&[EqsResult]> {
-        let slot_idx = self.find_active_slot(id)?;
-        let s = self.slots[slot_idx];
-        if effective_status(&s, now, None) != EqsStatus::Ready {
-            return None;
-        }
-        let base = slot_idx * self.max_top_k;
-        Some(&self.results[base..base + usize::from(s.top_k_len)])
+        let idx = self.find_active_slot(id)?;
+        (effective_status(&self.slots[idx], now, None) == EqsStatus::Ready)
+            .then(|| self.finalists(idx))
     }
 
-    /// Borrow ranked Top-K finalists ONLY if `Ready`, visible, unexpired, AND matching `current_revision`.
-    pub fn ready_results_for_revision(
+    /// Read finalists visible at the last successful step of this source, including
+    /// zero-budget steps. Step the source each tick for F+1 publication and expiry.
+    /// Use [Self::revalidate_best] to check a specific tick before committing.
+    pub fn ready_results_for_stamp(
         &self,
         id: EqsQueryId,
-        now: Tick,
-        current_revision: FieldRevision,
+        stamp: SourceStamp,
     ) -> Option<&[EqsResult]> {
-        let slot_idx = self.find_active_slot(id)?;
-        let s = self.slots[slot_idx];
-        if effective_status(&s, now, Some(current_revision)) != EqsStatus::Ready {
-            return None;
-        }
-        let base = slot_idx * self.max_top_k;
-        Some(&self.results[base..base + usize::from(s.top_k_len)])
+        let idx = self.find_active_slot(id)?;
+        let s = &self.slots[idx];
+        (s.visible && s.source_stamp() == stamp).then(|| self.finalists(idx))
+    }
+
+    fn finalists(&self, idx: usize) -> &[EqsResult] {
+        let base = idx * self.max_top_k;
+        &self.results[base..base + usize::from(self.slots[idx].top_k_len)]
     }
 
     /// Revalidate Top-K finalists of a visible, unexpired `Ready` query against live eligibility
@@ -530,14 +540,21 @@ impl<'s> EqsPool<'s> {
         &self,
         id: EqsQueryId,
         now: Tick,
-        current_revision: FieldRevision,
+        source_stamp: SourceStamp,
         mut is_still_valid: impl FnMut(TargetKey) -> bool,
     ) -> Option<EqsResult> {
-        let results = self.ready_results_for_revision(id, now, current_revision)?;
-        results.iter().copied().find(|r| is_still_valid(r.target))
+        let idx = self.find_active_slot(id)?;
+        if effective_status(&self.slots[idx], now, Some(source_stamp)) != EqsStatus::Ready {
+            return None;
+        }
+        self.finalists(idx)
+            .iter()
+            .copied()
+            .find(|r| is_still_valid(r.target))
     }
 
-    /// Step active queries in rotating query ID order under a fair deterministic budget.
+    /// Step only queries bound to this source, in rotating query ID order.
+    /// Call once per source each tick, even with zero budget, to process deadlines.
     ///
     /// 1. Mandatory deadline checks run FIRST even when `candidate_budget == 0`, pushing one
     ///    `ExtensionMandatoryItem` into `mandatory_wakes` per expired `InProgress` query (failing
@@ -558,13 +575,16 @@ impl<'s> EqsPool<'s> {
         mut score_candidate: impl FnMut(AgentId, TargetKey) -> Option<UtilityValue>,
         mandatory_wakes: &mut [ExtensionMandatoryItem],
     ) -> Result<(u32, usize), SpatialError> {
-        let (source_rev, candidates) = source.candidates();
+        let (source_stamp, candidates) = source.candidates();
 
         // Fail closed before mutating any slot if mandatory deadline wakes exceed output capacity.
         let mut expired_count = 0usize;
         for oi in 0..self.active_len {
             let s = &self.slots[self.active_order[oi] as usize];
-            if s.status == EqsStatus::InProgress && s.deadline.is_due(now) {
+            if s.source_id == source_stamp.source_id
+                && s.status == EqsStatus::InProgress
+                && s.deadline.is_due(now)
+            {
                 expired_count += 1;
             }
         }
@@ -579,12 +599,18 @@ impl<'s> EqsPool<'s> {
         for oi in 0..self.active_len {
             let slot_idx = self.active_order[oi] as usize;
             let s = &mut self.slots[slot_idx];
+            if s.source_id != source_stamp.source_id {
+                continue;
+            }
             match s.status {
                 EqsStatus::Ready => {
-                    if now.0 > s.deadline.0 || source_rev != s.source_revision {
+                    if now > s.deadline || source_stamp.revision != s.source_revision {
                         s.status = EqsStatus::Stale;
                         s.top_k_len = 0;
                         s.completed_at_tick = Tick(u64::MAX);
+                        s.visible = false;
+                    } else {
+                        s.visible = now > s.completed_at_tick;
                     }
                 }
                 EqsStatus::InProgress => {
@@ -598,14 +624,14 @@ impl<'s> EqsPool<'s> {
                         wakes_written += 1;
                         continue;
                     }
-                    if source_rev != s.source_revision {
+                    if source_stamp.revision != s.source_revision {
                         if !s.can_restart() {
                             s.status = EqsStatus::Stale;
                             s.top_k_len = 0;
                             continue;
                         }
                         s.restarts_used += 1;
-                        s.source_revision = source_rev;
+                        s.source_revision = source_stamp.revision;
                         s.cursor = 0;
                         s.top_k_len = 0;
                     }
@@ -634,7 +660,9 @@ impl<'s> EqsPool<'s> {
                         break;
                     }
                     let idx = self.active_order[pos] as usize;
-                    if self.slots[idx].status != EqsStatus::InProgress {
+                    if self.slots[idx].source_id != source_stamp.source_id
+                        || self.slots[idx].status != EqsStatus::InProgress
+                    {
                         continue;
                     }
                     let share = if round == 0 {
@@ -669,7 +697,7 @@ impl<'s> EqsPool<'s> {
     /// Convenience standalone restore (`prepare_restore` + `publish_restore`).
     pub fn restore(&mut self, slot: &EqsSnapshot<'_>) -> Result<(), SpatialError> {
         let prepared = self.prepare_restore(slot)?;
-        self.publish_restore(slot, prepared);
+        self.publish_restore(prepared);
         Ok(())
     }
 
@@ -678,7 +706,7 @@ impl<'s> EqsPool<'s> {
         if slot.slots.len() != self.max_queries || slot.results.len() != self.results.len() {
             return Err(SpatialError::CapacityExceeded);
         }
-        slot.slots.fill(EqsSlotState::default());
+        slot.slots.fill(EqsQuerySlot::default());
         slot.results.fill(EqsResult::default());
         for oi in 0..self.active_len {
             let src_idx = self.active_order[oi] as usize;
@@ -690,7 +718,6 @@ impl<'s> EqsPool<'s> {
             slot.results[dst_base..dst_base + klen]
                 .copy_from_slice(&self.results[src_base..src_base + klen]);
         }
-        slot.capture_gen = slot.capture_gen.wrapping_add(1).max(1);
         slot.max_queries = self.max_queries;
         slot.max_top_k = self.max_top_k;
         slot.next_query_id = self.next_query_id;
@@ -702,10 +729,10 @@ impl<'s> EqsPool<'s> {
 
     /// Validate phase of joint atomic restore (checks per-slot invariants, Top-K ordering,
     /// ID uniqueness, and canonical BLAKE3 digest integrity).
-    pub fn prepare_restore(
+    pub fn prepare_restore<'a, 'snap>(
         &self,
-        slot: &EqsSnapshot<'_>,
-    ) -> Result<PreparedEqsRestore, SpatialError> {
+        slot: &'a EqsSnapshot<'snap>,
+    ) -> Result<PreparedEqsRestore<'a, 'snap>, SpatialError> {
         if !slot.valid
             || slot.max_queries != self.max_queries
             || slot.max_top_k != self.max_top_k
@@ -761,30 +788,14 @@ impl<'s> EqsPool<'s> {
 
         Ok(PreparedEqsRestore {
             instance_id: self.instance_id,
-            snapshot_digest: slot.canonical_digest,
-            capture_gen: slot.capture_gen,
-            max_queries: slot.max_queries,
-            max_top_k: slot.max_top_k,
+            slot,
         })
     }
 
-    /// Infallible publish phase of joint atomic restore.
-    pub fn publish_restore(&mut self, slot: &EqsSnapshot<'_>, prepared: PreparedEqsRestore) {
-        assert!(slot.valid, "invalid EqsSnapshot");
+    /// Publish the validated snapshot. Panics if prepared for another instance.
+    pub fn publish_restore(&mut self, prepared: PreparedEqsRestore<'_, '_>) {
         assert_eq!(prepared.instance_id, self.instance_id, "foreign eqs token");
-        assert_eq!(
-            prepared.snapshot_digest, slot.canonical_digest,
-            "snapshot digest changed"
-        );
-        assert_eq!(prepared.max_queries, slot.max_queries);
-        assert_eq!(prepared.max_top_k, slot.max_top_k);
-        assert_eq!(
-            prepared.capture_gen, slot.capture_gen,
-            "EqsSnapshot mutated after prepare_restore"
-        );
-        assert_eq!(prepared.max_queries, self.max_queries);
-        assert_eq!(prepared.max_top_k, self.max_top_k);
-
+        let slot = prepared.slot;
         self.next_query_id = slot.next_query_id;
         self.round_robin_after_id = slot.round_robin_after_id;
         self.slots.copy_from_slice(&slot.slots[..self.max_queries]);
@@ -902,12 +913,11 @@ impl<'s> EqsPool<'s> {
 }
 
 #[inline]
-fn effective_status(
-    s: &EqsSlotState,
-    now: Tick,
-    current_revision: Option<FieldRevision>,
-) -> EqsStatus {
-    let changed = current_revision.is_some_and(|rev| rev != s.source_revision);
+fn effective_status(s: &EqsQuerySlot, now: Tick, source_stamp: Option<SourceStamp>) -> EqsStatus {
+    if source_stamp.is_some_and(|stamp| stamp.source_id != s.source_id) {
+        return EqsStatus::Stale;
+    }
+    let changed = source_stamp.is_some_and(|stamp| stamp.revision != s.source_revision);
     match s.status {
         EqsStatus::InProgress if s.deadline.is_due(now) || (changed && !s.can_restart()) => {
             EqsStatus::Stale
@@ -940,10 +950,11 @@ fn eqs_hasher(
     h
 }
 
-fn hash_slot(s: &EqsSlotState, results: &[EqsResult], h: &mut CanonicalHasher) {
+fn hash_slot(s: &EqsQuerySlot, results: &[EqsResult], h: &mut CanonicalHasher) {
     h.update(&s.id.0.to_le_bytes());
     h.update(&s.agent.0.to_le_bytes());
     h.update(&[s.status as u8]);
+    h.update(&s.source_id.0.to_le_bytes());
     h.update(&s.source_revision.0.to_le_bytes());
     h.update(&(s.cursor as u64).to_le_bytes());
     h.update(&s.top_k_cap.to_le_bytes());
@@ -961,6 +972,9 @@ fn hash_slot(s: &EqsSlotState, results: &[EqsResult], h: &mut CanonicalHasher) {
     h.update(&s.deadline.0.to_le_bytes());
     if matches!(s.status, EqsStatus::Ready | EqsStatus::Failed) {
         h.update(&s.completed_at_tick.0.to_le_bytes());
+    }
+    if s.status == EqsStatus::Ready {
+        h.update(&[u8::from(s.visible)]);
     }
 
     for r in &results[..usize::from(s.top_k_len)] {

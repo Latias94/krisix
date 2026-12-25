@@ -25,8 +25,8 @@ use crate::{
         TargetKey,
     },
     intent::{
-        ActionFeedback, EffectDelivery, EffectId, ExitReason, IntentEvent, IntentSlot, TaskStatus,
-        UnhandledCompletionPolicy,
+        ActionFeedback, EffectDelivery, EffectId, ExitReason, FeedbackKey, IntentEvent, IntentSlot,
+        TaskStatus, UnhandledCompletionPolicy,
     },
     quota::{ActionProposal, LeaseKey, LeaseRecord, StagedQuotaRequest, lease_key_for_proposal},
     scheduler::{
@@ -60,8 +60,29 @@ fn next_instance_id() -> Result<u64, KrisixError> {
     }
 }
 
-/// Maximum chained scope transitions staged for one agent in a single tick.
+/// Maximum chained zero-time `Always` scope transitions per trigger in a single tick.
 pub(crate) const MAX_STAGED_TRANSITIONS_PER_TICK: usize = 16;
+
+/// Sentinel index terminating an agent's intrusive staged-transition list.
+pub(crate) const NO_STAGED_TRANSITION: u32 = u32::MAX;
+
+/// Opaque Stage 1 staged-transition list node for caller-owned `#![no_std]` [KernelBuffers].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StagedTransitionNode {
+    pub(crate) tr_idx: u32,
+    pub(crate) activation: ActivationId,
+    pub(crate) next: u32,
+}
+
+impl Default for StagedTransitionNode {
+    fn default() -> Self {
+        Self {
+            tr_idx: u32::MAX,
+            activation: ActivationId(0),
+            next: NO_STAGED_TRANSITION,
+        }
+    }
+}
 
 /// Static capacity configuration for one [Kernel] instance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -160,6 +181,9 @@ pub struct KernelRequirements {
     pub lease_occupancy_scratch: usize,
     /// Staged trace merge buffer capacity.
     pub trace_scratch: usize,
+    /// Stage 1 intrusive staged-transition pool capacity sized to guarantee every legal mandatory
+    /// and conditional trigger fits without hitting a per-agent cap.
+    pub staged_transitions: usize,
     /// Snapshot requirements matching this kernel configuration.
     pub snapshot: SnapshotRequirements,
 }
@@ -206,6 +230,58 @@ impl KernelRequirements {
             )
             .ok_or(KrisixError::CapacityExceeded)?
             .max(16);
+        let staged_transitions = if brain.transitions().is_empty() {
+            1
+        } else {
+            let mut has_always = false;
+            let mut has_completion = false;
+            let mut has_event = false;
+            let mut has_cond = false;
+            for tr in brain.transitions() {
+                match tr.trigger {
+                    TransitionTrigger::Always => has_always = true,
+                    TransitionTrigger::OnCompletion { .. } => has_completion = true,
+                    TransitionTrigger::OnEvent(_) => has_event = true,
+                    TransitionTrigger::OnInputThreshold { .. }
+                    | TransitionTrigger::OnSlotEquals { .. } => has_cond = true,
+                }
+            }
+            let per_trigger = 1usize
+                + if has_always {
+                    MAX_STAGED_TRANSITIONS_PER_TICK
+                } else {
+                    0
+                };
+            let completion_triggers = if has_completion || has_always {
+                (config.mandatory.max_feedback as usize)
+                    .checked_add(max_due_deadlines)
+                    .ok_or(KrisixError::CapacityExceeded)?
+            } else {
+                0
+            };
+            let event_triggers = if has_event {
+                config.mandatory.max_events_and_invalidations as usize
+            } else {
+                0
+            };
+            let cond_triggers = if has_cond || has_always {
+                config.max_agents
+            } else {
+                0
+            };
+            let total_triggers = completion_triggers
+                .checked_add(event_triggers)
+                .and_then(|v| v.checked_add(cond_triggers))
+                .ok_or(KrisixError::CapacityExceeded)?;
+            let cap = total_triggers
+                .checked_mul(per_trigger)
+                .ok_or(KrisixError::CapacityExceeded)?
+                .max(1);
+            if cap >= u32::MAX as usize {
+                return Err(KrisixError::CapacityExceeded);
+            }
+            cap
+        };
         let snapshot = SnapshotRequirements::compute(
             brain,
             config.max_agents,
@@ -234,6 +310,7 @@ impl KernelRequirements {
             heap_walk_stack,
             lease_occupancy_scratch,
             trace_scratch,
+            staged_transitions,
             snapshot,
         };
         req.check_layouts()?;
@@ -281,7 +358,8 @@ impl KernelRequirements {
         array::<LocalWinner>(self.max_merged_proposals)?;
         array::<StagedQuotaRequest>(self.max_merged_proposals)?;
         array::<(LeaseKey, u32)>(self.lease_occupancy_scratch)?;
-        array::<(TraceEvent, u32)>(self.trace_scratch)
+        array::<(TraceEvent, u32)>(self.trace_scratch)?;
+        array::<StagedTransitionNode>(self.staged_transitions)
     }
 }
 
@@ -496,6 +574,9 @@ pub struct PreparedProposalVerdict {
     pub is_same_pair_renewal: bool,
     /// Bitmask of channels preempted on this agent if accepted.
     pub preempted_mask: u32,
+    /// Exact execution feedback key bound to this winner when `accepted == true` (the incumbent
+    /// key for same-pair renewals, or the pre-assigned key installed by [Kernel::publish_commit]).
+    pub feedback_key: Option<FeedbackKey>,
 }
 
 /// Validated, fully prepared Stage 3–5 commit payload ready for infallible Stage 5–6 publication.
@@ -573,9 +654,12 @@ pub struct StagedAgentOverride {
     exited_channel_mask: u32,
     /// Exit reason per exited channel (up to 32 channels).
     exit_reasons: [ExitReason; 32],
-    /// Staged `(transition_index, activation_id)` pairs whose `slot_writes` run on commit.
-    applied_transitions: [(u32, ActivationId); MAX_STAGED_TRANSITIONS_PER_TICK],
-    applied_transition_len: u8,
+    /// Intrusive linked list head into `Kernel::staged_transitions` (`NO_STAGED_TRANSITION` if empty).
+    first_transition: u32,
+    /// Intrusive linked list tail into `Kernel::staged_transitions` (`NO_STAGED_TRANSITION` if empty).
+    last_transition: u32,
+    /// Number of staged transitions whose `slot_writes` run on commit.
+    applied_transition_len: u32,
 }
 
 impl Default for StagedAgentOverride {
@@ -589,7 +673,8 @@ impl Default for StagedAgentOverride {
             new_activation: ActivationId(0),
             exited_channel_mask: 0,
             exit_reasons: [ExitReason::Invalidated; 32],
-            applied_transitions: [(u32::MAX, ActivationId(0)); MAX_STAGED_TRANSITIONS_PER_TICK],
+            first_transition: NO_STAGED_TRANSITION,
+            last_transition: NO_STAGED_TRANSITION,
             applied_transition_len: 0,
         }
     }
@@ -614,6 +699,7 @@ impl LocalWinner {
             accepted: self.accepted(),
             is_same_pair_renewal: self.is_same_pair_renewal,
             preempted_mask: self.preempted_mask,
+            feedback_key: self.assigned_feedback_key,
         }
     }
 
@@ -638,6 +724,8 @@ pub struct LocalWinner {
     assigned_lease_id: u64,
     /// Assigned absolute lease expiry tick.
     assigned_lease_expires: Tick,
+    /// Pre-assigned execution feedback key for accepted winners (populated in `prepare_commit`).
+    assigned_feedback_key: Option<FeedbackKey>,
 }
 
 /// Borrowed mutable slice bundle for constructing a zero-allocation `#![no_std]` [Kernel].
@@ -719,6 +807,8 @@ pub struct KernelBuffers<'s> {
     pub prepare_lease_released_gen: &'s mut [u64],
     /// Staged trace merge scratch (`>= trace_scratch`).
     pub trace_scratch: &'s mut [(TraceEvent, u32)],
+    /// Stage 1 staged-transition pool (`>= staged_transitions`).
+    pub staged_transitions: &'s mut [StagedTransitionNode],
 }
 
 /// Deterministic game AI decision microkernel (M1).
@@ -789,6 +879,8 @@ pub struct Kernel<'b, 's> {
     committed_slots_len: usize,
 
     staged_overrides: MutBuf<'s, StagedAgentOverride>,
+    staged_transitions: MutBuf<'s, StagedTransitionNode>,
+    staged_transitions_len: usize,
     work_list: MutBuf<'s, WorkItem>,
     optional_candidates: MutBuf<'s, (u64, AgentId, AgentIdx)>,
     due_exec_scratch: MutBuf<'s, DeadlineEntry>,
@@ -916,6 +1008,11 @@ impl<'b> Kernel<'b, 'static> {
             committed_slots: MutBuf::owned_filled(req.channel_slots, default_slot),
             committed_slots_len: 0,
             staged_overrides: MutBuf::owned_filled(req.max_agents, StagedAgentOverride::default()),
+            staged_transitions: MutBuf::owned_filled(
+                req.staged_transitions,
+                StagedTransitionNode::default(),
+            ),
+            staged_transitions_len: 0,
             work_list: MutBuf::owned_filled(req.max_agents, WorkItem::default()),
             optional_candidates: MutBuf::owned_filled(
                 req.max_agents,
@@ -1230,6 +1327,7 @@ impl<'b, 's> Kernel<'b, 's> {
             || buffers.stage1_lease_released_gen.len() < req.max_leases
             || buffers.prepare_lease_released_gen.len() < req.max_leases
             || buffers.trace_scratch.len() < req.trace_scratch
+            || buffers.staged_transitions.len() < req.staged_transitions
         {
             return Err(KrisixError::CapacityExceeded);
         }
@@ -1328,6 +1426,10 @@ impl<'b, 's> Kernel<'b, 's> {
             committed_slots: MutBuf::borrowed(&mut buffers.committed_slots[..req.channel_slots]),
             committed_slots_len: 0,
             staged_overrides: MutBuf::borrowed(staged_overrides),
+            staged_transitions: MutBuf::borrowed(
+                &mut buffers.staged_transitions[..req.staged_transitions],
+            ),
+            staged_transitions_len: 0,
             work_list: MutBuf::borrowed(&mut buffers.work_list[..req.max_agents]),
             optional_candidates: MutBuf::borrowed(
                 &mut buffers.optional_candidates[..req.max_agents],

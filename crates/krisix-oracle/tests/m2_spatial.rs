@@ -20,10 +20,11 @@ use krisix_oracle::{
     m2_ref::{RefCell, RefGraph, RefGrid, RefGridConfig, RefPortal, ref_eqs_top_k},
 };
 use krisix_spatial::{
-    CandidateSource, EqsStatus, FieldLayoutSkew, FieldRevision, SpatialError, UpdatePolicy,
+    CandidateSource, EqsStatus, FieldLayoutSkew, FieldRevision, FieldSourceId, SourceStamp,
+    SpatialError, UpdatePolicy,
     eqs::{
-        EqsBuffers, EqsPool, EqsRequest, EqsRequirements, EqsRestartPolicy, EqsResult,
-        EqsSlotState, EqsSnapshot, EqsSnapshotBuffers,
+        EqsBuffers, EqsPool, EqsQuerySlot, EqsRequest, EqsRequirements, EqsRestartPolicy,
+        EqsResult, EqsSnapshot, EqsSnapshotBuffers,
     },
     graph::{GraphBuffers, GraphConfig, GraphSnapshot, GraphSnapshotBuffers, TacticalGraphField},
     grid::{
@@ -551,7 +552,7 @@ fn tile_cow_snapshot_avoids_copying_cold_tiles_and_recycles_cleanly() {
     assert_ne!(g.canonical_digest(), digest_before);
 
     let prep = g.prepare_restore(&snap).unwrap();
-    g.publish_restore(&snap, prep);
+    g.publish_restore(prep);
     assert_eq!(g.canonical_digest(), digest_before);
     assert_eq!(g.sample(0, hot_cell).unwrap().value, UtilityValue::ZERO);
     assert_eq!(
@@ -678,18 +679,27 @@ fn tactical_graph_matches_independent_reference_and_rolls_back() {
     }
 
     let prep = graph.prepare_restore(&snap).unwrap();
-    graph.publish_restore(&snap, prep);
+    graph.publish_restore(prep);
     assert_eq!(graph.canonical_digest(), d0);
 }
 
+const TEST_SOURCE: FieldSourceId = FieldSourceId(0x511C_E001);
+
+const fn test_stamp(rev: u64) -> SourceStamp {
+    SourceStamp {
+        source_id: TEST_SOURCE,
+        revision: FieldRevision(rev),
+    }
+}
+
 struct SliceSource<'a> {
-    rev: FieldRevision,
+    stamp: SourceStamp,
     items: &'a [TargetKey],
 }
 
 impl CandidateSource for SliceSource<'_> {
-    fn candidates(&self) -> (FieldRevision, &[TargetKey]) {
-        (self.rev, self.items)
+    fn candidates(&self) -> (SourceStamp, &[TargetKey]) {
+        (self.stamp, self.items)
     }
 }
 
@@ -715,7 +725,7 @@ fn eqs_sliced_matches_exhaustive_reference_and_enforces_f_plus_one() {
     for budget in [1u32, 2, 3, 7, 13, 100] {
         let mut pool = EqsPool::new_owned(4, 5).unwrap();
         let src = SliceSource {
-            rev: FieldRevision(4),
+            stamp: test_stamp(4),
             items: &candidates,
         };
         let qid = pool
@@ -726,7 +736,7 @@ fn eqs_sliced_matches_exhaustive_reference_and_enforces_f_plus_one() {
                     restart_policy: EqsRestartPolicy::FailOnChange,
                     timeout: TickDelta(60),
                 },
-                src.rev,
+                src.stamp,
                 Tick(0),
             )
             .unwrap();
@@ -772,7 +782,7 @@ fn eqs_revision_churn_preserves_deadline_and_terminates_stale() {
                 restart_policy: EqsRestartPolicy::RestartOnChange { max_restarts: 2 },
                 timeout: TickDelta(10),
             },
-            FieldRevision(0),
+            test_stamp(0),
             Tick(0),
         )
         .unwrap();
@@ -784,7 +794,7 @@ fn eqs_revision_churn_preserves_deadline_and_terminates_stale() {
                 restart_policy: EqsRestartPolicy::FailOnChange,
                 timeout: TickDelta(10),
             },
-            FieldRevision(0),
+            test_stamp(0),
             Tick(0),
         )
         .unwrap();
@@ -799,12 +809,12 @@ fn eqs_revision_churn_preserves_deadline_and_terminates_stale() {
             let id = if step == 1 { q_fail } else { q_restart };
             assert_eq!(pool.status_at(id, Tick(step)), Some(EqsStatus::InProgress));
             assert_eq!(
-                pool.status_at_revision(id, Tick(step), FieldRevision(step)),
+                pool.status_at_stamp(id, Tick(step), test_stamp(step)),
                 Some(EqsStatus::Stale)
             );
         }
         let src = SliceSource {
-            rev: FieldRevision(step),
+            stamp: test_stamp(step),
             items: &candidates,
         };
         let _ = pool
@@ -844,7 +854,7 @@ fn eqs_mandatory_deadline_wakes_at_zero_budget_and_fails_closed() {
     let _guard = DeterministicFpGuard::enter();
     let candidates = [TargetKey::Slot(SlotId(1)), TargetKey::Slot(SlotId(2))];
     let src = SliceSource {
-        rev: FieldRevision(0),
+        stamp: test_stamp(0),
         items: &candidates,
     };
     let mut pool = EqsPool::new_owned(4, 2).unwrap();
@@ -856,7 +866,7 @@ fn eqs_mandatory_deadline_wakes_at_zero_budget_and_fails_closed() {
                 restart_policy: EqsRestartPolicy::FailOnChange,
                 timeout: TickDelta(3),
             },
-            src.rev,
+            src.stamp,
             Tick(0),
         )
         .unwrap();
@@ -868,7 +878,7 @@ fn eqs_mandatory_deadline_wakes_at_zero_budget_and_fails_closed() {
                 restart_policy: EqsRestartPolicy::FailOnChange,
                 timeout: TickDelta(3),
             },
-            src.rev,
+            src.stamp,
             Tick(0),
         )
         .unwrap();
@@ -949,7 +959,7 @@ fn eqs_revalidation_and_cover_reservation_reject_stale_and_enforce_exclusivity()
         TargetKey::Slot(SlotId(12)),
     ];
     let src = SliceSource {
-        rev: FieldRevision(1),
+        stamp: test_stamp(1),
         items: &candidates,
     };
     let q_a = eqs
@@ -960,7 +970,7 @@ fn eqs_revalidation_and_cover_reservation_reject_stale_and_enforce_exclusivity()
                 restart_policy: EqsRestartPolicy::FailOnChange,
                 timeout: TickDelta(5),
             },
-            src.rev,
+            src.stamp,
             Tick(0),
         )
         .unwrap();
@@ -972,7 +982,7 @@ fn eqs_revalidation_and_cover_reservation_reject_stale_and_enforce_exclusivity()
                 restart_policy: EqsRestartPolicy::FailOnChange,
                 timeout: TickDelta(5),
             },
-            src.rev,
+            src.stamp,
             Tick(0),
         )
         .unwrap();
@@ -984,7 +994,7 @@ fn eqs_revalidation_and_cover_reservation_reject_stale_and_enforce_exclusivity()
                 restart_policy: EqsRestartPolicy::FailOnChange,
                 timeout: TickDelta(1),
             },
-            FieldRevision(0),
+            test_stamp(0),
             Tick(0),
         )
         .unwrap();
@@ -1014,7 +1024,7 @@ fn eqs_revalidation_and_cover_reservation_reject_stale_and_enforce_exclusivity()
             &eqs,
             q_a,
             Tick(0),
-            src.rev,
+            src.stamp,
             AgentId(1),
             action_def,
             |_| false,
@@ -1030,7 +1040,7 @@ fn eqs_revalidation_and_cover_reservation_reject_stale_and_enforce_exclusivity()
             &eqs,
             q_a,
             Tick(1),
-            src.rev,
+            src.stamp,
             AgentId(2),
             action_def,
             |_| false,
@@ -1039,13 +1049,13 @@ fn eqs_revalidation_and_cover_reservation_reject_stale_and_enforce_exclusivity()
         Err(SpatialError::InvalidField)
     );
 
-    // P0-7: Superseded FieldRevision or past-deadline Ready query NEVER grants a reservation!
+    // P0-7: Superseded SourceStamp or past-deadline Ready query NEVER grants a reservation!
     assert!(
         propose_reservation_from_eqs(
             &eqs,
             q_a,
             Tick(1),
-            FieldRevision(2),
+            test_stamp(2),
             AgentId(1),
             action_def,
             |_| false,
@@ -1059,7 +1069,7 @@ fn eqs_revalidation_and_cover_reservation_reject_stale_and_enforce_exclusivity()
             &eqs,
             q_a,
             Tick(6), // deadline = Tick(5) -> expired!
-            src.rev,
+            src.stamp,
             AgentId(1),
             action_def,
             |_| false,
@@ -1075,7 +1085,7 @@ fn eqs_revalidation_and_cover_reservation_reject_stale_and_enforce_exclusivity()
             &eqs,
             q_stale,
             Tick(1),
-            src.rev,
+            src.stamp,
             AgentId(3),
             action_def,
             |_| false,
@@ -1090,7 +1100,7 @@ fn eqs_revalidation_and_cover_reservation_reject_stale_and_enforce_exclusivity()
         &eqs,
         q_a,
         Tick(1),
-        src.rev,
+        src.stamp,
         AgentId(1),
         action_def,
         |_| false,
@@ -1104,7 +1114,7 @@ fn eqs_revalidation_and_cover_reservation_reject_stale_and_enforce_exclusivity()
         &eqs,
         q_b,
         Tick(1),
-        src.rev,
+        src.stamp,
         AgentId(2),
         action_def,
         |_| false,
@@ -1228,7 +1238,7 @@ fn joint_core_plus_spatial_transaction_failure_injection_and_rollback_chaos() {
                 restart_policy: EqsRestartPolicy::RestartOnChange { max_restarts: 2 },
                 timeout: TickDelta(4),
             },
-            grid.revision(),
+            grid.source_stamp(),
             Tick(0),
         )
         .unwrap();
@@ -1248,9 +1258,9 @@ fn joint_core_plus_spatial_transaction_failure_injection_and_rollback_chaos() {
         let pk = kernel.prepare_restore(&k_snaps[0]).map_err(|_| "core")?;
         let pg = grid.prepare_restore(&bad_g).map_err(|_| "grid")?;
         let pe = eqs.prepare_restore(&e_snaps[0]).map_err(|_| "eqs")?;
-        kernel.publish_restore(&k_snaps[0], pk);
-        grid.publish_restore(&bad_g, pg);
-        eqs.publish_restore(&e_snaps[0], pe);
+        kernel.publish_restore(pk);
+        grid.publish_restore(pg);
+        eqs.publish_restore(pe);
         Ok(())
     })();
     assert_eq!(joint_res, Err("grid"));
@@ -1267,9 +1277,9 @@ fn joint_core_plus_spatial_transaction_failure_injection_and_rollback_chaos() {
     let pk = kernel.prepare_restore(&k_snaps[0]).unwrap();
     let pg = grid.prepare_restore(&g_snaps[0]).unwrap();
     let pe = eqs.prepare_restore(&e_snaps[0]).unwrap();
-    kernel.publish_restore(&k_snaps[0], pk);
-    grid.publish_restore(&g_snaps[0], pg);
-    eqs.publish_restore(&e_snaps[0], pe);
+    kernel.publish_restore(pk);
+    grid.publish_restore(pg);
+    eqs.publish_restore(pe);
     assert_eq!(
         (
             kernel.canonical_digest(),
@@ -1313,7 +1323,7 @@ fn joint_core_plus_spatial_transaction_failure_injection_and_rollback_chaos() {
         let _ = grid.step_slice(Tick(cur_tick), 25, SimdMode::Auto).unwrap();
 
         let src = SliceSource {
-            rev: grid.revision(),
+            stamp: grid.source_stamp(),
             items: &cover_targets,
         };
         let a_idx = (step as usize) % 6;
@@ -1326,7 +1336,7 @@ fn joint_core_plus_spatial_transaction_failure_injection_and_rollback_chaos() {
                         restart_policy: EqsRestartPolicy::RestartOnChange { max_restarts: 2 },
                         timeout: TickDelta(4),
                     },
-                    grid.revision(),
+                    grid.source_stamp(),
                     Tick(cur_tick),
                 )
                 .unwrap();
@@ -1358,7 +1368,7 @@ fn joint_core_plus_spatial_transaction_failure_injection_and_rollback_chaos() {
                     &eqs,
                     qid,
                     Tick(cur_tick),
-                    grid.revision(),
+                    grid.source_stamp(),
                     AgentId(i as u64 + 1),
                     action_def,
                     |_| false,
@@ -1370,7 +1380,7 @@ fn joint_core_plus_spatial_transaction_failure_injection_and_rollback_chaos() {
                     assert!(eqs.release(qid));
                     *qopt = None;
                 } else if matches!(
-                    eqs.status_at_revision(qid, Tick(cur_tick), grid.revision()),
+                    eqs.status_at_stamp(qid, Tick(cur_tick), grid.source_stamp()),
                     Some(EqsStatus::Stale | EqsStatus::Failed | EqsStatus::Ready)
                 ) {
                     assert!(eqs.release(qid));
@@ -1408,9 +1418,9 @@ fn joint_core_plus_spatial_transaction_failure_injection_and_rollback_chaos() {
             let rpk = kernel.prepare_restore(&k_snaps[rslot]).unwrap();
             let rpg = grid.prepare_restore(&g_snaps[rslot]).unwrap();
             let rpe = eqs.prepare_restore(&e_snaps[rslot]).unwrap();
-            kernel.publish_restore(&k_snaps[rslot], rpk);
-            grid.publish_restore(&g_snaps[rslot], rpg);
-            eqs.publish_restore(&e_snaps[rslot], rpe);
+            kernel.publish_restore(rpk);
+            grid.publish_restore(rpg);
+            eqs.publish_restore(rpe);
             assert_eq!(
                 (
                     kernel.canonical_digest(),
@@ -1580,10 +1590,10 @@ fn no_std_from_buffers_matches_owned_bit_exact_even_with_dirty_memory() {
     .unwrap();
     b_graph.capture(&mut b_gsnap).unwrap();
     let gp = b_graph.prepare_restore(&b_gsnap).unwrap();
-    b_graph.publish_restore(&b_gsnap, gp);
+    b_graph.publish_restore(gp);
 
     let ereq = EqsRequirements::compute(2, 3).unwrap();
-    let mut eslots = vec![EqsSlotState::default(); ereq.slots + 1];
+    let mut eslots = vec![EqsQuerySlot::default(); ereq.slots + 1];
     let mut eres = vec![EqsResult::default(); ereq.results + 1];
     let mut eord = vec![99u32; ereq.slots + 1];
     let mut b_eqs = EqsPool::from_buffers(
@@ -1598,7 +1608,7 @@ fn no_std_from_buffers_matches_owned_bit_exact_even_with_dirty_memory() {
     .unwrap();
     let o_eqs = EqsPool::new_owned(2, 3).unwrap();
     assert_eq!(b_eqs.canonical_digest(), o_eqs.canonical_digest());
-    let mut s_eslots = vec![EqsSlotState::default(); ereq.slots];
+    let mut s_eslots = vec![EqsQuerySlot::default(); ereq.slots];
     let mut s_eres = vec![EqsResult::default(); ereq.results];
     let mut b_esnap = EqsSnapshot::from_buffers(
         2,
@@ -1611,7 +1621,7 @@ fn no_std_from_buffers_matches_owned_bit_exact_even_with_dirty_memory() {
     .unwrap();
     b_eqs.capture(&mut b_esnap).unwrap();
     let ep = b_eqs.prepare_restore(&b_esnap).unwrap();
-    b_eqs.publish_restore(&b_esnap, ep);
+    b_eqs.publish_restore(ep);
 }
 
 // ===== M2 ADVERSARIAL AUDIT REGRESSION LOCKS (P0-1..P1-6) =====
@@ -1911,7 +1921,7 @@ fn audit_lock_eqs_policy_digest_dedup_and_fair_budget_prevent_hol_starvation() {
                 restart_policy: EqsRestartPolicy::FailOnChange,
                 timeout: TickDelta(5),
             },
-            FieldRevision(0),
+            test_stamp(0),
             Tick(0),
         )
         .unwrap();
@@ -1923,7 +1933,7 @@ fn audit_lock_eqs_policy_digest_dedup_and_fair_budget_prevent_hol_starvation() {
                 restart_policy: EqsRestartPolicy::RestartOnChange { max_restarts: 2 },
                 timeout: TickDelta(5),
             },
-            FieldRevision(0),
+            test_stamp(0),
             Tick(0),
         )
         .unwrap();
@@ -1936,7 +1946,7 @@ fn audit_lock_eqs_policy_digest_dedup_and_fair_budget_prevent_hol_starvation() {
         TargetKey::Slot(SlotId(6)),
     ];
     let src_dup = SliceSource {
-        rev: FieldRevision(0),
+        stamp: test_stamp(0),
         items: &dup_cands,
     };
     let mut wakes = [ExtensionMandatoryItem {
@@ -1952,7 +1962,7 @@ fn audit_lock_eqs_policy_digest_dedup_and_fair_budget_prevent_hol_starvation() {
                 restart_policy: EqsRestartPolicy::FailOnChange,
                 timeout: TickDelta(5),
             },
-            FieldRevision(0),
+            test_stamp(0),
             Tick(0),
         )
         .unwrap();
@@ -1984,7 +1994,7 @@ fn audit_lock_eqs_policy_digest_dedup_and_fair_budget_prevent_hol_starvation() {
     // P1-5: Fair budget sharing prevents lowest-ID query from starving higher-ID queries!
     let many_cands: Vec<TargetKey> = (1..=20).map(|i| TargetKey::Slot(SlotId(i))).collect();
     let src_many = SliceSource {
-        rev: FieldRevision(0),
+        stamp: test_stamp(0),
         items: &many_cands,
     };
     let mut fair_pool = EqsPool::new_owned(4, 2).unwrap();
@@ -1996,7 +2006,7 @@ fn audit_lock_eqs_policy_digest_dedup_and_fair_budget_prevent_hol_starvation() {
                 restart_policy: EqsRestartPolicy::FailOnChange,
                 timeout: TickDelta(20),
             },
-            FieldRevision(0),
+            test_stamp(0),
             Tick(0),
         )
         .unwrap();
@@ -2008,7 +2018,7 @@ fn audit_lock_eqs_policy_digest_dedup_and_fair_budget_prevent_hol_starvation() {
                 restart_policy: EqsRestartPolicy::FailOnChange,
                 timeout: TickDelta(20),
             },
-            FieldRevision(0),
+            test_stamp(0),
             Tick(0),
         )
         .unwrap();
@@ -2149,7 +2159,7 @@ fn reference_neumann_rounding_and_rebase_by_a_full_wasm_address_space() {
 }
 
 #[test]
-fn graph_reference_canonicalizes_each_edge_before_the_next_slice() {
+fn graph_f64_accumulation_avoids_subnormal_underflow_and_premature_saturation() {
     let _guard = DeterministicFpGuard::enter();
     let nodes = [
         TargetKey::Entity(1),
@@ -2157,8 +2167,8 @@ fn graph_reference_canonicalizes_each_edge_before_the_next_slice() {
         TargetKey::Entity(3),
     ];
     for (weight, value, decay, expected) in [
-        (0.5, f32::MIN_POSITIVE, 0.0, 0.0),
-        (1.0, f32::MAX, 0.5, f32::MAX * 0.25),
+        (0.5, f32::MIN_POSITIVE, 0.0, f32::MIN_POSITIVE),
+        (1.0, f32::MAX, 0.5, f32::MAX * 0.5),
     ] {
         let cfg = GraphConfig {
             layers: 1,
