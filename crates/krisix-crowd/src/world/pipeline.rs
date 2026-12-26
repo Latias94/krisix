@@ -262,7 +262,8 @@ impl<W: CrowdWorldView + ?Sized> Worker<'_, '_, '_, W> {
             let axes = action.considerations.slice(spec.considerations).unwrap();
             let mut acc = s.splat_f32(1.0);
             for c in axes {
-                let mut raw = [f32::NAN; LANES];
+                let mut raw = [0.0; LANES];
+                raw[..n].fill(f32::NAN);
                 self.view
                     .read_unit_input_batch(&ids[..n], group, c.input, &mut raw[..n])?;
                 let (valid, x) = iaus::validate_and_canonicalize_batch_simd(s, s.load_f32s(&raw));
@@ -391,9 +392,16 @@ impl CrowdWorld<'_> {
             None => Tick(0),
         };
         let cooldown = match page.active_actions[i] {
-            Some(id) => tick
-                .checked_add(self.config.action(id).unwrap().cooldown_ticks)
-                .ok_or(InvalidState)?,
+            Some(id) => {
+                let exit_cd = tick
+                    .checked_add(self.config.action(id).unwrap().cooldown_ticks)
+                    .ok_or(InvalidState)?;
+                if exit_cd > page.cooldown_until[i] {
+                    exit_cd
+                } else {
+                    page.cooldown_until[i]
+                }
+            }
             None => page.cooldown_until[i],
         };
         Ok((commit, cooldown))
@@ -465,6 +473,7 @@ impl CrowdWorld<'_> {
     ) -> CrowdCommitReport {
         assert!(self.valid_plan(&prepared.plan));
         assert_eq!(self.pool_epoch, prepared.pool_epoch);
+        assert!(batches.len() <= WORKERS);
         let mut runs = [0; WORKERS];
         for (i, b) in batches.iter().enumerate() {
             assert_eq!(b.completed, Some(prepared.plan));
