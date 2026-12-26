@@ -16,6 +16,7 @@ pub(crate) fn canonicalize_nonnegative_f32(value: f32) -> f32 {
     }
 }
 
+#[inline]
 fn validate(value: f32, upper: f32) -> Result<f32, KrisixError> {
     if !(0.0..=upper).contains(&value) {
         return Err(KrisixError::InvalidInput);
@@ -40,6 +41,7 @@ impl NormalizedScore {
     pub const ONE: Self = Self(1.0);
 
     /// Reject out-of-range inputs before canonicalizing signed zero and subnormals.
+    #[inline]
     pub fn try_new(value: f32) -> Result<Self, KrisixError> {
         validate(value, 1.0).map(Self)
     }
@@ -117,6 +119,7 @@ impl UtilityValue {
     pub const MAX: Self = Self(f32::MAX);
 
     /// Reject negative and nonfinite inputs before canonicalization.
+    #[inline]
     pub fn try_new(value: f32) -> Result<Self, KrisixError> {
         validate(value, f32::MAX).map(Self)
     }

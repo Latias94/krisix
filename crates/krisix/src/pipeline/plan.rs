@@ -31,6 +31,7 @@ impl<'b, 's> Kernel<'b, 's> {
         self.planned_tick = None;
         self.staged_next_activation_id = self.next_activation_id;
         self.staged_work_len = 0;
+        self.staged_exited_channels_count = 0;
         self.staged_stale_feedback = 0;
         self.staged_transitions_len = 0;
 
@@ -467,21 +468,55 @@ impl<'b, 's> Kernel<'b, 's> {
         out.range_start = range.start;
         out.range_end = range.end;
 
-        struct RunBatchKernel<'k, 'brain, 's, 'w, 'o, 'ob, W: WorldView + ?Sized> {
+        let level = SimdLevel::resolve(simd_mode);
+        let work = &self.work_list[range];
+        match scoring_mode {
+            ScoringMode::Pruned => self.run_batch_mode::<true, W>(plan, work, world, level, out)?,
+            ScoringMode::Exhaustive => {
+                self.run_batch_mode::<false, W>(plan, work, world, level, out)?
+            }
+        }
+        out.completed = true;
+        Ok(())
+    }
+
+    /// Outlined per-`ScoringMode` dispatch keeps `Pruned` and `Exhaustive` in separate compact
+    /// machine-code functions so non-LTO host crates never suffer combined-frame register spills.
+    #[inline(never)]
+    fn run_batch_mode<const PRUNED: bool, W: WorldView + ?Sized>(
+        &self,
+        plan: &TickPlan,
+        work: &[WorkItem],
+        world: &W,
+        level: SimdLevel,
+        out: &mut BatchOutput<'_>,
+    ) -> Result<(), KrisixError> {
+        struct RunBatchKernel<
+            'k,
+            'brain,
+            's,
+            'w,
+            'o,
+            'ob,
+            const PRUNED: bool,
+            W: WorldView + ?Sized,
+        > {
             kernel: &'k Kernel<'brain, 's>,
             plan: &'k TickPlan,
             work: &'k [WorkItem],
             world: &'w W,
-            scoring_mode: ScoringMode,
             out: &'o mut BatchOutput<'ob>,
         }
 
-        impl<W: WorldView + ?Sized> SimdDispatch for RunBatchKernel<'_, '_, '_, '_, '_, '_, W> {
+        impl<const PRUNED: bool, W: WorldView + ?Sized> SimdDispatch
+            for RunBatchKernel<'_, '_, '_, '_, '_, '_, PRUNED, W>
+        {
             type Output = Result<(), KrisixError>;
 
             #[inline(always)]
             fn call<S: Simd>(self, s: S) -> Self::Output {
                 let mut target_scratch = [TargetKey::None; 64];
+                let mut agent_y_cache = [0.0_f32; 16];
                 let kernel = self.kernel;
                 let plan = self.plan;
                 let num_ch = kernel.brain.num_channels();
@@ -540,10 +575,13 @@ impl<'b, 's> Kernel<'b, 's> {
                             if plan.tick < agent_cooldowns[usize::from(aid.0)] {
                                 return false;
                             }
+                            if exited_mask == 0 {
+                                return true;
+                            }
                             !kernel.exited_with_cooldown(dense, exited_mask, aid)
                         };
 
-                        let winner = score_channel_actions_with_simd(
+                        let winner = score_channel_actions_with_simd::<PRUNED, _, _>(
                             s,
                             kernel.brain,
                             scope_actions,
@@ -553,8 +591,8 @@ impl<'b, 's> Kernel<'b, 's> {
                             incumbent,
                             commit_lock,
                             self.world,
-                            self.scoring_mode,
                             &mut target_scratch,
+                            &mut agent_y_cache,
                         )?;
 
                         if let Some(cand) = winner {
@@ -585,18 +623,15 @@ impl<'b, 's> Kernel<'b, 's> {
         }
 
         dispatch_simd(
-            SimdLevel::resolve(simd_mode),
-            RunBatchKernel {
+            level,
+            RunBatchKernel::<PRUNED, _> {
                 kernel: self,
                 plan,
-                work: &self.work_list[range],
+                work,
                 world,
-                scoring_mode,
                 out,
             },
-        )?;
-        out.completed = true;
-        Ok(())
+        )
     }
 
     pub(super) fn exited_with_cooldown(
@@ -664,6 +699,7 @@ impl<'b, 's> Kernel<'b, 's> {
         if (ov.exited_channel_mask & bit) == 0 {
             ov.exited_channel_mask |= bit;
             ov.exit_reasons[usize::from(ch.0)] = reason;
+            self.staged_exited_channels_count += 1;
         }
     }
 

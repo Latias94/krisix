@@ -583,6 +583,9 @@ impl<'b, 's> Kernel<'b, 's> {
     // Stage 4 no longer needs its occupancy table. Reuse it to group outcomes
     // by pool, including denied proposals superseded on their own channel.
     fn update_waiting_ages(&mut self, dense: usize, range: Range<usize>) {
+        if self.brain.quota_pools().is_empty() {
+            return;
+        }
         const GRANT: u32 = 1;
         const DENIAL: u32 = 2;
         let mut len = 0;

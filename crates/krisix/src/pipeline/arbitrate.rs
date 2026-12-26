@@ -135,10 +135,28 @@ impl<'b, 's> Kernel<'b, 's> {
         }
 
         // Strict canonical sort independent of worker count, split boundaries, or completion order.
+        // When worker batches arrive in ascending `AgentId` order (the steady-state common path),
+        // sort only each agent's tiny slice instead of running a global `O(N log N)` sort.
         let proposals = &mut self.merged_proposals[..merged_len];
-        if !proposals
-            .is_sorted_by(|a, b| a.agent.cmp(&b.agent).then_with(|| b.cmp_local(a)).is_le())
-        {
+        if proposals.is_sorted_by_key(|p| p.agent) {
+            let mut start = 0usize;
+            while start < merged_len {
+                let agent = proposals[start].agent;
+                let mut end = start + 1;
+                while end < merged_len && proposals[end].agent == agent {
+                    end += 1;
+                }
+                let slice = &mut proposals[start..end];
+                if slice.len() == 2 {
+                    if slice[1].cmp_local(&slice[0]) == core::cmp::Ordering::Greater {
+                        slice.swap(0, 1);
+                    }
+                } else if slice.len() > 2 && !slice.is_sorted_by(|a, b| b.cmp_local(a).is_le()) {
+                    slice.sort_unstable_by(|a, b| b.cmp_local(a));
+                }
+                start = end;
+            }
+        } else {
             proposals.sort_unstable_by(|a, b| a.agent.cmp(&b.agent).then_with(|| b.cmp_local(a)));
         }
 
@@ -172,50 +190,79 @@ impl<'b, 's> Kernel<'b, 's> {
         };
 
         let mut quotas_denied = 0;
-        let mut frozen = None;
-        let (quotas_granted, quotas_renewed) = loop {
-            let round = self.resolve_quotas(merged_len, tick, stamp, &mut frozen)?;
-            quotas_denied += round.denied;
-            if FAST && round.denied != 0 && !round.capacity_freed {
-                quotas_denied += self.skip_stable_denials(round.requests, merged_len, tick, stamp);
-            }
-            if round.denied == 0 || !self.retry_denied_agents(merged_len, tick, stamp) {
-                break (round.granted, round.renewed);
-            }
-            if !FAST {
-                frozen = None;
-            }
-            self.advance_prepare_generation();
-        };
+        let (quotas_granted, quotas_renewed) =
+            if self.brain.quota_pools().is_empty() && self.live_leases == 0 {
+                (0, 0)
+            } else {
+                let mut frozen = None;
+                loop {
+                    let round = self.resolve_quotas(merged_len, tick, stamp, &mut frozen)?;
+                    quotas_denied += round.denied;
+                    if FAST && round.denied != 0 && !round.capacity_freed {
+                        quotas_denied +=
+                            self.skip_stable_denials(round.requests, merged_len, tick, stamp);
+                    }
+                    if round.denied == 0 || !self.retry_denied_agents(merged_len, tick, stamp) {
+                        break (round.granted, round.renewed);
+                    }
+                    if !FAST {
+                        frozen = None;
+                    }
+                    self.advance_prepare_generation();
+                }
+            };
         let mut winners_len = 0;
         for i in 0..merged_len {
-            let w = self.local_winners[i];
-            if w.decision != Decision::Blocked {
-                self.local_winners[winners_len] = w;
+            if self.local_winners[i].decision != Decision::Blocked {
+                if winners_len != i {
+                    self.local_winners[winners_len] = self.local_winners[i];
+                }
                 winners_len += 1;
             }
         }
 
         // Validate execution ID overflow, deadline arithmetic, and exact upper bound on events (`O(W)`).
         let mut new_exec_count = 0u64;
-        let mut expected_events = 0usize;
-        for i in 0..self.staged_work_len {
-            let dense = self.work_list[i].agent_idx.0 as usize;
-            let ov = &self.staged_overrides[dense];
-            if ov.stamp == stamp {
-                expected_events += ov.exited_channel_mask.count_ones() as usize;
+        let mut expected_events = self.staged_exited_channels_count;
+        #[cfg(debug_assertions)]
+        {
+            let mut counted = 0usize;
+            for i in 0..self.staged_work_len {
+                let dense = self.work_list[i].agent_idx.0 as usize;
+                let ov = &self.staged_overrides[dense];
+                if ov.stamp == stamp {
+                    counted += ov.exited_channel_mask.count_ones() as usize;
+                }
             }
+            debug_assert_eq!(expected_events, counted);
         }
         // Sort winners in canonical commit order now so we can compute exact per-agent union of
         // preempted channels without double counting and prepare Stage 4 digest deterministically.
+        // Because `merged_proposals` is sorted by `agent ASC` and compaction preserves order,
+        // `local_winners[..winners_len]` is already grouped by `agent ASC`: sort per-agent slices only.
         let winners_slice = &mut self.local_winners[..winners_len];
+        debug_assert!(winners_slice.is_sorted_by_key(|w| w.proposal.agent));
         let order = |a: &LocalWinner, b: &LocalWinner| {
-            (a.proposal.agent, a.proposal.channel, !a.accepted())
-                .cmp(&(b.proposal.agent, b.proposal.channel, !b.accepted()))
+            (a.proposal.channel, !a.accepted())
+                .cmp(&(b.proposal.channel, !b.accepted()))
                 .then_with(|| b.proposal.cmp_local(&a.proposal))
         };
-        if !winners_slice.is_sorted_by(|a, b| order(a, b).is_le()) {
-            winners_slice.sort_unstable_by(order);
+        let mut w_start = 0usize;
+        while w_start < winners_len {
+            let agent = winners_slice[w_start].proposal.agent;
+            let mut w_end = w_start + 1;
+            while w_end < winners_len && winners_slice[w_end].proposal.agent == agent {
+                w_end += 1;
+            }
+            let slice = &mut winners_slice[w_start..w_end];
+            if slice.len() == 2 {
+                if order(&slice[1], &slice[0]) == core::cmp::Ordering::Less {
+                    slice.swap(0, 1);
+                }
+            } else if slice.len() > 2 && !slice.is_sorted_by(|a, b| order(a, b).is_le()) {
+                slice.sort_unstable_by(order);
+            }
+            w_start = w_end;
         }
         let mut next_exec_id = self.next_execution_id;
         let mut wi = 0usize;
@@ -377,18 +424,21 @@ impl<'b, 's> Kernel<'b, 's> {
                 if retained.is_some() {
                     mask = bit;
                 }
-                for c in 0..self.brain.num_channels() {
-                    let other = 1u32 << c;
-                    if (bit | exited | preempted) & other != 0 {
-                        continue;
-                    }
-                    if let Some(exec) = self.channels[self.channel_flat_index(dense, ChannelId(c))]
-                        && exec.resources.0 & p.resources.0 != 0
-                    {
-                        if p.priority <= exec.priority {
-                            continue 'proposal;
+                if p.resources.0 != 0 {
+                    for c in 0..self.brain.num_channels() {
+                        let other = 1u32 << c;
+                        if (bit | exited | preempted) & other != 0 {
+                            continue;
                         }
-                        mask |= other;
+                        if let Some(exec) =
+                            self.channels[self.channel_flat_index(dense, ChannelId(c))]
+                            && exec.resources.0 & p.resources.0 != 0
+                        {
+                            if p.priority <= exec.priority {
+                                continue 'proposal;
+                            }
+                            mask |= other;
+                        }
                     }
                 }
             }

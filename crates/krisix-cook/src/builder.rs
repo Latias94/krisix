@@ -421,6 +421,45 @@ impl BrainBuilder {
         }
     }
 
+    /// Reorder each scope's attached action list to improve IAUS upper-bound pruning without
+    /// altering decision semantics (`Pruned == Exhaustive`).
+    ///
+    /// Actions in each scope are grouped by ascending channel and ordered by descending maximum
+    /// non-incumbent utility (`weight`), then descending incumbent ceiling, descending `priority`,
+    /// and ascending [ActionId] for deterministic tie-breaking.
+    ///
+    /// Reordering `scope_actions` changes the compiled brain's structural `brain_hash`; invoke
+    /// this before [Self::build] when authoring or cooking new brains.
+    pub fn optimize_scope_action_order(&mut self) -> &mut Self {
+        let actions = &self.actions;
+        for scope in &mut self.scopes {
+            scope.actions.sort_unstable_by(|&a, &b| {
+                let da = actions.get(usize::from(a.0));
+                let db = actions.get(usize::from(b.0));
+                match (da, db) {
+                    (Some(da), Some(db)) => {
+                        let inc_ceil = |d: &ActionDraft| {
+                            let scaled = UtilityValue::try_new(
+                                d.weight.get() * d.hysteresis_multiplier.get(),
+                            )
+                            .unwrap_or(UtilityValue::MAX);
+                            UtilityValue::try_new(scaled.get() + d.hysteresis_additive.get())
+                                .unwrap_or(UtilityValue::MAX)
+                        };
+                        da.channel
+                            .cmp(&db.channel)
+                            .then_with(|| db.weight.cmp(&da.weight))
+                            .then_with(|| inc_ceil(db).cmp(&inc_ceil(da)))
+                            .then_with(|| db.priority.cmp(&da.priority))
+                            .then_with(|| a.cmp(&b))
+                    }
+                    _ => a.cmp(&b),
+                }
+            });
+        }
+        self
+    }
+
     /// Attach a priority-ordered transition leaving `from` and entering `to`.
     pub fn add_transition(
         &mut self,
@@ -454,5 +493,172 @@ impl BrainBuilder {
     /// Lower, statically validate, and bind this builder into a runtime-ready [BuiltBrain].
     pub fn build(self) -> Result<BuiltBrain, CookError> {
         lower_builder(self)
+    }
+}
+
+#[cfg(all(test, feature = "alloc"))]
+mod tests {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    use krisix::prelude::SimdMode;
+    use krisix::{
+        brain::{Aggregation, InputSource, ResponseCurve},
+        error::KrisixError,
+        iaus::ScoringMode,
+        identity::{ActionId, AgentId, ChannelId, InputKey, PhaseSlot, SlotId, TargetKey},
+        intent::UnhandledCompletionPolicy,
+        pipeline::{BatchOutput, Kernel, KernelConfig},
+        score::{NormalizedScore, UtilityValue},
+        tick::Tick,
+        world::{Candidate, CandidateBatch, NoopTrace, WorldView},
+    };
+
+    use super::{ActionDraft, BrainBuilder};
+
+    struct CountingWorld {
+        reads: AtomicUsize,
+    }
+
+    impl WorldView for CountingWorld {
+        fn read_input(
+            &self,
+            agent: AgentId,
+            target: TargetKey,
+            input: InputKey,
+        ) -> Result<NormalizedScore, KrisixError> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            let tid = match target {
+                TargetKey::Slot(SlotId(s)) => u64::from(s),
+                _ => 0,
+            };
+            let mix = agent.0.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                ^ tid.wrapping_mul(0xBF58_476D_1CE4_E5B9)
+                ^ u64::from(input.0).wrapping_mul(0x94D0_49BB_1331_11EB);
+            let raw = 0.65 + (((mix >> 48) as f32) / 65535.0) * 0.35;
+            NormalizedScore::try_new(if raw > 1.0 { 1.0 } else { raw })
+        }
+
+        fn gather_candidates(&self, _agent: AgentId, _action: ActionId) -> CandidateBatch<'_> {
+            static CANDS: [Candidate; 4] = [
+                Candidate {
+                    target: TargetKey::Slot(SlotId(1)),
+                },
+                Candidate {
+                    target: TargetKey::Slot(SlotId(2)),
+                },
+                Candidate {
+                    target: TargetKey::Slot(SlotId(3)),
+                },
+                Candidate {
+                    target: TargetKey::Slot(SlotId(4)),
+                },
+            ];
+            CandidateBatch(&CANDS)
+        }
+    }
+
+    #[test]
+    fn optimize_scope_action_order_sorts_by_channel_ceiling_and_reduces_reads() {
+        let make_builder = || {
+            let mut b = BrainBuilder::new(2, 1);
+            let root = b.add_scope("root", None, UnhandledCompletionPolicy::Stay);
+            // Intentionally attach actions in ascending weight and interleaved channel order.
+            let specs = [
+                ("c1_low", ChannelId(1), 0.5_f32, 1.0_f32, 0.0_f32, 1u16),
+                ("c0_low", ChannelId(0), 0.4, 1.0, 0.0, 1),
+                ("c0_mid_p1", ChannelId(0), 1.0, 1.0, 0.0, 1),
+                ("c0_mid_p5", ChannelId(0), 1.0, 1.0, 0.0, 5),
+                ("c0_mid_hyst", ChannelId(0), 1.0, 1.5, 0.2, 1),
+                ("c0_high", ChannelId(0), 2.5, 1.0, 0.0, 2),
+                ("c1_high", ChannelId(1), 2.0, 1.0, 0.0, 3),
+            ];
+            for (idx, &(name, ch, w, hmul, hadd, prio)) in specs.iter().enumerate() {
+                let mut draft = ActionDraft::new(ch)
+                    .targeted(true)
+                    .priority(prio)
+                    .aggregation(Aggregation::Product)
+                    .weight(UtilityValue::try_new(w).unwrap())
+                    .hysteresis(
+                        UtilityValue::try_new(hmul).unwrap(),
+                        UtilityValue::try_new(hadd).unwrap(),
+                    );
+                for ax in 0..4u16 {
+                    draft = draft.consideration(
+                        InputSource::TargetPaired(InputKey((idx as u16) * 4 + ax)),
+                        ResponseCurve::Linear {
+                            y0: NormalizedScore::ZERO,
+                            y1: NormalizedScore::ONE,
+                        },
+                    );
+                }
+                let h = b.add_action(name, draft);
+                b.scope_action(root, h);
+            }
+            b
+        };
+
+        let raw_built = make_builder().build().unwrap();
+        let mut opt_builder = make_builder();
+        opt_builder.optimize_scope_action_order();
+        let opt_built = opt_builder.build().unwrap();
+
+        // Expected order:
+        // ch0: c0_high(5), c0_mid_hyst(4), c0_mid_p5(3), c0_mid_p1(2), c0_low(1)
+        // ch1: c1_high(6), c1_low(0)
+        assert_eq!(
+            opt_built.brain.scope_actions(),
+            &[
+                ActionId(5),
+                ActionId(4),
+                ActionId(3),
+                ActionId(2),
+                ActionId(1),
+                ActionId(6),
+                ActionId(0),
+            ]
+        );
+
+        let run = |built: &super::BuiltBrain, mode: ScoringMode| {
+            let mut k = Kernel::new_owned(&built.brain, KernelConfig::uniform(32, 32)).unwrap();
+            for i in 1..=32u64 {
+                k.spawn_agent(AgentId(i), PhaseSlot(i as u32)).unwrap();
+            }
+            let mut batch = BatchOutput::new_owned(128, 0, false);
+            let world = CountingWorld {
+                reads: AtomicUsize::new(0),
+            };
+            k.tick_all(
+                &world,
+                Tick(0),
+                32,
+                SimdMode::Auto,
+                mode,
+                &mut batch,
+                &mut NoopTrace,
+                None,
+            )
+            .unwrap();
+            (
+                k.committed_slots().to_vec(),
+                k.committed_events().to_vec(),
+                world.reads.load(Ordering::Relaxed),
+            )
+        };
+
+        let (raw_slots_e, raw_events_e, _) = run(&raw_built, ScoringMode::Exhaustive);
+        let (raw_slots_p, raw_events_p, raw_reads_p) = run(&raw_built, ScoringMode::Pruned);
+        let (opt_slots_p, opt_events_p, opt_reads_p) = run(&opt_built, ScoringMode::Pruned);
+        let (opt_slots_e, opt_events_e, _) = run(&opt_built, ScoringMode::Exhaustive);
+
+        assert_eq!(raw_slots_p, raw_slots_e);
+        assert_eq!(raw_events_p, raw_events_e);
+        assert_eq!(opt_slots_p, raw_slots_e);
+        assert_eq!(opt_events_p, raw_events_e);
+        assert_eq!(opt_slots_e, raw_slots_e);
+        assert_eq!(opt_events_e, raw_events_e);
+        assert!(
+            opt_reads_p < raw_reads_p,
+            "expected optimized order to reduce pruned reads: opt={opt_reads_p} vs raw={raw_reads_p}"
+        );
     }
 }

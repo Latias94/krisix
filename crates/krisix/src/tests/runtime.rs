@@ -671,5 +671,116 @@ fn legal_queued_events_above_sixteen_never_wedge_kernel() {
     assert_eq!(k.pending_events_len(), 0);
 }
 
+#[test]
+fn per_agent_arbitration_sort_matches_global_order_across_four_channels_and_reversed_batches() {
+    let _guard = DeterministicFpGuard::enter();
+    let actions = [
+        ActionDef {
+            weight: UtilityValue::try_new(0.4).unwrap(),
+            ..action(0, 0, 1, 0, None)
+        },
+        ActionDef {
+            weight: UtilityValue::try_new(1.2).unwrap(),
+            ..action(1, 1, 4, 0, None)
+        },
+        ActionDef {
+            weight: UtilityValue::try_new(0.9).unwrap(),
+            ..action(2, 2, 2, 0, None)
+        },
+        ActionDef {
+            weight: UtilityValue::try_new(1.5).unwrap(),
+            ..action(3, 3, 3, 0, None)
+        },
+    ];
+    let scope_actions = [ActionId(0), ActionId(1), ActionId(2), ActionId(3)];
+    let scopes = [ScopeDef {
+        actions: IndexRange::new(0, 4),
+        ..scope(0, 0, 0)
+    }];
+    let brain = CompiledBrain::bind(BrainSpec {
+        num_channels: 4,
+        root_scope: ScopeId(0),
+        default_cadence_period: 1,
+        scopes: &scopes,
+        scope_actions: &scope_actions,
+        actions: &actions,
+        considerations: &[],
+        lut_table: &[],
+        transitions: &[],
+        slot_writes: &[],
+        transient_slots: &[],
+        persistent_slots: &[],
+        quota_pools: &[],
+    })
+    .unwrap();
+
+    let run_case = |reverse_batches: bool, add_out_of_order_external: bool| {
+        let mut cfg = KernelConfig::uniform(12, 32);
+        cfg.max_external_proposals = 16;
+        let mut k = Kernel::new_owned(&brain, cfg).unwrap();
+        for id in 1..=12u64 {
+            k.spawn_agent(AgentId(id), PhaseSlot(id as u32)).unwrap();
+        }
+        if add_out_of_order_external {
+            for &aid in &[10u64, 2, 7] {
+                k.push_external_proposal(ActionProposal {
+                    agent: AgentId(aid),
+                    channel: ChannelId(0),
+                    action: ActionId(0),
+                    target: TargetKey::None,
+                    priority: 1,
+                    resources: ResourceMask(0),
+                    utility: UtilityValue::try_new(2.0).unwrap(),
+                    is_incumbent: false,
+                    quota_pool: None,
+                    quota_lease_ticks: TickDelta(0),
+                })
+                .unwrap();
+            }
+        }
+        let mut trace = NoopTrace;
+        let plan = k.plan_tick(&EMPTY, Tick(0), 12, &mut trace, None).unwrap();
+        let mut batches = [
+            k.alloc_batch_output(false),
+            k.alloc_batch_output(false),
+            k.alloc_batch_output(false),
+        ];
+        for (wi, batch) in batches.iter_mut().enumerate() {
+            k.run_batch(
+                &plan,
+                plan.worker_range(wi, 3),
+                &EMPTY,
+                SimdMode::Auto,
+                ScoringMode::Pruned,
+                batch,
+            )
+            .unwrap();
+        }
+        if reverse_batches {
+            batches.reverse();
+        }
+        let prepared = k.prepare_commit(&plan, &batches).unwrap();
+        let _ = k.publish_commit(prepared, &batches, &mut trace, None);
+        (
+            k.canonical_digest(),
+            k.committed_slots().to_vec(),
+            k.committed_events().to_vec(),
+        )
+    };
+
+    let (d_ord, s_ord, e_ord) = run_case(false, false);
+    let (d_rev, s_rev, e_rev) = run_case(true, false);
+    assert_eq!(d_ord, d_rev);
+    assert_eq!(s_ord, s_rev);
+    assert_eq!(e_ord, e_rev);
+    assert_eq!(s_ord.len(), 12 * 4);
+
+    let (d_ext_ord, s_ext_ord, e_ext_ord) = run_case(false, true);
+    let (d_ext_rev, s_ext_rev, e_ext_rev) = run_case(true, true);
+    assert_eq!(d_ext_ord, d_ext_rev);
+    assert_eq!(s_ext_ord, s_ext_rev);
+    assert_eq!(e_ext_ord, e_ext_rev);
+}
+
 mod delta;
 mod quota_scale;

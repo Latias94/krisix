@@ -85,7 +85,7 @@ impl WorldView for BenchWorld {
     }
 }
 
-fn build_b1_brain() -> BuiltBrain {
+fn build_b1_brain(optimize_order: bool) -> BuiltBrain {
     let mut b = BrainBuilder::new(2, 1);
     let root = b.add_scope("root", None, UnhandledCompletionPolicy::Stay);
     for a in 0..8u16 {
@@ -108,13 +108,16 @@ fn build_b1_brain() -> BuiltBrain {
         let act = b.add_action(&name, draft);
         b.scope_action(root, act);
     }
+    if optimize_order {
+        b.optimize_scope_action_order();
+    }
     b.build().unwrap()
 }
 
 fn bench_b1_b2(quick: bool) {
     let agents = if quick { 1_000 } else { 10_000 };
     let ticks = if quick { 6 } else { 15 };
-    let built = build_b1_brain();
+    let built = build_b1_brain(false);
 
     let mut k_pruned = Kernel::new_owned(&built.brain, KernelConfig::uniform(agents, 64)).unwrap();
     let mut k_exh = Kernel::new_owned(&built.brain, KernelConfig::uniform(agents, 64)).unwrap();
@@ -129,26 +132,47 @@ fn bench_b1_b2(quick: bool) {
     let mut trace = NoopTrace;
 
     let mut nanos = Vec::with_capacity(ticks);
+    let mut exh_ns = Vec::with_capacity(ticks);
+    let mut plan_ns = Vec::with_capacity(ticks);
+    let mut batch_ns = Vec::with_capacity(ticks);
+    let mut prep_ns = Vec::with_capacity(ticks);
+    let mut pub_ns = Vec::with_capacity(ticks);
     let mut total_events = 0usize;
     for t in 0..=(ticks as u64) {
         let w = BenchWorld { tick: t };
         let t0 = Instant::now();
-        let rep = k_pruned
-            .tick_all(
+        let plan = k_pruned
+            .plan_tick(&w, Tick(t), agents as u32, &mut trace, None)
+            .unwrap();
+        let t1 = Instant::now();
+        b_pruned.clear(false);
+        k_pruned
+            .run_batch(
+                &plan,
+                0..plan.work_count,
                 &w,
-                Tick(t),
-                agents as u32,
                 SimdMode::Auto,
                 ScoringMode::Pruned,
                 &mut b_pruned,
-                &mut trace,
-                None,
             )
             .unwrap();
+        let t2 = Instant::now();
+        let prepared = k_pruned
+            .prepare_commit(&plan, std::slice::from_ref(&b_pruned))
+            .unwrap();
+        let t3 = Instant::now();
+        let rep =
+            k_pruned.publish_commit(prepared, std::slice::from_ref(&b_pruned), &mut trace, None);
+        let t4 = Instant::now();
         if t != 0 {
-            nanos.push(t0.elapsed().as_nanos() as u64);
+            nanos.push(t4.duration_since(t0).as_nanos() as u64);
+            plan_ns.push(t1.duration_since(t0).as_nanos() as u64);
+            batch_ns.push(t2.duration_since(t1).as_nanos() as u64);
+            prep_ns.push(t3.duration_since(t2).as_nanos() as u64);
+            pub_ns.push(t4.duration_since(t3).as_nanos() as u64);
             total_events += rep.event_count;
         }
+        let te0 = Instant::now();
         k_exh
             .tick_all(
                 &w,
@@ -161,6 +185,9 @@ fn bench_b1_b2(quick: bool) {
                 None,
             )
             .unwrap();
+        if t != 0 {
+            exh_ns.push(te0.elapsed().as_nanos() as u64);
+        }
         assert_eq!(k_pruned.committed_slots().len(), agents * 2);
         assert_eq!(
             k_pruned.committed_slots(),
@@ -179,14 +206,174 @@ fn bench_b1_b2(quick: bool) {
         );
     }
     let st = SampleStats::from_nanos(&nanos);
+    let st_exh = SampleStats::from_nanos(&exh_ns);
+    let st_plan = SampleStats::from_nanos(&plan_ns);
+    let st_batch = SampleStats::from_nanos(&batch_ns);
+    let st_prep = SampleStats::from_nanos(&prep_ns);
+    let st_pub = SampleStats::from_nanos(&pub_ns);
+    let us = |ns: u64| ns as f64 / 1_000.0;
+    let safe_us = |v: f64| if v > 0.001 { v } else { 0.001 };
+    let total_p50 = safe_us(us(st.p50_ns));
     println!(
         "[B1/B2] agents={agents} 8actx4tgtx4axis Pruned==Exhaustive=OK events={total_events} | {}",
         st.fmt_us()
     );
+    println!(
+        "  [stages p50] plan={:.1}us ({:.1}%) | run_batch={:.1}us ({:.1}%) | prepare={:.1}us ({:.1}%) | publish={:.1}us ({:.1}%) | exhaustive={:.1}us ({:.2}x pruned speedup)",
+        us(st_plan.p50_ns),
+        100.0 * us(st_plan.p50_ns) / total_p50,
+        us(st_batch.p50_ns),
+        100.0 * us(st_batch.p50_ns) / total_p50,
+        us(st_prep.p50_ns),
+        100.0 * us(st_prep.p50_ns) / total_p50,
+        us(st_pub.p50_ns),
+        100.0 * us(st_pub.p50_ns) / total_p50,
+        us(st_exh.p50_ns),
+        us(st_exh.p50_ns) / total_p50,
+    );
+
+    // Offline `BrainBuilder::optimize_scope_action_order()` pruning impact (exact same winners/events).
+    let built_opt = build_b1_brain(true);
+    let mut k_opt = Kernel::new_owned(&built_opt.brain, KernelConfig::uniform(agents, 64)).unwrap();
+    for i in 1..=agents as u64 {
+        k_opt.spawn_agent(AgentId(i), PhaseSlot(i as u32)).unwrap();
+    }
+    let mut b_opt = BatchOutput::new_owned(agents * 2 + 16, agents * 2 + 16, false);
+    let mut opt_ns = Vec::with_capacity(ticks);
+    for t in 0..=(ticks as u64) {
+        let w = BenchWorld { tick: t };
+        let t0 = Instant::now();
+        let _ = k_opt
+            .tick_all(
+                &w,
+                Tick(t),
+                agents as u32,
+                SimdMode::Auto,
+                ScoringMode::Pruned,
+                &mut b_opt,
+                &mut trace,
+                None,
+            )
+            .unwrap();
+        if t != 0 {
+            opt_ns.push(t0.elapsed().as_nanos() as u64);
+        }
+    }
+    assert_eq!(
+        k_opt.committed_slots(),
+        k_pruned.committed_slots(),
+        "optimize_scope_action_order winners mismatch"
+    );
+    assert_eq!(
+        k_opt.committed_events(),
+        k_pruned.committed_events(),
+        "optimize_scope_action_order events mismatch"
+    );
+    let st_opt = SampleStats::from_nanos(&opt_ns);
+    println!(
+        "  [action-order opt] optimize_scope_action_order() winners==default=OK | {} ({:.2}x vs default, {:.2}x vs exhaustive)",
+        st_opt.fmt_us(),
+        total_p50 / safe_us(us(st_opt.p50_ns)),
+        us(st_exh.p50_ns) / safe_us(us(st_opt.p50_ns)),
+    );
+
+    // Multi-core worker scaling (`1 / 2 / 4 / 8` scoped worker threads, bit-exact digest parity).
+    let scale_ticks = if quick { 4 } else { 10 };
+    let mut ref_digest = None;
+    let mut base_total_us = 0.0_f64;
+    let mut base_batch_us = 0.0_f64;
+    println!("  [worker scaling] agents={agents} ticks={scale_ticks}:");
+    for &workers in &[1usize, 2, 4, 8] {
+        let mut kw = Kernel::new_owned(&built.brain, KernelConfig::uniform(agents, 64)).unwrap();
+        for i in 1..=agents as u64 {
+            kw.spawn_agent(AgentId(i), PhaseSlot(i as u32)).unwrap();
+        }
+        let per_worker_cap = (agents / workers + 2) * 2 + 16;
+        let mut batches: Vec<BatchOutput<'static>> = (0..workers)
+            .map(|_| BatchOutput::new_owned(per_worker_cap, 0, false))
+            .collect();
+        let mut s_total_ns = Vec::with_capacity(scale_ticks);
+        let mut s_batch_ns = Vec::with_capacity(scale_ticks);
+        for t in 0..=(scale_ticks as u64) {
+            let w = BenchWorld { tick: t };
+            let t0 = Instant::now();
+            let plan = kw
+                .plan_tick(&w, Tick(t), agents as u32, &mut trace, None)
+                .unwrap();
+            let tb0 = Instant::now();
+            if workers == 1 {
+                batches[0].clear(false);
+                kw.run_batch(
+                    &plan,
+                    0..plan.work_count,
+                    &w,
+                    SimdMode::Auto,
+                    ScoringMode::Pruned,
+                    &mut batches[0],
+                )
+                .unwrap();
+            } else {
+                let k_ref = &kw;
+                let w_ref = &w;
+                std::thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(workers);
+                    for (wi, batch) in batches.iter_mut().enumerate() {
+                        batch.clear(false);
+                        let range = plan.worker_range(wi, workers);
+                        handles.push(scope.spawn(move || {
+                            let _guard = DeterministicFpGuard::enter();
+                            k_ref.run_batch(
+                                &plan,
+                                range,
+                                w_ref,
+                                SimdMode::Auto,
+                                ScoringMode::Pruned,
+                                batch,
+                            )
+                        }));
+                    }
+                    for h in handles {
+                        h.join().unwrap().unwrap();
+                    }
+                });
+            }
+            let tb1 = Instant::now();
+            let prepared = kw.prepare_commit(&plan, &batches).unwrap();
+            let _ = kw.publish_commit(prepared, &batches, &mut trace, None);
+            let t_end = Instant::now();
+            if t != 0 {
+                s_total_ns.push(t_end.duration_since(t0).as_nanos() as u64);
+                s_batch_ns.push(tb1.duration_since(tb0).as_nanos() as u64);
+            }
+        }
+        let d = kw.canonical_digest();
+        match ref_digest {
+            None => ref_digest = Some(d),
+            Some(expected) => {
+                assert_eq!(
+                    d, expected,
+                    "worker scaling digest mismatch for workers={workers}"
+                );
+            }
+        }
+        let st_tot = SampleStats::from_nanos(&s_total_ns);
+        let st_bat = SampleStats::from_nanos(&s_batch_ns);
+        let tot_us = us(st_tot.p50_ns);
+        let bat_us = us(st_bat.p50_ns);
+        if workers == 1 {
+            base_total_us = safe_us(tot_us);
+            base_batch_us = safe_us(bat_us);
+        }
+        println!(
+            "    workers={workers}: total p50={tot_us:.1}us ({:.2}x) | run_batch p50={bat_us:.1}us ({:.2}x) | digest=OK",
+            base_total_us / safe_us(tot_us),
+            base_batch_us / safe_us(bat_us),
+        );
+    }
 }
 
 fn bench_b3_b4(quick: bool) {
-    let built = build_b1_brain();
+    let built = build_b1_brain(false);
     let active = 200usize;
     let sleeper_counts: &[usize] = if quick {
         &[0, 1_000, 5_000]
@@ -955,7 +1142,7 @@ fn bench_b11_b12(quick: bool) {
 
     // B12: Full colony simulation with 8-frame rollback bursts (timed as 1 restore + 8 replays + 8 captures!)
     let agents = if quick { 64 } else { 256 };
-    let built = build_b1_brain();
+    let built = build_b1_brain(false);
     let mut k = Kernel::new_owned(&built.brain, KernelConfig::uniform(agents, 64)).unwrap();
     for i in 1..=(agents as u64) {
         k.spawn_agent(AgentId(i), PhaseSlot(i as u32)).unwrap();

@@ -139,18 +139,19 @@ All numbers below were measured in `--release` on a single core of an Apple M4 (
 
 | Workload | Result (p50 / p99) | Hot-Loop Allocs | Baseline / Gate |
 | --- | --- | --- | --- |
-| B1/B2 Full: 10,000 awake agents × 8 actions × 4 targets × 4 axes (full 7-stage kernel) | `12.33 ms` / `12.58 ms` | `0` | `Pruned == Exhaustive` exact across all ticks (`~1.23 µs / agent·tick`) |
-| B3/B4 Full sleep scalability (`active = 200`, `sleepers = 0 / 5k / 20k / 50k`) | `243` / `240` / `240` / `240 µs` | `0` | Flat `O(active)` scaling across 50,000 sleepers |
-| B5 Full mandatory-only overload (`10,000` agents, `optional = 0`, `224` mandatory) | `21.75 µs` | `0` | Atomic fail-closed overload preservation |
-| B7 Full quota contention (`10,000` workers competing for `16`-capacity pool) | `1.09 ms` / `1.15 ms` | `0` | Frozen occupancy cache + batched denials with aging fairness |
-| B8 Full `256 × 256 × 4` open grid diffusion | `295 µs` / `297 µs` | `0` | `Auto (Neon) == Scalar4` bit-exact (`~888 M cells/s`) |
-| B11 Full HTN (`32` planners × `64` work units/tick) | `11.6 µs` / `11.7 µs` | `0` | Slice-invariant fine-grained work budgeting, F+1 visibility |
-| B12/D5 Full `256`-agent 5-subsystem 8-frame rollback burst (1 restore + 8 ticks + 8 captures) | `5.88 ms` / `5.99 ms` | `0` | Joint capture `p99 = 380 µs`, joint restore `p99 = 392 µs`, bit-exact |
-| Shootout Task A: 10,000 agents × 4 actions × 4 targets × 4 axes (full 7-stage kernel) | `5.25 ms` / `6.54 ms` | `0` | 10,000/10,000 exact winners vs handwritten scalar eval-only baseline (`343 µs`, no lifecycle/leases) |
-| Shootout Task B: `256 × 256 × 4` masked influence diffusion + snapshot | `322 µs` sweep / `2.21 µs` capture | `0` | Capture 7.2× faster than `Vec::clone` (`16.0 µs`, 8 allocs); exact peak `3.04364` |
-| Shootout Task C: 200× backtracking HTN decompositions | `0.08 µs` / `0.12 µs` | `0` | 1.5× faster p50, 8.3× tighter p99 vs recursive `Vec`-cloning baseline (1,800 allocs) |
+| B1/B2 Full: 10,000 awake agents × 8 actions × 4 targets × 4 axes (full 7-stage kernel, 1 worker) | `5.44 ms` / `5.64 ms` (`4.72 ms` w/ `optimize_scope_action_order`) | `0` | `Pruned == Exhaustive` exact (`plan 36 µs` + `run_batch 4.70 ms` + `prepare 356 µs` + `publish 304 µs`; `~0.54 µs / agent·tick`) |
+| B1/B2 Multi-worker scaling (`1 / 2 / 4 / 8` scoped threads, `10,000` agents) | `5.33` / `3.07` / `2.02` / `1.84 ms` | `0` | `run_batch` scales `4.05×` (`1.16 ms` at 8 workers); bit-exact digest parity across all worker counts |
+| B3/B4 Full sleep scalability (`active = 200`, `sleepers = 0 / 5k / 20k / 50k`) | `107` / `106` / `106` / `107 µs` | `0` | Flat `O(active)` scaling across 50,000 sleepers |
+| B5 Full mandatory-only overload (`10,000` agents, `optional = 0`, `224` mandatory) | `22.8 µs` | `0` | Atomic fail-closed overload preservation |
+| B7 Full quota contention (`10,000` workers competing for `16`-capacity pool) | `1.06 ms` / `1.15 ms` | `0` | Frozen occupancy cache + batched denials with aging fairness |
+| B8 Full `256 × 256 × 4` open grid diffusion | `300 µs` / `319 µs` | `0` | `Auto (Neon) == Scalar4` bit-exact (`~873 M cells/s`) |
+| B11 Full HTN (`32` planners × `64` work units/tick) | `11.3 µs` / `12.0 µs` | `0` | Slice-invariant fine-grained work budgeting, F+1 visibility |
+| B12/D5 Full `256`-agent 5-subsystem 8-frame rollback burst (1 restore + 8 ticks + 8 captures) | `4.53 ms` / `4.63 ms` | `0` | Joint capture `p99 = 376 µs`, joint restore `p99 = 409 µs`, bit-exact |
+| Shootout Task A: 10,000 agents × 4 actions × 4 targets × 4 axes (full 7-stage kernel) | `3.65 ms` / `4.59 ms` | `0` | 10,000/10,000 exact winners vs handwritten scalar eval-only baseline (`410 µs`, no lifecycle/leases) |
+| Shootout Task B: `256 × 256 × 4` masked influence diffusion + snapshot | `366 µs` sweep / `2.50 µs` capture | `0` | Capture 7.0× faster than `Vec::clone` (`17.4 µs`, 8 allocs); exact peak `3.04364` |
+| Shootout Task C: 200× backtracking HTN decompositions | `0.08 µs` / `0.17 µs` | `0` | 2.1× faster p50, 6.9× tighter p99 vs recursive `Vec`-cloning baseline (1,800 allocs) |
 | L5 Synthetic Playtester (`playtester`) | 4/4 controls PASS, 4/4 mutants DETECTED | — | Plus 3/3 starvation, livelock, and independent HTN fault-rewind oracle gates |
-| 20,000-tick churn soak (`soak20k --ticks 20000`, 100 joint 8-frame rollbacks) | `3.25 µs` early -> `2.21 µs` late | `0` | Zero latency creep, zero page leaks (`max_pages = 16/16`, `retained_snapshot_pages = 0`), bit-exact |
+| 20,000-tick churn soak (`soak20k --ticks 20000`, 100 joint 8-frame rollbacks) | `3.17 µs` early -> `2.17 µs` late | `0` | Zero latency creep, zero page leaks (`max_pages = 16/16`, `retained_snapshot_pages = 0`), bit-exact |
 
 ## Excluded Verification & Demo Workspaces
 
