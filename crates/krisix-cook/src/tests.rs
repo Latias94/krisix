@@ -61,10 +61,50 @@ fn errors_and_warnings_survive_independent_failures() {
 fn root_hierarchy_transition_reachability_and_depth() {
     let mut b = BrainBuilder::new(1, 1);
     assert_eq!(b.diagnose().entries()[0].code, Code::MissingRootScope);
+    // Dead child scope: entering `root` never enters `child` automatically, so both `child`
+    // and `other` (only reachable from `child`) must be flagged as `UnreachableScope`.
     let root = b.add_scope("root", None, UnhandledCompletionPolicy::Stay);
     let child = b.add_scope("child", Some(root), UnhandledCompletionPolicy::Stay);
     let other = b.add_scope("other", None, UnhandledCompletionPolicy::Stay);
     b.add_transition(child, other, 0, 0, TransitionTrigger::OnEvent(1), &[]);
+    let dead_warnings: alloc::vec::Vec<_> = b
+        .diagnose()
+        .warnings()
+        .map(|d| (d.code, d.subject.clone()))
+        .collect();
+    assert_eq!(
+        dead_warnings,
+        alloc::vec![
+            (Code::UnreachableScope, alloc::string::String::from("child")),
+            (Code::UnreachableScope, alloc::string::String::from("other")),
+        ]
+    );
+
+    // Inherited ancestor transitions: `patrol` (child of `combat_group`, set as root) inherits
+    // `combat_group -> retreat`, so `retreat` is reachable at runtime!
+    let mut hsm = BrainBuilder::new(1, 1);
+    let group = hsm.add_scope("combat_group", None, UnhandledCompletionPolicy::Stay);
+    let patrol = hsm.add_scope("patrol", Some(group), UnhandledCompletionPolicy::Stay);
+    let retreat = hsm.add_scope("retreat", None, UnhandledCompletionPolicy::Stay);
+    hsm.set_root_scope(patrol);
+    hsm.add_transition(group, retreat, 0, 0, TransitionTrigger::OnEvent(2), &[]);
+    let hsm_warnings: alloc::vec::Vec<_> = hsm
+        .diagnose()
+        .warnings()
+        .map(|d| (d.code, d.subject.clone()))
+        .collect();
+    // `retreat` is reachable via inherited ancestor transition; only abstract `combat_group`
+    // is never directly entered.
+    assert_eq!(
+        hsm_warnings,
+        alloc::vec![(
+            Code::UnreachableScope,
+            alloc::string::String::from("combat_group")
+        )]
+    );
+
+    // Adding an explicit entry transition `root -> child` makes the original graph fully reachable.
+    b.add_transition(root, child, 0, 0, TransitionTrigger::OnEvent(3), &[]);
     assert!(b.diagnose().is_empty());
     b.add_action("unused", ActionDraft::new(ChannelId(0)));
     assert_eq!(b.diagnose().warnings().count(), 1);
@@ -92,6 +132,18 @@ fn provenance_checks_core_hash_and_optional_presence() {
     assert_eq!(
         extract_debug_symbols_with_hash(bare.as_bytes(), &limits).unwrap(),
         None
+    );
+    // Missing/corrupt CORE must still fail even when DEBUG_SYMBOLS is absent!
+    let mut corrupt_bare = bare.0.clone();
+    let last = corrupt_bare.len() - 1;
+    corrupt_bare[last] ^= 0xFF;
+    assert!(extract_debug_symbols_with_hash(&corrupt_bare, &limits).is_err());
+    let mut empty_bn = alloc::vec![0u8; SectionWriter::envelope_len(0, 0).unwrap()];
+    let w = SectionWriter::new(&mut empty_bn, KRISIXBN_MAGIC, 0).unwrap();
+    let empty_bytes = w.finish().unwrap();
+    assert_eq!(
+        extract_debug_symbols_with_hash(empty_bytes, &limits).unwrap_err(),
+        CookError::Wire(WireError::MissingSection(SectionKind::CORE))
     );
     let mut bytes = cook_brain(&built, true).unwrap().0;
     let extracted = extract_debug_symbols_with_hash(&bytes, &limits)

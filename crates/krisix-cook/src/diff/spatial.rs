@@ -260,7 +260,8 @@ impl Walk<'_, '_, '_> {
             let has_back = matches!(status[i], Some("Searching" | "StagedForNextTick"));
             let width = if has_back { 28 } else { 14 };
             let remaining = self.inputs[i].len();
-            if !remaining.is_multiple_of(width) {
+            // `FlowConfig::validate_logical` guarantees `chunk_size >= 2` -> at least 4 cells.
+            if remaining < 4 * width || !remaining.is_multiple_of(width) {
                 return Err(WireError::OutOfBounds);
             }
             cells[i] = remaining / width;
@@ -278,13 +279,19 @@ impl Walk<'_, '_, '_> {
             index,
             show_layer: false,
         };
-        for (name, counts) in [("terrain", cells), ("search", back)] {
-            for i in 0..self.extent(counts) {
-                self.branch(counts.map(|n| i < n), |w| {
-                    w.field(format_args!("{name}[{}]", position(i)), Reader::u8)?;
-                    Ok(())
+        for i in 0..self.extent(cells) {
+            self.branch(cells.map(|n| i < n), |w| {
+                w.field(format_args!("terrain[{}]", position(i)), Reader::u8)?;
+                Ok(())
+            })?;
+        }
+        for i in 0..self.extent(back) {
+            self.branch(back.map(|n| i < n), |w| {
+                w.field(format_args!("search[{}]", position(i)), |r| {
+                    label(r, &["Unseen", "Open", "Settled"])
                 })?;
-            }
+                Ok(())
+            })?;
         }
         for (name, counts) in [("front", cells), ("back", back)] {
             for i in 0..self.extent(counts) {
@@ -292,7 +299,24 @@ impl Walk<'_, '_, '_> {
                     let pos = position(i);
                     w.field(format_args!("{name}[{pos}].cost"), Reader::u64)?;
                     w.field(format_args!("{name}[{pos}].succ"), Reader::u32)?;
-                    w.field(format_args!("{name}[{pos}].kind"), Reader::u8)?;
+                    w.field(format_args!("{name}[{pos}].kind"), |r| {
+                        label(
+                            r,
+                            &[
+                                "N",
+                                "NE",
+                                "E",
+                                "SE",
+                                "S",
+                                "SW",
+                                "W",
+                                "NW",
+                                "Portal",
+                                "Goal",
+                                "Unreachable",
+                            ],
+                        )
+                    })?;
                     Ok(())
                 })?;
             }

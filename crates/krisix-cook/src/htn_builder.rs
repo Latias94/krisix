@@ -459,7 +459,11 @@ impl HtnDomainBuilder {
                         );
                     }
                 } else {
-                    out.error(Code::InvalidHandle, name, alloc::format!("Unknown {key:?}"));
+                    out.error(
+                        Code::HtnInvalidDomain,
+                        name,
+                        alloc::format!("Unknown {key:?}"),
+                    );
                 }
             };
             let too_long = |len: usize| len > usize::from(u16::MAX);

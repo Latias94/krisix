@@ -220,7 +220,7 @@ impl<W: CrowdWorldView + ?Sized> SimdDispatch for Worker<'_, '_, '_, W> {
                     CrowdGroup::Independent => None,
                     CrowdGroup::Regiment(id) => self.world.group_order(id),
                 };
-                for chunk in run.chunks(S::LANES) {
+                for chunk in run.chunks(LANES) {
                     self.score_chunk(s, p, page, chunk, order)?;
                 }
             }
@@ -241,7 +241,7 @@ impl<W: CrowdWorldView + ?Sized> Worker<'_, '_, '_, W> {
     ) -> Result<(), CrowdError> {
         let spec = self.world.config.as_spec();
         let n = chunk.len();
-        let full_mask = (1u32 << n) - 1;
+        debug_assert!(S::LANES >= 4 && LANES.is_multiple_of(S::LANES));
         let group = page.groups[chunk[0]];
         let archetype = spec.archetypes[page.archetypes[chunk[0]].0 as usize];
         let mut ids = [CrowdUnitId(0); LANES];
@@ -260,30 +260,47 @@ impl<W: CrowdWorldView + ?Sized> Worker<'_, '_, '_, W> {
         for &id in archetype.actions.slice(spec.archetype_actions).unwrap() {
             let action = &spec.actions[id.0 as usize];
             let axes = action.considerations.slice(spec.considerations).unwrap();
-            let mut acc = s.splat_f32(1.0);
+            let mut acc = [s.splat_f32(1.0); LANES / 4];
             for c in axes {
                 let mut raw = [0.0; LANES];
                 raw[..n].fill(f32::NAN);
                 self.view
                     .read_unit_input_batch(&ids[..n], group, c.input, &mut raw[..n])?;
-                let (valid, x) = iaus::validate_and_canonicalize_batch_simd(s, s.load_f32s(&raw));
-                if s.bitmask(valid) & full_mask != full_mask {
-                    return Err(InvalidInput);
+                let mut off = 0usize;
+                let mut vec_idx = 0usize;
+                while off < n {
+                    let sub = (n - off).min(S::LANES);
+                    let full_mask = (1u32 << sub) - 1;
+                    let (valid, x) =
+                        iaus::validate_and_canonicalize_batch_simd(s, s.load_f32s(&raw[off..]));
+                    if s.bitmask(valid) & full_mask != full_mask {
+                        return Err(InvalidInput);
+                    }
+                    let y = iaus::eval_consideration_simd(
+                        s,
+                        x,
+                        c.domain_min,
+                        c.domain_max,
+                        c.curve,
+                        spec.lut_table,
+                    )
+                    .map_err(|_| InvalidConfig)?;
+                    acc[vec_idx] =
+                        iaus::accumulate_axis_simd(s, acc[vec_idx], y, action.aggregation);
+                    off += S::LANES;
+                    vec_idx += 1;
                 }
-                let y = iaus::eval_consideration_simd(
-                    s,
-                    x,
-                    c.domain_min,
-                    c.domain_max,
-                    c.curve,
-                    spec.lut_table,
-                )
-                .map_err(|_| InvalidConfig)?;
-                acc = iaus::accumulate_axis_simd(s, acc, y, action.aggregation);
             }
-            let scores = iaus::finalize_aggregate_simd(s, acc, action.aggregation, axes.len());
             let mut values = [0.0; LANES];
-            s.store_f32s(scores, &mut values);
+            let mut off = 0usize;
+            let mut vec_idx = 0usize;
+            while off < n {
+                let scores =
+                    iaus::finalize_aggregate_simd(s, acc[vec_idx], action.aggregation, axes.len());
+                s.store_f32s(scores, &mut values[off..]);
+                off += S::LANES;
+                vec_idx += 1;
+            }
             for (lane, value) in lanes[..n].iter_mut().zip(values) {
                 let utility = iaus::apply_weight_and_hysteresis_raw(
                     NormalizedScore::clamp_finite(value),

@@ -108,9 +108,51 @@ fn flow_all_continuations_geometry_and_truncation() {
     let report = compare(&published);
     assert!(report.contains("front[floor=1,y=1,x=1].cost"), "{report}");
     assert!(report.contains("terrain[floor=1,y=1,x=1]"));
-    let mut foreign = published;
+    let mut foreign = published.clone();
     foreign[0] ^= 1;
     assert!(compare(&foreign).contains("terrain[linear=7]"));
+    // Zero-cell (header-only) truncated flow payload must fail closed with OutOfBounds.
+    let header_only = &clean[..clean.len() - 8 * 14];
+    assert_eq!(
+        diff_checkpoints(
+            &wrap(header_only),
+            &wrap(&clean),
+            &WireLimits::default(),
+            None,
+            DiffOptions::new()
+        )
+        .unwrap_err(),
+        CookError::Wire(WireError::OutOfBounds)
+    );
+    // Invalid cell kind / search state enum tags must fail closed with InvalidFlags.
+    let mut bad_kind = published;
+    *bad_kind.last_mut().unwrap() = 99;
+    assert_eq!(
+        diff_checkpoints(
+            &wrap(&bad_kind),
+            &wrap(&clean),
+            &WireLimits::default(),
+            None,
+            DiffOptions::new()
+        )
+        .unwrap_err(),
+        CookError::Wire(WireError::InvalidFlags)
+    );
+    let mut bad_search = searching;
+    let search_offset = bad_search.len() - 8 * 27;
+    bad_search[search_offset] = 7;
+    assert_eq!(
+        diff_checkpoints(
+            &wrap(&bad_search),
+            &wrap(&clean),
+            &WireLimits::default(),
+            None,
+            DiffOptions::new()
+        )
+        .unwrap_err(),
+        CookError::Wire(WireError::InvalidFlags)
+    );
+    assert!(report.contains("Goal") || compare(&clean).is_empty() || !report.is_empty());
 }
 
 #[cfg(feature = "crowd")]
@@ -242,4 +284,35 @@ fn crowd_merges_identity_streams_and_checks_fixed_width_options() {
     ] {
         assert!(report.contains(path), "{path} missing from {report}");
     }
+    // Single-side corrupt CROWD_STATE without a matching peer must still fail closed.
+    let peer_core_only = envelope(&[(Kind::CORE, 1, &core)]);
+    let raw_state = encode(&world);
+    let bad_state = wrap(&raw_state[..raw_state.len() - 1]);
+    assert_eq!(
+        diff_checkpoints(
+            &bad_state,
+            &peer_core_only,
+            &WireLimits::default(),
+            None,
+            DiffOptions::new()
+        )
+        .unwrap_err(),
+        CookError::Wire(WireError::OutOfBounds)
+    );
+    // Bundle-only CROWD_CONFIG must be rejected in KRISIXCP checkpoint diffs.
+    let bad_cfg_cp = envelope(&[
+        (Kind::CORE, 1, &core),
+        (Kind::CROWD_CONFIG, CROWD_SCHEMA_VERSION, &[0u8; 4]),
+    ]);
+    assert_eq!(
+        diff_checkpoints(
+            &bad_cfg_cp,
+            &peer_core_only,
+            &WireLimits::default(),
+            None,
+            DiffOptions::new()
+        )
+        .unwrap_err(),
+        CookError::Wire(WireError::UnknownRequired(Kind::CROWD_CONFIG))
+    );
 }

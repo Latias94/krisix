@@ -857,3 +857,82 @@ fn stable_index_across_commits_and_wire_headroom_preflight() {
         assert_eq!(encode_state(&w), bytes);
     }
 }
+
+#[test]
+fn multi_error_view_returns_identical_error_across_simd_widths() {
+    let _fp = DeterministicFpGuard::enter();
+    struct MultiErrorView;
+    impl CrowdWorldView for MultiErrorView {
+        fn read_unit_input(
+            &self,
+            unit: CrowdUnitId,
+            _group: CrowdGroup,
+            input: InputKey,
+        ) -> Result<NormalizedScore, CrowdError> {
+            // Unit 4 on axis 0 vs Unit 0 on axis 1: a 4-lane chunking order would return
+            // `InvalidState` while an 8-lane chunking order would return `InvalidInput`.
+            if unit == CrowdUnitId(4) && input == InputKey(0) {
+                return Err(CrowdError::InvalidInput);
+            }
+            if unit == CrowdUnitId(0) && input == InputKey(1) {
+                return Err(CrowdError::InvalidState);
+            }
+            Ok(NormalizedScore::ONE)
+        }
+    }
+    let cfg = CompiledCrowdConfig::bind_owned(OwnedCrowdConfigSpec {
+        archetypes: alloc::vec![CrowdArchetypeDef {
+            id: CrowdArchetypeId(0),
+            actions: IndexRange::new(0, 1),
+        }],
+        archetype_actions: alloc::vec![CrowdActionId(0)],
+        actions: alloc::vec![CrowdActionDef {
+            id: CrowdActionId(0),
+            priority: 1,
+            aggregation: Aggregation::Product,
+            weight: UtilityValue::ONE,
+            hysteresis_multiplier: UtilityValue::ONE,
+            hysteresis_additive: UtilityValue::ZERO,
+            considerations: IndexRange::new(0, 2),
+            min_commit_ticks: TickDelta(0),
+            cooldown_ticks: TickDelta(0),
+        }],
+        considerations: alloc::vec![
+            CrowdConsideration {
+                input: InputKey(0),
+                domain_min: NormalizedScore::ZERO,
+                domain_max: NormalizedScore::ONE,
+                curve: ResponseCurve::identity(),
+            },
+            CrowdConsideration {
+                input: InputKey(1),
+                domain_min: NormalizedScore::ZERO,
+                domain_max: NormalizedScore::ONE,
+                curve: ResponseCurve::identity(),
+            },
+        ],
+        lut_table: alloc::vec![],
+    })
+    .unwrap();
+    for count in [5usize, 7, 9] {
+        let mut w = CrowdWorld::new_owned(&cfg, CrowdWorldConfig::new(count, 0, 1)).unwrap();
+        for id in 0..count as u64 {
+            w.spawn_unit(
+                CrowdUnitId(id),
+                CrowdGroup::Independent,
+                CrowdArchetypeId(0),
+            )
+            .unwrap();
+        }
+        let plan = w.plan_tick(Tick(0)).unwrap();
+        let mut out = w.alloc_batch_output(1);
+        for mode in [SimdMode::Scalar4, SimdMode::Wide4, SimdMode::Auto] {
+            assert_eq!(
+                w.run_batch(&plan, 0..1, &MultiErrorView, mode, &mut out),
+                Err(CrowdError::InvalidInput),
+                "count={count} mode={mode:?}"
+            );
+            assert!(!out.completed());
+        }
+    }
+}

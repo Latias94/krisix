@@ -107,12 +107,15 @@ They never copy unit pages. A membership change needs a new index version
 only when snapshots share the current one. Spawn uses the lowest vacant
 slots in input order and a reusable `max_units` permutation buffer.
 
-Capture after commit copies the two bitmaps, handles and sorted orders, and
-retains one index handle. Commit computes the canonical digest in ID order.
-Edits between ticks invalidate the cache, so the next capture after such
-edits hashes live records once. Snapshots keep references in the originating
-world. Reuse a ring slot by capturing into it again, or call `try_recycle`
-before dropping it. Restore validates the logical digest before publication.
+`capture()` copies only the two bitmaps, page handles and sorted orders, and
+retains one index handle without hashing live records (`snapshot.canonical_digest()`
+is `None`, and `prepare_restore()` checks ownership, refcounts, bitmaps and order
+invariants in microsecond time). `capture_with_digest()` additionally computes and
+stores the canonical BLAKE3 digest (`Some([u8; 32])`), causing `prepare_restore()`
+to re-verify every live unit and full digest. Commits keep the canonical digest
+lazy until `canonical_digest()`, `capture_with_digest()`, or Wire v1 encoding is
+called. Snapshots keep references in the originating world: reuse a ring slot by
+capturing into it again, or call `try_recycle` before dropping it.
 
 ## Wire v1
 

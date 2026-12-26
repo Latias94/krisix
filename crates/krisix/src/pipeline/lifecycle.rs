@@ -204,8 +204,10 @@ impl<'b, 's> Kernel<'b, 's> {
         Ok(())
     }
 
-    /// Atomically despawn a batch of live agents in `O(N + L + S + Q log(K+1))` time with zero
-    /// allocations and bit-exact equivalence to sequential [Kernel::despawn_agent] calls.
+    /// Atomically despawn a batch of `K` live agents in
+    /// `O(N + K log N + L + (S + Q) log(K + 1))` time (plus per-agent state relocation and
+    /// deadline heap updates) with zero allocations and bit-exact equivalence to sequential
+    /// [Kernel::despawn_agent] calls.
     ///
     /// Fail-closed: if any ID in `ids` is unknown or duplicated, returns
     /// [KrisixError::InvalidInput] without mutating live state, pending queues, or any active

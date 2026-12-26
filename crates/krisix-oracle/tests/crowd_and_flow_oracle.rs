@@ -265,14 +265,38 @@ fn malformed(bytes: &[u8], offsets: &[usize]) -> Vec<Vec<u8>> {
     cases
 }
 
+fn reseal_flow(bytes: &mut [u8]) {
+    let mut h = krisix::snapshot::CanonicalHasher::new(b"spatial.flow.v1");
+    h.update(&bytes[..32]);
+    h.update(&bytes[64..]);
+    bytes[32..64].copy_from_slice(&h.finalize());
+}
+
 #[test]
 fn flow_wire_corruption_stale_and_foreign_tokens() {
     let s = siege(0);
     let mut f = flow(&s, 0);
     finish_flow(&mut f, 3);
     let bytes = flow_bytes(&f);
-    // Config hash, digest, status and final front cell.
+    // Config hash, digest, status and final front cell (un-resealed digest mismatches).
     for bad in malformed(&bytes, &[0, 32, 88, bytes.len() - 13]) {
+        assert!(prepare_flow_wire_restore(&f, &bad).is_err());
+    }
+    // Re-sealed structural mutations exercise `flow::validate()` beyond digest checking.
+    for mutate in [
+        // Invalid status discriminant (4).
+        (|b: &mut [u8]| b[88] = 4) as fn(&mut [u8]),
+        // Claim `StagedForNextTick` (3) with status byte flipped to `Dirty` (1) while keeping
+        // `published == topology` (violates `(status == Clean) == (published == topology)`).
+        |b| b[88] = 1,
+        // Invalid cell kind (99) on final front cell.
+        |b| *b.last_mut().unwrap() = 99,
+        // Non-zero `staged_completed_tick` while status is `Clean`.
+        |b| b[89] = 1,
+    ] {
+        let mut bad = bytes.clone();
+        mutate(&mut bad);
+        reseal_flow(&mut bad);
         assert!(prepare_flow_wire_restore(&f, &bad).is_err());
     }
     assert_eq!(flow_bytes(&f), bytes);
@@ -633,6 +657,7 @@ fn mixed_page_thirty_frames_matching_every_soldier() {
     let mut trace = vec![];
     for mode in [
         SimdMode::Scalar4,
+        SimdMode::Wide4,
         SimdMode::Auto,
         #[cfg(target_arch = "x86_64")]
         SimdMode::Avx2,

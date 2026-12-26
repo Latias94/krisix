@@ -50,7 +50,7 @@ pub fn diagnose_bundle(
     let mut report = CookDiagnostics::default();
     #[cfg(feature = "spatial")]
     if let Some(grid) = extras.spatial_grid()
-        && let Err(err) = grid.validate_logical()
+        && let Err(err) = krisix_spatial::wire_section::grid_config_payload_len(grid)
     {
         report.error(
             DiagnosticCode::SpatialInvalidGrid,

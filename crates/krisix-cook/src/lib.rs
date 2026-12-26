@@ -689,10 +689,13 @@ pub fn extract_debug_symbols_with_hash(
     limits: &WireLimits,
 ) -> Result<Option<ExtractedSymbols>, CookError> {
     let view = EnvelopeView::parse_with_support(bytes, limits, |_, _| true)?;
+    if view.header().magic != KRISIXBN_MAGIC {
+        return Err(CookError::Wire(WireError::InvalidMagic));
+    }
+    let brain_hash = decode_core(&view)?.hash();
     let Some(symbols) = extract_symbols(&view)? else {
         return Ok(None);
     };
-    let brain_hash = decode_core(&view)?.hash();
     Ok(Some(ExtractedSymbols {
         brain_hash,
         symbols,

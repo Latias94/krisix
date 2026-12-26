@@ -52,8 +52,6 @@ categories! {
         DuplicateScopeAction,
         /// Core binding invariant failed.
         InvalidBrainStructure,
-        /// A requested monotonic table changes direction.
-        NonMonotonicLut,
         /// An index or table exceeds its representation.
         CapacityExceeded,
         /// No path from the root.

@@ -240,7 +240,6 @@ fn section_name(kind: Kind) -> Option<&'static str> {
         Kind::SPATIAL_GRAPH => "SPATIAL_GRAPH",
         Kind::SPATIAL_EQS => "SPATIAL_EQS",
         Kind::SPATIAL_FLOW_FIELD => "SPATIAL_FLOW_FIELD",
-        Kind::CROWD_CONFIG => "CROWD_CONFIG",
         Kind::CROWD_STATE => "CROWD_STATE",
         Kind::HTN_PLANNER => "HTN_PLANNER",
         Kind::HTN_PLANNER_SET => "HTN_PLANNER_SET",

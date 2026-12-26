@@ -84,14 +84,6 @@ impl BrainBuilder {
     }
 
     fn reachable(&self) -> Vec<bool> {
-        let mut children = vec![Vec::new(); self.scopes.len()];
-        for s in &self.scopes {
-            if let Some(parent) = s.parent
-                && let Some(list) = children.get_mut(usize::from(parent.0))
-            {
-                list.push(s.id);
-            }
-        }
         let mut seen = vec![false; self.scopes.len()];
         let mut stack: Vec<ScopeId> = self.root_scope.into_iter().collect();
         while let Some(id) = stack.pop() {
@@ -101,8 +93,20 @@ impl BrainBuilder {
             }
             seen[i] = true;
             let s = &self.scopes[i];
-            stack.extend_from_slice(&children[i]);
-            stack.extend(s.transitions.iter().map(|tr| tr.to));
+            // At runtime `select_best_transition` walks `s` and every ancestor via `.parent`,
+            // while entering a parent scope never enters child scopes automatically.
+            let mut cursor = Some(s.id);
+            let mut hops = 0usize;
+            while let Some(cur) = cursor {
+                let ci = usize::from(cur.0);
+                if ci >= self.scopes.len() || hops > self.scopes.len() {
+                    break;
+                }
+                let anc = &self.scopes[ci];
+                stack.extend(anc.transitions.iter().map(|tr| tr.to));
+                cursor = anc.parent;
+                hops += 1;
+            }
             if s.unhandled_completion == UnhandledCompletionPolicy::FailScope {
                 stack.extend(s.failure_target.or(s.parent));
             }
