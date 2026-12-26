@@ -7,7 +7,7 @@ fn hostile_and_malformed_wire_payloads_never_panic_and_fail_closed() {
     let _guard = DeterministicFpGuard::enter();
     let built = build_rich_core_brain();
     let htn_built = build_rich_htn_domain();
-    let htn_dom = htn_built.bind().unwrap();
+    let htn_dom = htn_built.domain();
     let htn_lim = PlannerLimits {
         max_depth: 6,
         max_frames: 8,
@@ -80,7 +80,7 @@ fn hostile_and_malformed_wire_payloads_never_panic_and_fail_closed() {
     let mut eqs_cp = vec![0u8; eqs_checkpoint_len(&e_snap).unwrap()];
     encode_eqs_checkpoint(&e_snap, &mut eqs_cp).unwrap();
 
-    let htn = HtnPlanner::new_owned(&htn_dom, htn_lim, AgentId(1)).unwrap();
+    let htn = HtnPlanner::new_owned(htn_dom, htn_lim, AgentId(1)).unwrap();
     let mut h_snap = htn.alloc_snapshot();
     htn.capture(&mut h_snap).unwrap();
     let mut htn_cp = vec![0u8; htn_checkpoint_len(&h_snap).unwrap()];

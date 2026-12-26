@@ -293,10 +293,10 @@ fn hostile_input_atomic_rejection_gauntlet_across_all_crates() {
     let f_bool = hb.add_bool_fact("flag", false);
     let _p = hb.add_primitive("p", PrimitiveDraft::new(a_untargeted.0));
     let built_h = hb.build().unwrap();
-    let dom = built_h.bind().unwrap();
+    let dom = built_h.domain();
     assert!(
         HtnPlanner::new_owned(
-            &dom,
+            dom,
             PlannerLimits {
                 max_depth: 0, // invalid 0 limit!
                 max_frames: 4,
@@ -310,7 +310,7 @@ fn hostile_input_atomic_rejection_gauntlet_across_all_crates() {
         .is_err()
     );
     let mut htn = HtnPlanner::new_owned(
-        &dom,
+        dom,
         PlannerLimits {
             max_depth: 4,
             max_frames: 4,

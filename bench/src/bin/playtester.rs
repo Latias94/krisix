@@ -816,7 +816,7 @@ fn extra_check_htn_rejection_cancellation_rewind() -> (bool, String) {
         .unwrap();
     }
     let built = hb.build().unwrap();
-    let dom = built.bind().unwrap();
+    let dom = built.domain();
     let lim = PlannerLimits {
         max_depth: 4,
         max_frames: 8,

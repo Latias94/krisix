@@ -103,7 +103,7 @@ fn cook_brain_and_bundle_roundtrip_with_independent_wire_oracle_and_trajectory_p
 
     let b_htn =
         decode_domain_payload_owned(view.section(SectionKind::HTN_DOMAIN).unwrap()).unwrap();
-    assert_eq!(b_htn.hash(), htn_built.bind().unwrap().hash());
+    assert_eq!(b_htn.hash(), htn_built.hash());
 
     // 3. Builder-direct vs cooked-wire execution produce BIT-EXACT multi-tick digests!
     let run_brain = |brain: &krisix::brain::CompiledBrain<'_>| -> [u8; 32] {
@@ -138,7 +138,7 @@ fn joint_krisixcp_v1_portable_checkpoint_matches_live_trajectory_across_layout_s
     let _guard = DeterministicFpGuard::enter();
     let built = build_rich_core_brain();
     let htn_built = build_rich_htn_domain();
-    let htn_dom = htn_built.bind().unwrap();
+    let htn_dom = htn_built.domain();
     let htn_lim = wire_fixture::LIMITS;
 
     let mk_grid_cfg = |skew: u32| GridConfig {
@@ -246,7 +246,7 @@ fn joint_krisixcp_v1_portable_checkpoint_matches_live_trajectory_across_layout_s
             Tick(0),
         )
         .unwrap();
-    let mut htn_src = HtnPlanner::new_owned(&htn_dom, htn_lim, AgentId(1)).unwrap();
+    let mut htn_src = HtnPlanner::new_owned(htn_dom, htn_lim, AgentId(1)).unwrap();
     htn_src
         .begin_plan(TaskId(0), Tick(0), TickDelta(10), false)
         .unwrap();
@@ -366,7 +366,7 @@ fn joint_krisixcp_v1_portable_checkpoint_matches_live_trajectory_across_layout_s
     let mut graph_dst =
         TacticalGraphField::new_owned(graph_cfg, &g_nodes, &g_ro, &g_ci, &g_ew).unwrap();
     let mut eqs_dst = EqsPool::new_owned(4, 3).unwrap();
-    let mut htn_dst = HtnPlanner::new_owned(&htn_dom, htn_lim, AgentId(1)).unwrap();
+    let mut htn_dst = HtnPlanner::new_owned(htn_dom, htn_lim, AgentId(1)).unwrap();
 
     let mut kd_snap = k_dst.alloc_snapshot().unwrap();
     let mut grd_snap = graph_dst.alloc_snapshot();

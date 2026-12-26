@@ -96,12 +96,12 @@ fn independently_valid_htn_and_core_must_agree_at_cook_and_decode() {
         } else {
             assert_eq!(
                 cooked.unwrap_err(),
-                CookError::InvalidBrain,
+                CookError::CrossAssetMismatch,
                 "{action:?} {target:?}"
             );
             assert_eq!(
                 decoded.unwrap_err(),
-                CookError::InvalidBrain,
+                CookError::CrossAssetMismatch,
                 "{action:?} {target:?}"
             );
         }
@@ -164,10 +164,10 @@ fn htn_planner_set_multi_agent_roundtrip_and_rejection() {
     };
     let _guard = DeterministicFpGuard::enter();
     let built = build_rich_htn_domain();
-    let domain = built.bind().unwrap();
+    let domain = built.domain();
     let fresh = || {
         [1, 4, 17, u64::MAX]
-            .map(|id| HtnPlanner::new_owned(&domain, wire_fixture::LIMITS, AgentId(id)).unwrap())
+            .map(|id| HtnPlanner::new_owned(domain, wire_fixture::LIMITS, AgentId(id)).unwrap())
     };
     let mut live = fresh();
     let snaps: [_; 4] = core::array::from_fn(|i| {

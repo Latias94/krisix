@@ -485,7 +485,7 @@ fn audit_p1_1_and_p1_3_prepared_verdict_and_batch_validation_and_error_traits() 
     let bad_dom = bad_htn.build().unwrap();
     assert_eq!(
         cook_bundle(&built, BundleExtras::new().with_htn_domain(&bad_dom)),
-        Err(CookError::InvalidBrain)
+        Err(CookError::CrossAssetMismatch)
     );
 
     let mut good_htn = HtnDomainBuilder::new();

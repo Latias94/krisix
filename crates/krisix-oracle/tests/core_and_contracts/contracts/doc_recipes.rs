@@ -717,8 +717,8 @@ fn expanded_independent_reference_models_match_production_core_htn_and_deltas() 
     );
     hb.add_method(t_root, [], [t_s1, t_s2]).unwrap();
     let built_htn = hb.build().unwrap();
-    let domain = built_htn.bind().unwrap();
-    let mut planner = HtnPlanner::new_owned(&domain, TEST_LIMITS, AgentId(7)).unwrap();
+    let domain = built_htn.domain();
+    let mut planner = HtnPlanner::new_owned(domain, TEST_LIMITS, AgentId(7)).unwrap();
     planner
         .begin_plan(TaskId(0), Tick(0), TickDelta(5), false)
         .unwrap();

@@ -1218,7 +1218,7 @@ fn bench_b11_b12(quick: bool) {
     hb.add_method(branch, [], [dead]).unwrap(); // always fails -> forces backtracking!
     hb.add_method(branch, [], [step]).unwrap();
     let h_built = hb.build().unwrap();
-    let h_dom = h_built.bind().unwrap();
+    let h_dom = h_built.domain();
     let h_lim = PlannerLimits {
         max_depth: 8,
         max_frames: 32,
@@ -1228,7 +1228,7 @@ fn bench_b11_b12(quick: bool) {
         max_undo_entries: 32,
     };
     let mut planners: Vec<HtnPlanner<'_, 'static>> = (1..=32u64)
-        .map(|i| HtnPlanner::new_owned(&h_dom, h_lim, AgentId(i)).unwrap())
+        .map(|i| HtnPlanner::new_owned(h_dom, h_lim, AgentId(i)).unwrap())
         .collect();
     let mut nanos11 = Vec::new();
     let mut ready_count = 0;
@@ -1308,7 +1308,7 @@ fn bench_b11_b12(quick: bool) {
         grid,
         graph: ring_graph(16),
         eqs: EqsPool::new_owned(10, 2).unwrap(),
-        htn: HtnPlanner::new_owned(&h_dom, h_lim, AgentId(1)).unwrap(),
+        htn: HtnPlanner::new_owned(h_dom, h_lim, AgentId(1)).unwrap(),
     };
     let mut batch = colony.core.alloc_batch_output(false);
     let mut ring: Vec<_> = (0..10)

@@ -1487,7 +1487,7 @@ fn seven_participant_battle_projection_atomic_restore_and_five_frame_replay() {
     let advance = h.add_primitive("advance", PrimitiveDraft::new(ActionId(0)));
     h.add_method(root, [], [advance]).unwrap();
     let built = h.build().unwrap();
-    let domain = built.bind().unwrap();
+    let domain = built.domain();
     let limits = PlannerLimits {
         max_depth: 6,
         max_frames: 16,
@@ -1520,7 +1520,7 @@ fn seven_participant_battle_projection_atomic_restore_and_five_frame_replay() {
         graph,
         eqs: EqsPool::new_owned(1, 2).unwrap(),
         flow: nav,
-        planner: HtnPlanner::new_owned(&domain, limits, AgentId(0)).unwrap(),
+        planner: HtnPlanner::new_owned(domain, limits, AgentId(0)).unwrap(),
         soldiers: crowd(1024, 3),
     };
     let units: Vec<_> = (0..1024)

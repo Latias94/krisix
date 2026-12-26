@@ -498,9 +498,9 @@ fn run_task_c(reps: usize) {
     hb.add_method(branch, [], [dead]).unwrap();
     hb.add_method(branch, [], [step]).unwrap();
     let h_built = hb.build().unwrap();
-    let h_dom = h_built.bind().unwrap();
+    let h_dom = h_built.domain();
     let mut planner = HtnPlanner::new_owned(
-        &h_dom,
+        h_dom,
         PlannerLimits {
             max_depth: 6,
             max_frames: 16,

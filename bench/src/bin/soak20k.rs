@@ -298,7 +298,7 @@ mod soak {
         );
         hb.add_method(h_root, [], [h_step]).unwrap();
         let h_built = hb.build().unwrap();
-        let h_dom = h_built.bind().unwrap();
+        let h_dom = h_built.domain();
         let h_lim = PlannerLimits {
             max_depth: 4,
             max_frames: 8,

@@ -115,7 +115,7 @@ fn build_heavy_mode_assets() -> (BuiltBrain, BuiltHtnDomain, GridConfig) {
 fn factorio_heavy_mode_every_tick_snapshot_and_wire_v1_zero_drift() {
     let _guard = DeterministicFpGuard::enter();
     let (built, built_htn, gcfg) = build_heavy_mode_assets();
-    let htn_dom = built_htn.bind().unwrap();
+    let htn_dom = built_htn.domain();
     let kcfg = KernelConfig::for_brain(&built.brain, 8, 8);
     let hlim = PlannerLimits {
         max_depth: 4,
@@ -204,7 +204,7 @@ fn factorio_heavy_mode_every_tick_snapshot_and_wire_v1_zero_drift() {
             .set_node_value(0, 0, UtilityValue::try_new(4.0).unwrap())
             .unwrap();
         let eqs = EqsPool::new_owned(4, 2).unwrap();
-        let htn = HtnPlanner::new_owned(&htn_dom, hlim, AgentId(1)).unwrap();
+        let htn = HtnPlanner::new_owned(htn_dom, hlim, AgentId(1)).unwrap();
         let batch = k.alloc_batch_output(false);
         Rig {
             k,
@@ -885,7 +885,7 @@ fn combined_arms_eqs_abort_portal_rebase_and_htn_rejection_fault_matrix() {
     .unwrap();
     hb.add_method(root, [], [p0, p1, p2]).unwrap();
     let built_h = hb.build().unwrap();
-    let dom = built_h.bind().unwrap();
+    let dom = built_h.domain();
 
     // Check exact precedence: expanded == max_expansions AND slice_remaining == 0 -> ExpansionLimitReached!
     let lim_exact = PlannerLimits {
@@ -909,7 +909,7 @@ fn combined_arms_eqs_abort_portal_rebase_and_htn_rejection_fault_matrix() {
         max_plan_steps: 4,
         max_undo_entries: 16,
     };
-    let mut htn = HtnPlanner::new_owned(&dom, lim, AgentId(1)).unwrap();
+    let mut htn = HtnPlanner::new_owned(dom, lim, AgentId(1)).unwrap();
     htn.begin_plan(root.0, Tick(0), TickDelta(10), false)
         .unwrap();
     assert_eq!(htn.step_plan(Tick(0), 16).0, PlanOutcome::Ready);

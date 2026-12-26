@@ -7,7 +7,7 @@ fn joint_five_section_portable_restore_failure_injection_is_atomic_and_retryable
     let _guard = DeterministicFpGuard::enter();
     let built = build_rich_core_brain();
     let htn_built = build_rich_htn_domain();
-    let htn_dom = htn_built.bind().unwrap();
+    let htn_dom = htn_built.domain();
     let htn_lim = wire_fixture::LIMITS;
 
     let grid_cfg = GridConfig {
@@ -72,7 +72,7 @@ fn joint_five_section_portable_restore_failure_injection_is_atomic_and_retryable
             Tick(0),
         )
         .unwrap();
-    let mut h_src = HtnPlanner::new_owned(&htn_dom, htn_lim, AgentId(1)).unwrap();
+    let mut h_src = HtnPlanner::new_owned(htn_dom, htn_lim, AgentId(1)).unwrap();
     h_src
         .begin_plan(TaskId(0), Tick(0), TickDelta(5), false)
         .unwrap();
@@ -167,7 +167,7 @@ fn joint_five_section_portable_restore_failure_injection_is_atomic_and_retryable
         .set_node_value(0, 1, UtilityValue::try_new(9.0).unwrap())
         .unwrap();
     let mut eq_dst = EqsPool::new_owned(2, 2).unwrap();
-    let mut h_dst = HtnPlanner::new_owned(&htn_dom, htn_lim, AgentId(1)).unwrap();
+    let mut h_dst = HtnPlanner::new_owned(htn_dom, htn_lim, AgentId(1)).unwrap();
 
     let d_before = (
         k_dst.canonical_digest(),

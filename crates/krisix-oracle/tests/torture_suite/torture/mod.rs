@@ -6,7 +6,7 @@ mod m1_torture;
 mod stateful_fuzz;
 
 use krisix::wire::*;
-use krisix_cook::CookedBrain;
+use krisix_cook::CookedBundle;
 use krisix_oracle::{
     inspect_cooked,
     reference::{self, RefEntry, RefHeader, RefWireError},
@@ -76,8 +76,8 @@ fn example(magic: [u8; 8]) -> [u8; 72] {
 
 #[test]
 fn cooked_inspection_only_accepts_brains() {
-    let bn = CookedBrain(example(KRISIXBN_MAGIC).to_vec());
-    let cp = CookedBrain(example(KRISIXCP_MAGIC).to_vec());
+    let bn = CookedBundle(example(KRISIXBN_MAGIC).to_vec());
+    let cp = CookedBundle(example(KRISIXCP_MAGIC).to_vec());
     assert!(inspect_cooked(&bn).is_ok());
     assert!(production(&cp.0).is_ok());
     assert!(reference::wire(&cp.0).is_ok());
@@ -90,7 +90,7 @@ fn all_576_bit_flips_match_metadata_or_error_category() {
     for bit in 0..576 {
         let mut mutated = buf;
         mutated[bit / 8] ^= 1 << (bit % 8);
-        let asset = CookedBrain(mutated.to_vec());
+        let asset = CookedBundle(mutated.to_vec());
         assert_eq!(production(&mutated), inspect_cooked(&asset), "bit {bit}");
     }
 }
