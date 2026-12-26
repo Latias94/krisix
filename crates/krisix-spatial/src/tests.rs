@@ -1442,3 +1442,644 @@ fn eqs_and_graph_restore_reject_inconsistent_counts_and_partial_accumulators() {
         SpatialError::InvalidField
     );
 }
+
+#[test]
+fn grid_gradient_and_batch_follow_logical_neighbors() {
+    let _guard = DeterministicFpGuard::enter();
+    let mut g = ChunkedGridField::new_owned(GridConfig {
+        chunk_size: 2,
+        chunks_x: 2,
+        chunks_y: 2,
+        tile_pool_pages: 8,
+        ..config()
+    })
+    .unwrap();
+    let center = g.local_to_cell(0, 1, 1).unwrap();
+    let east = g.local_to_cell(0, 1, 2).unwrap();
+    let west = g.local_to_cell(0, 1, 0).unwrap();
+    let north = g.local_to_cell(0, 0, 1).unwrap();
+    let south = g.local_to_cell(0, 2, 1).unwrap();
+    let outside = krisix::identity::CellKey { floor: 2, ..center };
+    g.set_cell(0, center, value(2.0)).unwrap();
+    g.set_cell(0, west, value(5.0)).unwrap();
+    g.set_cell(0, east, value(1.0)).unwrap();
+    g.set_cell(0, south, value(1e-30)).unwrap();
+    g.add_portal(FloorPortal {
+        from: center,
+        to: west,
+        weight: NormalizedScore::ONE,
+    })
+    .unwrap();
+    assert_eq!(g.sample_gradient(0, center), Some((-4.0, 1e-30)));
+    assert_eq!(g.sample_gradient(0, west), Some((-3.0, 0.0)));
+    g.set_wall(east, true).unwrap();
+    g.set_cell(0, north, value(2e-30)).unwrap();
+    assert_eq!(g.sample_gradient(0, center), Some((-3.0, -1e-30)));
+    g.set_cell(0, north, value(f32::from_bits(0x0080_0001)))
+        .unwrap();
+    g.set_cell(0, south, value(f32::MIN_POSITIVE)).unwrap();
+    assert_eq!(g.sample_gradient(0, center).unwrap().1.to_bits(), 0);
+    assert_eq!(g.sample_gradient(0, east), None);
+    assert_eq!(g.sample_gradient(1, center), None);
+    assert_eq!(g.sample_gradient(0, outside), None);
+    let cells = [center, outside, east, west, center];
+    let mut out = [Some(FieldSample {
+        revision: FieldRevision(999),
+        value: UtilityValue::ONE,
+    }); 6];
+    let before = out;
+    assert_eq!(
+        g.sample_batch(0, &cells, &mut out[..4]),
+        Err(SpatialError::CapacityExceeded)
+    );
+    assert_eq!(out, before);
+    for layer in [0, 1] {
+        g.sample_batch(layer, &cells, &mut out).unwrap();
+        assert_eq!(out[..5], cells.map(|c| g.sample(layer, c)));
+        assert_eq!(out[5], before[5]);
+    }
+}
+
+#[test]
+fn stamp_batch_preflights_union_and_preserves_sequential_values() {
+    let _guard = DeterministicFpGuard::enter();
+    let cfg = GridConfig {
+        chunk_size: 3,
+        chunks_x: 2,
+        tile_pool_pages: 5,
+        ..config()
+    };
+    let mut g = ChunkedGridField::new_owned(cfg).unwrap();
+    let a = g.local_to_cell(0, 1, 1).unwrap();
+    let b = g.local_to_cell(0, 1, 3).unwrap();
+    let wall = g.local_to_cell(0, 1, 2).unwrap();
+    g.set_wall(wall, true).unwrap();
+    let bad = krisix::identity::CellKey { floor: 1, ..b };
+    let mut snap = g.alloc_snapshot().unwrap();
+    g.capture(&mut snap).unwrap();
+    let original = g.canonical_digest();
+    let rev = g.revision();
+    g.splat_stamps_batch(0, &[]).unwrap();
+    g.splat_stamps_batch(
+        0,
+        &[
+            (wall, 0, UtilityValue::ONE),
+            (b, u16::MAX, UtilityValue::ZERO),
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        g.splat_stamps_batch(1, &[]),
+        Err(SpatialError::InvalidField)
+    );
+    let first = (a, 1, value(3.0));
+    assert_eq!(
+        g.splat_stamps_batch(0, &[first, (bad, 0, UtilityValue::ZERO)]),
+        Err(SpatialError::InvalidField)
+    );
+    assert_eq!(
+        g.splat_stamps_batch(0, &[first, first, (b, 0, UtilityValue::ONE)]),
+        Err(SpatialError::CapacityExceeded)
+    );
+    assert_eq!(g.canonical_digest(), original);
+    assert_eq!(g.free_pages(), 1);
+    assert_eq!(g.cow_copy_count(), 0);
+    let stamps = [
+        first,
+        first,
+        (a, 0, UtilityValue::MAX),
+        (a, 0, UtilityValue::MAX),
+        (b, 1, UtilityValue::ZERO),
+    ];
+    g.splat_stamps_batch(0, &stamps).unwrap();
+    assert_eq!(g.revision().0, rev.0 + 1);
+    assert_eq!(g.cow_copy_count(), 1);
+    assert_eq!(g.sample(0, a).unwrap().value, UtilityValue::MAX);
+    assert_eq!(
+        g.sample(0, g.local_to_cell(0, 1, 0).unwrap())
+            .unwrap()
+            .value,
+        value(3.0)
+    );
+    let mut reference = ChunkedGridField::new_owned(cfg).unwrap();
+    reference.set_wall(wall, true).unwrap();
+    for (c, r, s) in stamps {
+        reference.splat_stamp(0, c, r, s).unwrap();
+    }
+    g.recycle(&mut snap);
+    let more = [
+        (a, u16::MAX, value(0.9)),
+        (b, 3, value(1e-30)),
+        (wall, 2, value(0.7)),
+    ];
+    g.splat_stamps_batch(0, &more).unwrap();
+    for (c, r, s) in more {
+        reference.splat_stamp(0, c, r, s).unwrap();
+    }
+    for y in 0..cfg.height() {
+        for x in 0..cfg.width() {
+            let c = g.local_to_cell(0, y, x).unwrap();
+            assert_eq!(
+                g.sample(0, c).unwrap().value,
+                reference.sample(0, c).unwrap().value
+            );
+        }
+    }
+}
+
+mod flow_tests {
+    use super::*;
+    use alloc::vec::Vec;
+    use core::num::NonZeroU16;
+    use krisix::identity::CellKey;
+
+    fn cfg(skew: u32) -> FlowConfig {
+        FlowConfig {
+            chunk_size: 3,
+            chunks_x: 2,
+            chunks_y: 2,
+            floors: 2,
+            origin_chunk_x: -3,
+            origin_chunk_y: 4,
+            max_goals: 4,
+            max_portals: 40,
+            layout_skew: FieldLayoutSkew(skew),
+            tile_pool_pages: 32,
+        }
+    }
+
+    fn key(x: u16, y: u16, f: u16) -> CellKey {
+        CellKey {
+            chunk_x: -3 + i32::from(x / 3),
+            chunk_y: 4 + i32::from(y / 3),
+            local_x: x % 3,
+            local_y: y % 3,
+            floor: f,
+        }
+    }
+
+    fn link(from: CellKey, to: CellKey, cost: u16) -> FlowPortal {
+        FlowPortal {
+            from,
+            to,
+            cost: NonZeroU16::new(cost).unwrap(),
+        }
+    }
+
+    fn finish(g: &mut FlowField<'_>, budget: u32) -> (u32, u32) {
+        let mut totals = (0, 0);
+        for _ in 0..200 {
+            let r = g.step_slice(Tick(8), budget).unwrap();
+            assert!(r.work_consumed <= budget);
+            assert_eq!(r.work_consumed, r.settled_cells + r.portal_visits);
+            totals.0 += r.settled_cells;
+            totals.1 += r.portal_visits;
+            if r.status == FlowStatus::StagedForNextTick {
+                return totals;
+            }
+            assert_eq!(r.status, FlowStatus::Searching);
+            assert!(r.work_consumed > 0);
+        }
+        panic!("search did not terminate");
+    }
+
+    fn publish(g: &mut FlowField<'_>) {
+        let token = g.prepare_commit(Tick(9)).unwrap();
+        assert!(g.publish_commit(token));
+    }
+
+    fn bytes(g: &FlowField<'_>) -> Vec<u8> {
+        let mut out = vec![0; flow_checkpoint_len(g).unwrap()];
+        assert_eq!(encode_flow_checkpoint(g, &mut out).unwrap(), out.len());
+        out
+    }
+
+    fn scene(skew: u32) -> FlowField<'static> {
+        let mut g = FlowField::new_owned(cfg(skew)).unwrap();
+        let goal = key(5, 5, 1);
+        g.set_goal(goal).unwrap();
+        g.set_traversal_cost(key(2, 2, 0), 0).unwrap();
+        g.set_traversal_cost(key(2, 3, 1), 255).unwrap();
+        for i in (0..30).rev() {
+            g.add_portal(link(key(i % 6, i / 6, 0), goal, 3 + i * 7))
+                .unwrap();
+        }
+        g
+    }
+
+    fn samples(g: &FlowField<'_>) -> Vec<Option<FlowSample>> {
+        let cells: Vec<_> = (0..72).map(|i| key(i % 6, i / 6 % 6, i / 36)).collect();
+        let mut out = vec![None; cells.len()];
+        g.sample_flow_batch(&cells, &mut out).unwrap();
+        for (&c, &s) in cells.iter().zip(&out) {
+            assert_eq!(g.sample_flow(c), s);
+        }
+        out
+    }
+
+    #[test]
+    fn exact_navigation_corner_rules_destination_weight_and_later_visibility() {
+        let mut g = FlowField::new_owned(cfg(0)).unwrap();
+        let origin = key(0, 0, 0);
+        let exit = key(1, 1, 0);
+        let goal = key(5, 5, 1);
+        let initial = g.sample_flow(origin).unwrap();
+        assert_eq!(initial.cost, FLOW_UNREACHABLE);
+        g.set_goal(goal).unwrap();
+        g.set_traversal_cost(goal, 255).unwrap();
+        g.add_portal(link(exit, goal, 7)).unwrap();
+        g.set_traversal_cost(exit, 3).unwrap();
+        g.set_traversal_cost(key(1, 0, 0), 0).unwrap();
+        assert_eq!(g.step_slice(Tick(8), 0).unwrap().status, FlowStatus::Dirty);
+        finish(&mut g, 1);
+        assert_eq!(g.step_slice(Tick(9), 99).unwrap().work_consumed, 0);
+        let early = g.prepare_commit(Tick(8)).unwrap();
+        assert!(!g.publish_commit(early));
+        assert_eq!(g.sample_flow(origin), Some(initial));
+        publish(&mut g);
+        assert_eq!(g.step_slice(Tick(9), 99).unwrap().work_consumed, 0);
+        let s = g.sample_flow(origin).unwrap();
+        assert_eq!((s.cost, s.next), (47, FlowNext::Step(FlowDir::S)));
+        assert_eq!(s.topology_revision, g.topology_revision());
+        assert_eq!(s.field_revision, FieldRevision(1));
+        assert_eq!(g.sample_flow(exit).unwrap().next, FlowNext::Portal(goal));
+        assert_eq!(g.sample_flow(goal).unwrap().next, FlowNext::Goal);
+        // A cardinal detour enters the expensive destination more cheaply.
+        let detour = g.sample_flow(key(4, 4, 1)).unwrap();
+        assert_eq!(
+            (detour.cost, detour.next),
+            (10 + 10 * 255, FlowNext::Step(FlowDir::E))
+        );
+        g.set_traversal_cost(key(0, 1, 0), 0).unwrap();
+        assert_eq!(g.sample_flow(origin), Some(s));
+        finish(&mut g, 3);
+        publish(&mut g);
+        assert_eq!(g.sample_flow(origin).unwrap().next, FlowNext::Unreachable);
+        g.set_traversal_cost(key(1, 0, 0), 1).unwrap();
+        g.set_traversal_cost(key(0, 1, 0), 1).unwrap();
+        g.set_traversal_cost(exit, 1).unwrap();
+        finish(&mut g, 7);
+        publish(&mut g);
+        let s = g.sample_flow(origin).unwrap();
+        assert_eq!((s.cost, s.next), (21, FlowNext::Step(FlowDir::SE)));
+        let mut short = [Some(s)];
+        assert_eq!(
+            g.sample_flow_batch(&[goal, exit], &mut short),
+            Err(SpatialError::CapacityExceeded)
+        );
+        assert_eq!(short, [Some(s)]);
+    }
+
+    #[test]
+    fn ties_prefer_successor_index_before_edge_kind() {
+        let mut g = FlowField::new_owned(cfg(0)).unwrap();
+        let left = key(1, 2, 0);
+        let right = key(3, 2, 0);
+        let center = key(2, 2, 0);
+        g.set_goal(right).unwrap();
+        g.set_goal(left).unwrap();
+        g.add_portal(link(center, left, 10)).unwrap();
+        finish(&mut g, 1);
+        publish(&mut g);
+        assert_eq!(
+            g.sample_flow(center).unwrap().next,
+            FlowNext::Step(FlowDir::W)
+        );
+        g.set_traversal_cost(left, 2).unwrap();
+        finish(&mut g, 1);
+        publish(&mut g);
+        assert_eq!(g.sample_flow(center).unwrap().next, FlowNext::Portal(left));
+        // A later, more expensive settled successor can win a total-cost tie.
+        g.clear_goals().unwrap();
+        g.clear_portals().unwrap();
+        let goal = key(5, 5, 1);
+        g.set_goal(goal).unwrap();
+        for (v, w) in [(right, 1), (left, 4)] {
+            g.add_portal(link(v, goal, w)).unwrap();
+            g.add_portal(link(center, v, 6 - w)).unwrap();
+        }
+        finish(&mut g, 3);
+        publish(&mut g);
+        assert_eq!(g.sample_flow(center).unwrap().next, FlowNext::Portal(left));
+    }
+
+    #[test]
+    fn slice_and_layout_identity_with_blocked_portal_sources() {
+        let mut reference = scene(0);
+        assert_eq!(finish(&mut reference, u32::MAX), (71, 30));
+        let staged = bytes(&reference);
+        publish(&mut reference);
+        for budget in [1, 3, 7, 17, u32::MAX] {
+            let mut g = scene(64);
+            assert_eq!(finish(&mut g, budget), (71, 30));
+            assert_eq!(bytes(&g), staged);
+            publish(&mut g);
+            assert_eq!(g.canonical_digest(), reference.canonical_digest());
+            assert_eq!(bytes(&g), bytes(&reference));
+            assert_eq!(samples(&g), samples(&reference));
+        }
+    }
+
+    #[test]
+    fn rollback_after_wall_breach_restores_active_portals_and_heap() {
+        for budget in [1, 12, 31, 57, 100] {
+            let mut g = scene(0);
+            let mut slot = g.alloc_snapshot().unwrap();
+            let mut reference = scene(64);
+            let r = g.step_slice(Tick(7), budget).unwrap();
+            assert_eq!(r.status, FlowStatus::Searching);
+            assert_eq!(r, reference.step_slice(Tick(7), budget).unwrap());
+            g.capture(&mut slot).unwrap();
+            assert_eq!(slot.canonical_digest(), Some(reference.canonical_digest()));
+            g.set_traversal_cost(key(2, 2, 0), 1).unwrap();
+            finish(&mut g, 17);
+            publish(&mut g);
+            assert!(reference.prepare_restore(&slot).is_err());
+            assert!(reference.try_recycle(&mut slot).is_err());
+            let restore = g.prepare_restore(&slot).unwrap();
+            g.publish_restore(restore);
+            assert_eq!(g.traversal_cost(key(2, 2, 0)), Some(0));
+            assert_eq!(bytes(&g), bytes(&reference));
+            assert_eq!(finish(&mut g, 3), finish(&mut reference, 7));
+            publish(&mut g);
+            publish(&mut reference);
+            assert_eq!(g.canonical_digest(), reference.canonical_digest());
+            g.recycle(&mut slot);
+            assert_eq!(g.free_pages(), 16);
+            assert!(!slot.is_valid());
+        }
+    }
+
+    #[test]
+    fn wire_roundtrip_at_every_frontier_and_publication_state() {
+        assert_eq!(FLOW_CHECKPOINT_KIND.0, 8);
+        assert_eq!(SPATIAL_SCHEMA_VERSION, 1);
+        let mut src = scene(0);
+        let mut dst = FlowField::new_owned(FlowConfig {
+            tile_pool_pages: 16,
+            ..cfg(64)
+        })
+        .unwrap();
+        for _ in 0..=101 {
+            let payload = bytes(&src);
+            let token = prepare_flow_wire_restore(&dst, &payload).unwrap();
+            publish_flow_wire_restore(&mut dst, token);
+            assert_eq!(bytes(&dst), payload);
+            assert_eq!(src.step_slice(Tick(8), 1), dst.step_slice(Tick(8), 1));
+            assert_eq!(src.canonical_digest(), dst.canonical_digest());
+        }
+        publish(&mut src);
+        for edited in [false, true] {
+            if edited {
+                src.clear_portals().unwrap();
+                src.set_traversal_cost(key(5, 5, 1), 0).unwrap();
+            }
+            let payload = bytes(&src);
+            let token = prepare_flow_wire_restore(&dst, &payload).unwrap();
+            publish_flow_wire_restore(&mut dst, token);
+            assert_eq!(bytes(&dst), payload);
+            assert_eq!(samples(&dst), samples(&src));
+        }
+    }
+
+    #[test]
+    fn corrupt_and_truncated_payloads_fail_without_mutating_retained_history() {
+        let mut src = scene(0);
+        src.step_slice(Tick(7), 6).unwrap();
+        let mut payload = bytes(&src);
+        let mut dst = scene(64);
+        let mut slot = dst.alloc_snapshot().unwrap();
+        dst.capture(&mut slot).unwrap();
+        let before = bytes(&dst);
+        for i in 0..payload.len() {
+            assert!(prepare_flow_wire_restore(&dst, &payload[..i]).is_err());
+        }
+        for i in [0, 32, 64, 88, 97, 103, 109, 120, payload.len() - 1] {
+            payload[i] ^= 1;
+            assert!(prepare_flow_wire_restore(&dst, &payload).is_err());
+            payload[i] ^= 1;
+        }
+        payload.push(0);
+        assert!(prepare_flow_wire_restore(&dst, &payload).is_err());
+        payload.pop();
+        assert_eq!(bytes(&dst), before);
+        assert_eq!(dst.free_pages(), 16);
+        let token = prepare_flow_wire_restore(&dst, &payload).unwrap();
+        publish_flow_wire_restore(&mut dst, token);
+        assert_eq!(dst.free_pages(), 0);
+        let restore = dst.prepare_restore(&slot).unwrap();
+        dst.publish_restore(restore);
+        assert_eq!(bytes(&dst), before);
+        dst.recycle(&mut slot);
+    }
+
+    #[test]
+    fn limits_noops_and_empty_goal_passes() {
+        for bad in [
+            FlowConfig {
+                chunk_size: 1,
+                ..cfg(0)
+            },
+            FlowConfig {
+                origin_chunk_x: i32::MAX,
+                ..cfg(0)
+            },
+            FlowConfig {
+                floors: 0,
+                ..cfg(0)
+            },
+            FlowConfig {
+                chunks_x: u16::MAX,
+                chunks_y: u16::MAX,
+                ..cfg(0)
+            },
+            FlowConfig {
+                tile_pool_pages: 15,
+                ..cfg(0)
+            },
+        ] {
+            assert!(bad.validate().is_err());
+        }
+        let mut g = FlowField::new_owned(FlowConfig {
+            max_goals: 1,
+            max_portals: 1,
+            ..cfg(0)
+        })
+        .unwrap();
+        let a = key(1, 1, 0);
+        let b = key(2, 2, 1);
+        let bad = key(6, 0, 0);
+        assert_eq!(g.sample_flow(bad), None);
+        assert!(g.set_goal(bad).is_err());
+        assert!(g.remove_goal(bad).is_err());
+        assert_eq!(g.step_slice(Tick(2), 1).unwrap().status, FlowStatus::Clean);
+        g.set_goal(a).unwrap();
+        g.add_portal(link(b, a, 1)).unwrap();
+        g.set_traversal_cost(a, 0).unwrap();
+        assert_eq!(finish(&mut g, 1), (0, 0));
+        let digest = g.canonical_digest();
+        g.set_traversal_cost(a, 0).unwrap();
+        g.set_goal(a).unwrap();
+        assert!(!g.remove_goal(b).unwrap());
+        assert_eq!(g.set_goal(b), Err(SpatialError::CapacityExceeded));
+        for p in [
+            link(a, a, 1),
+            link(b, a, 2),
+            link(a, bad, 1),
+            link(bad, a, 1),
+        ] {
+            assert_eq!(g.add_portal(p), Err(SpatialError::InvalidField));
+        }
+        assert_eq!(
+            g.add_portal(link(a, b, 1)),
+            Err(SpatialError::CapacityExceeded)
+        );
+        assert_eq!(digest, g.canonical_digest());
+        assert!(g.remove_goal(a).unwrap());
+        assert!(!g.has_staged_commit());
+        assert_eq!(finish(&mut g, 1), (0, 0));
+        publish(&mut g);
+        assert!(
+            samples(&g)
+                .iter()
+                .all(|s| s.unwrap().next == FlowNext::Unreachable)
+        );
+        let rev = g.topology_revision();
+        g.clear_goals().unwrap();
+        g.clear_portals().unwrap();
+        g.clear_portals().unwrap();
+        assert_eq!(g.topology_revision().0, rev.0 + 1);
+    }
+
+    #[test]
+    fn cow_exhaustion_is_atomic_for_search_and_wire() {
+        let mut g = FlowField::new_owned(FlowConfig {
+            tile_pool_pages: 16,
+            ..cfg(0)
+        })
+        .unwrap();
+        g.set_goal(key(1, 1, 0)).unwrap();
+        let mut slot = g.alloc_snapshot().unwrap();
+        for _ in 0..2 {
+            g.capture(&mut slot).unwrap();
+            let digest = g.canonical_digest();
+            assert_eq!(
+                g.step_slice(Tick(2), 1),
+                Err(SpatialError::CapacityExceeded)
+            );
+            assert!(matches!(
+                prepare_flow_wire_restore(&g, &bytes(&scene(0))),
+                Err(SpatialError::CapacityExceeded)
+            ));
+            assert_eq!(digest, g.canonical_digest());
+            g.recycle(&mut slot);
+            g.step_slice(Tick(2), 1).unwrap();
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "stale flow token")]
+    fn stale_wire_token_rejected_before_publication() {
+        let mut g = scene(0);
+        let payload = bytes(&g);
+        let token = prepare_flow_wire_restore(&g, &payload).unwrap();
+        g.step_slice(Tick(1), 1).unwrap();
+        publish_flow_wire_restore(&mut g, token);
+    }
+
+    #[test]
+    #[should_panic(expected = "stale flow token")]
+    fn stale_snapshot_token_rejected_before_publication() {
+        let mut g = scene(0);
+        let mut slot = g.alloc_snapshot().unwrap();
+        g.capture(&mut slot).unwrap();
+        let token = g.prepare_restore(&slot).unwrap();
+        g.clear_goals().unwrap();
+        g.publish_restore(token);
+    }
+
+    #[test]
+    #[should_panic(expected = "foreign flow token")]
+    fn foreign_commit_token_rejected_before_publication() {
+        let g = scene(0);
+        let token = g.prepare_commit(Tick(2)).unwrap();
+        scene(0).publish_commit(token);
+    }
+
+    #[test]
+    fn continuing_after_capture_detaches_only_improved_tiles() {
+        let mut g = scene(0);
+        g.step_slice(Tick(0), 1).unwrap();
+        let mut slot = g.alloc_snapshot().unwrap();
+        g.capture(&mut slot).unwrap();
+        let before = g.free_pages();
+        for _ in 0..3 {
+            assert_eq!(g.step_slice(Tick(1), 1).unwrap().portal_visits, 1);
+            assert_eq!(g.free_pages(), before - 1);
+        }
+        g.step_slice(Tick(1), 1).unwrap();
+        assert_eq!(g.free_pages(), before - 2);
+        let restore = g.prepare_restore(&slot).unwrap();
+        g.publish_restore(restore);
+        assert_eq!(g.free_pages(), before);
+        g.recycle(&mut slot);
+    }
+
+    #[test]
+    fn wire_semantics_reject_invalid_frontiers_even_with_matching_digest() {
+        use crate::flow::emit_body;
+        let mut src = scene(0);
+        src.step_slice(Tick(7), 6).unwrap();
+        let dst = scene(64);
+        // The v1 header is followed by a single goal and thirty directed links.
+        let goal = 107;
+        let links = goal + 4;
+        let terrain = links + 30 * 10;
+        let states = terrain + 72;
+        let back = states + 72 + 72 * 13;
+        for (offset, value) in [
+            (101, 31),         // Cursor beyond this portal group.
+            (goal, 72),        // Out-of-range goal.
+            (links + 8, 0),    // Zero portal cost.
+            (links + 10, 0),   // Duplicate link.
+            (terrain + 71, 0), // Settled wall.
+            (states, 3),       // Invalid search tag.
+            (states + 71, 1),  // Active destination is not settled.
+            (back, 9),         // Incorrect path cost.
+            (back + 12, 0),    // Wrong edge kind.
+        ] {
+            let mut payload = bytes(&src);
+            assert_ne!(payload[offset], value);
+            payload[offset] = value;
+            let mut h = CanonicalHasher::new(b"spatial.flow.v1");
+            h.update(&payload[..32]);
+            let mut start = 64;
+            emit_body(&src.view(), |field| {
+                let end = start + field.len();
+                h.update(&payload[start..end]);
+                start = end;
+                Ok::<_, SpatialError>(())
+            })
+            .unwrap();
+            assert_eq!(start, payload.len());
+            payload[32..64].copy_from_slice(&h.finalize());
+            assert!(
+                matches!(
+                    prepare_flow_wire_restore(&dst, &payload),
+                    Err(SpatialError::InvalidField)
+                ),
+                "offset {offset}"
+            );
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "stale flow token")]
+    fn stale_commit_cannot_publish_a_superseded_pass() {
+        let mut g = scene(0);
+        finish(&mut g, 17);
+        let token = g.prepare_commit(Tick(9)).unwrap();
+        g.set_traversal_cost(key(2, 2, 0), 1).unwrap();
+        g.publish_commit(token);
+    }
+}

@@ -19,13 +19,13 @@ use crate::{
 
 /// Sentinel page index for unallocated tiles.
 const NO_PAGE: u32 = u32::MAX;
-const FREE_PAGE_BIT: u32 = 1 << 31;
+pub(crate) const FREE_PAGE_BIT: u32 = 1 << 31;
 const NO_FREE_PAGE: u32 = u32::MAX;
-const MAX_REFS: u32 = FREE_PAGE_BIT - 1;
+pub(crate) const MAX_REFS: u32 = FREE_PAGE_BIT - 1;
 
 // All live tile handles are distinct, including across the two buffers. CoW
 // replaces one handle at a time with an exclusive page from the free stack.
-fn init_pages(refs: &mut [u32], front: &mut [u32], back: &mut [u32]) -> (u32, usize) {
+pub(crate) fn init_pages(refs: &mut [u32], front: &mut [u32], back: &mut [u32]) -> (u32, usize) {
     let live = front.len() + back.len();
     for (i, page) in front.iter_mut().chain(back).enumerate() {
         *page = i as u32;
@@ -37,6 +37,15 @@ fn init_pages(refs: &mut [u32], front: &mut [u32], back: &mut [u32]) -> (u32, us
         head = i as u32;
     }
     (head, refs.len() - live)
+}
+
+#[inline(always)]
+fn canon_signed_f32(x: f32) -> f32 {
+    if (x.to_bits() & 0x7F80_0000) == 0 {
+        0.0
+    } else {
+        x
+    }
 }
 
 /// Flush true IEEE-754 binary32 subnormals and `-0.0` to `+0.0` (matching `krisix::score`).
@@ -1269,93 +1278,143 @@ impl<'s> ChunkedGridField<'s> {
         radius: u16,
         intensity: UtilityValue,
     ) -> Result<(), SpatialError> {
-        if layer >= self.config.layers {
+        // Historically a positive single stamp also invalidates an all-wall footprint.
+        self.splat_many(layer, &[(center, radius, intensity)], true)
+    }
+
+    /// Apply Manhattan stamps in input order with one revision change for any open writes.
+    /// Invalid inputs, revision overflow and insufficient CoW capacity leave the grid intact.
+    pub fn splat_stamps_batch(
+        &mut self,
+        layer: u8,
+        stamps: &[(CellKey, u16, UtilityValue)],
+    ) -> Result<(), SpatialError> {
+        self.splat_many(layer, stamps, false)
+    }
+
+    fn splat_many(
+        &mut self,
+        layer: u8,
+        stamps: &[(CellKey, u16, UtilityValue)],
+        single: bool,
+    ) -> Result<(), SpatialError> {
+        if layer >= self.config.layers || stamps.iter().any(|s| self.cell_to_local(s.0).is_none()) {
             return Err(SpatialError::InvalidField);
         }
-        let (floor, cy, cx) = self
-            .cell_to_local(center)
-            .ok_or(SpatialError::InvalidField)?;
-        if intensity == UtilityValue::ZERO {
+        let effective = stamps.iter().filter(|s| s.2 != UtilityValue::ZERO);
+        if effective.clone().next().is_none() {
             return Ok(());
         }
-        let next_revision = self.revision.checked_next()?;
-        let r = usize::from(radius);
-        let y_min = cy.saturating_sub(r);
-        let y_max = cy.saturating_add(r).min(self.config.height() - 1);
-        let x_min = cx.saturating_sub(r);
-        let x_max = cx.saturating_add(r).min(self.config.width() - 1);
-        let l = usize::from(layer);
-
-        // Pre-check exact distinct shared tiles touched by open cells inside Manhattan footprint.
-        let cs = usize::from(self.config.chunk_size);
-        let t_x_min = x_min / cs;
-        let t_x_max = x_max / cs;
-        let t_y_min = y_min / cs;
-        let t_y_max = y_max / cs;
-        let floors = usize::from(self.config.floors);
-        let tpf = self.config.tiles_per_floor();
-        let cx_n = usize::from(self.config.chunks_x);
-
-        let mut needed = 0usize;
-        for ty in t_y_min..=t_y_max {
-            let gy0 = (ty * cs).max(y_min);
-            let gy1 = (ty * cs + cs - 1).min(y_max);
-            for tx in t_x_min..=t_x_max {
-                let tile = (l * floors + floor) * tpf + ty * cx_n + tx;
-                if self.page_refs[self.front_pages[tile] as usize] <= 1 {
+        let layer = usize::from(layer);
+        let mut writes = false;
+        let mut needed = 0;
+        // The pool bounds every page ID below 2^31. Borrow the unused handle bit
+        // as a temporary set, without touching refcounts, tiles or snapshot data.
+        // No fallible operations until the marks have been removed.
+        for &(center, r, _) in effective.clone() {
+            let (f, y, x) = self.cell_to_local(center).unwrap();
+            for (gy, gx, _) in self.stamp_cells(y, x, r) {
+                if self.open_mask[self.mask_index(f, gy, gx)] == 0 {
                     continue;
                 }
-                let gx0 = (tx * cs).max(x_min);
-                let gx1 = (tx * cs + cs - 1).min(x_max);
-                let mut touched = false;
-                'tile_scan: for gy in gy0..=gy1 {
-                    let dy = gy.abs_diff(cy);
-                    for gx in gx0..=gx1 {
-                        if self.open_mask[self.mask_index(floor, gy, gx)] != 0
-                            && gx.abs_diff(cx).saturating_add(dy) <= r
-                        {
-                            touched = true;
-                            break 'tile_scan;
-                        }
-                    }
-                }
-                if touched {
+                writes = true;
+                let (tile, _) = self.tile_and_local(layer, f, gy, gx);
+                let handle = &mut self.front_pages[tile];
+                if *handle & FREE_PAGE_BIT == 0 && self.page_refs[*handle as usize] > 1 {
+                    *handle |= FREE_PAGE_BIT;
                     needed += 1;
                 }
             }
         }
+        if needed != 0 {
+            for &(center, r, _) in effective.clone() {
+                let (f, y, x) = self.cell_to_local(center).unwrap();
+                for (gy, gx, _) in self.stamp_cells(y, x, r) {
+                    let (tile, _) = self.tile_and_local(layer, f, gy, gx);
+                    self.front_pages[tile] &= !FREE_PAGE_BIT;
+                }
+            }
+        }
+        if !writes && !single {
+            return Ok(());
+        }
+        let next_revision = self.revision.checked_next()?;
         if needed > self.free_pages() {
             return Err(SpatialError::CapacityExceeded);
         }
-
-        let inv_r = if r == 0 {
-            0.0_f32
-        } else {
-            1.0_f32 / ((r as f32) + 1.0_f32)
-        };
-        for gy in y_min..=y_max {
-            let dy = gy.abs_diff(cy);
-            for gx in x_min..=x_max {
-                if self.open_mask[self.mask_index(floor, gy, gx)] == 0 {
+        for &(center, r, intensity) in effective {
+            let (f, y, x) = self.cell_to_local(center).unwrap();
+            let inv_r = 1.0 / (f32::from(r) + 1.0);
+            for (gy, gx, dist) in self.stamp_cells(y, x, r) {
+                if self.open_mask[self.mask_index(f, gy, gx)] == 0 {
                     continue;
                 }
-                let dx = gx.abs_diff(cx);
-                let dist = dx.saturating_add(dy);
-                if dist > r {
-                    continue;
-                }
-                let falloff = if r == 0 {
-                    1.0_f32
-                } else {
-                    1.0_f32 - ((dist as f32) * inv_r)
-                };
-                let add = canon_nonneg_f32(intensity.get() * falloff);
-                let cur = self.read_front_cell(l, floor, gy, gx);
-                let next = canon_nonneg_f32(cur + add);
-                self.write_front_cell(l, floor, gy, gx, next)?;
+                let add = canon_nonneg_f32(intensity.get() * (1.0 - dist as f32 * inv_r));
+                let cur = self.read_front_cell(layer, f, gy, gx);
+                let next = UtilityValue::saturate_nonnegative(cur + add).get();
+                self.write_front_cell(layer, f, gy, gx, next)?;
             }
         }
         self.on_front_mutated(next_revision);
+        Ok(())
+    }
+
+    fn stamp_cells(
+        &self,
+        y: usize,
+        x: usize,
+        radius: u16,
+    ) -> impl Iterator<Item = (usize, usize, usize)> + use<> {
+        let r = usize::from(radius);
+        let xmax = self.config.width() - 1;
+        (y.saturating_sub(r)..=y.saturating_add(r).min(self.config.height() - 1)).flat_map(
+            move |gy| {
+                let dy = gy.abs_diff(y);
+                let reach = r - dy;
+                (x.saturating_sub(reach)..=x.saturating_add(reach).min(xmax))
+                    .map(move |gx| (gy, gx, dy + gx.abs_diff(x)))
+            },
+        )
+    }
+
+    /// Signed east-minus-west and south-minus-north differences on the committed floor.
+    /// Walls and missing neighbors use the center value. Portals do not participate.
+    pub fn sample_gradient(&self, layer: u8, cell: CellKey) -> Option<(f32, f32)> {
+        let (f, y, x) = self.cell_to_local(cell)?;
+        if layer >= self.config.layers || self.open_mask[self.mask_index(f, y, x)] == 0 {
+            return None;
+        }
+        let layer = usize::from(layer);
+        let center = self.read_front_cell(layer, f, y, x);
+        let at = |gy, gx| {
+            if gy < self.config.height()
+                && gx < self.config.width()
+                && self.open_mask[self.mask_index(f, gy, gx)] != 0
+            {
+                self.read_front_cell(layer, f, gy, gx)
+            } else {
+                center
+            }
+        };
+        Some((
+            canon_signed_f32(at(y, x + 1) - at(y, x.wrapping_sub(1))),
+            canon_signed_f32(at(y + 1, x) - at(y.wrapping_sub(1), x)),
+        ))
+    }
+
+    /// Sample in input order, leaving the entire output untouched on capacity failure.
+    pub fn sample_batch(
+        &self,
+        layer: u8,
+        cells: &[CellKey],
+        out: &mut [Option<FieldSample>],
+    ) -> Result<(), SpatialError> {
+        if out.len() < cells.len() {
+            return Err(SpatialError::CapacityExceeded);
+        }
+        for (&cell, slot) in cells.iter().zip(out) {
+            *slot = self.sample(layer, cell);
+        }
         Ok(())
     }
 

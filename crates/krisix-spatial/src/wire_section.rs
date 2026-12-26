@@ -1,5 +1,5 @@
 //! Frozen v1 wire section codecs for Spatial configs (`KRISIXBN v1`) and portable checkpoints
-//! (`KRISIXCP v1`) across `ChunkedGridField`, `TacticalGraphField`, and `EqsPool`, plus incremental
+//! (`KRISIXCP v1`) across `FlowField`, `ChunkedGridField`, `TacticalGraphField`, and `EqsPool`, plus incremental
 //! grid checkpoints (`KRISIXDL v1`).
 //!
 //! Pure `#![no_std]` and zero-allocation. Strictly excludes `FieldLayoutSkew`, physical Tile-CoW
@@ -18,11 +18,12 @@ use crate::{
     EqsQueryId, EqsStatus, FieldLayoutSkew, FieldRevision, FieldSourceId, SpatialError,
     UpdatePolicy,
     eqs::{EqsQuerySlot, EqsRestartPolicy, EqsResult, EqsSnapshot, validate_finalists},
+    flow::{self, FlowCell, FlowField, FlowLink, FlowMeta, FlowStatus, FlowView},
     graph::{GraphSnapshot, canon_nonneg_f64, validate_edge_state},
     grid::{self, ChunkedGridField, FloorPortal, GridConfig, GridMetadata, GridSnapshot},
 };
 
-/// Frozen spatial wire schema version for `SPATIAL_GRID`, `SPATIAL_GRAPH`, and `SPATIAL_EQS`.
+/// Frozen schema version shared by the spatial wire sections.
 pub const SPATIAL_SCHEMA_VERSION: u16 = 1;
 
 fn write_cell(w: &mut WireWriter<'_>, c: CellKey) -> Result<(), WireError> {
@@ -1285,4 +1286,152 @@ fn spatial_floats_distinguish_invalid_values_from_truncation() {
         read_score(&mut WireReader::new(&bytes[..3])),
         Err(SpatialError::Wire(WireError::OutOfBounds))
     );
+}
+
+// KRISIXCP v1 — SPATIAL_FLOW_FIELD. Counts are bounded by the logical
+// configuration. No back cells or frontier bytes exist for an inactive pass.
+
+/// Envelope kind for the flow checkpoint payload, with [SPATIAL_SCHEMA_VERSION].
+pub const FLOW_CHECKPOINT_KIND: krisix::wire::SectionKind =
+    krisix::wire::SectionKind::SPATIAL_FLOW_FIELD;
+
+/// Exact payload size for the current logical state, excluding the envelope.
+pub fn flow_checkpoint_len(field: &FlowField<'_>) -> Result<usize, SpatialError> {
+    let m = field.view().meta();
+    // Two hashes, three revisions, status, completion tick, active cell,
+    // incoming cursor and two table counts, then the logical arrays.
+    let header = 64 + 24 + 1 + 8 + 4 + 2 + 4 + 4 * m.goals as usize + 10 * m.portals as usize;
+    field
+        .config()
+        .total_cells()?
+        .checked_mul(if m.status.has_back() { 28 } else { 14 })
+        .and_then(|n| n.checked_add(header))
+        .ok_or(WireError::Overflow.into())
+}
+
+/// Encode a layout-independent flow checkpoint into caller storage.
+pub fn encode_flow_checkpoint(
+    field: &FlowField<'_>,
+    dst: &mut [u8],
+) -> Result<usize, SpatialError> {
+    if dst.len() < flow_checkpoint_len(field)? {
+        return Err(WireError::OutOfBounds.into());
+    }
+    let mut w = WireWriter::writing(dst);
+    w.hash32(&field.config_hash())?;
+    w.hash32(&field.canonical_digest())?;
+    flow::emit_body(&field.view(), |bytes| w.bytes(bytes))?;
+    Ok(w.finish())
+}
+
+#[derive(Debug)]
+struct WireFlow<'a> {
+    meta: FlowMeta,
+    goals: &'a [[u8; 4]],
+    portals: &'a [[u8; 10]],
+    terrain: &'a [u8],
+    search: &'a [u8],
+    front: &'a [[u8; 13]],
+    back: &'a [[u8; 13]],
+}
+impl FlowView for WireFlow<'_> {
+    fn meta(&self) -> FlowMeta {
+        self.meta
+    }
+    fn terrain(&self) -> &[u8] {
+        self.terrain
+    }
+    fn search(&self) -> &[u8] {
+        self.search
+    }
+    fn goal(&self, i: usize) -> u32 {
+        u32::from_le_bytes(self.goals[i])
+    }
+    fn portal(&self, i: usize) -> FlowLink {
+        let p = &self.portals[i];
+        FlowLink {
+            from: u32::from_le_bytes(p[..4].try_into().unwrap()),
+            to: u32::from_le_bytes(p[4..8].try_into().unwrap()),
+            cost: u16::from_le_bytes(p[8..].try_into().unwrap()),
+        }
+    }
+    fn cell(&self, i: u32, back: bool) -> FlowCell {
+        let p = if back {
+            &self.back[i as usize]
+        } else {
+            &self.front[i as usize]
+        };
+        FlowCell {
+            cost: u64::from_le_bytes(p[..8].try_into().unwrap()),
+            succ: u32::from_le_bytes(p[8..12].try_into().unwrap()),
+            kind: p[12],
+        }
+    }
+}
+
+/// Immutable validated flow payload bound to the destination pool and epoch.
+#[derive(Debug)]
+pub struct PreparedFlowWireRestore<'a> {
+    token: (u64, u64),
+    view: WireFlow<'a>,
+}
+
+/// Check all logical fields, digest and required CoW headroom before publication.
+pub fn prepare_flow_wire_restore<'a>(
+    field: &FlowField<'_>,
+    payload: &'a [u8],
+) -> Result<PreparedFlowWireRestore<'a>, SpatialError> {
+    let mut r = WireReader::new(payload);
+    let hash = r.hash32()?;
+    let expected = r.hash32()?;
+    if hash != field.config_hash() {
+        return Err(SpatialError::InvalidField);
+    }
+    let meta = FlowMeta {
+        topology: FieldRevision(r.u64()?),
+        published: FieldRevision(r.u64()?),
+        revision: FieldRevision(r.u64()?),
+        status: match r.u8()? {
+            0 => FlowStatus::Clean,
+            1 => FlowStatus::Dirty,
+            2 => FlowStatus::Searching,
+            3 => FlowStatus::StagedForNextTick,
+            _ => return Err(WireError::InvalidFlags.into()),
+        },
+        completed: r.u64()?,
+        active: r.u32()?,
+        cursor: r.u16()?,
+        goals: r.u16()?,
+        portals: r.u16()?,
+    };
+    let c = field.config();
+    let n = c.total_cells()?;
+    if meta.goals > c.max_goals || meta.portals > c.max_portals {
+        return Err(SpatialError::InvalidField);
+    }
+    let values = n.checked_mul(13).ok_or(WireError::Overflow)?;
+    let view = WireFlow {
+        meta,
+        goals: r.take_slice(meta.goals as usize * 4)?.as_chunks().0,
+        portals: r.take_slice(meta.portals as usize * 10)?.as_chunks().0,
+        terrain: r.take_slice(n)?,
+        search: r.take_slice(if meta.status.has_back() { n } else { 0 })?,
+        front: r.take_slice(values)?.as_chunks().0,
+        back: r
+            .take_slice(if meta.status.has_back() { values } else { 0 })?
+            .as_chunks()
+            .0,
+    };
+    r.finish()?;
+    if flow::digest(&hash, &view) != expected {
+        return Err(SpatialError::InvalidField);
+    }
+    let token = field.prepare_wire(&view)?;
+    Ok(PreparedFlowWireRestore { token, view })
+}
+
+/// Install the prepared logical state and rebuild the heap. Panics before mutation
+/// if the token is stale or belongs to another field.
+pub fn publish_flow_wire_restore(field: &mut FlowField<'_>, prepared: PreparedFlowWireRestore<'_>) {
+    field.install_wire(prepared.token, &prepared.view);
 }

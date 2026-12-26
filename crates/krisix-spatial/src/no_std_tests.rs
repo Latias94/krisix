@@ -367,3 +367,109 @@ fn large_eqs_restore_rejects_duplicate_targets_across_score_runs() {
         Err(SpatialError::InvalidField)
     );
 }
+
+#[test]
+fn borrowed_flow_resumes_snapshot_and_wire_mid_portal_group() {
+    use crate::{
+        flow::*,
+        wire_section::{
+            encode_flow_checkpoint, flow_checkpoint_len, prepare_flow_wire_restore,
+            publish_flow_wire_restore,
+        },
+    };
+    let config = FlowConfig {
+        chunk_size: 2,
+        chunks_x: 1,
+        chunks_y: 1,
+        floors: 2,
+        origin_chunk_x: -1,
+        origin_chunk_y: 0,
+        max_goals: 1,
+        max_portals: 2,
+        layout_skew: FieldLayoutSkew(0),
+        tile_pool_pages: 8,
+    };
+    let req = config.requirements().unwrap();
+    assert_eq!((req.page_data, req.cells, req.tile_tables), (32, 8, 2));
+    let mut data = [FlowCell::default(); 32];
+    let mut links = [FlowLink::default(); 2];
+    let mut snapshot_links = [FlowLink::default(); 2];
+    let mut refs = [0; 8];
+    let mut front = [0; 2];
+    let mut back = [0; 2];
+    let mut heap = [0; 8];
+    let mut positions = [0; 8];
+    let mut terrain = [0; 8];
+    let mut states = [255; 8];
+    let mut goals = [0; 1];
+    let mut f = FlowField::from_buffers(
+        config,
+        FlowFieldBuffers {
+            page_data: &mut data,
+            page_refs: &mut refs,
+            front_pages: &mut front,
+            back_pages: &mut back,
+            heap: &mut heap,
+            positions: &mut positions,
+            terrain_cost: &mut terrain,
+            search_state: &mut states,
+            goals: &mut goals,
+            portals: &mut links,
+        },
+    )
+    .unwrap();
+    let mut sf = [0; 2];
+    let mut sb = [0; 2];
+    let mut st = [0; 8];
+    let mut ss = [0; 8];
+    let mut sg = [0; 1];
+    let mut slot = FlowFieldSnapshot::from_buffers(
+        config,
+        FlowFieldSnapshotBuffers {
+            front_pages: &mut sf,
+            back_pages: &mut sb,
+            terrain_cost: &mut st,
+            search_state: &mut ss,
+            goals: &mut sg,
+            portals: &mut snapshot_links,
+        },
+    )
+    .unwrap();
+    let goal = f.local_to_cell(1, 1, 1).unwrap();
+    let start = f.local_to_cell(0, 0, 1).unwrap();
+    f.set_goal(goal).unwrap();
+    for x in [1, 0] {
+        f.add_portal(FlowPortal {
+            from: f.local_to_cell(0, 0, x).unwrap(),
+            to: goal,
+            cost: core::num::NonZeroU16::MIN,
+        })
+        .unwrap();
+    }
+    let report = f.step_slice(Tick(0), 2).unwrap();
+    assert_eq!((report.settled_cells, report.portal_visits), (1, 1));
+    let digest = f.canonical_digest();
+    f.capture(&mut slot).unwrap();
+    let mut dst = [0; 384];
+    let len = encode_flow_checkpoint(&f, &mut dst).unwrap();
+    assert_eq!(flow_checkpoint_len(&f).unwrap(), len);
+    f.clear_portals().unwrap();
+    let prepared = prepare_flow_wire_restore(&f, &dst[..len]).unwrap();
+    publish_flow_wire_restore(&mut f, prepared);
+    assert_eq!(f.canonical_digest(), digest);
+    assert_eq!(f.step_slice(Tick(1), 1).unwrap().portal_visits, 1);
+    let continued = f.canonical_digest();
+    let prepared = f.prepare_restore(&slot).unwrap();
+    f.publish_restore(prepared);
+    assert_eq!(f.canonical_digest(), digest);
+    f.recycle(&mut slot);
+    f.step_slice(Tick(1), 1).unwrap();
+    assert_eq!(f.canonical_digest(), continued);
+    assert_eq!(
+        f.step_slice(Tick(2), 10).unwrap().status,
+        FlowStatus::StagedForNextTick
+    );
+    let token = f.prepare_commit(Tick(3)).unwrap();
+    assert!(f.publish_commit(token));
+    assert_eq!(f.sample_flow(start).unwrap().next, FlowNext::Portal(goal));
+}

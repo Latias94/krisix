@@ -9,12 +9,13 @@
 //! - [`grid::ChunkedGridField`]: Masked 2.5D chunked influence grid with cross-floor portals,
 //!   chunk-direct SIMD Neumann diffusion (bit-exact across all five `verim` backends), F+1 slice
 //!   publication, and refcounted Tile-CoW [`grid::GridSnapshot`] capture/restore.
+//! - [`flow::FlowField`]: Sliced reverse Dijkstra with positive portals and Tile-CoW rollback.
 //! - [`graph::TacticalGraphField`]: Sparse CSR tactical graph field with wall/closed-node masking,
 //!   bounded slicing, F+1 visibility, and [`graph::GraphSnapshot`] capture/restore.
 //! - [`eqs::EqsPool`]: Bounded sliced environment query pool with revision/deadline tracking,
 //!   deterministic Top-K revalidation, and [`eqs::EqsSnapshot`] capture/restore.
 //! - [`reservation`]: Helpers that turn spatial slots or EQS results into core `ActionProposal`s.
-//! - [`wire_section`]: Frozen Wire v1 `SPATIAL_GRID`, `SPATIAL_GRAPH`, and `SPATIAL_EQS` codecs.
+//! - [`wire_section`]: Frozen Wire v1 `SPATIAL_GRID`, `SPATIAL_GRAPH`, `SPATIAL_EQS` and `SPATIAL_FLOW_FIELD` codecs.
 //!
 //! # Feature Flags
 //!
@@ -230,6 +231,7 @@ impl core::error::Error for SpatialError {
 }
 
 pub mod eqs;
+pub mod flow;
 pub mod graph;
 pub mod grid;
 pub mod reservation;
@@ -243,6 +245,12 @@ pub mod prelude {
         eqs::{
             EqsBuffers, EqsPool, EqsQuerySlot, EqsRequest, EqsRequirements, EqsRestartPolicy,
             EqsResult, EqsSnapshot, EqsSnapshotBuffers, PreparedEqsRestore,
+        },
+        flow::{
+            FLOW_PORTAL_NONE, FLOW_UNREACHABLE, FlowCell, FlowConfig, FlowDir, FlowField,
+            FlowFieldBuffers, FlowFieldRequirements, FlowFieldSnapshot, FlowFieldSnapshotBuffers,
+            FlowLink, FlowNext, FlowPortal, FlowSample, FlowStatus, FlowStepReport,
+            PreparedFlowCommit, PreparedFlowRestore,
         },
         graph::{
             GraphBuffers, GraphConfig, GraphRequirements, GraphSnapshot, GraphSnapshotBuffers,
