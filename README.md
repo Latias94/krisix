@@ -12,25 +12,26 @@ Krisix separates **decision arbitration** from the host game loop: the host owns
 
 ## Key Guarantees
 
-- **Zero `unsafe` & `#![no_std]` by default**: all four published crates use `#![forbid(unsafe_code)]`; the three runtime crates (`krisix`, `krisix-spatial`, `krisix-htn`) ship `#![no_std]` with `default = []`, caller-owned slice construction, and zero hot-loop heap allocations.
+- **Zero `unsafe` & `#![no_std]` by default**: all five published crates use `#![forbid(unsafe_code)]`; all four runtime crates (`krisix`, `krisix-spatial`, `krisix-htn`, `krisix-crowd`) ship `#![no_std]` with `default = []`, caller-owned slice construction, and zero hot-loop heap allocations.
 - **5/5 cross-ISA bit-exact SIMD parity**: mandatory `verim 0.3` arithmetic with software subnormal/signed-zero canonicalization and explicit `DeterministicFpGuard` produces bit-identical BLAKE3 canonical state digests and Wire v1 checkpoints across `Scalar4`, `Sse2`, `Avx2`, `Neon`, and `Wasm128`.
 - **Single-commit 7-stage pipeline**: `plan_tick -> run_batch -> prepare_commit / publish_commit` guarantees worker-count and merge-order independence (`1..=16` workers), mandatory-before-optional admission, atomic rollback on failure, and `TraceOff == TraceOn`.
-- **Joint atomic rollback & refcounted Tile-CoW snapshots**: hot snapshots recycle caller-owned memory with reference-counted tile copy-on-write on 2.5D grids (zero cold-tile pixel copying; tile-handle table copy is linear in tile count), and joint restore validates and prepares every participant before publishing any change.
-- **Frozen Wire v1 (`KRISIXBN v1` & `KRISIXCP v1`)**: portable cooked brain bundles and cross-ISA simulation checkpoints with strict upfront DoS bounds, streaming BLAKE3 digest verification, and zero physical-layout leakage.
-- **Multi-agent checkpoints.** One required `SectionKind::HTN_PLANNER_SET` packs planners in ascending `AgentId` order. The `#![no_std]` codecs for `KRISIXDL v1` encode and restore incremental Core and Tile-CoW Grid checkpoints without allocating.
-- **Cross-ISA binary relay.** [CI](.github/workflows/ci.yml) transfers actual Linux x86_64 artifacts to Windows x86_64, Wasmtime SIMD128 and optionally macOS arm64. Receivers check full 32-byte BLAKE3 digests after restore, delta application and 50 more ticks.
-- **Desync diagnostics.** [Compare full checkpoints](docs/host-integration.md) with `krisix_cook::diff::diff_checkpoints` or the `krisix_diff` CLI in `sandbox/`. Structured field paths and float bit patterns expose differences as small as 1 ULP.
+- **Joint atomic rollback & refcounted CoW snapshots**: hot snapshots recycle caller-owned memory with reference-counted copy-on-write on 2.5D grids, 2.5D flow fields, and 256-unit crowd pages (`capture()` for microsecond local rollback; `capture_with_digest()` for audited snapshots; split alive/sleep bitmaps yield **zero** crowd page copies on mass casualties), and joint restore validates and prepares every participant before publishing any change.
+- **Frozen Wire v1 (`KRISIXBN v1`, `KRISIXCP v1`, & `KRISIXDL v1`)**: portable `CookedBundle` asset envelopes (`CORE`, `SPATIAL_GRID`, `HTN_DOMAIN`, `CROWD_CONFIG`, optional `DEBUG_SYMBOLS`) and cross-ISA simulation checkpoints (`CORE`, `SPATIAL_GRID`, `SPATIAL_GRAPH`, `SPATIAL_EQS`, `HTN_PLANNER_SET`, `SPATIAL_FLOW_FIELD`, `CROWD_STATE`) with strict upfront DoS bounds, streaming BLAKE3 digest verification, and zero physical-layout leakage.
+- **Multi-agent & mass-crowd checkpoints.** `SectionKind::HTN_PLANNER_SET` packs planners in ascending `AgentId` order; `SectionKind::SPATIAL_FLOW_FIELD` preserves exact resumable reverse-Dijkstra search frontiers; `SectionKind::CROWD_STATE` packs regiment orders and live soldiers in canonical `CrowdUnitId` order; `#![no_std]` `KRISIXDL v1` codecs encode and restore incremental Core and Tile-CoW Grid checkpoints without allocating.
+- **Cross-ISA binary relay.** [CI](.github/workflows/ci.yml) transfers actual Linux x86_64 artifacts to Windows x86_64, Wasmtime SIMD128 and optionally macOS arm64. Receivers check all 9 full 32-byte BLAKE3 digests (Core, Grid, Graph, EQS, FlowField, 3×HTN, Crowd) after restore, delta application and 50 more ticks.
+- **Compiler-grade diagnostics & desync diffing.** `krisix-cook` collects multi-error diagnostics and static warnings (`BrainBuilder::diagnose`, `HtnDomainBuilder::diagnose`, `CrowdConfigBuilder::diagnose`, `diagnose_bundle`), binds debug symbol provenance to `brain_hash` (`extract_debug_symbols_with_hash`, `DecodedBundle::diff_options`), and compares full checkpoints structurally across all sections via `krisix_cook::diff::diff_checkpoints` or the `krisix_diff` CLI in `sandbox/`.
 
 ## Crate Architecture
 
-Four crates ship together at `v0.1.0` with maximum dependency DAG depth 2:
+Five crates ship together at `v0.1.0` with maximum dependency DAG depth 2:
 
 | Depth | Crate | Runtime Mode | Responsibilities |
 | --- | --- | --- | --- |
-| 0 | [`krisix`](crates/krisix) | `#![no_std]`, `default = []` | Identity, canonical scores, target-paired IAUS SIMD scoring, hierarchical scopes, 7-stage `Kernel`, global `QuotaPool` leases, snapshots, Wire v1 codecs |
-| 1 | [`krisix-spatial`](crates/krisix-spatial) | `#![no_std]`, `default = []` | Masked 2.5D chunked influence grids with chunk-direct SIMD Neumann diffusion and refcounted Tile-CoW snapshots, CSR tactical graphs, sliced F+1 EQS pool, Wire v1 sections |
+| 0 | [`krisix`](crates/krisix) | `#![no_std]`, `default = []` | Identity, canonical scores, stateless SIMD IAUS primitives, target-paired IAUS scoring, hierarchical scopes, 7-stage `Kernel`, atomic batch `despawn_agents`, global `QuotaPool` leases, snapshots, Wire v1 codecs |
+| 1 | [`krisix-spatial`](crates/krisix-spatial) | `#![no_std]`, `default = []` | Masked 2.5D chunked influence grids (`sample_gradient`, `sample_batch`, `splat_stamps_batch`, Tile-CoW snapshots), deterministic 2.5D sliced reverse-Dijkstra `FlowField`, CSR tactical graphs, sliced F+1 EQS pool, Wire v1 sections |
 | 1 | [`krisix-htn`](crates/krisix-htn) | `#![no_std]`, `default = []` | Bounded total-order HTN planner with flat undo stack, F+1 step publication, atomic plan continuation, Wire v1 sections |
-| 2 | [`krisix-cook`](crates/krisix-cook) | `default = ["std"]` | Fluent `BrainBuilder` and `HtnDomainBuilder`, cross-asset validation, `cook_bundle` / `decode_bundle`, optional `DebugSymbolTable`, structural `diff_checkpoints`, and optional `serde` on `CookedBrain`, `DebugSymbolTable`, `HydratedTrace`, and checkpoint diff reports |
+| 1 | [`krisix-crowd`](crates/krisix-crowd) | `#![no_std]`, `default = []` | 10k–50k full-width cross-unit SIMD crowd AI (`1..=16` workers), split alive/sleep bitmaps + 256-unit CoW pages (zero page copy on casualties), versioned ID index, F+1 regiment orders, Wire v1 sections |
+| 2 | [`krisix-cook`](crates/krisix-cook) | `default = ["std"]` | Fluent `BrainBuilder`, `HtnDomainBuilder`, and `CrowdConfigBuilder`, multi-diagnostic compiler validation & static lints, `CookedBundle` (`cook_bundle` / `decode_bundle`), provenance-bound `DebugSymbolTable`, structural `diff_checkpoints` across all sections, and isolated optional `serde` |
 
 ## Quickstart
 
@@ -147,6 +148,8 @@ All numbers below were measured in `--release` on a single core of an Apple M4 (
 | B8 Full `256 × 256 × 4` open grid diffusion | `300 µs` / `319 µs` | `0` | `Auto (Neon) == Scalar4` bit-exact (`~873 M cells/s`) |
 | B11 Full HTN (`32` planners × `64` work units/tick) | `11.3 µs` / `12.0 µs` | `0` | Slice-invariant fine-grained work budgeting, F+1 visibility |
 | B12/D5 Full `256`-agent 5-subsystem 8-frame rollback burst (1 restore + 8 ticks + 8 captures) | `4.53 ms` / `4.63 ms` | `0` | Joint capture `p99 = 376 µs`, joint restore `p99 = 409 µs`, bit-exact |
+| B13 Full `256 × 256 × 2` (131,072 cells) 2.5D siege `FlowField` | `40.9 ms` min full solve (`8.4 µs` / 1024-sample batch, `105.5 µs` mid-slice restore) | `0` | Exact integer reverse-Dijkstra parity vs `flow_ref`, slice-invariant, F+1 publication |
+| B14 Full Total War crowd (`50,000` soldiers × 4 actions × 3 axes + `200` regiments) | `4.32 ms` min (1T) / **`2.87 ms` min (4T)**; `2.4 µs` capture / `3.4 µs` restore; `125.8 µs` 500-casualty despawn | `0` | 1T == 4T bit-exact; **0** `CrowdPage` CoW copies on 500 scattered casualties |
 | Shootout Task A: 10,000 agents × 4 actions × 4 targets × 4 axes (full 7-stage kernel + `read_input_batch`) | `2.53 ms` / `2.88 ms` | `0` | 10,000/10,000 exact winners vs handwritten scalar eval-only baseline (`318 µs`, no lifecycle/leases) |
 | Shootout Task B: `256 × 256 × 4` masked influence diffusion + snapshot | `366 µs` sweep / `2.50 µs` capture | `0` | Capture 7.0× faster than `Vec::clone` (`17.4 µs`, 8 allocs); exact peak `3.04364` |
 | Shootout Task C: 200× backtracking HTN decompositions | `0.08 µs` / `0.17 µs` | `0` | 2.1× faster p50, 6.9× tighter p99 vs recursive `Vec`-cloning baseline (1,800 allocs) |
@@ -155,9 +158,9 @@ All numbers below were measured in `--release` on a single core of an Apple M4 (
 
 ## Excluded Verification & Demo Workspaces
 
-Four standalone workspaces live outside the root Cargo lockfile so their dev/benchmark/browser dependencies never taint the four published crates:
+Four standalone workspaces live outside the root Cargo lockfile so their dev/benchmark/browser dependencies never taint the five published crates:
 
-- [`bench/`](bench): B1–B12 qualification runner (`krisix_bench`), L5 synthetic playtester (`playtester`), long-horizon zero-alloc soak (`soak20k`), and cache-topology benchmark (`cache_topology`).
+- [`bench/`](bench): B1–B14 qualification runner (`krisix_bench`), L5 synthetic playtester (`playtester`), long-horizon zero-alloc soak (`soak20k`), and cache-topology benchmark (`cache_topology`).
 - [`shootout/`](shootout): common-judge comparisons against handwritten scalar baselines (external ecosystem crate adapters remain `Uncovered` until pinned in a future milestone).
 - [`fuzz/`](fuzz): deterministic 5-harness corpus & mutation fuzzer for `KRISIXBN v1`, `KRISIXCP v1` (with `HTN_PLANNER_SET`), `KRISIXDL v1`, checkpoint diff, and stateful kernel lifecycles.
 - [`sandbox/`](sandbox): bilingual (`EN / 简体中文`) interactive WASM32 SIMD128 browser sandbox (12-unit causal tactical squad with live IAUS score inspector, interactive threat flares/walls, real 6-tick Tile-CoW rollback & replay proof, and 10,000-agent RTS burst) plus native `ecs_integration` example with live canonical BLAKE3 parity.

@@ -2,7 +2,7 @@
 
 [English](host-integration.md) | [简体中文](host-integration.zh-CN.md)
 
-本文档面向游戏引擎、联机服务器与回滚仿真（Rollback）宿主开发者，系统总结在生产环境中接入 `krisix`、`krisix-spatial`、`krisix-htn` 与 `krisix-cook` 的关键契约、典型坑位与推荐模式。
+本文档面向游戏引擎、联机服务器与回滚仿真（Rollback）宿主开发者，系统总结在生产环境中接入 `krisix`、`krisix-spatial`、`krisix-htn`、`krisix-crowd` 与 `krisix-cook` 的关键契约、典型坑位与推荐模式。
 
 ---
 
@@ -17,9 +17,10 @@ Krisix 是纯 Rust 的**决策微内核（Decision Microkernel）**，而不是�
 | 回滚历史环形缓冲区（如 `reelback-core` 或自研环） | **宿主（Host）** | 宿主管理快照槽位，并驱动全参与者联合 `prepare_restore -> publish_restore`。 |
 | 游戏副作用（伤害、特效、音效、RPC、生成实体） | **宿主（Host）** | 根据已提交的 `IntentEvent` / `IntentSlot` 与 `EffectDelivery` 策略驱动。 |
 | Target-Paired IAUS 评分、通道/资源掩码、全局配额租约 | **`krisix`** | 7 阶段单提交确定性流水线与规范 BLAKE3 状态摘要。 |
-| 2.5D 影响力场、CSR 战术图、分片 EQS 查询 | **`krisix-spatial`** | 独立深度-1 扩展；F+1 可见性；引用计数 Tile-CoW 快照。 |
+| 2.5D 影响力场、分片 2.5D `FlowField`、CSR 战术图、分片 EQS 查询 | **`krisix-spatial`** | 独立深度-1 扩展；F+1 可见性；引用计数 Tile-CoW 快照（`capture` / `capture_with_digest`）。 |
 | 有界全序 HTN 规划器 | **`krisix-htn`** | 独立深度-1 扩展；扁平撤销栈；F+1 可见性；拒收隔离。 |
-| 离线构建、跨资产校验、`KRISIXBN v1` 烘焙、调试符号 | **`krisix-cook`** | 可选离线/工具层 crate；`serde` 能力仅隔离在此 crate。 |
+| 1 万–5 万级全宽跨单位 SIMD 人群与 F+1 团级军令 | **`krisix-crowd`** | 独立深度-1 扩展；分离存活/休眠位图 + 256 单位 CoW 页（伤亡零页复制）。 |
+| 离线构建、编译器级多诊断与 Lint、`CookedBundle`、调试符号与检查点 Diff | **`krisix-cook`** | 可选离线/工具层 crate；`serde` 能力仅隔离在此 crate。 |
 
 ### 稳定标识与瞬态索引
 
@@ -469,22 +470,29 @@ KRISIX_RELAY_EMIT="$PWD/relay-packet" cargo test --locked -p krisix-oracle --tes
 KRISIX_RELAY_VERIFY="$PWD/relay-packet" cargo test --locked -p krisix-oracle --test parity -- physical_cross_isa_relay_packet --nocapture
 ```
 
-接收端先校验三个文件的哈希，再以 `FieldLayoutSkew(7)` 解码，发送端使用的偏移量为 `0`。接收端恢复第 12 帧，应用增量到第 16 帧，再续跑 50 帧到第 66 帧。`Scalar4` 和 `Auto` 各自在这三个时点核对 Core、网格、战术图、EQS 和三个规划器的七份完整 32 字节 BLAKE3 摘要。两个变量都未设置时，测试在内存中完成，并额外验证 `Wide4`。
+接收端先校验三个文件的哈希，再以 `FieldLayoutSkew(7)` 解码，发送端使用的偏移量为 `0`。接收端恢复第 12 帧，应用增量到第 16 帧，再续跑 50 帧到第 66 帧。`Scalar4` 和 `Auto` 各自在这三个时点核对 Core、网格、战术图、EQS、FlowField、三个规划器与 Crowd 的九份完整 32 字节 BLAKE3 摘要。两个变量都未设置时，测试在内存中完成，并额外验证 `Wide4`。
 
-### 跨机不同步（Desync）快速定位流程
+### 编译器级多诊断、符号溯源与跨机不同步（Desync）快速定位
 
-在相同帧比较两份完整的 `KRISIXCP v1` 检查点。如有增量，先应用增量再捕获完整状态。离线报告列出字段路径和两侧的值，浮点位模式可揭示小至 1 ULP 的差异。传入匹配的资产包可解析网格坐标和可选的调试符号。启用烘焙器的 `spatial` 和 `htn` 特性可查看扩展段的字段明细。
+在 CI 或编辑器烘焙资产前，调用 `BrainBuilder::diagnose()`、`HtnDomainBuilder::diagnose()`、`CrowdConfigBuilder::diagnose()` 与 `krisix_cook::validate::diagnose_bundle(&built, &extras)` 可在单遍扫描内收集全部独立结构错误与静态警告（`UnreachableScope`、`UnusedAction`、`UnusedQuotaPool`、`CrowdUnusedAction`）。
+
+在相同帧比较两份完整的 `KRISIXCP v1` 检查点（如有增量先物化）。`DecodedBundle::diff_options()` 会自动绑定符号溯源（`symbols_brain_hash`）与网格几何；如需 2.5D 流场坐标路径可追加 `.with_flow_config(&flow_cfg)?`。启用 `krisix-cook` 的 `spatial`、`htn` 与 `crowd` 特性即可对全部段输出字段级明细：
 
 ```rust
-use krisix_cook::diff::{DiffOptions, diff_checkpoints};
+use krisix_cook::diff::diff_checkpoints;
 
-let mut options = DiffOptions::new().with_symbols_brain_hash(decoded.brain.hash());
-if let Some(cfg) = &decoded.spatial_grid {
-    options = options.with_grid_config(cfg)?;
-}
+let options = decoded.diff_options();
 let report = diff_checkpoints(left_cp, right_cp, &limits, decoded.symbols.as_ref(), options)?;
 print!("{report}");
 ```
+
+### 全战级 1 万–5 万士兵分层架构（`Kernel` + `FlowField` + `CrowdWorld`）
+
+对于万人乃至五万人同屏战场，建议将**指挥官/军团**与**海量士兵**分层治理，避免让 50,000 个单兵直接进入带目标配对与配额仲裁的重内核：
+
+1. **指挥官 / 军团层（`krisix::Kernel` + `krisix-spatial::FlowField`）**：50–200 个军团在 `Kernel` 中跑完整 IAUS / 作用域 / 配额 / HTN，通过 `ChunkedGridField::{sample_gradient, sample_batch}` 与 `FlowField::sample_flow_batch` 感知战场态势。`FlowField::step_slice(tick, budget)` 跨帧分片求解并在 `F+1` 通过 `prepare_commit` / `publish_commit` 原子发布。
+2. **F+1 军令投射**：`Kernel::publish_commit` 后，将各军团已提交战术意图投射到 `CrowdWorld::set_group_order(regiment_id, CrowdGroupOrder { action, priority, utility })`，于 `F+1` 生效。
+3. **海量士兵层（`krisix-crowd::CrowdWorld`）**：按建制连续生成同团士兵，使 256 单位 `CrowdPage` 自然形成满宽同质 `(archetype, group)` SIMD 批次；按 `plan.worker_range(w, num_workers)` 派发到 `1..=16` 个工作线程（每个线程均须进入 `DeterministicFpGuard`）。齐射伤亡调用 `CrowdWorld::despawn_units`（仅改顶层 `alive_bits`，保留快照时**零数据页 CoW 复制**）；高频本机回滚使用 `capture()` / `prepare_restore`（微秒级），需要密码学摘要审计时使用 `capture_with_digest()`。
 
 ```sh
 cargo run --manifest-path sandbox/Cargo.toml --bin krisix_diff -- left.krisixcp right.krisixcp --bundle bundle.krisixbn

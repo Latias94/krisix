@@ -17,7 +17,9 @@ const FILES: [&str; 3] = [
     "checkpoint_t12.krisixcp",
     "delta_t12_to_t16.krisixdl",
 ];
-const KEYS: [&str; 7] = ["core", "grid", "graph", "eqs", "htn_1", "htn_2", "htn_3"];
+const KEYS: [&str; 9] = [
+    "core", "grid", "graph", "eqs", "flow", "htn_1", "htn_2", "htn_3", "crowd",
+];
 const PAGES: usize = 256;
 
 type Manifest = BTreeMap<String, blake3::Hash>;
@@ -133,7 +135,7 @@ impl Packet {
             world.advance(16..66, mode);
             check(66, &world);
             eprintln!(
-                "{mode:?} ({:?}): all 21 state digests matched",
+                "{mode:?} ({:?}): all 27 state digests matched",
                 SimdLevel::resolve(mode)
             );
         }
@@ -184,6 +186,17 @@ impl World<'_> {
                 assert_eq!(work, 16 * 16 * 2 * 2 - 19 + 4);
             }
             assert_eq!(self.grid.is_slice_in_progress(), t == 15);
+            if t == 12 || t == 15 || t == 32 {
+                let c = self.flow.local_to_cell(0, 2, 2).unwrap();
+                let cost = match t {
+                    12 => 2,
+                    15 => 4,
+                    _ => 3,
+                };
+                self.flow.set_traversal_cost(c, cost).unwrap();
+            }
+            let flow_budget = if t == 15 { 11 } else { u32::MAX };
+            let _ = self.flow.step_slice(now, flow_budget).unwrap();
             self.graph.step_slice(now, 3).unwrap();
             let agent = AGENTS[(t % 3) as usize];
             self.eqs.cancel_agent_queries(agent);
@@ -204,7 +217,7 @@ impl World<'_> {
         }
     }
 
-    fn relay_digests(&self) -> [[u8; 32]; 7] {
+    fn relay_digests(&self) -> [[u8; 32]; 9] {
         assert!(self.core.live_leases() > 0);
         assert!(
             AGENTS

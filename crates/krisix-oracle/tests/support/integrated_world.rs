@@ -3,9 +3,9 @@
 
 use super::wire_fixture as fixture;
 use krisix::{
-    brain::{SlotWrite, SlotWriteOp, TransitionTrigger},
+    brain::{Aggregation, ResponseCurve, SlotWrite, SlotWriteOp, TransitionTrigger},
     iaus::ScoringMode,
-    identity::{AgentId, PhaseSlot, SlotId, TargetKey},
+    identity::{AgentId, InputKey, PhaseSlot, SlotId, TargetKey},
     intent::{ActionFeedback, TaskStatus},
     pipeline::{BatchOutput, Kernel, KernelConfig},
     scheduler::ExtensionMandatoryItem,
@@ -16,7 +16,12 @@ use krisix::{
     wire_codec::{apply_core_delta_into, decode_snapshot_payload_into},
     world::NoopTrace,
 };
-use krisix_cook::{BundleExtras, DecodeOptions, DecodedBundle, cook_bundle, decode_bundle};
+use krisix_cook::{
+    BundleExtras, DecodeOptions, DecodedBundle, cook_bundle,
+    crowd_builder::{CrowdActionDraft, CrowdConfigBuilder},
+    decode_bundle,
+};
+use krisix_crowd::prelude::*;
 use krisix_htn::{
     FactKey, FactValue, PlanOutcome,
     domain::TaskId,
@@ -26,12 +31,14 @@ use krisix_htn::{
 use krisix_spatial::{
     FieldLayoutSkew, UpdatePolicy,
     eqs::EqsPool,
+    flow::{FlowConfig, FlowField, FlowPortal},
     graph::{GraphConfig, TacticalGraphField},
     grid::{ChunkedGridField, FloorPortal, GridConfig, GridSnapshot},
     wire_section::{
         decode_eqs_checkpoint_into, decode_graph_checkpoint_into, encode_eqs_checkpoint,
-        encode_graph_checkpoint, eqs_checkpoint_len, graph_checkpoint_len,
-        prepare_grid_delta_restore, prepare_grid_wire_restore, publish_grid_delta_restore,
+        encode_flow_checkpoint, encode_graph_checkpoint, eqs_checkpoint_len, flow_checkpoint_len,
+        graph_checkpoint_len, prepare_flow_wire_restore, prepare_grid_delta_restore,
+        prepare_grid_wire_restore, publish_flow_wire_restore, publish_grid_delta_restore,
         publish_grid_wire_restore,
     },
 };
@@ -70,11 +77,56 @@ pub(crate) fn bundle(chunks: u16, pages: usize) -> Vec<u8> {
         max_portals: 2,
         tile_pool_pages: pages,
     };
+    let mut cb = CrowdConfigBuilder::new();
+    let ca0 = cb.add_action(
+        "march",
+        CrowdActionDraft::new()
+            .priority(10)
+            .aggregation(Aggregation::Product)
+            .weight(UtilityValue::ONE)
+            .hysteresis(UtilityValue::try_new(1.1).unwrap(), UtilityValue::ZERO)
+            .min_commit_ticks(TickDelta(2))
+            .cooldown_ticks(TickDelta(1))
+            .consideration(InputKey(0), ResponseCurve::identity()),
+    );
+    let ca1 = cb.add_action(
+        "charge",
+        CrowdActionDraft::new()
+            .priority(20)
+            .aggregation(Aggregation::CompensatedProduct)
+            .weight(UtilityValue::try_new(1.25).unwrap())
+            .min_commit_ticks(TickDelta(1))
+            .cooldown_ticks(TickDelta(1))
+            .consideration(InputKey(0), ResponseCurve::polynomial(2))
+            .consideration(
+                InputKey(1),
+                ResponseCurve::Smoothstep {
+                    y0: NormalizedScore::ZERO,
+                    y1: NormalizedScore::ONE,
+                },
+            ),
+    );
+    let ca2 = cb.add_action(
+        "brace",
+        CrowdActionDraft::new()
+            .priority(30)
+            .aggregation(Aggregation::Minimum)
+            .weight(UtilityValue::try_new(1.15).unwrap())
+            .consideration(InputKey(1), ResponseCurve::identity()),
+    );
+    let arch0 = cb.add_archetype("infantry");
+    cb.archetype_action(arch0, ca0);
+    cb.archetype_action(arch0, ca1);
+    let arch1 = cb.add_archetype("pikemen");
+    cb.archetype_action(arch1, ca1);
+    cb.archetype_action(arch1, ca2);
+    let crowd_built = cb.build().unwrap();
     cook_bundle(
         &brain,
         BundleExtras::new()
             .with_spatial_grid(&config)
             .with_htn_domain(&domain)
+            .with_crowd_config(&crowd_built)
             .with_symbols(true),
     )
     .unwrap()
@@ -89,8 +141,35 @@ pub(crate) fn decode(bytes: &[u8], skew: FieldLayoutSkew, pages: usize) -> Decod
     )
     .unwrap();
     assert!(assets.symbols.is_some());
+    assert!(assets.crowd_config.is_some());
     assert_eq!(assets.spatial_grid.unwrap().layout_skew, skew);
     assets
+}
+
+struct RelayCrowdView {
+    tick: u64,
+}
+
+impl CrowdWorldView for RelayCrowdView {
+    fn read_unit_input(
+        &self,
+        unit: CrowdUnitId,
+        group: CrowdGroup,
+        input: InputKey,
+    ) -> Result<NormalizedScore, CrowdError> {
+        let reg = match group {
+            CrowdGroup::Independent => 0u64,
+            CrowdGroup::Regiment(a) => a.0,
+        };
+        let mix = unit
+            .0
+            .wrapping_mul(37)
+            .wrapping_add(reg.wrapping_mul(19))
+            .wrapping_add(u64::from(input.0).wrapping_mul(29))
+            .wrapping_add(self.tick.wrapping_mul(13));
+        let raw = ((mix % 900) + 100) as f32 / 1000.0;
+        NormalizedScore::try_new(raw).map_err(|_| CrowdError::InvalidInput)
+    }
 }
 
 pub(crate) struct World<'a> {
@@ -98,12 +177,16 @@ pub(crate) struct World<'a> {
     pub(crate) grid: ChunkedGridField<'static>,
     pub(crate) graph: TacticalGraphField<'static>,
     pub(crate) eqs: EqsPool<'static>,
+    pub(crate) flow: FlowField<'static>,
     pub(crate) planners: [HtnPlanner<'a, 'static>; 3],
+    pub(crate) crowd: CrowdWorld<'a>,
 }
 
 impl<'a> World<'a> {
     pub(crate) fn new(assets: &'a DecodedBundle, max_agents: usize, max_leases: usize) -> Self {
         let domain = assets.htn_domain.as_ref().unwrap();
+        let crowd_cfg = assets.crowd_config.as_ref().unwrap();
+        let grid_cfg = assets.spatial_grid.unwrap();
         let nodes = [1, 2, 3].map(|s| TargetKey::Slot(SlotId(s)));
         let weights = [0.8, 0.8, 0.5, 0.5].map(|v| NormalizedScore::try_new(v).unwrap());
         let graph = TacticalGraphField::new_owned(
@@ -119,16 +202,31 @@ impl<'a> World<'a> {
             &weights,
         )
         .unwrap();
+        let flow = FlowField::new_owned(FlowConfig {
+            chunk_size: 4,
+            chunks_x: 2,
+            chunks_y: 2,
+            floors: 2,
+            origin_chunk_x: 0,
+            origin_chunk_y: 0,
+            max_goals: 4,
+            max_portals: 4,
+            layout_skew: grid_cfg.layout_skew,
+            tile_pool_pages: 48,
+        })
+        .unwrap();
         Self {
             core: Kernel::new_owned(
                 &assets.brain,
                 KernelConfig::for_brain(&assets.brain, max_agents, max_leases),
             )
             .unwrap(),
-            grid: ChunkedGridField::new_owned(assets.spatial_grid.unwrap()).unwrap(),
+            grid: ChunkedGridField::new_owned(grid_cfg).unwrap(),
             graph,
             eqs: EqsPool::new_owned(3, 2).unwrap(),
+            flow,
             planners: AGENTS.map(|id| HtnPlanner::new_owned(domain, fixture::LIMITS, id).unwrap()),
+            crowd: CrowdWorld::new_owned(crowd_cfg, CrowdWorldConfig::new(32, 4, 4)).unwrap(),
         }
     }
 
@@ -151,6 +249,28 @@ impl<'a> World<'a> {
         self.graph
             .set_node_value(0, 0, UtilityValue::try_new(6.5).unwrap())
             .unwrap();
+        let goal = self.flow.local_to_cell(1, 7, 7).unwrap();
+        self.flow.set_goal(goal).unwrap();
+        let wall = self.flow.local_to_cell(0, 3, 3).unwrap();
+        self.flow.set_traversal_cost(wall, 0).unwrap();
+        self.flow
+            .add_portal(FlowPortal {
+                from: self.flow.local_to_cell(0, 4, 4).unwrap(),
+                to: self.flow.local_to_cell(1, 4, 4).unwrap(),
+                cost: core::num::NonZeroU16::new(14).unwrap(),
+            })
+            .unwrap();
+        // 17 mixed-group, mixed-archetype soldiers exercise both 4-lane and 8-lane SIMD tails.
+        for i in 0..17u64 {
+            let group = match i % 4 {
+                0 => CrowdGroup::Independent,
+                r => CrowdGroup::Regiment(AgentId(r)),
+            };
+            let arch = CrowdArchetypeId((i % 2) as u16);
+            self.crowd
+                .spawn_unit(CrowdUnitId(i + 1), group, arch)
+                .unwrap();
+        }
     }
 
     pub(crate) fn step_queries(&mut self, now: Tick, budget: u32) {
@@ -230,6 +350,7 @@ impl<'a> World<'a> {
         // Snapshot t+1 includes spatial work completed at t, before any t+1 inputs.
         let grid = self.grid.prepare_commit(Tick(now.0 + 1)).unwrap();
         let graph = self.graph.prepare_commit(Tick(now.0 + 1)).unwrap();
+        let flow = self.flow.prepare_commit(Tick(now.0 + 1)).unwrap();
         self.core
             .publish_commit(prepared, batches, &mut NoopTrace, None);
         for (p, token) in self.planners.iter_mut().zip(htn) {
@@ -237,18 +358,40 @@ impl<'a> World<'a> {
         }
         self.grid.publish_commit(grid);
         self.graph.publish_commit(graph);
+        self.flow.publish_commit(flow);
+
+        // Advance crowd with F+1 regiment order projected from committed Core state.
+        let reg = AGENTS[(now.0 % 3) as usize];
+        let order_act = CrowdActionId((now.0 % 3) as u16);
+        self.crowd
+            .set_group_order(
+                reg,
+                CrowdGroupOrder {
+                    action: order_act,
+                    priority: 25,
+                    utility: UtilityValue::try_new(1.2).unwrap(),
+                },
+            )
+            .unwrap();
+        let mut crowd_out = self.crowd.alloc_batch_output(self.crowd.page_count());
+        let cview = RelayCrowdView { tick: now.0 };
+        self.crowd
+            .tick_all(&cview, now, mode, &mut crowd_out)
+            .unwrap();
     }
 
-    pub(crate) fn digests(&self) -> [[u8; 32]; 7] {
+    pub(crate) fn digests(&self) -> [[u8; 32]; 9] {
         let [a, b, c] = self.planners.each_ref().map(HtnPlanner::canonical_digest);
         [
             self.core.canonical_digest(),
             self.grid.canonical_digest(),
             self.graph.canonical_digest(),
             self.eqs.canonical_digest(),
+            self.flow.canonical_digest(),
             a,
             b,
             c,
+            self.crowd.canonical_digest(),
         ]
     }
 
@@ -284,6 +427,10 @@ impl<'a> World<'a> {
         });
         let mut h = vec![0; htn_planner_set_len(&snaps.each_ref()).unwrap()];
         encode_htn_planner_set(&snaps.each_ref(), &mut h).unwrap();
+        let mut fl = vec![0; flow_checkpoint_len(&self.flow).unwrap()];
+        encode_flow_checkpoint(&self.flow, &mut fl).unwrap();
+        let mut cr = vec![0; crowd_state_payload_len(&self.crowd).unwrap()];
+        encode_crowd_state_payload(&self.crowd, &mut cr).unwrap();
         fixture::envelope(
             magic,
             &[
@@ -292,6 +439,8 @@ impl<'a> World<'a> {
                 (SectionKind::SPATIAL_GRAPH, &g),
                 (SectionKind::SPATIAL_EQS, &e),
                 (SectionKind::HTN_PLANNER_SET, &h),
+                (SectionKind::SPATIAL_FLOW_FIELD, &fl),
+                (SectionKind::CROWD_STATE, &cr),
             ],
         )
     }
@@ -302,7 +451,7 @@ impl<'a> World<'a> {
         } else {
             KRISIXCP_MAGIC
         };
-        let view = fixture::parse(bytes, magic, 5);
+        let view = fixture::parse(bytes, magic, 7);
         let section = |kind| view.section(kind).unwrap();
         let mut core = self.core.alloc_snapshot().unwrap();
         let mut graph = self.graph.alloc_snapshot();
@@ -328,7 +477,11 @@ impl<'a> World<'a> {
         let pe = self.eqs.prepare_restore(&eqs).unwrap();
         let ph: [_; 3] =
             core::array::from_fn(|i| self.planners[i].prepare_restore(&snaps[i]).unwrap());
-        // Prepare the last participant before publishing any of the seven states.
+        let pflow = prepare_flow_wire_restore(&self.flow, section(SectionKind::SPATIAL_FLOW_FIELD))
+            .unwrap();
+        let pcrowd =
+            prepare_crowd_wire_restore(&self.crowd, section(SectionKind::CROWD_STATE)).unwrap();
+        // Prepare the last participant before publishing any of the nine states.
         let payload = section(SectionKind::SPATIAL_GRID);
         if base.is_some() {
             let token = prepare_grid_delta_restore(&self.grid, payload).unwrap();
@@ -340,9 +493,11 @@ impl<'a> World<'a> {
         self.core.publish_restore(pk);
         self.graph.publish_restore(pg);
         self.eqs.publish_restore(pe);
+        publish_flow_wire_restore(&mut self.flow, pflow);
         for (p, token) in self.planners.iter_mut().zip(ph) {
             p.publish_restore(token);
         }
+        publish_crowd_wire_restore(&mut self.crowd, pcrowd);
     }
 }
 

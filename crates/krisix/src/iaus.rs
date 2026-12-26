@@ -304,7 +304,7 @@ pub fn eval_consideration_scalar(
 /// Validate a consideration's domain/curve parameters and evaluate `S::LANES` canonical `[0, 1]`
 /// inputs with bit-exact 5-backend SIMD parity.
 ///
-/// Reuses [ConsiderationDef::validate] as the single validation source of truth.
+/// Reuses [ConsiderationDef] validation as the single validation source of truth.
 #[inline(always)]
 pub fn eval_consideration_simd<S: Simd>(
     s: S,

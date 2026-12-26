@@ -16,7 +16,8 @@ cargo test --workspace --doc --all-features
 cargo check --target wasm32-unknown-unknown -p krisix --no-default-features
 cargo check --target wasm32-unknown-unknown -p krisix-spatial --no-default-features
 cargo check --target wasm32-unknown-unknown -p krisix-htn --no-default-features
-RUSTFLAGS="-C target-feature=+simd128" cargo check --target wasm32-unknown-unknown -p krisix --no-default-features
+cargo check --target wasm32-unknown-unknown -p krisix-crowd --no-default-features
+RUSTFLAGS="-C target-feature=+simd128" cargo check --target wasm32-unknown-unknown -p krisix -p krisix-crowd --no-default-features
 ```
 
 Use the fast profile during iteration. Run the full matrix for integration.
@@ -24,12 +25,14 @@ WASM checks verify compilation. Count only executed backends for parity.
 
 ## Repository contracts
 
-- Ship four crates together. Keep `krisix` at depth zero and both runtime
-  extensions directly above it. Only `krisix-cook` may depend on both.
-  The unpublished `krisix-oracle` tests the four from outside that DAG.
-- All four use `#![forbid(unsafe_code)]`. Keep the allocator exception in
+- Ship five crates together at `v0.1.0`. Keep `krisix` at depth zero and
+  all three runtime extensions (`krisix-spatial`, `krisix-htn`, `krisix-crowd`)
+  directly above it at depth one. Only `krisix-cook` (depth two) may depend on
+  multiple extensions. The unpublished `krisix-oracle` tests all five from outside
+  that DAG.
+- All five use `#![forbid(unsafe_code)]`. Keep the allocator exception in
   the oracle's standalone counting test. Keep reference logic independent.
-- Build the three runtime crates with `#![no_std]` and empty defaults.
+- Build the four runtime crates with `#![no_std]` and empty defaults.
   Reserve storage before ticking. Capacity failures return typed errors.
   Keep ECS, Tokio and thread pools in the host and Serde in the cooker.
   Use stable key order for runtime data instead of HashMap or HashSet.

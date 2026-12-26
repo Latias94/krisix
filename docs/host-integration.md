@@ -2,7 +2,7 @@
 
 [English](host-integration.md) | [简体中文](host-integration.zh-CN.md)
 
-This guide covers everything a game engine, server, or rollback simulation host needs to integrate `krisix`, `krisix-spatial`, `krisix-htn`, and `krisix-cook` cleanly and deterministically in production.
+This guide covers everything a game engine, server, or rollback simulation host needs to integrate `krisix`, `krisix-spatial`, `krisix-htn`, `krisix-crowd`, and `krisix-cook` cleanly and deterministically in production.
 
 ---
 
@@ -17,9 +17,10 @@ Krisix is a **decision microkernel**, not an engine or ECS framework:
 | Rollback history ring (`reelback-core` or custom) | **Host** | Host owns snapshot slot rings and drives joint `prepare_restore -> publish_restore`. |
 | Side effects (damage, VFX, audio, RPCs, entity spawns) | **Host** | Driven from committed `IntentEvent`s and `IntentSlot`s using `EffectDelivery` policies. |
 | Target-paired IAUS scoring, channel/resource masks, quota leases | **`krisix`** | Single-commit 7-stage deterministic pipeline with canonical BLAKE3 digests. |
-| 2.5D influence grids, CSR tactical graphs, sliced EQS | **`krisix-spatial`** | Independent depth-1 extension; F+1 visibility; refcounted Tile-CoW snapshots. |
+| 2.5D influence grids, sliced 2.5D `FlowField`, CSR tactical graphs, sliced EQS | **`krisix-spatial`** | Independent depth-1 extension; F+1 visibility; refcounted Tile-CoW snapshots (`capture` / `capture_with_digest`). |
 | Bounded total-order HTN planning | **`krisix-htn`** | Independent depth-1 extension; flat undo stack; F+1 visibility; rejection isolation. |
-| Offline authoring, cross-asset validation, `KRISIXBN v1` cooking, debug symbols | **`krisix-cook`** | Optional offline/tool crate; isolated `serde` support. |
+| 10k–50k full-width cross-unit SIMD crowds & F+1 regiment orders | **`krisix-crowd`** | Independent depth-1 extension; split alive/sleep bitmaps + 256-unit CoW pages (zero page copy on casualties). |
+| Offline authoring, multi-diagnostic validation/lints, `CookedBundle`, debug symbols, checkpoint diffing | **`krisix-cook`** | Optional offline/tool crate; isolated `serde` support. |
 
 ### Stable vs. Transient Identifiers
 
@@ -474,22 +475,29 @@ KRISIX_RELAY_EMIT="$PWD/relay-packet" cargo test --locked -p krisix-oracle --tes
 KRISIX_RELAY_VERIFY="$PWD/relay-packet" cargo test --locked -p krisix-oracle --test parity -- physical_cross_isa_relay_packet --nocapture
 ```
 
-The producer uses `FieldLayoutSkew(0)`. The receiver checks the three file hashes and decodes with `FieldLayoutSkew(7)`. It restores tick 12, applies the delta to tick 16 and runs 50 ticks to tick 66. At each boundary it compares seven full 32-byte BLAKE3 digests for Core, Grid, Graph, EQS and three planners under `Scalar4` and `Auto`. With neither variable set, the test runs in memory and also checks `Wide4`.
+The producer uses `FieldLayoutSkew(0)`. The receiver checks the three file hashes and decodes with `FieldLayoutSkew(7)`. It restores tick 12, applies the delta to tick 16 and runs 50 ticks to tick 66. At each boundary it compares nine full 32-byte BLAKE3 digests for Core, Grid, Graph, EQS, FlowField, three HTN planners and Crowd under `Scalar4` and `Auto`. With neither variable set, the test runs in memory and also checks `Wide4`.
 
-### Pinpointing Cross-Machine Desyncs
+### Compiler Diagnostics, Symbol Provenance & Pinpointing Cross-Machine Desyncs
 
-Compare two full `KRISIXCP v1` snapshots at the same tick. Materialize any deltas first. The offline report gives field paths and both values, including float bit patterns that reveal 1-ULP differences. Supply the matching bundle for grid coordinates and optional debug symbols. Enable the cooker’s `spatial` and `htn` features for detailed extension reports.
+Before shipping or cooking an asset bundle in CI, run `BrainBuilder::diagnose()`, `HtnDomainBuilder::diagnose()`, `CrowdConfigBuilder::diagnose()`, and `krisix_cook::validate::diagnose_bundle(&built, &extras)` to collect all independent structural errors and static lint warnings (`UnreachableScope`, `UnusedAction`, `UnusedQuotaPool`, `CrowdUnusedAction`) in a single pass.
+
+Compare two full `KRISIXCP v1` snapshots at the same tick (materializing any deltas first). `DecodedBundle::diff_options()` automatically binds symbol provenance (`symbols_brain_hash`) and `spatial_grid` geometry; call `.with_flow_config(&flow_cfg)?` for 2.5D flow-field coordinate paths. Enable `spatial`, `htn`, and `crowd` on `krisix-cook` for structural diffs across all sections:
 
 ```rust
-use krisix_cook::diff::{DiffOptions, diff_checkpoints};
+use krisix_cook::diff::diff_checkpoints;
 
-let mut options = DiffOptions::new().with_symbols_brain_hash(decoded.brain.hash());
-if let Some(cfg) = &decoded.spatial_grid {
-    options = options.with_grid_config(cfg)?;
-}
+let options = decoded.diff_options();
 let report = diff_checkpoints(left_cp, right_cp, &limits, decoded.symbols.as_ref(), options)?;
 print!("{report}");
 ```
+
+### Tiered Total War–Scale Architecture (`Kernel` + `FlowField` + `CrowdWorld`)
+
+For 10,000–50,000-unit battles, separate **commanders/regiments** from **mass soldiers** rather than forcing 50,000 individual agents through target-paired quota arbitration:
+
+1. **Commanders / Regiments (`krisix::Kernel` + `krisix-spatial::FlowField`)**: Run 50–200 regiments in `Kernel` (with full IAUS, scopes, quotas, and optional HTN) sampling `ChunkedGridField::{sample_gradient, sample_batch}` and `FlowField::sample_flow_batch`. Slice `FlowField::step_slice(tick, budget)` across frames and publish at `F+1` via `prepare_commit` / `publish_commit`.
+2. **F+1 Order Projection**: After `Kernel::publish_commit`, project each regiment's committed tactical intent into `CrowdWorld::set_group_order(regiment_id, CrowdGroupOrder { action, priority, utility })` for tick `F+1`.
+3. **Mass Soldiers (`krisix-crowd::CrowdWorld`)**: Spawn soldiers of each regiment contiguously so 256-unit `CrowdPage`s form full-width homogeneous `(archetype, group)` SIMD runs. Fan out `plan.worker_range(w, num_workers)` across `1..=16` threads (entering `DeterministicFpGuard` on every worker). Use `CrowdWorld::despawn_units` for casualty volleys (mutates only top-level `alive_bits` with zero `CrowdPage` CoW copies) and `capture()` / `prepare_restore` for microsecond rollback (use `capture_with_digest()` only when an audited BLAKE3 digest is needed).
 
 ```sh
 cargo run --manifest-path sandbox/Cargo.toml --bin krisix_diff -- left.krisixcp right.krisixcp --bundle bundle.krisixbn

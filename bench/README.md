@@ -24,7 +24,7 @@ the seven verification layers and four release blockers.
   burst, time one restore plus eight replay steps and eight captures as a
   single sample. Compute the p99 from whole bursts.
 
-## B1–B12 behavior and throughput
+## B1–B14 behavior and throughput
 
 Use identical frozen inputs for the reference and measured runs. Compare
 committed outcomes before interpreting timings. Include arbitration and
@@ -44,6 +44,8 @@ commit in end-to-end tick costs. Report host probe cost separately.
 | B10 | Concurrent sliced EQS, 64 queries × 256 candidates, 2,048 candidates per tick | Check eight ticks of static work, restart caps, deadline outcomes and Top-K revalidation under churn. |
 | B11 | HTN deep chains, failed branches and cycles, 32 planners × 64 expansions per tick | Compare small domains with exhaustive search. Count undo depth, resumptions and bounded exits. |
 | B12 | Full colony simulation with continuous disturbances and rollback | Track completed jobs, stranded leases, joint replay digests and rejected planner steps. |
+| B13 | `256 × 256 × 2` 2.5D siege `FlowField` with rampart walls, mud weights, breachable gate and cross-floor ramp portals | Verify exact integer reverse-Dijkstra parity against `flow_ref`, F+1 visibility, slice-budget invariance, `sample_flow_batch` throughput and mid-slice Tile-CoW rollback restoration. |
+| B14 | 50,000-soldier Total War crowd (`CrowdWorld`) + 200 Regiments (`Kernel`) + `256 × 256 × 4` Grid + `256 × 256` `FlowField` | Verify 1T vs 4T bit-exact parity, F+1 regiment order projection, 500 scattered casualties with **zero** `CrowdPage` CoW copies on retained snapshots, and microsecond CoW capture/restore. |
 
 B5 reserves the full simultaneous bound from ADR-0004.
 

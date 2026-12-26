@@ -240,10 +240,12 @@ pub fn core_grid_payloads(
 fn schema(kind: SectionKind) -> Option<u16> {
     match kind {
         SectionKind::CORE => Some(CORE_SCHEMA_VERSION),
-        SectionKind::SPATIAL_GRID | SectionKind::SPATIAL_GRAPH | SectionKind::SPATIAL_EQS => {
-            Some(SPATIAL_SCHEMA_VERSION)
-        }
+        SectionKind::SPATIAL_GRID
+        | SectionKind::SPATIAL_GRAPH
+        | SectionKind::SPATIAL_EQS
+        | SectionKind::SPATIAL_FLOW_FIELD => Some(SPATIAL_SCHEMA_VERSION),
         SectionKind::HTN_PLANNER_SET => Some(HTN_SCHEMA_VERSION),
+        SectionKind::CROWD_STATE => Some(krisix_crowd::CROWD_SCHEMA_VERSION),
         _ => None,
     }
 }

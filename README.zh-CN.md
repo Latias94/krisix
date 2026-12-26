@@ -12,25 +12,26 @@ Krisix 将**决策仲裁**与宿主游戏循环清晰解耦：宿主掌控世界
 
 ## 核心保证
 
-- **零 `unsafe` 与默认 `#![no_std]`**：4 个发布 crate 全部启用 `#![forbid(unsafe_code)]`；3 个运行时 crate（`krisix`、`krisix-spatial`、`krisix-htn`）默认 `#![no_std]` 且 `default = []`，支持调用方传入借用切片构造，热路径 0 次堆分配。
+- **零 `unsafe` 与默认 `#![no_std]`**：5 个发布 crate 全部启用 `#![forbid(unsafe_code)]`；4 个运行时 crate（`krisix`、`krisix-spatial`、`krisix-htn`、`krisix-crowd`）默认 `#![no_std]` 且 `default = []`，支持调用方传入借用切片构造，热路径 0 次堆分配。
 - **5/5 跨指令集逐比特 SIMD 一致性**：强制经由 `verim 0.3` 确定性算术（软件次正规数与 `-0.0` 规范化 + 显式 `DeterministicFpGuard`），在 `Scalar4`、`Sse2`、`Avx2`、`Neon`、`Wasm128` 五个后端上输出逐比特完全一致的 BLAKE3 规范摘要与 Wire v1 检查点。
 - **单提交 7 阶段流水线**：`plan_tick -> run_batch -> prepare_commit / publish_commit` 保证工作线程数与归并顺序无关（`1..=16` 线程完全等价）、五类强制工作优先于可选步频预算准入、失败原子回退，以及 `TraceOff == TraceOn` 观测无副作用。
-- **联合原子回滚与引用计数 Tile-CoW 快照**：热快照复用预分配内存，2.5D 网格采用引用计数瓦片写时复制（冷瓦片像素零拷贝；瓦片句柄表按瓦片数线性复制），联合恢复先全员校验与准备再一次性发布。
-- **冻结的 Wire v1 协议（`KRISIXBN v1` 与 `KRISIXCP v1`）**：可跨平台迁移的预烘焙大脑资产与仿真检查点，具备严格的前置 DoS 容量校验、流式 BLAKE3 完整性校验，且绝不泄漏物理内存布局。
-- **多 Agent 检查点**。一个必需的 `SectionKind::HTN_PLANNER_SET` 段就能按 `AgentId` 升序保存多个规划器。`KRISIXDL v1` 的 `#![no_std]` 编解码器可零分配地写入和恢复 Core 与 Tile-CoW 网格的增量检查点。
-- **跨架构二进制中继**。[CI](.github/workflows/ci.yml) 将 Linux x86_64 实际生成的文件传给 Windows x86_64、Wasmtime SIMD128 和可选的 macOS arm64。接收端在恢复检查点、应用增量和续跑 50 帧后分别核对完整的 32 字节 BLAKE3 摘要。
-- **不同步诊断**。用 `krisix_cook::diff::diff_checkpoints` 或 `sandbox/` 下的 `krisix_diff` CLI [比较完整检查点](docs/host-integration.zh-CN.md)，可从结构化字段路径与浮点位模式定位小至 1 ULP 的差异。
+- **联合原子回滚与引用计数 CoW 快照**：热快照复用预分配内存，2.5D 影响力网格、2.5D 流场与 256 单位人群页均采用引用计数写时复制（`capture()` 提供微秒级本机回滚、`capture_with_digest()` 提供带哈希审计快照；人群分离存活/休眠位图实现大规模伤亡**零数据页 CoW 复制**），联合恢复先全员校验与准备再一次性发布。
+- **冻结的 Wire v1 协议（`KRISIXBN v1`、`KRISIXCP v1` 与 `KRISIXDL v1`）**：可跨平台迁移的 `CookedBundle` 资产包（`CORE`、`SPATIAL_GRID`、`HTN_DOMAIN`、`CROWD_CONFIG` 及可选 `DEBUG_SYMBOLS`）与全子系统检查点（含 `SPATIAL_FLOW_FIELD` 与 `CROWD_STATE`），具备严格的前置 DoS 容量校验、流式 BLAKE3 完整性校验，且绝不泄漏物理内存布局。
+- **多 Agent 与万人人群检查点**。`SectionKind::HTN_PLANNER_SET` 按 `AgentId` 升序打包多个规划器；`SectionKind::SPATIAL_FLOW_FIELD` 完整保留可续跑的反向 Dijkstra 搜索前沿；`SectionKind::CROWD_STATE` 按 `CrowdUnitId` 升序编码团级军令与士兵状态；`#![no_std]` `KRISIXDL v1` 编解码器可零分配写入和恢复 Core 与网格增量。
+- **跨架构二进制中继**。[CI](.github/workflows/ci.yml) 将 Linux x86_64 实际生成的文件传给 Windows x86_64、Wasmtime SIMD128 和可选的 macOS arm64。接收端在恢复检查点、应用增量和续跑 50 帧后分别核对全部 9 份完整 32 字节 BLAKE3 摘要（Core、Grid、Graph、EQS、FlowField、3×HTN、Crowd）。
+- **编译器级多诊断与不同步 Diff**。`krisix-cook` 一次扫描收集多条结构错误与静态警告（`BrainBuilder::diagnose`、`HtnDomainBuilder::diagnose`、`CrowdConfigBuilder::diagnose`、`diagnose_bundle`），将调试符号溯源绑定至 `brain_hash`（`extract_debug_symbols_with_hash`、`DecodedBundle::diff_options`），并用 `krisix_cook::diff::diff_checkpoints` 或 `sandbox/` 下的 `krisix_diff` CLI 对所有检查点段做结构化对比。
 
 ## Crate 架构（最大依赖 DAG 深度 ≤ 2）
 
-4 个发布 crate 在 `v0.1.0` 同步版本发布：
+5 个发布 crate 在 `v0.1.0` 同步版本发布：
 
 | 深度 | Crate | 运行时模式 | 职责 |
 | --- | --- | --- | --- |
-| 0 | [`krisix`](crates/krisix) | `#![no_std]`, `default = []` | 稳定身份、规范分数、Target-Paired IAUS 水平 SIMD 评分、层次作用域、7 阶段 `Kernel`、全局 `QuotaPool` 租约、热快照与 Wire v1 编解码 |
-| 1 | [`krisix-spatial`](crates/krisix-spatial) | `#![no_std]`, `default = []` | 掩码 2.5D 分块影响力场（块直通 SIMD Neumann 扩散与引用计数 Tile-CoW 快照）、CSR 战术图、分片 F+1 EQS 查询池与 Wire v1 段 |
+| 0 | [`krisix`](crates/krisix) | `#![no_std]`, `default = []` | 稳定身份、规范分数、无状态 SIMD IAUS 原语、Target-Paired IAUS 评分、层次作用域、7 阶段 `Kernel`、批量原子 `despawn_agents`、全局 `QuotaPool` 租约、热快照与 Wire v1 编解码 |
+| 1 | [`krisix-spatial`](crates/krisix-spatial) | `#![no_std]`, `default = []` | 掩码 2.5D 分块影响力场（`sample_gradient`/`sample_batch`/`splat_stamps_batch`、Tile-CoW 快照）、确定性 2.5D 分片反向 Dijkstra `FlowField`、CSR 战术图、分片 F+1 EQS 查询池与 Wire v1 段 |
 | 1 | [`krisix-htn`](crates/krisix-htn) | `#![no_std]`, `default = []` | 有界全序 HTN 规划器（扁平撤销栈、F+1 步发布、原子延续与拒收隔离）与 Wire v1 段 |
-| 2 | [`krisix-cook`](crates/krisix-cook) | `default = ["std"]` | 流式 `BrainBuilder` 与 `HtnDomainBuilder`、跨资产校验、`cook_bundle` / `decode_bundle`、可选 `DebugSymbolTable`、结构化 `diff_checkpoints`，以及仅限于 `CookedBrain` / `DebugSymbolTable` / `HydratedTrace` 与检查点 diff 报告的可选 `serde` 支持 |
+| 1 | [`krisix-crowd`](crates/krisix-crowd) | `#![no_std]`, `default = []` | 1 万–5 万级全宽跨单位 SIMD 人群 AI（`1..=16` 线程）、分离存活/休眠位图 + 256 单位 CoW 页（伤亡零页复制）、版本化 ID 索引、F+1 团级军令与 Wire v1 段 |
+| 2 | [`krisix-cook`](crates/krisix-cook) | `default = ["std"]` | 流式 `BrainBuilder` / `HtnDomainBuilder` / `CrowdConfigBuilder`、编译器级多诊断与静态 Lint、`CookedBundle`（`cook_bundle` / `decode_bundle`）、溯源绑定 `DebugSymbolTable`、全段结构化 `diff_checkpoints` 与隔离的可选 `serde` 支持 |
 
 ## 快速上手
 
@@ -147,6 +148,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | B8 全量 `256 × 256 × 4` 开放网格扩散 | `300 µs` / `319 µs` | `0` | `Auto (Neon) == Scalar4` 逐位一致（约 `8.73 亿格/秒`） |
 | B11 全量 HTN（`32` 规划器 × `64` 工作单位/帧） | `11.3 µs` / `12.0 µs` | `0` | 细粒度工作量计费切片不变，严格 F+1 可见性 |
 | B12/D5 全量 `256` Agent 五子系统 8 帧回滚突发（1 恢复 + 8 帧重演 + 8 捕获） | `4.53 ms` / `4.63 ms` | `0` | 联合捕获 `p99 = 376 µs`，联合恢复 `p99 = 409 µs`，逐位一致 |
+| B13 全量 `256 × 256 × 2`（131,072 格）2.5D 攻城 `FlowField` | `40.9 ms` min 全量求解（1,024 批量采样 `8.4 µs`、中途快照恢复 `105.5 µs`） | `0` | 纯整数反向 Dijkstra 与 `flow_ref` 逐格一致，分片预算无关、F+1 可见性 |
+| B14 全量全战人群（`50,000` 士兵 × 4 动作 × 3 轴 + `200` 军团） | `4.32 ms` min（1 线程）/ **`2.87 ms` min（4 线程）**；捕获 `2.4 µs` / 恢复 `3.4 µs`；500 处伤亡 `125.8 µs` | `0` | 1 线程 == 4 线程逐位一致；500 处分散伤亡 **0 次** `CrowdPage` CoW 页复制 |
 | Shootout Task A：10,000 Agent × 4 动作 × 4 目标 × 4 轴（完整 7 阶段内核 + `read_input_batch`） | `2.53 ms` / `2.88 ms` | `0` | 与手写裸打分基线（`318 µs`，无生命周期/租约）10,000/10,000 胜者完全一致 |
 | Shootout Task B：`256 × 256 × 4` 掩码影响力扩散 + 快照捕获 | `366 µs` 扩散 / `2.50 µs` 捕获 | `0` | 捕获比 `Vec::clone`（`17.4 µs`，8 次分配）快 7.0×；峰值 `3.04364` 精确一致 |
 | Shootout Task C：200 次带回溯 HTN 分解 | `0.08 µs` / `0.17 µs` | `0` | 对比递归克隆 `Vec` 基线（1,800 次分配）p50 快 2.1×、p99 收紧 6.9× |
@@ -155,9 +158,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## 隔离的验证与演示工作区
 
-4 个独立工作区位于根 `Cargo.lock` 之外，确保基准、Fuzz 与浏览器依赖绝不污染 4 个发布 crate：
+4 个独立工作区位于根 `Cargo.lock` 之外，确保基准、Fuzz 与浏览器依赖绝不污染 5 个发布 crate：
 
-- [`bench/`](bench)：B1–B12 验收基准（`krisix_bench`）、L5 合成试玩裁判（`playtester`）、20k 帧零分配长跑（`soak20k`）与缓存拓扑实验（`cache_topology`）。
+- [`bench/`](bench)：B1–B14 验收基准（`krisix_bench`）、L5 合成试玩裁判（`playtester`）、20k 帧零分配长跑（`soak20k`）与缓存拓扑实验（`cache_topology`）。
 - [`shootout/`](shootout)：同裁判对比测试（当前对照手写标量基线；外部生态 crate 适配器在锁定版本前明确标为 `Uncovered`）。
 - [`fuzz/`](fuzz)：`KRISIXBN v1`、`KRISIXCP v1`（含 `HTN_PLANNER_SET`）、`KRISIXDL v1`、checkpoint diff 与有状态内核生命周期的 5 路确定性语料与变异 Fuzz。
 - [`sandbox/`](sandbox)：中英双语交互式 WASM32 SIMD128 浏览器沙盒（12 人因果战术小队、单兵 IAUS 实时打分拆解、点击投掷威胁信标/切墙、真实 6 帧 Tile-CoW 回滚重演证明与 10,000 单位 RTS 突发）及原生 `ecs_integration` 完整宿主接入示例。
