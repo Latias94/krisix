@@ -1,14 +1,11 @@
 //! Typed offline HTN domain builder producing validated flat specs and `SectionKind::HTN_DOMAIN` payloads.
 
-#[cfg(all(feature = "alloc", feature = "htn"))]
 use alloc::{collections::BTreeMap, string::String, vec, vec::Vec};
 
-#[cfg(all(feature = "alloc", feature = "htn"))]
 use krisix::{
     identity::{ActionId, TargetKey},
     score::NormalizedScore,
 };
-#[cfg(all(feature = "alloc", feature = "htn"))]
 use krisix_htn::{
     FactKey, FactKind, FactValue,
     domain::{
@@ -17,28 +14,26 @@ use krisix_htn::{
     wire_section::{domain_payload_len, encode_domain_payload},
 };
 
-#[cfg(all(feature = "alloc", feature = "htn"))]
-use crate::CookError;
+use crate::{
+    CookError,
+    validate::{CookDiagnostics, DiagnosticCode as Code},
+};
 
 /// Typed fact handle returned by [HtnDomainBuilder].
-#[cfg(all(feature = "alloc", feature = "htn"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct FactHandle(pub FactKey);
 
 /// Typed task handle returned by [HtnDomainBuilder].
-#[cfg(all(feature = "alloc", feature = "htn"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct TaskHandle(pub TaskId);
 
 /// Draft storage for one compound task before flattening.
-#[cfg(all(feature = "alloc", feature = "htn"))]
 #[derive(Debug, Clone)]
 struct CompoundDraft {
     methods: Vec<(Vec<FactCondition>, Vec<TaskId>)>,
 }
 
 /// Draft storage for one task before flattening.
-#[cfg(all(feature = "alloc", feature = "htn"))]
 #[derive(Debug, Clone)]
 enum TaskDraft {
     Compound(CompoundDraft),
@@ -54,49 +49,42 @@ enum TaskDraft {
 }
 
 /// Owned HTN domain validated by [HtnDomainBuilder::build].
-#[cfg(all(feature = "alloc", feature = "htn"))]
 #[derive(Debug, Clone)]
 pub struct BuiltHtnDomain {
-    pub(crate) facts: Vec<FactDef>,
-    pub(crate) tasks: Vec<TaskDef>,
-    pub(crate) methods: Vec<MethodDef>,
-    pub(crate) subtasks: Vec<TaskId>,
-    pub(crate) conditions: Vec<FactCondition>,
-    pub(crate) effects: Vec<FactEffect>,
+    pub(crate) domain: CompiledDomain<'static>,
     pub(crate) fact_names: BTreeMap<FactKey, String>,
     pub(crate) task_names: BTreeMap<TaskId, String>,
 }
 
-#[cfg(all(feature = "alloc", feature = "htn"))]
 impl BuiltHtnDomain {
     /// Fact definitions.
     pub fn facts(&self) -> &[FactDef] {
-        &self.facts
+        self.domain.facts()
     }
 
     /// Flattened task definitions.
     pub fn tasks(&self) -> &[TaskDef] {
-        &self.tasks
+        self.domain.tasks()
     }
 
     /// Flattened method definitions.
     pub fn methods(&self) -> &[MethodDef] {
-        &self.methods
+        self.domain.methods()
     }
 
     /// Flattened subtask pool.
     pub fn subtasks(&self) -> &[TaskId] {
-        &self.subtasks
+        self.domain.subtasks()
     }
 
     /// Flattened condition pool.
     pub fn conditions(&self) -> &[FactCondition] {
-        &self.conditions
+        self.domain.conditions()
     }
 
     /// Flattened effect pool.
     pub fn effects(&self) -> &[FactEffect] {
-        &self.effects
+        self.domain.effects()
     }
 
     /// Authored fact names (offline metadata).
@@ -110,31 +98,25 @@ impl BuiltHtnDomain {
     }
 
     /// Borrow as a validated runtime [CompiledDomain].
-    pub fn bind(&self) -> Result<CompiledDomain<'_>, CookError> {
-        CompiledDomain::bind(DomainSpec {
-            facts: &self.facts,
-            tasks: &self.tasks,
-            methods: &self.methods,
-            subtasks: &self.subtasks,
-            conditions: &self.conditions,
-            effects: &self.effects,
-        })
-        .map_err(CookError::Htn)
+    pub fn domain(&self) -> &CompiledDomain<'static> {
+        &self.domain
+    }
+    /// Canonical identity of the compiled tables.
+    pub fn hash(&self) -> [u8; 32] {
+        self.domain.hash()
     }
 
     /// Encode this validated domain into a `SectionKind::HTN_DOMAIN` v1 wire payload.
     pub fn encode_wire_payload(&self) -> Result<Vec<u8>, CookError> {
-        let domain = self.bind()?;
-        let len = domain_payload_len(&domain).map_err(CookError::Htn)?;
+        let len = domain_payload_len(&self.domain)?;
         let mut buf = vec![0u8; len];
-        let written = encode_domain_payload(&domain, &mut buf).map_err(CookError::Htn)?;
+        let written = encode_domain_payload(&self.domain, &mut buf)?;
         buf.truncate(written);
         Ok(buf)
     }
 }
 
 /// Ergonomic typed builder for authoring bounded total-order HTN domains offline.
-#[cfg(all(feature = "alloc", feature = "htn"))]
 #[derive(Debug, Default)]
 pub struct HtnDomainBuilder {
     facts: Vec<FactDef>,
@@ -142,10 +124,11 @@ pub struct HtnDomainBuilder {
     fact_names: BTreeMap<FactKey, String>,
     task_names: BTreeMap<TaskId, String>,
     overflowed: bool,
+    invalid_handle: bool,
+    handle_errors: CookDiagnostics,
 }
 
 /// Fluent draft for authoring a primitive HTN task bound to a Core [ActionId].
-#[cfg(all(feature = "alloc", feature = "htn"))]
 #[derive(Debug, Clone)]
 pub struct PrimitiveDraft {
     /// Core action proposed when this step executes.
@@ -162,7 +145,6 @@ pub struct PrimitiveDraft {
     pub effects: Vec<FactEffect>,
 }
 
-#[cfg(all(feature = "alloc", feature = "htn"))]
 impl PrimitiveDraft {
     /// Create a primitive draft bound to `action` with untargeted defaults.
     pub fn new(action: ActionId) -> Self {
@@ -207,7 +189,6 @@ impl PrimitiveDraft {
     }
 }
 
-#[cfg(all(feature = "alloc", feature = "htn"))]
 impl HtnDomainBuilder {
     /// Create an empty HTN domain builder.
     pub fn new() -> Self {
@@ -305,11 +286,33 @@ impl HtnDomainBuilder {
         preconds: impl Into<Vec<FactCondition>>,
         subtasks: impl IntoIterator<Item = TaskHandle>,
     ) -> Result<(), CookError> {
+        let count = self.tasks.len();
         let Some(TaskDraft::Compound(c)) = self.tasks.get_mut(usize::from(compound.0.0)) else {
-            return Err(CookError::Htn(krisix_htn::HtnError::InvalidDomain));
+            self.invalid_handle = true;
+            self.handle_errors.error(
+                Code::InvalidHandle,
+                "method",
+                alloc::format!("Expected a compound task, got {:?}", compound.0),
+            );
+            return Err(CookError::InvalidHandle);
         };
-        c.methods
-            .push((preconds.into(), subtasks.into_iter().map(|h| h.0).collect()));
+        let subs: Vec<_> = subtasks.into_iter().map(|h| h.0).collect();
+        let mut invalid = false;
+        for id in &subs {
+            if usize::from(id.0) >= count {
+                invalid = true;
+                self.handle_errors.error(
+                    Code::InvalidHandle,
+                    &self.task_names[&compound.0],
+                    alloc::format!("Unknown subtask {id:?}"),
+                );
+            }
+        }
+        if invalid {
+            self.invalid_handle = true;
+            return Err(CookError::InvalidHandle);
+        }
+        c.methods.push((preconds.into(), subs));
         Ok(())
     }
 
@@ -318,6 +321,17 @@ impl HtnDomainBuilder {
         let Some(id) = self.alloc_task_id() else {
             return TaskHandle(TaskId(u16::MAX));
         };
+        let name = name.into();
+        if let Some(fact) = draft.target_fact
+            && usize::from(fact.0.0) >= self.facts.len()
+        {
+            self.invalid_handle = true;
+            self.handle_errors.error(
+                Code::InvalidHandle,
+                &name,
+                alloc::format!("Unknown target fact {:?}", fact.0),
+            );
+        }
         self.tasks.push(TaskDraft::Primitive {
             action: draft.action,
             default_target: draft.default_target,
@@ -326,7 +340,7 @@ impl HtnDomainBuilder {
             exec_conds: draft.exec_conds,
             effects: draft.effects,
         });
-        self.task_names.insert(id, name.into());
+        self.task_names.insert(id, name);
         TaskHandle(id)
     }
 
@@ -340,10 +354,13 @@ impl HtnDomainBuilder {
         TaskHandle(id)
     }
 
-    /// Flatten and self-validate through `krisix_htn::domain::CompiledDomain::bind`.
+    /// Flatten and self-validate through `krisix_htn::domain::CompiledDomain::bind_owned`.
     pub fn build(self) -> Result<BuiltHtnDomain, CookError> {
         if self.overflowed {
             return Err(CookError::CapacityExceeded);
+        }
+        if self.invalid_handle {
+            return Err(CookError::InvalidHandle);
         }
         let mut tasks = Vec::with_capacity(self.tasks.len());
         let mut methods = Vec::new();
@@ -354,21 +371,10 @@ impl HtnDomainBuilder {
         for draft in self.tasks {
             match draft {
                 TaskDraft::Compound(c) => {
-                    let method_start =
-                        u32::try_from(methods.len()).map_err(|_| CookError::CapacityExceeded)?;
-                    let method_len =
-                        u16::try_from(c.methods.len()).map_err(|_| CookError::CapacityExceeded)?;
+                    let (method_start, method_len) = htn_range(methods.len(), c.methods.len())?;
                     for (idx, (pre, subs)) in c.methods.into_iter().enumerate() {
-                        let precond_start = u32::try_from(conditions.len())
-                            .map_err(|_| CookError::CapacityExceeded)?;
-                        let precond_len =
-                            u16::try_from(pre.len()).map_err(|_| CookError::CapacityExceeded)?;
-                        conditions.extend(pre);
-                        let subtask_start = u32::try_from(subtasks.len())
-                            .map_err(|_| CookError::CapacityExceeded)?;
-                        let subtask_len =
-                            u16::try_from(subs.len()).map_err(|_| CookError::CapacityExceeded)?;
-                        subtasks.extend(subs);
+                        let (precond_start, precond_len) = append(&mut conditions, pre)?;
+                        let (subtask_start, subtask_len) = append(&mut subtasks, subs)?;
                         methods.push(MethodDef {
                             method_index: idx as u16,
                             precond_start,
@@ -390,21 +396,9 @@ impl HtnDomainBuilder {
                     exec_conds,
                     effects: effs,
                 } => {
-                    let precond_start =
-                        u32::try_from(conditions.len()).map_err(|_| CookError::CapacityExceeded)?;
-                    let precond_len =
-                        u16::try_from(preconds.len()).map_err(|_| CookError::CapacityExceeded)?;
-                    conditions.extend(preconds);
-                    let exec_cond_start =
-                        u32::try_from(conditions.len()).map_err(|_| CookError::CapacityExceeded)?;
-                    let exec_cond_len =
-                        u16::try_from(exec_conds.len()).map_err(|_| CookError::CapacityExceeded)?;
-                    conditions.extend(exec_conds);
-                    let effect_start =
-                        u32::try_from(effects.len()).map_err(|_| CookError::CapacityExceeded)?;
-                    let effect_len =
-                        u16::try_from(effs.len()).map_err(|_| CookError::CapacityExceeded)?;
-                    effects.extend(effs);
+                    let (precond_start, precond_len) = append(&mut conditions, preconds)?;
+                    let (exec_cond_start, exec_cond_len) = append(&mut conditions, exec_conds)?;
+                    let (effect_start, effect_len) = append(&mut effects, effs)?;
                     tasks.push(TaskDef::Primitive {
                         action,
                         default_target,
@@ -421,18 +415,131 @@ impl HtnDomainBuilder {
             }
         }
 
-        let built = BuiltHtnDomain {
-            facts: self.facts,
-            tasks,
-            methods,
-            subtasks,
-            conditions,
-            effects,
+        let domain = CompiledDomain::bind_owned(DomainSpec {
+            facts: &self.facts,
+            tasks: &tasks,
+            methods: &methods,
+            subtasks: &subtasks,
+            conditions: &conditions,
+            effects: &effects,
+        })?;
+        Ok(BuiltHtnDomain {
+            domain,
             fact_names: self.fact_names,
             task_names: self.task_names,
-        };
-        let _ = built.bind()?;
-        Ok(built)
+        })
+    }
+}
+
+impl HtnDomainBuilder {
+    /// Check fact types, references and table limits without consuming the drafts.
+    pub fn diagnose(&self) -> CookDiagnostics {
+        use krisix_htn::domain::FactEffectOp;
+        let mut out = self.handle_errors.clone();
+        if self.overflowed {
+            out.error(Code::CapacityExceeded, "HTN", "Fact or task table overflow");
+        }
+        if self.facts.is_empty() {
+            out.error(Code::HtnInvalidDomain, "facts", "Declare at least one fact");
+        }
+        if self.tasks.is_empty() {
+            out.error(Code::HtnInvalidDomain, "tasks", "Declare at least one task");
+        }
+        let mut used = vec![false; self.facts.len()];
+        for (id, name) in &self.task_names {
+            let mut check = |key: FactKey, expected: FactKind| {
+                let i = usize::from(key.0);
+                if let Some(fact) = self.facts.get(i) {
+                    used[i] = true;
+                    if fact.kind != expected {
+                        out.error(
+                            Code::HtnInvalidDomain,
+                            name,
+                            alloc::format!("Fact '{}' must be {expected:?}", self.fact_names[&key]),
+                        );
+                    }
+                } else {
+                    out.error(Code::InvalidHandle, name, alloc::format!("Unknown {key:?}"));
+                }
+            };
+            let too_long = |len: usize| len > usize::from(u16::MAX);
+            let overflow = match &self.tasks[usize::from(id.0)] {
+                TaskDraft::Compound(c) => {
+                    for (pre, _) in &c.methods {
+                        for cond in pre {
+                            let (key, kind) = condition_type(*cond);
+                            check(key, kind);
+                        }
+                    }
+                    if c.methods.is_empty() {
+                        out.warn(Code::HtnEmptyCompound, name, "Compound task has no methods");
+                    }
+                    too_long(c.methods.len())
+                        || c.methods
+                            .iter()
+                            .any(|(pre, subs)| too_long(pre.len()) || too_long(subs.len()))
+                }
+                TaskDraft::Primitive {
+                    target_fact,
+                    preconds,
+                    exec_conds,
+                    effects,
+                    ..
+                } => {
+                    if let Some(key) = target_fact
+                        && usize::from(key.0) < self.facts.len()
+                    {
+                        check(*key, FactKind::Target);
+                    }
+                    for cond in preconds.iter().chain(exec_conds) {
+                        let (key, kind) = condition_type(*cond);
+                        check(key, kind);
+                    }
+                    for effect in effects {
+                        check(
+                            effect.key,
+                            match effect.op {
+                                FactEffectOp::AddInt(_) => FactKind::Integer,
+                                FactEffectOp::Set(value) => value.kind(),
+                            },
+                        );
+                    }
+                    [preconds.len(), exec_conds.len(), effects.len()]
+                        .into_iter()
+                        .any(too_long)
+                }
+                TaskDraft::PausePlan => false,
+            };
+            if overflow {
+                out.error(Code::CapacityExceeded, name, "Task range exceeds u16");
+            }
+        }
+        for (id, name) in &self.fact_names {
+            if !used[usize::from(id.0)] {
+                out.warn(Code::HtnUnusedFact, name, "Fact is never referenced");
+            }
+        }
+        out
+    }
+}
+fn htn_range(offset: usize, count: usize) -> Result<(u32, u16), CookError> {
+    let range = crate::lower::table_range(offset, count)?;
+    let len = u16::try_from(range.len).map_err(|_| CookError::CapacityExceeded)?;
+    Ok((range.start, len))
+}
+
+fn append<T>(table: &mut Vec<T>, items: Vec<T>) -> Result<(u32, u16), CookError> {
+    let range = htn_range(table.len(), items.len())?;
+    table.extend(items);
+    Ok(range)
+}
+
+fn condition_type(cond: FactCondition) -> (FactKey, FactKind) {
+    use FactCondition::*;
+    match cond {
+        Eq { key, value } | Ne { key, value } => (key, value.kind()),
+        IntGte { key, .. } | IntLte { key, .. } => (key, FactKind::Integer),
+        ScoreGte { key, .. } | ScoreLte { key, .. } => (key, FactKind::Score),
     }
 }
 

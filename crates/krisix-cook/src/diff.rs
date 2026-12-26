@@ -20,6 +20,8 @@ use krisix::{
     },
 };
 
+#[cfg(feature = "crowd")]
+mod crowd;
 #[cfg(feature = "htn")]
 mod htn;
 mod kernel;
@@ -42,6 +44,8 @@ pub struct DiffOptions {
     pub symbols_brain_hash: Option<[u8; 32]>,
     #[cfg(feature = "spatial")]
     grid: Option<spatial::Geometry>,
+    #[cfg(feature = "spatial")]
+    flow: Option<spatial::Geometry>,
 }
 
 impl DiffOptions {
@@ -55,6 +59,8 @@ impl DiffOptions {
             symbols_brain_hash: None,
             #[cfg(feature = "spatial")]
             grid: None,
+            #[cfg(feature = "spatial")]
+            flow: None,
         }
     }
 
@@ -233,6 +239,9 @@ fn section_name(kind: Kind) -> Option<&'static str> {
         Kind::SPATIAL_GRID => "SPATIAL_GRID",
         Kind::SPATIAL_GRAPH => "SPATIAL_GRAPH",
         Kind::SPATIAL_EQS => "SPATIAL_EQS",
+        Kind::SPATIAL_FLOW_FIELD => "SPATIAL_FLOW_FIELD",
+        Kind::CROWD_CONFIG => "CROWD_CONFIG",
+        Kind::CROWD_STATE => "CROWD_STATE",
         Kind::HTN_PLANNER => "HTN_PLANNER",
         Kind::HTN_PLANNER_SET => "HTN_PLANNER_SET",
         _ => return None,
@@ -311,6 +320,13 @@ pub fn diff_checkpoints(
         if w.report.section == "OPTIONAL" {
             write!(w.prefix, "kind[{}].", kind.0).unwrap();
         }
+        let supported = match kind {
+            #[cfg(feature = "spatial")]
+            Kind::SPATIAL_FLOW_FIELD => krisix_spatial::wire_section::SPATIAL_SCHEMA_VERSION,
+            #[cfg(feature = "crowd")]
+            Kind::CROWD_STATE => krisix_crowd::CROWD_SCHEMA_VERSION,
+            _ => 1,
+        };
         if versions[0] != versions[1] {
             if versions.contains(&None) {
                 w.report.comparison = SectionComparison::PresenceMismatch;
@@ -323,14 +339,14 @@ pub fn diff_checkpoints(
             }
             // Walk only the supported side. The mismatch already counts as one change.
             w.silent = true;
-            w.enabled = versions.map(|v| v == Some(1));
+            w.enabled = versions.map(|v| v == Some(supported));
             for (input, enabled) in w.inputs.iter_mut().zip(w.enabled) {
                 if !enabled {
                     *input = &[];
                 }
             }
         }
-        match (kind, versions.contains(&Some(1))) {
+        match (kind, versions.contains(&Some(supported))) {
             (Kind::CORE, true) => {
                 w.core(symbols)?;
                 bound_symbols = w.symbols;
@@ -341,6 +357,10 @@ pub fn diff_checkpoints(
             (Kind::SPATIAL_GRAPH, true) => w.graph()?,
             #[cfg(feature = "spatial")]
             (Kind::SPATIAL_EQS, true) => w.eqs()?,
+            #[cfg(feature = "spatial")]
+            (Kind::SPATIAL_FLOW_FIELD, true) => w.flow()?,
+            #[cfg(feature = "crowd")]
+            (Kind::CROWD_STATE, true) => w.crowd_state()?,
             #[cfg(feature = "htn")]
             (Kind::HTN_PLANNER, true) => w.planner()?,
             #[cfg(feature = "htn")]
@@ -698,6 +718,8 @@ impl<'a> Walk<'a, '_, '_> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(any(feature = "spatial", feature = "crowd"))]
+    mod extensions;
     use super::{CheckpointDiff, DiffOptions, Kind, SectionComparison, diff_checkpoints};
     use crate::{
         CookError,
@@ -1149,16 +1171,11 @@ mod tests {
         }
     }
 
-    #[cfg(not(all(feature = "spatial", feature = "htn")))]
+    #[cfg(not(all(feature = "spatial", feature = "htn", feature = "crowd")))]
     #[test]
     fn disabled_extensions_compare_raw_bytes() {
         let (core, _) = core_payload(false, None);
-        for kind in [
-            #[cfg(not(feature = "spatial"))]
-            Kind::SPATIAL_GRID,
-            #[cfg(not(feature = "htn"))]
-            Kind::HTN_PLANNER,
-        ] {
+        let check = |kind| {
             let a = envelope(&[(Kind::CORE, 1, &core), (kind, 1, b"abc")]);
             let b = envelope(&[(Kind::CORE, 1, &core), (kind, 1, b"abd")]);
             let d = diff(&a, &b);
@@ -1166,7 +1183,16 @@ mod tests {
             assert_eq!(d.sections[1].comparison, SectionComparison::RawBytes);
             assert_eq!(d.sections[1].diffs[0].path, "blake3");
             assert_eq!(d.sections[1].diffs[0].left.len(), 64);
+        };
+        #[cfg(not(feature = "spatial"))]
+        {
+            check(Kind::SPATIAL_GRID);
+            check(Kind::SPATIAL_FLOW_FIELD);
         }
+        #[cfg(not(feature = "crowd"))]
+        check(Kind::CROWD_STATE);
+        #[cfg(not(feature = "htn"))]
+        check(Kind::HTN_PLANNER);
     }
     #[cfg(feature = "spatial")]
     #[test]
@@ -1401,7 +1427,7 @@ mod tests {
         let step = b.add_primitive("walk", PrimitiveDraft::new(ActionId(9)));
         b.add_method(root, vec![], [step, step]).unwrap();
         let built = b.build().unwrap();
-        let domain = built.bind().unwrap();
+        let domain = built.domain();
         let limits = PlannerLimits {
             max_depth: 4,
             max_frames: 8,
@@ -1411,7 +1437,7 @@ mod tests {
             max_undo_entries: 8,
         };
         let make = |id, phase| {
-            let mut p = HtnPlanner::new_owned(&domain, limits, AgentId(id)).unwrap();
+            let mut p = HtnPlanner::new_owned(domain, limits, AgentId(id)).unwrap();
             p.set_fact(flag.0, FactValue::Bool(phase != 0)).unwrap();
             p.begin_plan(root.0, Tick(1), TickDelta(9), false).unwrap();
             p.step_plan(Tick(1), if phase == 0 { 1 } else { 12 });
@@ -1476,169 +1502,4 @@ mod tests {
 }
 
 #[cfg(all(test, feature = "serde"))]
-mod serialization_tests {
-    use super::*;
-    use crate::CookedBrain;
-    use serde::{
-        Serialize, Serializer,
-        de::value::Error,
-        ser::{Impossible, SerializeStruct},
-    };
-
-    // Check the public data model without a format-specific dependency.
-    #[derive(Debug, PartialEq)]
-    enum Shape {
-        Struct(&'static str, Vec<&'static str>),
-        Variant(&'static str),
-        Bytes(Vec<u8>),
-    }
-
-    struct Probe;
-    struct Fields(&'static str, usize, Vec<&'static str>);
-    impl SerializeStruct for Fields {
-        type Ok = Shape;
-        type Error = Error;
-        fn serialize_field<T: ?Sized + Serialize>(
-            &mut self,
-            key: &'static str,
-            _: &T,
-        ) -> Result<(), Error> {
-            self.2.push(key);
-            Ok(())
-        }
-        fn end(self) -> Result<Shape, Error> {
-            assert_eq!(self.1, self.2.len());
-            Ok(Shape::Struct(self.0, self.2))
-        }
-    }
-
-    macro_rules! unsupported {
-        ($($name:ident ($($arg:ty),*) -> $result:ty; )*) => {$(
-            fn $name(self, $(_: $arg),*) -> Result<$result, Error> { panic!(stringify!($name)) }
-        )*};
-    }
-    type Unsupported = Impossible<Shape, Error>;
-    impl Serializer for Probe {
-        type Ok = Shape;
-        type Error = Error;
-        type SerializeStruct = Fields;
-        type SerializeSeq = Unsupported;
-        type SerializeTuple = Unsupported;
-        type SerializeTupleStruct = Unsupported;
-        type SerializeTupleVariant = Unsupported;
-        type SerializeMap = Unsupported;
-        type SerializeStructVariant = Unsupported;
-        fn serialize_struct(self, name: &'static str, n: usize) -> Result<Fields, Error> {
-            Ok(Fields(name, n, Vec::new()))
-        }
-        fn serialize_bytes(self, bytes: &[u8]) -> Result<Shape, Error> {
-            Ok(Shape::Bytes(bytes.to_vec()))
-        }
-        fn serialize_unit_variant(
-            self,
-            _: &'static str,
-            _: u32,
-            name: &'static str,
-        ) -> Result<Shape, Error> {
-            Ok(Shape::Variant(name))
-        }
-        fn serialize_some<T: ?Sized + Serialize>(self, _: &T) -> Result<Shape, Error> {
-            panic!()
-        }
-        fn serialize_newtype_struct<T: ?Sized + Serialize>(
-            self,
-            _: &'static str,
-            _: &T,
-        ) -> Result<Shape, Error> {
-            panic!()
-        }
-        fn serialize_newtype_variant<T: ?Sized + Serialize>(
-            self,
-            _: &'static str,
-            _: u32,
-            _: &'static str,
-            _: &T,
-        ) -> Result<Shape, Error> {
-            panic!()
-        }
-        unsupported! {
-            serialize_bool(bool) -> Shape; serialize_char(char) -> Shape; serialize_str(&str) -> Shape;
-            serialize_i8(i8) -> Shape; serialize_i16(i16) -> Shape; serialize_i32(i32) -> Shape; serialize_i64(i64) -> Shape;
-            serialize_u8(u8) -> Shape; serialize_u16(u16) -> Shape; serialize_u32(u32) -> Shape; serialize_u64(u64) -> Shape;
-            serialize_f32(f32) -> Shape; serialize_f64(f64) -> Shape;
-            serialize_unit() -> Shape; serialize_unit_struct(&'static str) -> Shape; serialize_none() -> Shape;
-            serialize_seq(Option<usize>) -> Unsupported; serialize_tuple(usize) -> Unsupported;
-            serialize_map(Option<usize>) -> Unsupported; serialize_tuple_struct(&'static str, usize) -> Unsupported;
-            serialize_tuple_variant(&'static str, u32, &'static str, usize) -> Unsupported;
-            serialize_struct_variant(&'static str, u32, &'static str, usize) -> Unsupported;
-        }
-    }
-
-    #[test]
-    fn reports_and_assets_serialize_with_stable_field_names() {
-        use alloc::vec;
-        let field = FieldDiff {
-            path: "scope".into(),
-            left: "0".into(),
-            right: "1".into(),
-        };
-        assert_eq!(
-            field.serialize(Probe).unwrap(),
-            Shape::Struct("FieldDiff", vec!["path", "left", "right"])
-        );
-        let section = SectionDiff {
-            section: "CORE",
-            comparison: SectionComparison::Structural,
-            identical: false,
-            left_len: 1,
-            right_len: 1,
-            diffs: vec![field],
-            truncated_count: 0,
-        };
-        assert_eq!(
-            section.comparison.serialize(Probe).unwrap(),
-            Shape::Variant("Structural")
-        );
-        assert_eq!(
-            section.serialize(Probe).unwrap(),
-            Shape::Struct(
-                "SectionDiff",
-                vec![
-                    "section",
-                    "comparison",
-                    "identical",
-                    "left_len",
-                    "right_len",
-                    "diffs",
-                    "truncated_count"
-                ]
-            )
-        );
-        let report = CheckpointDiff {
-            identical: false,
-            sections: vec![section],
-        };
-        assert_eq!(
-            report.serialize(Probe).unwrap(),
-            Shape::Struct("CheckpointDiff", vec!["identical", "sections"])
-        );
-        assert_eq!(
-            CookedBrain(vec![1, 2]).serialize(Probe).unwrap(),
-            Shape::Bytes(vec![1, 2])
-        );
-        assert_eq!(
-            DebugSymbolTable::default().serialize(Probe).unwrap(),
-            Shape::Struct(
-                "DebugSymbolTable",
-                vec![
-                    "scopes",
-                    "actions",
-                    "quota_pools",
-                    "transient_slots",
-                    "persistent_slots",
-                    "inputs"
-                ]
-            )
-        );
-    }
-}
+mod serialization_tests;

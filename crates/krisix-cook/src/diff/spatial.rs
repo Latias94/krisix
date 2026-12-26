@@ -62,14 +62,14 @@ struct Position {
     geometry: Option<Geometry>,
     per_layer: Option<usize>,
     index: usize,
-    wall: bool,
+    show_layer: bool,
 }
 impl fmt::Display for Position {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Some(stride) = self.per_layer else {
             return write!(f, "linear={}", self.index);
         };
-        if !self.wall {
+        if self.show_layer {
             write!(f, "layer={},", self.index / stride)?;
         }
         let i = self.index % stride;
@@ -105,15 +105,15 @@ impl Walk<'_, '_, '_> {
             .options
             .grid
             .filter(|g| hashes == [Some(Digest(g.hash)); 2] && per_layer == Some(g.per_layer));
-        let pos = |index, wall| Position {
+        let pos = |index, show_layer| Position {
             geometry,
             per_layer,
             index,
-            wall,
+            show_layer,
         };
         for i in 0..self.extent(masks) {
             self.branch(masks.map(|n| i < n), |w| {
-                w.field(format_args!("wall[{}]", pos(i, true)), |r| Ok(!r.bool()?))?;
+                w.field(format_args!("wall[{}]", pos(i, false)), |r| Ok(!r.bool()?))?;
                 Ok(())
             })?;
         }
@@ -132,7 +132,7 @@ impl Walk<'_, '_, '_> {
         for i in 0..self.extent(front) {
             for (name, counts) in [("front", front), ("back", back)] {
                 self.branch(counts.map(|n| i < n), |w| {
-                    w.field(format_args!("{name}[{}]", pos(i, false)), float)?;
+                    w.field(format_args!("{name}[{}]", pos(i, true)), float)?;
                     Ok(())
                 })?;
             }
@@ -205,5 +205,98 @@ impl Walk<'_, '_, '_> {
                 Ok(())
             })
         })
+    }
+}
+
+impl DiffOptions {
+    /// Resolve flow cell coordinates when both checkpoints match this logical configuration.
+    pub fn with_flow_config(
+        mut self,
+        cfg: &krisix_spatial::flow::FlowConfig,
+    ) -> Result<Self, CookError> {
+        self.flow = Some(Geometry {
+            hash: cfg.logical_config_hash()?,
+            width: cfg.width(),
+            height: cfg.height(),
+            per_layer: cfg.total_cells()?,
+        });
+        Ok(self)
+    }
+}
+
+impl Walk<'_, '_, '_> {
+    pub(super) fn flow(&mut self) -> ResultWire {
+        let hashes = self.field("config_hash", digest)?;
+        self.field("canonical_digest", digest)?;
+        self.field("topology_revision", Reader::u64)?;
+        self.field("published_topology_revision", Reader::u64)?;
+        self.field("field_revision", Reader::u64)?;
+        let status = self.field("status", |r| {
+            label(r, &["Clean", "Dirty", "Searching", "StagedForNextTick"])
+        })?;
+        self.field("staged_completed_tick", Reader::u64)?;
+        self.field("active_cell", Reader::u32)?;
+        self.field("incoming_cursor", Reader::u16)?;
+        let goals = self
+            .field("goal_count", Reader::u16)?
+            .map(|n| usize::from(n.unwrap_or_default()));
+        let portals = self
+            .field("portal_count", Reader::u16)?
+            .map(|n| usize::from(n.unwrap_or_default()));
+        self.sequence("goal", goals, Reader::u32)?;
+        self.indexed("portal", portals, |w| {
+            w.field("from", Reader::u32)?;
+            w.field("to", Reader::u32)?;
+            w.field("cost", Reader::u16)?;
+            Ok(())
+        })?;
+        // No cell count on the wire. Each side can independently carry a continuation.
+        let mut cells = [0; 2];
+        let mut back = [0; 2];
+        for i in 0..2 {
+            if !self.enabled[i] {
+                continue;
+            }
+            let has_back = matches!(status[i], Some("Searching" | "StagedForNextTick"));
+            let width = if has_back { 28 } else { 14 };
+            let remaining = self.inputs[i].len();
+            if !remaining.is_multiple_of(width) {
+                return Err(WireError::OutOfBounds);
+            }
+            cells[i] = remaining / width;
+            if has_back {
+                back[i] = cells[i];
+            }
+        }
+        let geometry = self
+            .options
+            .flow
+            .filter(|g| hashes == [Some(Digest(g.hash)); 2] && cells == [g.per_layer; 2]);
+        let position = |index| Position {
+            geometry,
+            per_layer: geometry.map(|g| g.per_layer),
+            index,
+            show_layer: false,
+        };
+        for (name, counts) in [("terrain", cells), ("search", back)] {
+            for i in 0..self.extent(counts) {
+                self.branch(counts.map(|n| i < n), |w| {
+                    w.field(format_args!("{name}[{}]", position(i)), Reader::u8)?;
+                    Ok(())
+                })?;
+            }
+        }
+        for (name, counts) in [("front", cells), ("back", back)] {
+            for i in 0..self.extent(counts) {
+                self.branch(counts.map(|n| i < n), |w| {
+                    let pos = position(i);
+                    w.field(format_args!("{name}[{pos}].cost"), Reader::u64)?;
+                    w.field(format_args!("{name}[{pos}].succ"), Reader::u32)?;
+                    w.field(format_args!("{name}[{pos}].kind"), Reader::u8)?;
+                    Ok(())
+                })?;
+            }
+        }
+        Ok(())
     }
 }
