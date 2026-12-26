@@ -35,7 +35,7 @@
 
 ## 为什么选择 Krisix？
 
-- **回滚期间全程开启 5/5 跨指令集宽 SIMD。** 强制经由 [`verim 0.3`](https://crates.io/crates/verim) 确定性算术（软件次正规数与 `-0.0` 规范化 + 显式 `DeterministicFpGuard`），在 `Scalar4`、`Sse2`、`Avx2`（8 路宽）、`Neon` 与 `Wasm128` 上生成逐比特一致的 BLAKE3 摘要与 Wire v1 检查点——已通过 macOS `aarch64`、Windows `x86_64` 与 Wasmtime `wasm32-wasip1 +simd128` 三端全部 9 份子系统摘要的物理二进制接力验证。
+- **回滚期间全程开启 5/5 跨指令集宽 SIMD。** 强制经由 [`verim 0.4`](https://crates.io/crates/verim) 确定性算术（软件次正规数与 `-0.0` 规范化 + 显式 `DeterministicFpGuard`），在 `Scalar4`、`Sse2`、`Avx2`（8 路宽）、`Neon` 与 `Wasm128` 上生成逐比特一致的 BLAKE3 摘要与 Wire v1 检查点——已通过 macOS `aarch64`、Windows `x86_64` 与 Wasmtime `wasm32-wasip1 +simd128` 三端全部 9 份子系统摘要的物理二进制接力验证。
 - **零 `unsafe`、默认空特性 `#![no_std]`、热路径零堆分配。** 5 个发布 crate 全部强制 `#![forbid(unsafe_code)]`；4 个运行时 crate（`krisix`、`krisix-spatial`、`krisix-htn`、`krisix-crowd`）默认 `#![no_std]` 且 `default = []`，支持调用方借用切片构造（`from_buffers`）与可选 `alloc`/`std` 托管构造，零 ECS/Tokio/Rayon 绑定，稳态分配严格为 0。
 - **单提交 7 阶段流水线，`1..=16` 工作线程数完全无关。** `plan_tick -> run_batch -> prepare_commit / publish_commit` 保证任意线程数与逆序归并结果逐位一致，五类强制工作优先于可选步频预算准入，原子仲裁每 Agent 不可分割 `ResourceMask` 冲突与全局有序 `QuotaPool` 租约，并满足 `TraceOff == TraceOn`。
 - **从战术小队到 5 万人军团的微秒级 CoW 回滚。** `ChunkedGridField`、`FlowField` 与 `CrowdWorld` 均提供双档快照（`capture()` 跳过冷页哈希实现微秒级本机回滚，`capture_with_digest()` 用于带摘要审计快照）。`CrowdWorld` 将顶层 `alive_bits`/`sleep_bits` 与 256 单位 `CrowdPage` 分离，大规模齐射伤亡触发 **0 次**数据页 CoW 复制（`50,000` 士兵 4 线程 **`2.87 ms`**，恢复仅 **`3.4 µs`**）。
@@ -60,7 +60,7 @@ cargo run -p krisix-cook --all-features --example cook_and_diff
 [dependencies]
 krisix = { version = "0.1", features = ["alloc"] }
 krisix-cook = "0.1"
-verim = "0.3"
+verim = "0.4"
 ```
 
 构建编译态大脑、接入只读 `WorldView` 并运行一帧确定性决策（全部 6 个错误枚举均实现了 `Display` 与 `core::error::Error`，可直接配合 `?` 传播）：

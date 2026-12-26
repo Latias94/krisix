@@ -201,6 +201,6 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
 name = "verim"
-version = "0.3.0"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4296b6cf6fb6631f473db85ddafef6e8bf1a4e09c3dd0a0e4832bc45c22d3890"
+checksum = "9790c589d02d1125fb1ab7db9269fe68700209293e6d0c967a5c5d681ac964a9"

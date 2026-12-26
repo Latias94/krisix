@@ -4,11 +4,11 @@ All notable user-visible changes to Krisix are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and Krisix adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.1.0] - Unreleased
+## [0.1.0] - 2026-12-26
 
 ### Highlights
 
-- **Five coordinated `#![forbid(unsafe_code)]` crates at maximum DAG depth 2**: Ships `krisix` (depth 0), `krisix-spatial`, `krisix-htn`, and `krisix-crowd` (depth 1, all `#![no_std]` with `default = []`), and `krisix-cook` (depth 2, optional `serde`), built on Rust Edition 2024 (`rust-version = "1.88"`), dual `MIT OR Apache-2.0` licensing, and mandatory `verim 0.3` deterministic math.
+- **Five coordinated `#![forbid(unsafe_code)]` crates at maximum DAG depth 2**: Ships `krisix` (depth 0), `krisix-spatial`, `krisix-htn`, and `krisix-crowd` (depth 1, all `#![no_std]` with `default = []`), and `krisix-cook` (depth 2, optional `serde`), built on Rust Edition 2024 (`rust-version = "1.88"`), dual `MIT OR Apache-2.0` licensing, and mandatory `verim 0.4` deterministic math.
 - **5/5 cross-ISA bit-exact SIMD with 9-digest physical relay**: Verified byte-identical `KRISIXBN v1` / `KRISIXCP v1` / `KRISIXDL v1` wire outputs and all 9 canonical 32-byte BLAKE3 digests (Core, Grid, Graph, EQS, FlowField, 3×HTN, Crowd) across `Scalar4`, `Sse2`, `Avx2` (8-lane), `Neon`, and `Wasm128` on macOS `aarch64`, Windows `x86_64`, and Wasmtime `wasm32-wasip1 +simd128`.
 - **Total War–scale crowd AI & 2.5D sliced FlowField**: Adds deterministic 2.5D reverse-Dijkstra `FlowField` (`256×256×2` solve in `40.9 ms`, mid-slice Tile-CoW restore in `105.5 µs` on Apple M4) and `krisix-crowd` (`50,000` soldiers × 4 actions × 3 axes + `200` regiments in `2.87 ms` at 4T, `3.4 µs` CoW restore, and **0** `CrowdPage` CoW copies on 500 scattered casualties).
 - **Compiler-grade offline cooker & structural desync diffing**: `krisix-cook` separates authoring, validation, lowering, bundling, and structural checkpoint comparison with multi-error & static-lint diagnostics (`diagnose*`), `brain_hash`-bound `DebugSymbolTable` provenance, and full-section `diff_checkpoints`.
@@ -16,7 +16,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Added
 
 - **Core decision microkernel (`krisix`)**:
-  - Target-paired IAUS horizontal SIMD scoring over mandatory `verim 0.3`, exporting validated stateless SIMD primitives (`krisix::iaus::{validate_and_canonicalize_batch_simd, eval_consideration_simd, accumulate_axis_simd, finalize_aggregate_simd, apply_weight_and_hysteresis_raw}`), six response curves (`Linear`, `Step`, `Smoothstep`, `Polynomial`, `RationalSigmoid`, `BakedLut`), three aggregators (`Product`, `CompensatedProduct`, `Minimum`), stack-allocated cross-action `AgentInputCache`, incumbent hysteresis, conservative SIMD pruning, and per-scope active-channel slicing.
+  - Target-paired IAUS horizontal SIMD scoring over mandatory `verim 0.4`, exporting validated stateless SIMD primitives (`krisix::iaus::{validate_and_canonicalize_batch_simd, eval_consideration_simd, accumulate_axis_simd, finalize_aggregate_simd, apply_weight_and_hysteresis_raw}`), six response curves (`Linear`, `Step`, `Smoothstep`, `Polynomial`, `RationalSigmoid`, `BakedLut`), three aggregators (`Product`, `CompensatedProduct`, `Minimum`), stack-allocated cross-action `AgentInputCache`, incumbent hysteresis, conservative SIMD pruning, and per-scope active-channel slicing.
   - Seven-stage single-commit `plan_tick -> run_batch -> prepare_commit / publish_commit` pipeline (`1..=16` worker-count and merge-order independent via `TickPlan::worker_range`), mandatory-before-optional five-class admission with fail-closed `MandatoryOverload`, `O(active)` sleep-bitset scheduling with `set_agent_cadence` / `agent_cadence_period`, indivisible per-agent `ResourceMask` and ordered global `QuotaPool` lease arbitration, atomic batch `Kernel::despawn_agents`, compact `LocalWinner` arbitration scratch, and `O(1)` zero-event commit fast path.
   - Observational tracing (`TraceOff == TraceOn`), canonical BLAKE3 digests, `StageDigestBuffer`, preallocated hot `KrisixSnapshot` capture/restore with joint prepare-then-publish atomicity, `KRISIXBN v1` / `KRISIXCP v1` / `KRISIXDL v1` framing (`SectionKind` `1..=10` + `100`, `SectionWriter::push_with`), and zero-alloc `#![no_std]` Core delta codecs.
 - **Host ergonomics & error contracts (`krisix`, extensions, `krisix-cook`)**:

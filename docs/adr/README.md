@@ -6,7 +6,7 @@ and implemented across `M0`–`M5`, with `KRISIXBN v1`, `KRISIXCP v1`, and
 
 | ADR | Decision | `v0.1.0` Status & Implementation Notes | Consult when changing |
 | --- | --- | --- | --- |
-| [0001](0001-crate-boundaries-and-verim-determinism.md) | Crate boundaries and `verim` determinism | Implemented (`verim 0.3`, 5/5 backends verified; crate list expanded by [0011](0011-flow-field-and-crowd-extension.md)) | Runtime dependencies, SIMD or host floating-point setup |
+| [0001](0001-crate-boundaries-and-verim-determinism.md) | Crate boundaries and `verim` determinism | Implemented (`verim 0.4`, 5/5 backends verified; crate list expanded by [0011](0011-flow-field-and-crowd-extension.md)) | Runtime dependencies, SIMD or host floating-point setup |
 | [0002](0002-identity-lifecycle-and-statescope.md) | Identity, lifecycle and `StateScope` | Implemented (stable handles, generation-stamped slots) | Re-entry, execution identity or channel completion |
 | [0003](0003-single-commit-pipeline-and-target-paired-iaus.md) | Single commit and target-paired IAUS | Implemented (7-stage pipeline, pruned SIMD IAUS) | Scoring, pruning, proposal order or intents |
 | [0004](0004-scheduler-cadence-sleep-and-deadlines.md) | Scheduler cadence, sleep and deadlines | Implemented (sleep bitset + deterministic `IndexedDeadlineHeap` min-heap for O(due) deadlines/leases) | Mandatory capacity, wake timing or worker partitioning |

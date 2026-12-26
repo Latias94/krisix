@@ -2,7 +2,7 @@
 //!
 //! `krisix-crowd` is a depth-1 runtime extension above [`krisix`] built for *Total War*–scale
 //! regiments and hordes. It evaluates homogeneous `(archetype, group)` runs with full-width
-//! cross-unit SIMD (reusing `krisix::iaus` over mandatory `verim 0.3`), projects committed
+//! cross-unit SIMD (reusing `krisix::iaus` over mandatory `verim 0.4`), projects committed
 //! commander intents from frame `F` as F+1 [`CrowdGroupOrder`]s, isolates casualties to top-level
 //! `alive_bits` (**zero** 256-unit [`CrowdPage`] CoW copies on mass [`CrowdWorld::despawn_units`]),
 //! and supports worker-count invariant `1..=16` parallel batches with microsecond lazy-digest CoW

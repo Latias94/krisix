@@ -12,7 +12,7 @@
 [dependencies]
 krisix = { version = "0.1", features = ["alloc"] }
 krisix-htn = { version = "0.1", features = ["alloc"] }
-verim = "0.3"
+verim = "0.4"
 ```
 
 ```rust

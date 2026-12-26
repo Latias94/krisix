@@ -184,13 +184,28 @@ jobs:
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
         run: |
-          cargo publish --locked -p krisix
-          sleep 30
-          cargo publish --locked -p krisix-spatial
-          cargo publish --locked -p krisix-htn
-          cargo publish --locked -p krisix-crowd
-          sleep 30
-          cargo publish --locked -p krisix-cook
+          WS_VERSION=$(python3 -c 'import tomllib, pathlib; print(tomllib.loads(pathlib.Path("Cargo.toml").read_text())["workspace"]["package"]["version"])')
+          publish_if_missing() {
+            local pkg="$1"
+            local status
+            status=$(curl -sS -o /dev/null -w "%{http_code}" -A "krisix-release-ci (+https://github.com/Latias94/krisix)" "https://crates.io/api/v1/crates/${pkg}/${WS_VERSION}")
+            if [ "$status" = "200" ]; then
+              echo "Skipping ${pkg} v${WS_VERSION} (already published on crates.io)"
+              PUBLISHED=0
+              return 0
+            fi
+            cargo publish --locked -p "${pkg}"
+            PUBLISHED=1
+          }
+          publish_if_missing krisix
+          if [ "$PUBLISHED" -eq 1 ]; then sleep 30; fi
+          tier1_published=0
+          for pkg in krisix-spatial krisix-htn krisix-crowd; do
+            publish_if_missing "$pkg"
+            if [ "$PUBLISHED" -eq 1 ]; then tier1_published=1; fi
+          done
+          if [ "$tier1_published" -eq 1 ]; then sleep 30; fi
+          publish_if_missing krisix-cook
 
   github-release:
     name: Create GitHub Release

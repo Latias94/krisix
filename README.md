@@ -35,7 +35,7 @@ All four recordings are rendered directly from Krisix's deterministic runtimes a
 
 ## Why Krisix?
 
-- **5/5 cross-ISA bit-exact SIMD—kept on during rollback.** Mandatory [`verim 0.3`](https://crates.io/crates/verim) deterministic arithmetic (software subnormal & `-0.0` canonicalization plus explicit `DeterministicFpGuard`) produces bit-identical BLAKE3 digests and Wire v1 checkpoints across `Scalar4`, `Sse2`, `Avx2` (8-lane), `Neon`, and `Wasm128`—physically relay-verified across macOS `aarch64`, Windows `x86_64`, and Wasmtime `wasm32-wasip1 +simd128` over all 9 canonical subsystem digests.
+- **5/5 cross-ISA bit-exact SIMD—kept on during rollback.** Mandatory [`verim 0.4`](https://crates.io/crates/verim) deterministic arithmetic (software subnormal & `-0.0` canonicalization plus explicit `DeterministicFpGuard`) produces bit-identical BLAKE3 digests and Wire v1 checkpoints across `Scalar4`, `Sse2`, `Avx2` (8-lane), `Neon`, and `Wasm128`—physically relay-verified across macOS `aarch64`, Windows `x86_64`, and Wasmtime `wasm32-wasip1 +simd128` over all 9 canonical subsystem digests.
 - **Zero `unsafe`, `#![no_std]` with empty defaults, and zero hot-loop allocations.** All five published crates enforce `#![forbid(unsafe_code)]`; all four runtime crates (`krisix`, `krisix-spatial`, `krisix-htn`, `krisix-crowd`) ship `#![no_std]` with `default = []`, caller-owned slice construction (`from_buffers`), optional `alloc`/`std` convenience constructors, no ECS/Tokio/Rayon coupling, and CI-verified zero steady-state allocations.
 - **Single-commit 7-stage pipeline with worker-count invariance (`1..=16` threads).** `plan_tick -> run_batch -> prepare_commit / publish_commit` guarantees identical outcomes across worker counts and reversed merge orders, admits all five mandatory classes before spending optional cadence budgets, resolves indivisible per-agent `ResourceMask` conflicts and ordered global `QuotaPool` leases atomically, and preserves `TraceOff == TraceOn`.
 - **Microsecond CoW rollback from tactical squads to 50k-soldier armies.** `ChunkedGridField`, `FlowField`, and `CrowdWorld` pair fast local rollback (`capture()`, skipping cold-page hashing) with audited snapshots (`capture_with_digest()`). Splitting `CrowdWorld`'s top-level `alive_bits`/`sleep_bits` from 256-unit `CrowdPage`s yields **0** data-page CoW copies on mass casualties (`50,000` soldiers in **`2.87 ms`** at 4T; restore in **`3.4 µs`**).
@@ -60,7 +60,7 @@ To add `krisix` (with `alloc` for owned buffers), `krisix-cook`, and `verim` to 
 [dependencies]
 krisix = { version = "0.1", features = ["alloc"] }
 krisix-cook = "0.1"
-verim = "0.3"
+verim = "0.4"
 ```
 
 Author a brain, bind a read-only `WorldView`, and step deterministically (all six error enums implement `Display` and `core::error::Error` for `?` ergonomics):

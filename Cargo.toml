@@ -25,7 +25,7 @@ krisix-spatial = { version = "0.1.0", path = "crates/krisix-spatial", default-fe
 krisix-htn = { version = "0.1.0", path = "crates/krisix-htn", default-features = false }
 krisix-crowd = { version = "0.1.0", path = "crates/krisix-crowd", default-features = false }
 krisix-cook = { version = "0.1.0", path = "crates/krisix-cook", default-features = false }
-verim = { version = "0.3", default-features = false }
+verim = { version = "0.4", default-features = false }
 blake3 = { version = "1.8", default-features = false, features = ["pure"] }
 serde = { version = "1", default-features = false, features = ["alloc"] }
 

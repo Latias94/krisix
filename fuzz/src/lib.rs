@@ -206,7 +206,7 @@ pub fn fuzz_wire_krisixcp(data: &[u8]) {
     );
     hb.add_method(r, [], [p]).unwrap();
     let h_built = hb.build().unwrap();
-    let h_dom = h_built.bind().unwrap();
+    let h_dom = h_built.into_domain();
     let h_lim = PlannerLimits {
         max_depth: 4,
         max_frames: 8,
@@ -664,7 +664,7 @@ pub fn generate_seed_corpus() -> SeedCorpus {
     hb.add_method(r, [], [p]).unwrap();
     let _ = f;
     let h_built = hb.build().unwrap();
-    let h_dom = h_built.bind().unwrap();
+    let h_dom = h_built.domain();
     let h_lim = PlannerLimits {
         max_depth: 4,
         max_frames: 8,
@@ -673,8 +673,8 @@ pub fn generate_seed_corpus() -> SeedCorpus {
         max_plan_steps: 4,
         max_undo_entries: 8,
     };
-    let htn1 = HtnPlanner::new_owned(&h_dom, h_lim, AgentId(1)).unwrap();
-    let htn2 = HtnPlanner::new_owned(&h_dom, h_lim, AgentId(2)).unwrap();
+    let htn1 = HtnPlanner::new_owned(h_dom, h_lim, AgentId(1)).unwrap();
+    let htn2 = HtnPlanner::new_owned(h_dom, h_lim, AgentId(2)).unwrap();
     let mut hs1 = htn1.alloc_snapshot();
     let mut hs2 = htn2.alloc_snapshot();
     htn1.capture(&mut hs1).unwrap();

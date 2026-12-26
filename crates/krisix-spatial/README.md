@@ -12,7 +12,7 @@
 [dependencies]
 krisix = { version = "0.1", features = ["alloc"] }
 krisix-spatial = { version = "0.1", features = ["alloc"] }
-verim = "0.3"
+verim = "0.4"
 ```
 
 ```rust
@@ -84,7 +84,7 @@ cargo run -p krisix-spatial --features alloc --example spatial_flow_field
 
 ## Components & Contracts
 
-- **`ChunkedGridField`**: Masked 2.5D chunked influence grids with chunk-direct SIMD Neumann diffusion over `verim 0.3`, multi-floor portals, `sample_gradient` (signed east-minus-west and south-minus-north differences clamping walls/edges to center), `sample_batch`, atomic `splat_stamps_batch`, and refcounted Tile-CoW snapshots (`capture()` for microsecond local rollback; `capture_with_digest()` for audited BLAKE3 snapshots).
+- **`ChunkedGridField`**: Masked 2.5D chunked influence grids with chunk-direct SIMD Neumann diffusion over `verim 0.4`, multi-floor portals, `sample_gradient` (signed east-minus-west and south-minus-north differences clamping walls/edges to center), `sample_batch`, atomic `splat_stamps_batch`, and refcounted Tile-CoW snapshots (`capture()` for microsecond local rollback; `capture_with_digest()` for audited BLAKE3 snapshots).
 - **`FlowField`**: Deterministic 2.5D sliced reverse-Dijkstra navigation with exact integer weights (`10`/`14` × destination weight for cardinal/diagonal steps with corner-cut prevention), positive directed `FlowPortal`s, deterministic tie-breaking by lowest row-major successor index across floors, strict F+1 publication, resumable Tile-CoW frontier snapshots, and `SPATIAL_FLOW_FIELD` (kind 8, schema 1) Wire v1 codecs.
 - **`TacticalGraphField`**: Sparse CSR tactical graphs with wall/closed-node masking, bounded slicing, F+1 visibility, and rollback snapshots.
 - **`EqsPool`**: Bounded sliced F+1 environment query pool bound to logical `SourceStamp` (`FieldSourceId` + `FieldRevision`) with canonical `EqsQueryId` ordering and restart/revalidation policies.

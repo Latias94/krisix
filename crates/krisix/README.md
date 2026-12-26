@@ -2,7 +2,7 @@
 
 **Deterministic, `#![no_std]`, `#![forbid(unsafe_code)]` game AI decision microkernel and Wire v1 contracts.**
 
-`krisix` is the depth-0 core of the [Krisix](https://github.com/Latias94/krisix) workspace. It decouples **decision arbitration** from the host game loop: the host owns world state, ECS storage, thread pools, rollback rings, and side-effect execution, while `krisix` deterministically scores target-paired IAUS actions across mandatory `verim 0.3` SIMD (`Scalar4`, `Sse2`, `Avx2`, `Neon`, `Wasm128`), resolves per-agent channels and indivisible `ResourceMask` conflicts, arbitrates global `QuotaPool` leases, and publishes committed intents through one atomic commit barrier.
+`krisix` is the depth-0 core of the [Krisix](https://github.com/Latias94/krisix) workspace. It decouples **decision arbitration** from the host game loop: the host owns world state, ECS storage, thread pools, rollback rings, and side-effect execution, while `krisix` deterministically scores target-paired IAUS actions across mandatory `verim 0.4` SIMD (`Scalar4`, `Sse2`, `Avx2`, `Neon`, `Wasm128`), resolves per-agent channels and indivisible `ResourceMask` conflicts, arbitrates global `QuotaPool` leases, and publishes committed intents through one atomic commit barrier.
 
 [API Reference](https://docs.rs/krisix) · [Workspace README](https://github.com/Latias94/krisix) · [Host Integration Guide](https://github.com/Latias94/krisix/blob/main/docs/host-integration.md) · [Live WASM Sandbox](https://latias94.github.io/krisix/)
 
@@ -13,7 +13,7 @@ Add `krisix` (with `alloc` for owned buffers, or disable default features for fu
 ```toml
 [dependencies]
 krisix = { version = "0.1", features = ["alloc"] }
-verim = "0.3"
+verim = "0.4"
 ```
 
 ```rust
@@ -138,7 +138,7 @@ cargo run -p krisix --features alloc --example hello_kernel
 
 ## Core Contracts
 
-- **5/5 cross-ISA bit-exact SIMD**: mandatory `verim 0.3` arithmetic (`DeterministicFpGuard` scoped per thread) plus reusable stateless SIMD IAUS primitives in `krisix::iaus`.
+- **5/5 cross-ISA bit-exact SIMD**: mandatory `verim 0.4` arithmetic (`DeterministicFpGuard` scoped per thread) plus reusable stateless SIMD IAUS primitives in `krisix::iaus`.
 - **Single-commit 7-stage pipeline**: `plan_tick -> run_batch -> prepare_commit / publish_commit` guarantees worker-count and merge-order invariance across `1..=16` workers, mandatory-before-optional admission, atomic `despawn_agents`, and `TraceOff == TraceOn`.
 - **Host-owned snapshots & Wire v1**: zero-alloc hot snapshots (`KrisixSnapshot`), portable `KRISIXBN v1` brains, `KRISIXCP v1` checkpoints, and `KRISIXDL v1` sparse deltas with canonical BLAKE3 digests independent of physical memory layout.
 - **Companion extensions**: pair with [`krisix-spatial`](https://crates.io/crates/krisix-spatial), [`krisix-htn`](https://crates.io/crates/krisix-htn), [`krisix-crowd`](https://crates.io/crates/krisix-crowd), and [`krisix-cook`](https://crates.io/crates/krisix-cook).
