@@ -984,15 +984,15 @@ fn eight_frame_rewind_replays_and_reclaims_every_page() {
     for t in 0..12 {
         advance(&mut w, t);
         let mut snap = w.alloc_snapshot().unwrap();
-        w.capture(&mut snap).unwrap();
+        w.capture_with_digest(&mut snap).unwrap();
         frames.push(snap);
     }
     let token = w.prepare_restore(&frames[3]).unwrap();
     w.publish_restore(token);
-    assert_eq!(w.canonical_digest(), frames[3].canonical_digest());
+    assert_eq!(Some(w.canonical_digest()), frames[3].canonical_digest());
     for (t, frame) in (4..12).zip(&frames[4..]) {
         advance(&mut w, t);
-        assert_eq!(w.canonical_digest(), frame.canonical_digest());
+        assert_eq!(Some(w.canonical_digest()), frame.canonical_digest());
     }
     assert!(w.free_pages() < free);
     for frame in &mut frames {
