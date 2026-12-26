@@ -1,8 +1,12 @@
 # `krisix-cook`
 
-Author Core brains, HTN domains and crowd configurations offline. The cooker validates the tables with the same binders used by the [Krisix runtime](https://crates.io/crates/krisix) and emits portable `KRISIXBN v1` bundles.
+**Offline authoring builders, compiler-grade multi-diagnostics, portable `KRISIXBN v1` bundling, and structural `KRISIXCP v1` checkpoint diffing for [`krisix`](https://crates.io/crates/krisix).**
 
-## Author and validate
+`krisix-cook` validates every table with the exact binders used by the Krisix runtimes, collects independent errors and static lint warnings in one pass, binds debug symbol provenance to `brain_hash`, and isolates optional `serde` support outside all four `#![no_std]` runtime crates.
+
+[API Reference](https://docs.rs/krisix-cook) · [Workspace README](https://github.com/Latias94/krisix) · [Host Integration Guide](https://github.com/Latias94/krisix/blob/main/docs/host-integration.md)
+
+## Author and Validate
 
 Use `BrainBuilder` for scopes and utility actions, `HtnDomainBuilder` for planning tasks and `CrowdConfigBuilder` for archetypes and local actions. Keep each builder's handles and LUT offsets local to that builder. Handles store dense IDs, so the same numeric ID can exist in different assets.
 
@@ -44,12 +48,23 @@ Bundles contain required Core, then any attached Spatial grid, HTN domain and Cr
 
 Pass `decoded.symbols.as_ref()` and `decoded.diff_options()?` to `diff_checkpoints` for brain-specific names and grid coordinates. `SPATIAL_FLOW_FIELD` comparisons cover terrain, goals, portals, the published field and any in-progress search. `DiffOptions::with_flow_config` enables floor, row and column labels when both logical hashes match. `CROWD_STATE` comparisons merge regiment orders by `AgentId` and units by `CrowdUnitId` so a spawn or removal produces a single presence change. Disabled extensions use `SectionComparison::RawBytes`.
 
-## Features
+Run the full authoring, bundling, and structural checkpoint diffing example from a checkout:
 
-The crate uses `#![no_std]`. The default `std` feature includes `alloc`. With defaults disabled, enable `alloc` for builders, diagnostics, bundling and diffing. `spatial`, `htn` and `crowd` independently enable their extensions. `serde` includes `alloc` and supports round trips for `CookedBundle`, `DebugSymbolTable`, `CookDiagnostic` and `CookDiagnostics`, plus serialization of hydrated traces and checkpoint reports.
+```sh
+cargo run -p krisix-cook --all-features --example cook_and_diff
+```
 
-See the [workspace README](https://github.com/Latias94/krisix) and [Host Integration Guide](https://github.com/Latias94/krisix/blob/main/docs/host-integration.md) for quickstart code and asset bundle workflows.
+## Cargo Features
+
+| Feature | Default | Effect |
+| --- | --- | --- |
+| `std` | **on** | Includes `alloc` and forwards standard library support. |
+| `alloc` | via `std` | Builders, diagnostics, `CookedBundle` codecs, debug symbols, and structural checkpoint diffing. |
+| `spatial` | off | Spatial grid bundling and structural Grid / Graph / EQS / FlowField checkpoint diffs. |
+| `htn` | off | `HtnDomainBuilder`, cross-asset HTN/Core validation, and planner checkpoint diffs. |
+| `crowd` | off | `CrowdConfigBuilder` and keyed `CROWD_STATE` checkpoint diffs. |
+| `serde` | off | Isolated `serde` round trips for `CookedBundle`, diagnostics, `DebugSymbolTable`, traces, and diff reports. |
 
 ## License
 
-Licensed under either of [MIT](https://github.com/Latias94/krisix/blob/main/LICENSE-MIT) or [Apache-2.0](https://github.com/Latias94/krisix/blob/main/LICENSE-APACHE), at your option.
+Dual-licensed under either [MIT](https://github.com/Latias94/krisix/blob/main/LICENSE-MIT) or [Apache-2.0](https://github.com/Latias94/krisix/blob/main/LICENSE-APACHE), at your option.

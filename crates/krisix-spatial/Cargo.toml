@@ -1,16 +1,24 @@
 [package]
 name = "krisix-spatial"
-description = "Bounded spatial fields and query contracts for Krisix"
+description = "Bounded #![no_std] 2.5D influence grids, sliced reverse-Dijkstra flow fields, tactical graphs, and EQS for Krisix"
 readme = "README.md"
 documentation = "https://docs.rs/krisix-spatial"
-keywords = ["game-ai", "influence-map", "eqs", "deterministic", "no-std"]
+keywords = ["game-ai", "influence-map", "flow-field", "deterministic", "no-std"]
 categories = ["game-development", "game-engines", "simulation", "no-std"]
+include = [
+    "/src/**",
+    "/examples/**",
+    "/README.md",
+    "/LICENSE-APACHE",
+    "/LICENSE-MIT",
+]
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+homepage.workspace = true
 
 [features]
 default = []
@@ -26,3 +34,8 @@ workspace = true
 
 [package.metadata.docs.rs]
 all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[[example]]
+name = "spatial_flow_field"
+required-features = ["alloc"]

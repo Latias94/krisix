@@ -7,9 +7,14 @@
 //! # Components
 //!
 //! - [`grid::ChunkedGridField`]: Masked 2.5D chunked influence grid with cross-floor portals,
-//!   chunk-direct SIMD Neumann diffusion (bit-exact across all five `verim` backends), F+1 slice
-//!   publication, and refcounted Tile-CoW [`grid::GridSnapshot`] capture/restore.
-//! - [`flow::FlowField`]: Sliced reverse Dijkstra with positive portals and Tile-CoW rollback.
+//!   chunk-direct SIMD Neumann diffusion (bit-exact across all five `verim` backends),
+//!   [`grid::ChunkedGridField::sample_gradient`] / [`grid::ChunkedGridField::sample_batch`] /
+//!   atomic [`grid::ChunkedGridField::splat_stamps_batch`], F+1 slice publication, and refcounted
+//!   Tile-CoW [`grid::GridSnapshot`] (`capture()` for microsecond local rollback;
+//!   `capture_with_digest()` for audited BLAKE3 snapshots).
+//! - [`flow::FlowField`]: Deterministic 2.5D sliced reverse-Dijkstra navigation field with exact
+//!   integer weights, corner-cut prevention, positive cross-floor portals, F+1 publication, and
+//!   lazy-digest Tile-CoW [`flow::FlowFieldSnapshot`] rollback.
 //! - [`graph::TacticalGraphField`]: Sparse CSR tactical graph field with wall/closed-node masking,
 //!   bounded slicing, F+1 visibility, and [`graph::GraphSnapshot`] capture/restore.
 //! - [`eqs::EqsPool`]: Bounded sliced environment query pool with revision/deadline tracking,
@@ -91,6 +96,8 @@
 //! ```
 #![no_std]
 #![forbid(unsafe_code)]
+#![cfg_attr(docsrs, feature(doc_cfg))]
+#![cfg_attr(all(doctest, feature = "alloc"), doc = include_str!("../README.md"))]
 
 #[cfg(feature = "alloc")]
 extern crate alloc;

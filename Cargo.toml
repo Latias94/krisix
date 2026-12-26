@@ -17,6 +17,7 @@ version = "0.1.0"
 license = "MIT OR Apache-2.0"
 authors = ["Latias94"]
 repository = "https://github.com/Latias94/krisix"
+homepage = "https://latias94.github.io/krisix/"
 
 [workspace.dependencies]
 krisix = { version = "0.1.0", path = "crates/krisix", default-features = false }
@@ -32,6 +33,7 @@ serde = { version = "1", default-features = false, features = ["alloc"] }
 unsafe_code = "forbid"
 missing_docs = "warn"
 missing_debug_implementations = "warn"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(docsrs)'] }
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }

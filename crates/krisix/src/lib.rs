@@ -17,7 +17,13 @@
 //!   that evaluates scoring or snapshots.
 //! - Single-commit 7-stage pipeline: `plan_tick -> run_batch -> prepare_commit / publish_commit`
 //!   (or single-threaded `tick_all`), worker-count and merge-order independent across `1..=16`
-//!   workers, with `TraceOff == TraceOn` observational tracing and canonical BLAKE3 digests.
+//!   workers, atomic batch [`pipeline::Kernel::despawn_agents`], stateless reusable SIMD IAUS
+//!   primitives in [`iaus`], `TraceOff == TraceOn` observational tracing, and canonical BLAKE3
+//!   digests.
+//! - Companion crates: `krisix-spatial` (2.5D influence grids, sliced reverse-Dijkstra flow fields,
+//!   tactical graphs, EQS), `krisix-htn` (bounded total-order HTN planner), `krisix-crowd`
+//!   (10k–50k full-width SIMD crowd AI), and `krisix-cook` (offline builders, multi-diagnostics,
+//!   `KRISIXBN v1` bundling, and structural checkpoint diffing).
 //!
 //! # Feature Flags
 //!
@@ -148,6 +154,8 @@
 //! ```
 #![no_std]
 #![forbid(unsafe_code)]
+#![cfg_attr(docsrs, feature(doc_cfg))]
+#![cfg_attr(all(doctest, feature = "alloc"), doc = include_str!("../README.md"))]
 
 #[cfg(feature = "alloc")]
 extern crate alloc;

@@ -1,32 +1,102 @@
 # `krisix-spatial`
 
-Bounded `#![no_std]`, `#![forbid(unsafe_code)]` spatial influence fields and sliced Environment Query System (EQS) for [`krisix`](https://crates.io/crates/krisix).
+**Bounded `#![no_std]`, `#![forbid(unsafe_code)]` 2.5D influence grids, sliced reverse-Dijkstra flow fields, CSR tactical graphs, and F+1 EQS for [`krisix`](https://crates.io/crates/krisix).**
 
-## Highlights
+`krisix-spatial` is a depth-1 runtime extension that stays strictly independent of `krisix-htn` and `krisix-crowd`: the host projects committed spatial readings into world inputs or planner facts and submits reservation proposals back to `krisix::pipeline::Kernel`.
 
-- **2.5D chunked influence grids** (`ChunkedGridField`) with chunk-direct SIMD Neumann diffusion over `verim 0.3`, multi-floor portals, and refcounted Tile-CoW snapshots (zero cold-tile pixel copying).
-- **Sliced flow fields** (`FlowField`) with exact reverse Dijkstra, weighted terrain, directed portals, and resumable search across floors.
-- **CSR tactical graphs** (`TacticalGraphField`) for waypoint/region influence propagation and deterministic candidate enumeration.
-- **Sliced F+1 EQS pool** (`EqsPool`) bound to logical `SourceStamp` (`FieldSourceId` + `FieldRevision`) with fixed per-tick evaluation budgets, canonical `EqsQueryId` ordering, and restart/revalidation policies.
-- **Wire v1 sections** for portable spatial configs, cross-ISA checkpoints, and sparse `KRISIXDL v1` grid deltas, excluding physical `FieldLayoutSkew` and pool topology from canonical digests.
+[API Reference](https://docs.rs/krisix-spatial) · [Workspace README](https://github.com/Latias94/krisix) · [Host Integration Guide](https://github.com/Latias94/krisix/blob/main/docs/host-integration.md)
 
-See the [workspace README](https://github.com/Latias94/krisix) and [Host Integration Guide](https://github.com/Latias94/krisix/blob/main/docs/host-integration.md) for full examples and integration contracts.
+## Quickstart
 
-## Sampling and stamping influence
+```toml
+[dependencies]
+krisix = { version = "0.1", features = ["alloc"] }
+krisix-spatial = { version = "0.1", features = ["alloc"] }
+verim = "0.3"
+```
 
-`sample_gradient` returns signed east-minus-west and south-minus-north differences. Walls and map edges clamp to the center value. Portals are excluded. `sample_batch` preserves scalar sampling order and leaves short outputs untouched. `splat_stamps_batch` validates all centers and reserves capacity for distinct shared tiles before writing. Positive stamps that reach open cells advance the field revision once per batch.
+```rust
+use core::num::NonZeroU16;
+use krisix::identity::CellKey;
+use krisix::tick::Tick;
+use krisix_spatial::prelude::*;
+use verim::fp_guard::DeterministicFpGuard;
 
-## Flow field integration
+fn cell(x: u16, y: u16, floor: u16) -> CellKey {
+    CellKey { chunk_x: 0, chunk_y: 0, local_x: x, local_y: y, floor }
+}
 
-1. Size caller storage with `FlowConfig::requirements()` and construct `FlowField::from_buffers`. The `alloc` feature also provides `new_owned`. A fresh field is clean with unit terrain and no reachable cells.
-2. Use `set_goal`, `set_traversal_cost` and `add_portal` to edit the topology. Zero blocks a cell. Cardinal and diagonal steps cost 10 and 14 times the destination weight respectively. Both corners must be open for a diagonal. Portals charge their own positive cost. Ties favor the lowest row-major successor index across floors, then a grid step.
-3. Call `step_slice(tick, budget)` until `StagedForNextTick`. Each heap pop includes up to eight grid relaxations and costs one unit. Each incoming portal costs another unit. A zero budget does nothing. The first positive slice after a change also initializes all back cells and seeds passable goals. Account for this setup separately when planning frame time.
-4. Include `prepare_commit` and `publish_commit` in the host barrier. Results completed at tick T become eligible at T+1. `sample_flow` and `sample_flow_batch` keep returning the previous front and its topology revision until publication.
+fn main() -> Result<(), SpatialError> {
+    let _fp = DeterministicFpGuard::enter();
 
-Reserve two pages per tile for live data. While retaining a snapshot, allow up to one additional page per shared back tile for search and one per overwritten shared tile for wire restore. Recycle each captured slot through its originating field. Snapshots retain both page tables and save the logical frontier, including a partially visited portal group. Restoration rebuilds the indexed heap in ascending cell order.
+    let mut cfg = FlowConfig {
+        chunk_size: 8,
+        chunks_x: 1,
+        chunks_y: 1,
+        floors: 2,
+        origin_chunk_x: 0,
+        origin_chunk_y: 0,
+        max_goals: 4,
+        max_portals: 4,
+        layout_skew: FieldLayoutSkew(0),
+        tile_pool_pages: 4,
+    };
+    cfg.tile_pool_pages = cfg.min_tile_pool_pages()? + 8;
+    let mut flow = FlowField::new_owned(cfg)?;
 
-The `SPATIAL_FLOW_FIELD` checkpoint (kind 8, schema 1) stores logical indices, costs and search state. Page handles, heap positions, local padding and pool size stay outside the payload and digest. Use `prepare_flow_wire_restore` to validate a borrowed payload before `publish_flow_wire_restore` installs it directly into the local pool.
+    for y in 0..8 {
+        flow.set_traversal_cost(cell(4, y, 0), 0)?;
+    }
+    flow.set_goal(cell(6, 4, 1))?;
+    flow.add_portal(FlowPortal {
+        from: cell(2, 2, 0),
+        to: cell(2, 2, 1),
+        cost: NonZeroU16::new(20).unwrap(),
+    })?;
+
+    // Slice reverse-Dijkstra under a fixed work budget and publish at F+1.
+    let rep = flow.step_slice(Tick(0), 256)?;
+    assert_eq!(rep.status, FlowStatus::StagedForNextTick);
+    let prepared = flow.prepare_commit(Tick(1))?;
+    assert!(flow.publish_commit(prepared));
+
+    let sample = flow.sample_flow(cell(1, 4, 0)).unwrap();
+    assert_ne!(sample.cost, FLOW_UNREACHABLE);
+
+    // Lazy-digest Tile-CoW snapshot restores in microseconds without re-hashing cold tiles.
+    let mut snap = flow.alloc_snapshot()?;
+    flow.capture(&mut snap)?;
+    let digest = flow.canonical_digest();
+    flow.set_traversal_cost(cell(4, 4, 0), 1)?;
+    let restore = flow.prepare_restore(&snap)?;
+    flow.publish_restore(restore);
+    assert_eq!(flow.canonical_digest(), digest);
+    flow.try_recycle(&mut snap)?;
+    Ok(())
+}
+```
+
+Run the combined Grid + FlowField breach/rollback example from a checkout:
+
+```sh
+cargo run -p krisix-spatial --features alloc --example spatial_flow_field
+```
+
+## Components & Contracts
+
+- **`ChunkedGridField`**: Masked 2.5D chunked influence grids with chunk-direct SIMD Neumann diffusion over `verim 0.3`, multi-floor portals, `sample_gradient` (signed east-minus-west and south-minus-north differences clamping walls/edges to center), `sample_batch`, atomic `splat_stamps_batch`, and refcounted Tile-CoW snapshots (`capture()` for microsecond local rollback; `capture_with_digest()` for audited BLAKE3 snapshots).
+- **`FlowField`**: Deterministic 2.5D sliced reverse-Dijkstra navigation with exact integer weights (`10`/`14` × destination weight for cardinal/diagonal steps with corner-cut prevention), positive directed `FlowPortal`s, deterministic tie-breaking by lowest row-major successor index across floors, strict F+1 publication, resumable Tile-CoW frontier snapshots, and `SPATIAL_FLOW_FIELD` (kind 8, schema 1) Wire v1 codecs.
+- **`TacticalGraphField`**: Sparse CSR tactical graphs with wall/closed-node masking, bounded slicing, F+1 visibility, and rollback snapshots.
+- **`EqsPool`**: Bounded sliced F+1 environment query pool bound to logical `SourceStamp` (`FieldSourceId` + `FieldRevision`) with canonical `EqsQueryId` ordering and restart/revalidation policies.
+- **Wire v1**: Portable `SPATIAL_GRID`, `SPATIAL_GRAPH`, `SPATIAL_EQS`, `SPATIAL_FLOW_FIELD` checkpoints and sparse `KRISIXDL v1` grid deltas, excluding `FieldLayoutSkew` and local pool sizes from digests.
+
+## Cargo Features
+
+| Feature | Default | Effect |
+| --- | --- | --- |
+| `alloc` | off | Enables `new_owned` field/pool/snapshot constructors and owned Wire v1 decode helpers. |
+| `std` | off | Implies `alloc` and forwards `verim/std` (runtime remains `#![no_std]`). |
 
 ## License
 
-Licensed under either of [MIT](https://github.com/Latias94/krisix/blob/main/LICENSE-MIT) or [Apache-2.0](https://github.com/Latias94/krisix/blob/main/LICENSE-APACHE), at your option.
+Dual-licensed under either [MIT](https://github.com/Latias94/krisix/blob/main/LICENSE-MIT) or [Apache-2.0](https://github.com/Latias94/krisix/blob/main/LICENSE-APACHE), at your option.

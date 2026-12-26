@@ -1,16 +1,24 @@
 [package]
 name = "krisix-crowd"
-description = "Deterministic high-scale mass-crowd AI extension for Krisix"
+description = "Deterministic #![no_std] high-scale mass-crowd AI extension (10k-50k units) for Krisix"
 readme = "README.md"
 documentation = "https://docs.rs/krisix-crowd"
 keywords = ["game-ai", "crowd", "rts", "deterministic", "no-std"]
 categories = ["game-development", "game-engines", "simulation", "no-std"]
+include = [
+    "/src/**",
+    "/examples/**",
+    "/README.md",
+    "/LICENSE-APACHE",
+    "/LICENSE-MIT",
+]
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+homepage.workspace = true
 
 [features]
 default = []
@@ -26,3 +34,8 @@ workspace = true
 
 [package.metadata.docs.rs]
 all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[[example]]
+name = "crowd_50k_regiments"
+required-features = ["std"]

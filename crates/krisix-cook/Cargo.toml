@@ -1,16 +1,24 @@
 [package]
 name = "krisix-cook"
-description = "Offline brain cooking for Krisix"
+description = "Offline authoring builders, compiler diagnostics, Wire v1 bundling, and checkpoint diffing for Krisix"
 readme = "README.md"
 documentation = "https://docs.rs/krisix-cook"
 keywords = ["game-ai", "utility-ai", "htn", "deterministic", "serialization"]
 categories = ["game-development", "game-engines", "simulation"]
+include = [
+    "/src/**",
+    "/examples/**",
+    "/README.md",
+    "/LICENSE-APACHE",
+    "/LICENSE-MIT",
+]
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+homepage.workspace = true
 
 [features]
 default = ["std"]
@@ -45,3 +53,8 @@ workspace = true
 
 [package.metadata.docs.rs]
 all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[[example]]
+name = "cook_and_diff"
+required-features = ["std", "spatial", "htn", "crowd"]

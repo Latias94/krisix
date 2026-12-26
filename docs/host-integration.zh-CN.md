@@ -263,11 +263,13 @@ cfg.tile_pool_pages = cfg.min_tile_pool_pages()? * (rollback_ring_slots + 1);
 
 ## 6. 回滚环（`reelback-core`）、分支纪元与 `EffectDelivery` 对账
 
-### 预分配历史环与 Tile-CoW 回收铁律
+### 预分配历史环与懒摘要 CoW 回收铁律
 
-启动时一次性分配长度为 `R` 的快照环（`kernel.alloc_snapshot()?`、`grid.alloc_snapshot()?`、`graph.alloc_snapshot()`、`eqs.alloc_snapshot()`、`planner.alloc_snapshot()`）。
+启动时一次性分配长度为 `R` 的快照环（`kernel.alloc_snapshot()?`、`grid.alloc_snapshot()?`、`flow.alloc_snapshot()?`、`graph.alloc_snapshot()`、`eqs.alloc_snapshot()`、`planner.alloc_snapshot()`、`crowd.alloc_snapshot()?`）。
 
-> 使用 `grid.try_recycle(&mut ring[slot].grid)?` 释放已淘汰快照持有的页引用。同一页池内复用有效槽位时，`capture` 也会回收旧引用。保留无用快照可能耗尽页池并返回 `SpatialError::CapacityExceeded`。宿主运动状态、有序输入和待结算副作用需要与同一组快照锚点对齐。
+> **微秒级本机回滚 vs. 带摘要审计快照**：`ChunkedGridField`、`FlowField` 与 `CrowdWorld` 均提供双档捕获模式。高频回滚环默认调用 `capture(&mut slot)?` 跳过冷页哈希（`canonical_digest()` 为 `None`，微秒级恢复）；仅在需要 BLAKE3 完整性审计或 `KRISIXDL v1` 增量基线时调用 `capture_with_digest(&mut slot)?`。
+>
+> 销毁退役快照前调用 `grid.try_recycle(&mut ring[slot].grid)?`（及 `flow.try_recycle` / `crowd.try_recycle`）释放页引用计数。同一页池内复用有效槽位时，`capture` 也会回收旧引用。保留无用快照可能耗尽页池并返回 `CapacityExceeded`。宿主运动状态、有序输入和待结算副作用需要与同一组快照锚点对齐。
 
 ### 联合恢复屏障
 
@@ -351,18 +353,22 @@ pub struct AiRuntime {
 
 移除 Agent 时，在推进查询或复用 ID 前配对调用 `kernel.despawn_agent(id)?` 和 `eqs.cancel_agent_queries(id)`。`EqsPool::cancel_agent_queries` 会释放该 Agent 的全部查询槽位，避免过期唤醒。构建 Bevy 只读视图之前先发布上帧空间结果，移动之后再暂存下一轮扩散。
 
-### 大规模战场 / 《全面战争》级万人架构（10,000–50,000+ 单位）
+### 大规模战场 / 《全面战争》级万人架构（`Kernel` + `FlowField` + `CrowdWorld`，10,000–50,000+ 单位）
 
-**切勿**将 50,000 个独立单兵直接注册为 `Kernel` Agent——每个 `Kernel` Agent 都带有完整多通道状态、冷却、槽位、配额仲裁与全量拷贝回滚快照（50k 代理下内存约 `55–150 MB`），且无目标/单目标单兵动作会导致水平目标 SIMD 通道空转 75%–87.5%。推荐复用《全面战争》与《最高指挥官》的分层指挥模式：
+**切勿**将 50,000 个独立单兵直接注册为 `Kernel` Agent——每个 `Kernel` Agent 都带有完整多通道状态、冷却、槽位、配额仲裁与全量拷贝回滚快照（50k 代理下内存约 `55–150 MB`），且无目标单兵动作会导致水平目标 SIMD 通道空转。推荐依托 Krisix `v0.1.0` 全栈复用《全面战争》与《最高指挥官》的分层指挥模型：
 
 | 战场层级 | 典型规模 | Krisix `v0.1.0` 对应落点 |
 | --- | --- | --- |
 | **军团 / 战区指挥官** | 2–8 支军队 | `HtnPlanner` + `TacticalGraphField` + `EqsPool`（0.2–2 Hz 宏观命令） |
-| **编制 / 团级单位与武将** | 40–400 个编制（`200 × 160 = 32,000` 士兵） | `Kernel` Agent（Target-Paired IAUS、`ResourceMask` 阵型互斥锁、`QuotaPool` 攻城/侧翼槽位、动态 `set_agent_cadence` LOD；全量 AI `< 0.25 ms`，快照 `< 2 MB`） |
-| **战场战术势场** | `256 × 256 × 4` 多层网格 | `ChunkedGridField`（威胁、骑兵冲锋压力、箭雨、士气光环；约 `300–366 µs/sweep`，Tile-CoW 捕获 `2.5 µs`） |
-| **单兵执行层** | 10,000–50,000+ 士兵 | 宿主确定性 SoA 读取父编制的 `committed_slots()`、阵型槽锚点与 `ChunkedGridField` 局部有限差分梯度 |
+| **编制 / 团级单位与武将** | 40–400 个编制（`200 × 250 = 50,000` 士兵） | `Kernel` Agent（Target-Paired IAUS、`ResourceMask` 阵型互斥锁、`QuotaPool` 攻城/侧翼槽位、动态 `set_agent_cadence` LOD；全量 AI `< 0.25 ms`，快照 `< 2 MB`） |
+| **战术势场与攻城流场** | `256 × 256 × 4` 势场 + `256 × 256 × 2` 攻城流场 | `ChunkedGridField`（`sample_gradient`/`sample_batch`/`splat_stamps_batch`，约 `300 µs/sweep`）+ 分片反向 Dijkstra `FlowField`（`sample_flow_batch`，中途 Tile-CoW 恢复 `105.5 µs`） |
+| **海量单兵执行层** | 10,000–50,000+ 士兵 | `krisix-crowd::CrowdWorld` 按连续 `(archetype, group)` 批次跑全宽跨单位 SIMD（5 万士兵 4 线程 `2.87 ms`，CoW 恢复 `3.4 µs`） |
 
-注意当前 `ChunkedGridField` 为 Neumann Laplace 扩散势场而非迷宫级 Dijkstra/Eikonal 集成流场；面向复杂攻城寻路的确定性 `FlowField` 以及紧凑跨个体 SoA 扩展 `krisix-crowd` 规划在 `v0.2.0` 作为增量 Depth-1 crate 引入，不破坏 Wire v1（`SectionKind` 已为官方权威段预留 `1..=99` 号段）。
+推荐的万人战场分层帧管线：
+
+1. **指挥官与寻路层（`krisix::Kernel` + `krisix-spatial::FlowField`）**：50–200 个军团在 `Kernel` 中跑完整 IAUS / 作用域 / 配额 / HTN，采样 `ChunkedGridField::{sample_gradient, sample_batch}` 与 `FlowField::sample_flow_batch`。`FlowField::step_slice(tick, budget)` 跨帧分片求解并在 `F+1` 通过 `prepare_commit` / `publish_commit` 原子发布。
+2. **F+1 军令投射**：`Kernel::publish_commit` 后，将各军团已提交战术意图投射到 `CrowdWorld::set_group_order(regiment_id, CrowdGroupOrder { action, priority, utility })`，于 `F+1` 生效。
+3. **海量士兵层（`krisix-crowd::CrowdWorld`）**：按建制连续生成同团士兵，使 256 单位 `CrowdPage` 自然形成满宽同质 `(archetype, group)` SIMD 批次；按 `plan.worker_range(w, num_workers)` 派发到 `1..=16` 个工作线程（每个线程均须进入 `DeterministicFpGuard`）。齐射伤亡调用 `CrowdWorld::despawn_units`（仅改顶层 `alive_bits`，保留快照时**零数据页 CoW 复制**）；高频本机回滚使用 `capture()` / `prepare_restore`。完整示例见 [`crates/krisix-crowd/examples/crowd_50k_regiments.rs`](../crates/krisix-crowd/examples/crowd_50k_regiments.rs)。
 
 ---
 
@@ -481,18 +487,12 @@ KRISIX_RELAY_VERIFY="$PWD/relay-packet" cargo test --locked -p krisix-oracle --t
 ```rust
 use krisix_cook::diff::diff_checkpoints;
 
-let options = decoded.diff_options();
+let options = decoded.diff_options()?;
 let report = diff_checkpoints(left_cp, right_cp, &limits, decoded.symbols.as_ref(), options)?;
 print!("{report}");
 ```
 
-### 全战级 1 万–5 万士兵分层架构（`Kernel` + `FlowField` + `CrowdWorld`）
-
-对于万人乃至五万人同屏战场，建议将**指挥官/军团**与**海量士兵**分层治理，避免让 50,000 个单兵直接进入带目标配对与配额仲裁的重内核：
-
-1. **指挥官 / 军团层（`krisix::Kernel` + `krisix-spatial::FlowField`）**：50–200 个军团在 `Kernel` 中跑完整 IAUS / 作用域 / 配额 / HTN，通过 `ChunkedGridField::{sample_gradient, sample_batch}` 与 `FlowField::sample_flow_batch` 感知战场态势。`FlowField::step_slice(tick, budget)` 跨帧分片求解并在 `F+1` 通过 `prepare_commit` / `publish_commit` 原子发布。
-2. **F+1 军令投射**：`Kernel::publish_commit` 后，将各军团已提交战术意图投射到 `CrowdWorld::set_group_order(regiment_id, CrowdGroupOrder { action, priority, utility })`，于 `F+1` 生效。
-3. **海量士兵层（`krisix-crowd::CrowdWorld`）**：按建制连续生成同团士兵，使 256 单位 `CrowdPage` 自然形成满宽同质 `(archetype, group)` SIMD 批次；按 `plan.worker_range(w, num_workers)` 派发到 `1..=16` 个工作线程（每个线程均须进入 `DeterministicFpGuard`）。齐射伤亡调用 `CrowdWorld::despawn_units`（仅改顶层 `alive_bits`，保留快照时**零数据页 CoW 复制**）；高频本机回滚使用 `capture()` / `prepare_restore`（微秒级），需要密码学摘要审计时使用 `capture_with_digest()`。
+也可直接运行 `sandbox/` 下的命令行比对工具：
 
 ```sh
 cargo run --manifest-path sandbox/Cargo.toml --bin krisix_diff -- left.krisixcp right.krisixcp --bundle bundle.krisixbn

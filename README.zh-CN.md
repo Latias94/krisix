@@ -1,50 +1,69 @@
+<div align="center">
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logo-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/logo-light.svg">
+  <img alt="Krisix" src="docs/assets/logo-dark.svg" width="76">
+</picture>
+
 # Krisix
 
-[English](README.md) | [简体中文](README.zh-CN.md)
+**纯 Rust 打造的确定性 `#![no_std]` 游戏 AI 决策微内核**
 
-纯 Rust、`#![no_std]`、`#![forbid(unsafe_code)]`、跨指令集逐比特一致的确定性游戏 AI 决策微内核。
+跨指令集逐比特一致的决策仲裁、2.5D 影响力场与流场、有界 HTN 规划以及 5 万级全战人群 AI——在回滚网络同步下依然全程开启宽 SIMD、多线程与零分配快照。
 
-Krisix 将**决策仲裁**与宿主游戏循环清晰解耦：宿主掌控世界状态、ECS 存储、线程池、回滚历史环与游戏副作用执行；Krisix 在单一原子提交屏障内，确定性地完成 Target-Paired IAUS 评分、动作通道与不可分割资源掩码冲突仲裁、全局配额租约分配、2.5D 空间影响力场与分片 EQS 更新，以及有界 HTN 规划推进。
+[![CI](https://github.com/Latias94/krisix/actions/workflows/ci.yml/badge.svg)](https://github.com/Latias94/krisix/actions/workflows/ci.yml)
+[![License](https://img.shields.io/badge/license-MIT%20or%20Apache--2.0-45efb5)](#许可证)
+[![Rust](https://img.shields.io/badge/Rust-1.88%2B-ffb454)](Cargo.toml)
+[![no_std](https://img.shields.io/badge/no__std-default%20%3D%20%5B%5D-38bdf8)](#cargo-特性开关)
+[![WASM](https://img.shields.io/badge/WASM-simd128-7965d6)](#cargo-特性开关)
+[![unsafe](https://img.shields.io/badge/unsafe-forbid-10b981)](#工作区架构)
 
-- **宿主接入最佳实践指南**：[English](docs/host-integration.md) | [简体中文](docs/host-integration.zh-CN.md)
-- **交互式 WASM SIMD128 在线沙盒**：[`sandbox/`](sandbox)（中英双语 12 人因果战术小队：实时 2.5D 危险热力图、点击单兵查看 IAUS 实时打分拆解、投掷威胁信标/切墙、真实 Tile-CoW 回滚重演验证，以及 Native vs WASM128 BLAKE3 摘要一致校验，通过 GitHub Pages 自动发布）
-- **架构总览与决策记录**：[ARCHITECTURE.md](ARCHITECTURE.md) | [docs/adr/README.md](docs/adr/README.md)
+[**交互式 WASM 在线沙盒**](https://latias94.github.io/krisix/) · [**宿主接入最佳实践**](docs/host-integration.zh-CN.md) · [**架构总览与 ADR**](ARCHITECTURE.md) · [**基准性能**](#基准性能与验收) · [**开箱示例**](#开箱可运行示例) · [API 文档](https://docs.rs/krisix)
 
-## 核心保证
+[English](./README.md) · **简体中文**
 
-- **零 `unsafe` 与默认 `#![no_std]`**：5 个发布 crate 全部启用 `#![forbid(unsafe_code)]`；4 个运行时 crate（`krisix`、`krisix-spatial`、`krisix-htn`、`krisix-crowd`）默认 `#![no_std]` 且 `default = []`，支持调用方传入借用切片构造，热路径 0 次堆分配。
-- **5/5 跨指令集逐比特 SIMD 一致性**：强制经由 `verim 0.3` 确定性算术（软件次正规数与 `-0.0` 规范化 + 显式 `DeterministicFpGuard`），在 `Scalar4`、`Sse2`、`Avx2`、`Neon`、`Wasm128` 五个后端上输出逐比特完全一致的 BLAKE3 规范摘要与 Wire v1 检查点。
-- **单提交 7 阶段流水线**：`plan_tick -> run_batch -> prepare_commit / publish_commit` 保证工作线程数与归并顺序无关（`1..=16` 线程完全等价）、五类强制工作优先于可选步频预算准入、失败原子回退，以及 `TraceOff == TraceOn` 观测无副作用。
-- **联合原子回滚与引用计数 CoW 快照**：热快照复用预分配内存，2.5D 影响力网格、2.5D 流场与 256 单位人群页均采用引用计数写时复制（`capture()` 提供微秒级本机回滚、`capture_with_digest()` 提供带哈希审计快照；人群分离存活/休眠位图实现大规模伤亡**零数据页 CoW 复制**），联合恢复先全员校验与准备再一次性发布。
-- **冻结的 Wire v1 协议（`KRISIXBN v1`、`KRISIXCP v1` 与 `KRISIXDL v1`）**：可跨平台迁移的 `CookedBundle` 资产包（`CORE`、`SPATIAL_GRID`、`HTN_DOMAIN`、`CROWD_CONFIG` 及可选 `DEBUG_SYMBOLS`）与全子系统检查点（含 `SPATIAL_FLOW_FIELD` 与 `CROWD_STATE`），具备严格的前置 DoS 容量校验、流式 BLAKE3 完整性校验，且绝不泄漏物理内存布局。
-- **多 Agent 与万人人群检查点**。`SectionKind::HTN_PLANNER_SET` 按 `AgentId` 升序打包多个规划器；`SectionKind::SPATIAL_FLOW_FIELD` 完整保留可续跑的反向 Dijkstra 搜索前沿；`SectionKind::CROWD_STATE` 按 `CrowdUnitId` 升序编码团级军令与士兵状态；`#![no_std]` `KRISIXDL v1` 编解码器可零分配写入和恢复 Core 与网格增量。
-- **跨架构二进制中继**。[CI](.github/workflows/ci.yml) 将 Linux x86_64 实际生成的文件传给 Windows x86_64、Wasmtime SIMD128 和可选的 macOS arm64。接收端在恢复检查点、应用增量和续跑 50 帧后分别核对全部 9 份完整 32 字节 BLAKE3 摘要（Core、Grid、Graph、EQS、FlowField、3×HTN、Crowd）。
-- **编译器级多诊断与不同步 Diff**。`krisix-cook` 一次扫描收集多条结构错误与静态警告（`BrainBuilder::diagnose`、`HtnDomainBuilder::diagnose`、`CrowdConfigBuilder::diagnose`、`diagnose_bundle`），将调试符号溯源绑定至 `brain_hash`（`extract_debug_symbols_with_hash`、`DecodedBundle::diff_options`），并用 `krisix_cook::diff::diff_checkpoints` 或 `sandbox/` 下的 `krisix_diff` CLI 对所有检查点段做结构化对比。
+</div>
 
-## Crate 架构（最大依赖 DAG 深度 ≤ 2）
+| [战术小队 · 2.5D 危险热力图与 IAUS](crates/krisix/examples/hello_kernel.rs) ([在线试玩 ↗](https://latias94.github.io/krisix/)) | [流场寻路 · 2.5D 攻城与破墙重算](crates/krisix-spatial/examples/spatial_flow_field.rs) |
+| :---: | :---: |
+| ![12 人战术小队实时采样 2.5D ChunkedGridField 危险热力场，独占 QuotaPool 掩体租约并触发 0b11 双手急救抢占。](docs/assets/gifs/tactical-squad-iaus.gif) | ![2.5D 分片反向 Dijkstra FlowField 经跨层传送门绕行城墙，在 F+1 瞬间切入破口并经 Tile-CoW 零比特回滚复原。](docs/assets/gifs/flow-field-siege.gif) |
+| **[人群军团 · F+1 军令与伤亡零页复制](crates/krisix-crowd/examples/crowd_50k_regiments.rs)** | **[联合回滚 · 6 帧 Tile-CoW 零比特重演](sandbox/src/bin/ecs_integration.rs)** ([在线试玩 ↗](https://latias94.github.io/krisix/)) |
+| ![6 支 256 人建制军团执行 F+1 冲锋军令，箭雨齐射制造真实分散伤亡且 CrowdPage CoW 复制数为 0。](docs/assets/gifs/crowd-regiments.gif) | ![突发威胁信标导致 BLAKE3 摘要分叉；经原子联合 Tile-CoW 回滚 6 帧并重演原始输入后 32/32 字节完全一致。](docs/assets/gifs/rollback-replay.gif) |
 
-5 个发布 crate 在 `v0.1.0` 同步版本发布：
+以上四张动图均由 Krisix 确定性运行时直接实时渲染，画面中的 32 字节规范 BLAKE3 摘要均于每帧实测校验。
 
-| 深度 | Crate | 运行时模式 | 职责 |
-| --- | --- | --- | --- |
-| 0 | [`krisix`](crates/krisix) | `#![no_std]`, `default = []` | 稳定身份、规范分数、无状态 SIMD IAUS 原语、Target-Paired IAUS 评分、层次作用域、7 阶段 `Kernel`、批量原子 `despawn_agents`、全局 `QuotaPool` 租约、热快照与 Wire v1 编解码 |
-| 1 | [`krisix-spatial`](crates/krisix-spatial) | `#![no_std]`, `default = []` | 掩码 2.5D 分块影响力场（`sample_gradient`/`sample_batch`/`splat_stamps_batch`、Tile-CoW 快照）、确定性 2.5D 分片反向 Dijkstra `FlowField`、CSR 战术图、分片 F+1 EQS 查询池与 Wire v1 段 |
-| 1 | [`krisix-htn`](crates/krisix-htn) | `#![no_std]`, `default = []` | 有界全序 HTN 规划器（扁平撤销栈、F+1 步发布、原子延续与拒收隔离）与 Wire v1 段 |
-| 1 | [`krisix-crowd`](crates/krisix-crowd) | `#![no_std]`, `default = []` | 1 万–5 万级全宽跨单位 SIMD 人群 AI（`1..=16` 线程）、分离存活/休眠位图 + 256 单位 CoW 页（伤亡零页复制）、版本化 ID 索引、F+1 团级军令与 Wire v1 段 |
-| 2 | [`krisix-cook`](crates/krisix-cook) | `default = ["std"]` | 流式 `BrainBuilder` / `HtnDomainBuilder` / `CrowdConfigBuilder`、编译器级多诊断与静态 Lint、`CookedBundle`（`cook_bundle` / `decode_bundle`）、溯源绑定 `DebugSymbolTable`、全段结构化 `diff_checkpoints` 与隔离的可选 `serde` 支持 |
+## 为什么选择 Krisix？
 
-## 快速上手
+- **回滚期间全程开启 5/5 跨指令集宽 SIMD。** 强制经由 [`verim 0.3`](https://crates.io/crates/verim) 确定性算术（软件次正规数与 `-0.0` 规范化 + 显式 `DeterministicFpGuard`），在 `Scalar4`、`Sse2`、`Avx2`（8 路宽）、`Neon` 与 `Wasm128` 上生成逐比特一致的 BLAKE3 摘要与 Wire v1 检查点——已通过 macOS `aarch64`、Windows `x86_64` 与 Wasmtime `wasm32-wasip1 +simd128` 三端全部 9 份子系统摘要的物理二进制接力验证。
+- **零 `unsafe`、默认空特性 `#![no_std]`、热路径零堆分配。** 5 个发布 crate 全部强制 `#![forbid(unsafe_code)]`；4 个运行时 crate（`krisix`、`krisix-spatial`、`krisix-htn`、`krisix-crowd`）默认 `#![no_std]` 且 `default = []`，支持调用方借用切片构造（`from_buffers`）与可选 `alloc`/`std` 托管构造，零 ECS/Tokio/Rayon 绑定，稳态分配严格为 0。
+- **单提交 7 阶段流水线，`1..=16` 工作线程数完全无关。** `plan_tick -> run_batch -> prepare_commit / publish_commit` 保证任意线程数与逆序归并结果逐位一致，五类强制工作优先于可选步频预算准入，原子仲裁每 Agent 不可分割 `ResourceMask` 冲突与全局有序 `QuotaPool` 租约，并满足 `TraceOff == TraceOn`。
+- **从战术小队到 5 万人军团的微秒级 CoW 回滚。** `ChunkedGridField`、`FlowField` 与 `CrowdWorld` 均提供双档快照（`capture()` 跳过冷页哈希实现微秒级本机回滚，`capture_with_digest()` 用于带摘要审计快照）。`CrowdWorld` 将顶层 `alive_bits`/`sleep_bits` 与 256 单位 `CrowdPage` 分离，大规模齐射伤亡触发 **0 次**数据页 CoW 复制（`50,000` 士兵 4 线程 **`2.87 ms`**，恢复仅 **`3.4 µs`**）。
+- **冻结的 Wire v1 协议（`KRISIXBN`、`KRISIXCP`、`KRISIXDL`）。** 跨架构资产包 `CookedBundle`（`SectionKind` `1..=10` + `100`）、全子系统检查点（含 `HTN_PLANNER_SET`、`SPATIAL_FLOW_FIELD`、`CROWD_STATE`）及 `#![no_std]` 增量帧均内置前置 DoS 容量上限与流式 BLAKE3 校验，绝不泄漏物理布局（`FieldLayoutSkew` 无关）。
+- **编译器级离线烘焙与结构化不同步 Diff（`krisix-cook`）。** `BrainBuilder`、`HtnDomainBuilder` 与 `CrowdConfigBuilder` 单遍扫描收集多条结构错误与静态 Lint 警告（`diagnose()` / `diagnose_bundle()`），将调试符号溯源绑定至 `brain_hash`（`extract_debug_symbols_with_hash`、`DecodedBundle::diff_options`），并通过 `diff_checkpoints` 或 `krisix_diff` CLI 秒级定位跨机不同步字段。
 
-在 `Cargo.toml` 中引入 `krisix`（开启 `alloc` 使用托管缓冲区）、`krisix-cook` 与 `verim`：
+## 30 秒快速上手
+
+需要 Rust **1.88+**（Edition 2024）。克隆仓库后可直接运行全部独立示例：
+
+```sh
+cargo run -p krisix --features alloc --example hello_kernel
+cargo run -p krisix-spatial --features alloc --example spatial_flow_field
+cargo run -p krisix-htn --features alloc --example htn_tactical_plan
+cargo run -p krisix-crowd --features std --release --example crowd_50k_regiments
+cargo run -p krisix-cook --all-features --example cook_and_diff
+```
+
+在项目中引入 `krisix`（开启 `alloc` 使用托管缓冲）、`krisix-cook` 与 `verim`：
 
 ```toml
 [dependencies]
-krisix = { version = "0.1.0", features = ["alloc"] }
-krisix-cook = "0.1.0"
+krisix = { version = "0.1", features = ["alloc"] }
+krisix-cook = "0.1"
 verim = "0.3"
 ```
 
-构建编译态大脑、接入只读 `WorldView` 并运行一帧确定性决策（全部错误类型均实现了 `Display` 与 `core::error::Error`，可直接配合 `?` 传播）：
+构建编译态大脑、接入只读 `WorldView` 并运行一帧确定性决策（全部 6 个错误枚举均实现了 `Display` 与 `core::error::Error`，可直接配合 `?` 传播）：
 
 ```rust
 use krisix::prelude::*;
@@ -122,54 +141,111 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-如需了解多线程 `plan_tick -> run_batch -> prepare_commit / publish_commit`、基于 `Arc` 的 `'static` `Kernel::new_shared` / `HtnPlanner::new_shared`、基于 `Kernel::prepared_verdict` 与 `Kernel::prepared_exit` 的 `krisix-spatial` + `krisix-htn` 联合提交与取消屏障、高吞吐 `WorldView::read_input_batch` 与 `BrainBuilder::optimize_scope_action_order`、万人级大规模战场分层模式、`reelback-core` 回滚环、`EffectDelivery` 去重账本及 Bevy ECS 单组件适配蓝图，请阅读 [宿主接入最佳实践指南](docs/host-integration.zh-CN.md)。
+> 正在接入自研引擎、Bevy ECS、回滚网络环（`reelback-core`）或全战级万人战场？请阅读单一真源的 [**宿主接入最佳实践指南**](docs/host-integration.zh-CN.md)，涵盖标准帧序、`Kernel::new_shared` / `HtnPlanner::new_shared` `'static` 所有权、Core + HTN 联合提交屏障（`prepared_verdict` / `prepared_exit`）、`EffectDelivery` 去重账本及跨机不同步排查流程。
 
-## 验证与性能快照
+## 基准性能与验收
 
-以下数据均在 Apple M4（macOS `aarch64`，`verim 0.3`，`SimdMode::Auto -> Neon`，开启 `DeterministicFpGuard`）单核 `--release` 下实测，跨指令集一致性在 macOS `aarch64`（`Scalar4`、`Neon`）、Windows `x86_64`（`Scalar4`、`Sse2`、`Avx2`）与 `wasm32-wasip1`（`wasmtime -W simd=y`，`Scalar4`、`Wasm128`）三端实跑验证。
+### 5/5 跨指令集实跑一致性与 9-Digest 物理接力
 
-### 跨指令集一致性（5/5 实跑 SIMD 后端）
+由 `FieldLayoutSkew(0)` 发送端真实落盘的 `KRISIXBN v1` + `KRISIXCP v1` + `KRISIXDL v1` 物理包，跨机传输后以 `FieldLayoutSkew(7)` 解码，在第 12 帧恢复、第 16 帧应用增量与第 66 帧续跑三个节点逐一校验全部 **9 份完整 32 字节 BLAKE3 摘要**（Core、Grid、Graph、EQS、FlowField、3×HTN、Crowd，共 **27/27** 项状态摘要 + 3 项文件哈希）：
 
-| 目标平台 | 实跑后端 | 冻结 `KRISIXCP v1` 摘要前缀 | Core 状态摘要前缀 | Grid 状态摘要前缀 |
-| --- | --- | --- | --- | --- |
-| macOS `aarch64` | `Scalar4`, `Neon` | `50ae28379a375839` | `f702cd415c468e27` | `2f0721a47d717258` |
-| Windows `x86_64` | `Scalar4`, `Sse2`, `Avx2` | `50ae28379a375839` | `f702cd415c468e27` | `2f0721a47d717258` |
-| `wasm32-wasip1` (`wasmtime -W simd=y`) | `Scalar4`, `Wasm128` | `50ae28379a375839` | `f702cd415c468e27` | `2f0721a47d717258` |
+| 目标平台 | 实跑 SIMD 后端 | 9-Digest 物理接力 | 冻结 `KRISIXCP v1` 前缀 | Core 摘要前缀 | Grid 摘要前缀 |
+| --- | --- | --- | --- | --- | --- |
+| macOS `aarch64` | `Scalar4`, `Neon` | **27/27 一致** | `50ae28379a375839` | `f702cd415c468e27` | `2f0721a47d717258` |
+| Windows `x86_64` | `Scalar4`, `Sse2`, `Avx2`（8 路宽） | **27/27 一致** | `50ae28379a375839` | `f702cd415c468e27` | `2f0721a47d717258` |
+| `wasm32-wasip1`（`wasmtime -W simd=y`） | `Scalar4`, `Wasm128` | **27/27 一致** | `50ae28379a375839` | `f702cd415c468e27` | `2f0721a47d717258` |
 
-### 核心基准与验收门禁（Apple M4，单线程，`--release`）
+### 核心内核、空间场、HTN 与 5 万人人群基准
 
-| 工作负载 | 实测结果（p50 / p99） | 热路径分配 | 基线 / 验收结果 |
+以下数据均在 Apple M4（macOS `aarch64`，`verim 0.3`，`SimdMode::Auto -> Neon`，开启 `DeterministicFpGuard`）`--release` 下实测，全部工作负载热路径维持 **0 次堆分配**：
+
+| 工作负载 | 线程 | 实测结果 | 关键亮点 / 验收不变量 |
+| --- | ---: | --- | --- |
+| **B1/B2**：`10,000` 活跃 Agent × 8 动作 × 4 目标 × 4 轴 | 1T | **5.44 / 5.64 ms** *(p50/p99)* | `optimize_scope_action_order` 下 `4.72 ms`；`prepare 282 µs`；`Pruned == Exhaustive` |
+| **B1/B2**：`10,000` 活跃 Agent 多核扩展 | 1 / 2 / 4 / 8T | **5.33 / 3.07 / 2.02 / 1.84 ms** | `run_batch` 8 核扩展约 `4×`；任意线程数摘要逐位一致 |
+| **B3/B4**：休眠可扩展性（`active = 200`，`sleepers = 0..50k`） | 1T | **107 / 106 / 106 / 107 µs** | 50,000 休眠单位下平坦 `O(active)` 扩展 |
+| **B5**：纯强制工作过载（`10k` Agent，`224` 强制项） | 1T | **22.8 µs** | 过载原子保底、状态与队列零损 |
+| **B7**：配额争抢（`10k` 竞争者 → `16` 容量池） | 1T | **1.06 / 1.15 ms** *(p50/p99)* | 冻结占用缓存 + 连续拒绝批处理 + 老化防饿死 |
+| **B8**：`256 × 256 × 4` 开放 2.5D 网格扩散 | 1T | **300 / 319 µs** *(p50/p99)* | 约 `8.73 亿格/秒`；`Auto (Neon) == Scalar4` 逐位一致 |
+| **B11**：有界 HTN（`32` 规划器 × `64` 工作单位/帧） | 1T | **11.3 / 12.0 µs** *(p50/p99)* | 扁平撤销栈切片不变，严格 F+1 可见性 |
+| **B12/D5**：`256` Agent 五子系统 8 帧回滚突发 | 1T | **4.53 / 4.63 ms** *(p50/p99)* | 联合捕获 `p99 = 376 µs`，恢复 `p99 = 409 µs`，零比特误差 |
+| **B13**：`256 × 256 × 2`（131,072 格）2.5D 攻城 `FlowField` | 1T | **40.9 ms** 求解 / **8.4 µs** 千格批量采样 | 中途 Tile-CoW 恢复 **`105.5 µs`**（懒摘要提速 673×） |
+| **B14**：全战人群（`50,000` 士兵 × 4 动作 × 3 轴 + `200` 军团） | 1T / 4T | **4.32 ms** / **2.87 ms** *(min)* | 4 线程 **57 ns/兵**；捕获 **`2.4 µs`**、恢复 **`3.4 µs`**；500 伤亡 **`125.8 µs`**（**0** 页复制） |
+
+### 基线对比、合成裁判与 2 万帧长跑
+
+| 验收套件 | 实测结果 | 基线 / 门禁结论 |
+| --- | --- | --- |
+| **Shootout Task A**：`10k` Agent × 4 动作 × 4 目标 × 4 轴（`read_input_batch`） | `2.53 / 2.88 ms` *(0 分配)* | 与手写裸打分基线（`318 µs`，无生命周期/租约）10,000/10,000 胜者一致 |
+| **Shootout Task B**：`256 × 256 × 4` 掩码扩散 + 快照捕获 | `366 µs` 扩散 / **`2.50 µs`** 捕获 | 捕获比 `Vec::clone`（`17.4 µs`，8 次分配）快 **7.0×**；峰值 `3.04364` 精确一致 |
+| **Shootout Task C**：`200×` 带回溯 HTN 分解 | **`0.08 / 0.17 µs`** *(0 分配)* | 对比递归克隆 `Vec` 基线（1,800 次分配）p50 快 **2.1×**、p99 收紧 **6.9×** |
+| **L5 合成试玩裁判**（`playtester`） | **4/4 对照通过，4/4 变异全检出** | 另含 3/3 相位饥饿、预留活锁与独立 HTN 故障回退裁判门禁 |
+| **20k 帧高频扰动长跑**（`soak20k`，100 次 8 帧联合回滚） | `3.17 µs` 前期 → `2.17 µs` 后期 *(0 分配)* | 零延迟漂移、零页池泄漏（`max_pages = 16/16`、`retained = 0`）、逐位一致 |
+
+[验收基准说明](bench/README.md) · [同裁判对比](shootout/README.md) · [Fuzz 语料说明](fuzz/README.md)
+
+## 工作区架构
+
+5 个发布 crate 在 **`v0.1.0`** 同步版本发布，组成最大依赖深度 ≤ **2** 的严格 DAG（由 [`ci/check_boundaries.py`](ci/check_boundaries.py) 强制校验）：
+
+| 深度 | Crate | 职责 | 运行时模式 | MSRV | `unsafe` |
+| ---: | --- | --- | --- | ---: | --- |
+| 0 | [`krisix`](crates/krisix) | 稳定身份、规范分数、无状态 SIMD IAUS 原语（`iaus`）、7 阶段 `Kernel`、批量原子 `despawn_agents`、`QuotaPool`、快照与 Wire v1 | `#![no_std]`, `default = []` | 1.88 | 禁止 |
+| 1 | [`krisix-spatial`](crates/krisix-spatial) | 2.5D 掩码影响力网格（`sample_gradient`/`sample_batch`/`splat_stamps_batch`/Tile-CoW）、2.5D 分片反向 Dijkstra `FlowField`、CSR 战术图、F+1 EQS | `#![no_std]`, `default = []` | 1.88 | 禁止 |
+| 1 | [`krisix-htn`](crates/krisix-htn) | 有界全序 HTN 规划器（扁平撤销栈、F+1 发布、拒收隔离与 `HTN_PLANNER_SET` Wire v1） | `#![no_std]`, `default = []` | 1.88 | 禁止 |
+| 1 | [`krisix-crowd`](crates/krisix-crowd) | 1 万–5 万级跨单位 SIMD 人群 AI（`1..=16` 线程）、分离 `alive_bits`/`sleep_bits` + 256 单位 CoW 页（伤亡零页复制）、F+1 团级军令 | `#![no_std]`, `default = []` | 1.88 | 禁止 |
+| 2 | [`krisix-cook`](crates/krisix-cook) | `BrainBuilder` / `HtnDomainBuilder` / `CrowdConfigBuilder`、多诊断与静态 Lint、`CookedBundle`、溯源绑定符号、全段结构化 `diff_checkpoints` 与隔离 `serde` | `#![no_std]` + `default = ["std"]` | 1.88 | 禁止 |
+
+未发布的 `krisix-oracle` 位于 DAG 之外，使用 5 套零依赖纯标量参考预言机（`m1_ref`、`m2_ref`、`m3_ref`、`flow_ref`、`crowd_ref`）对全部 5 个发布 crate 做交叉验证。
+
+## Cargo 特性开关
+
+4 个运行时 crate 默认 `default = []`（纯 `#![no_std]`，通过 `from_buffers` 使用调用方借用切片）。开启 `alloc` 可获得托管构造器（`new_owned` / `new_shared`）：
+
+| Crate | 特性 | 默认 | 作用 |
 | --- | --- | --- | --- |
-| B1/B2 全量：10,000 活跃 Agent × 8 动作 × 4 目标 × 4 轴（完整 7 阶段内核，单核） | `5.44 ms` / `5.64 ms`（`optimize_scope_action_order` 下 `4.72 ms`；48 B `LocalWinner` 下 `prepare 282 µs`） | `0` | 全帧 `Pruned == Exhaustive` 精确一致；搭配 `read_input_batch` 与 `optimize_scope_action_order` 进一步减少 `run_batch` 与跨通道扫描 |
-| B1/B2 多核并行扩展（`1 / 2 / 4 / 8` 线程，`10,000` Agent） | `5.33` / `3.07` / `2.02` / `1.84 ms` | `0` | `run_batch` 8 核扩展约 `4×`；所有线程数状态摘要逐位一致 |
-| B3/B4 全量休眠可扩展性（`active = 200`，`sleepers = 0 / 5k / 20k / 50k`） | `107` / `106` / `106` / `107 µs` | `0` | 50,000 休眠单位下平坦 `O(active)` 扩展 |
-| B5 全量纯强制工作过载（`10,000` Agent，`optional = 0`，`224` 强制项） | `22.8 µs` | `0` | 过载原子保底、状态与队列零损 |
-| B7 全量配额争抢（`10,000` Worker 争抢 `16` 容量池） | `1.06 ms` / `1.15 ms` | `0` | 冻结占用缓存 + 连续拒绝批处理 + 老化防饿死 |
-| B8 全量 `256 × 256 × 4` 开放网格扩散 | `300 µs` / `319 µs` | `0` | `Auto (Neon) == Scalar4` 逐位一致（约 `8.73 亿格/秒`） |
-| B11 全量 HTN（`32` 规划器 × `64` 工作单位/帧） | `11.3 µs` / `12.0 µs` | `0` | 细粒度工作量计费切片不变，严格 F+1 可见性 |
-| B12/D5 全量 `256` Agent 五子系统 8 帧回滚突发（1 恢复 + 8 帧重演 + 8 捕获） | `4.53 ms` / `4.63 ms` | `0` | 联合捕获 `p99 = 376 µs`，联合恢复 `p99 = 409 µs`，逐位一致 |
-| B13 全量 `256 × 256 × 2`（131,072 格）2.5D 攻城 `FlowField` | `40.9 ms` min 全量求解（1,024 批量采样 `8.4 µs`、中途快照恢复 `105.5 µs`） | `0` | 纯整数反向 Dijkstra 与 `flow_ref` 逐格一致，分片预算无关、F+1 可见性 |
-| B14 全量全战人群（`50,000` 士兵 × 4 动作 × 3 轴 + `200` 军团） | `4.32 ms` min（1 线程）/ **`2.87 ms` min（4 线程）**；捕获 `2.4 µs` / 恢复 `3.4 µs`；500 处伤亡 `125.8 µs` | `0` | 1 线程 == 4 线程逐位一致；500 处分散伤亡 **0 次** `CrowdPage` CoW 页复制 |
-| Shootout Task A：10,000 Agent × 4 动作 × 4 目标 × 4 轴（完整 7 阶段内核 + `read_input_batch`） | `2.53 ms` / `2.88 ms` | `0` | 与手写裸打分基线（`318 µs`，无生命周期/租约）10,000/10,000 胜者完全一致 |
-| Shootout Task B：`256 × 256 × 4` 掩码影响力扩散 + 快照捕获 | `366 µs` 扩散 / `2.50 µs` 捕获 | `0` | 捕获比 `Vec::clone`（`17.4 µs`，8 次分配）快 7.0×；峰值 `3.04364` 精确一致 |
-| Shootout Task C：200 次带回溯 HTN 分解 | `0.08 µs` / `0.17 µs` | `0` | 对比递归克隆 `Vec` 基线（1,800 次分配）p50 快 2.1×、p99 收紧 6.9× |
-| L5 合成试玩裁判（`playtester`） | 4/4 对照组通过，4/4 变异体全检出 | — | 另含 3/3 相位饥饿、预留活锁与独立 HTN 故障回退裁判门禁 |
-| 20,000 帧高频扰动长跑（`soak20k --ticks 20000`，100 次五子系统 8 帧联合回滚） | `3.17 µs` 前期 -> `2.17 µs` 后期 | `0` | 零延迟漂移、零页池泄漏（`max_pages = 16/16`、`retained_snapshot_pages = 0`）、逐位一致 |
+| `krisix`、`krisix-spatial`、`krisix-htn`、`krisix-crowd` | `alloc` | 关 | 启用 `new_owned` / `new_shared`、托管快照与输出缓冲及托管 Wire v1 解码辅助函数 |
+| `krisix`、`krisix-spatial`、`krisix-htn`、`krisix-crowd` | `std` | 关 | 自动开启 `alloc` 并透传 `verim/std` 运行时 AVX2 检测（运行时仍保持 `#![no_std]`） |
+| `krisix-cook` | `std` | **开** | 包含 `alloc` 并透传标准库支持 |
+| `krisix-cook` | `alloc` | 随 `std` | 启用构建器、诊断、打包、`DebugSymbolTable` 与结构化检查点 Diff |
+| `krisix-cook` | `spatial`、`htn`、`crowd` | 关 | 各自独立开启空间、HTN 与人群资产烘焙、校验和结构化 Diff |
+| `krisix-cook` | `serde` | 关 | 隔离的 `serde` 支持（`CookedBundle`、诊断、调试符号、Trace 与 Diff 报告） |
+
+编译 WebAssembly 时指向 `wasm32-unknown-unknown`，若运行环境支持 SIMD128 可附加 `-C target-feature=+simd128`（不开启时 `Scalar4` 产出完全逐比特一致的摘要）。
+
+## 开箱可运行示例
+
+| 示例 | 运行命令 | 演示内容 |
+| --- | --- | --- |
+| [hello_kernel](crates/krisix/examples/hello_kernel.rs) | `cargo run -p krisix --features alloc --example hello_kernel` | Depth-0 `CompiledBrain::bind`、容量为 1 的 `QuotaPool` 争抢、`Auto` 与 `Scalar4 Exhaustive` 回滚逐位一致 |
+| [spatial_flow_field](crates/krisix-spatial/examples/spatial_flow_field.rs) | `cargo run -p krisix-spatial --features alloc --example spatial_flow_field` | 2.5D 危险网格与梯度、带跨层传送门的分片 `FlowField`、破墙重算与 Tile-CoW 零比特回滚 |
+| [htn_tactical_plan](crates/krisix-htn/examples/htn_tactical_plan.rs) | `cargo run -p krisix-htn --features alloc --example htn_tactical_plan` | 复合 HTN 任务分解、严格 F+1 可见性、拒收零泄漏、`FeedbackKey` 结算与快照回滚 |
+| [crowd_50k_regiments](crates/krisix-crowd/examples/crowd_50k_regiments.rs) | `cargo run -p krisix-crowd --features std --release --example crowd_50k_regiments` | 10,000 士兵 `CrowdWorld`、F+1 团级军令、`1T == 4T` 多核一致与分散伤亡零页复制证明 |
+| [cook_and_diff](crates/krisix-cook/examples/cook_and_diff.rs) | `cargo run -p krisix-cook --all-features --example cook_and_diff` | 多资产 `BrainBuilder` + `CrowdConfigBuilder`、`diagnose_bundle`、`CookedBundle` 往返与结构化 `diff_checkpoints` |
+| [ecs_integration](sandbox/src/bin/ecs_integration.rs) | `cargo run --manifest-path sandbox/Cargo.toml --bin ecs_integration` | 四子系统宿主完整闭环（Core + Grid + EQS + HTN）、`KRISIXCP v1` 检查点与实时 BLAKE3 校验 |
 
 ## 隔离的验证与演示工作区
 
 4 个独立工作区位于根 `Cargo.lock` 之外，确保基准、Fuzz 与浏览器依赖绝不污染 5 个发布 crate：
 
-- [`bench/`](bench)：B1–B14 验收基准（`krisix_bench`）、L5 合成试玩裁判（`playtester`）、20k 帧零分配长跑（`soak20k`）与缓存拓扑实验（`cache_topology`）。
-- [`shootout/`](shootout)：同裁判对比测试（当前对照手写标量基线；外部生态 crate 适配器在锁定版本前明确标为 `Uncovered`）。
-- [`fuzz/`](fuzz)：`KRISIXBN v1`、`KRISIXCP v1`（含 `HTN_PLANNER_SET`）、`KRISIXDL v1`、checkpoint diff 与有状态内核生命周期的 5 路确定性语料与变异 Fuzz。
-- [`sandbox/`](sandbox)：中英双语交互式 WASM32 SIMD128 浏览器沙盒（12 人因果战术小队、单兵 IAUS 实时打分拆解、点击投掷威胁信标/切墙、真实 6 帧 Tile-CoW 回滚重演证明与 10,000 单位 RTS 突发）及原生 `ecs_integration` 完整宿主接入示例。
+- [`bench/`](bench)：B1–B14 验收基准（`krisix_bench`）、L5 合成试玩裁判（`playtester`）、20,000 帧零分配长跑（`soak20k`）与缓存拓扑实验（`cache_topology`）。
+- [`shootout/`](shootout)：同裁判对照手写 Rust 标量基线的性能评估套件。
+- [`fuzz/`](fuzz)：针对 `KRISIXBN v1`、`KRISIXCP v1`、`KRISIXDL v1`、checkpoint diff 与有状态内核生命周期的 5 路确定性语料与变异 Fuzz。
+- [`sandbox/`](sandbox)：中英双语交互式 WASM32 SIMD128 浏览器沙盒、`ecs_integration` 原生示例与 `krisix_diff` 命令行工具。
 
 ## `v0.1.0` 已知边界
 
-- **增量基线**。Core 与网格都要匹配记录的基线摘要。中继包在这两个增量段之外，还携带完整的战术图、EQS 和规划器集合。
-- **恢复对端 `KernelConfig` 匹配**：跨机恢复 `KRISIXCP v1` 时需绑定相同 `CompiledBrain` 哈希及一致的 `KernelConfig` / `MandatoryLimits` 上界。
-- **外部 `shootout/` 适配器**：`v0.1.0` 提供透明的手写 Rust 标量基线对照，第三方生态库适配器暂记为 `Uncovered`。
+- **增量基线**：`KRISIXDL v1` 的 Core 与网格增量要求对端持有匹配的基线摘要；多子系统中继包在两段增量之外同步携带完整的战术图、EQS、流场、规划器集合与人群状态段。
+- **恢复对端 `KernelConfig` 一致**：跨机恢复 `KRISIXCP v1` 时需绑定相同 `CompiledBrain` 哈希及一致的 `KernelConfig` / `MandatoryLimits` 容量上界，确保超载语义一致。
+- **外部 `shootout/` 适配器**：`v0.1.0` 对照透明的手写 Rust 标量基线，第三方游戏 AI 库适配器暂标为 `Uncovered`。
+
+## 文档与贡献
+
+- **交互式 WASM 在线沙盒**：[latias94.github.io/krisix](https://latias94.github.io/krisix/)
+- **宿主接入最佳实践**：[English](docs/host-integration.md) · [简体中文](docs/host-integration.zh-CN.md)
+- **架构总览与 ADR**：[ARCHITECTURE.md](ARCHITECTURE.md) · [docs/adr/README.md](docs/adr/README.md)
+- **版本更新日志**：[CHANGELOG.md](CHANGELOG.md)
+- **工作区验证门禁**：提 PR 前请完整运行 [AGENTS.md](AGENTS.md) 中的校验矩阵。
 
 ## 许可证
 

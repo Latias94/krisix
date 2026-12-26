@@ -263,11 +263,13 @@ On failure discard unused prepared tokens. Core retains queued inputs on failed 
 
 ## 6. Rollback Rings (`reelback-core`), Branch Epochs & `EffectDelivery`
 
-### Preallocated History Ring & Tile-CoW Recycling
+### Preallocated History Ring & Lazy-Digest CoW Recycling
 
-Allocate a fixed-size ring of `R` snapshot bundles at startup (`kernel.alloc_snapshot()?`, `grid.alloc_snapshot()?`, `graph.alloc_snapshot()`, `eqs.alloc_snapshot()`, `planner.alloc_snapshot()`).
+Allocate a fixed-size ring of `R` snapshot bundles at startup (`kernel.alloc_snapshot()?`, `grid.alloc_snapshot()?`, `flow.alloc_snapshot()?`, `graph.alloc_snapshot()`, `eqs.alloc_snapshot()`, `planner.alloc_snapshot()`, `crowd.alloc_snapshot()?`).
 
-> Use `grid.try_recycle(&mut ring[slot].grid)?` to release a retired snapshot's page references. Capturing into a valid slot from the same pool also recycles its old references. Retaining unused snapshots can exhaust the pool and return `SpatialError::CapacityExceeded`. Keep host kinematics, ordered inputs and unsettled effects aligned with the same ring anchors.
+> **Fast local rollback vs. audited snapshots**: `ChunkedGridField`, `FlowField`, and `CrowdWorld` expose two capture modes. Use `capture(&mut slot)?` on the hot rollback ring to share cold tiles/pages without hashing (`canonical_digest()` is `None`; restores run in microseconds). Use `capture_with_digest(&mut slot)?` only when you need a BLAKE3-verified snapshot (for `KRISIXDL v1` delta bases, cross-ISA audits, or debug assertions).
+>
+> Call `grid.try_recycle(&mut ring[slot].grid)?` (and `flow.try_recycle` / `crowd.try_recycle`) before dropping a retired snapshot. Capturing into a valid slot from the same pool also recycles its old page references. Retaining unused snapshots can exhaust the pool and return `CapacityExceeded`. Keep host kinematics, ordered inputs, and unsettled effects aligned with the same ring anchors.
 
 ### Joint Restore Barrier
 
@@ -356,18 +358,22 @@ pub struct AiRuntime {
 
 When despawning an agent, call `kernel.despawn_agent(id)?` and `eqs.cancel_agent_queries(id)` together before stepping queries or reusing the ID. `EqsPool::cancel_agent_queries` releases all of that agent's query slots and prevents late wakeups. Publish previous spatial work before projecting the Bevy read view, then stage the next pass after movement.
 
-### Large-Scale / Total War Battles (10,000–50,000+ Units)
+### Large-Scale / Total War Battles (`Kernel` + `FlowField` + `CrowdWorld`, 10,000–50,000+ Units)
 
-Do **not** register 50,000 raw individual soldiers as separate `Kernel` agents—each `Kernel` agent carries full multi-channel state, cooldowns, slots, quota arbitration, and full-copy rollback snapshots (`~55–150 MB` at 50k agents), and untargeted/1-target soldier actions leave 75%–87.5% of horizontal target-SIMD lanes idle. Instead, mirror the hierarchical command model used in *Total War* and *Supreme Commander*:
+Do **not** register 50,000 raw individual soldiers as separate `Kernel` agents—each `Kernel` agent carries full multi-channel state, cooldowns, slots, quota arbitration, and full-copy rollback snapshots (`~55–150 MB` at 50k agents), and untargeted soldier actions leave horizontal target-SIMD lanes idle. Instead, mirror the hierarchical command model used in *Total War* and *Supreme Commander* across Krisix's `v0.1.0` crates:
 
 | Battlefield Tier | Cardinality | Krisix `v0.1.0` Mapping |
 | --- | --- | --- |
 | **Army / Theater Commander** | 2–8 armies | `HtnPlanner` + `TacticalGraphField` + `EqsPool` (0.2–2 Hz strategic orders) |
-| **Regiments & Heroes** | 40–400 regiments (`200 × 160 = 32,000` soldiers) | `Kernel` agents with Target-Paired IAUS, `ResourceMask` formation locks, `QuotaPool` siege/flank slots, and dynamic `set_agent_cadence` LOD (`< 0.25 ms` total AI, `< 2 MB` snapshots) |
-| **Tactical Influence Fields** | `256 × 256 × 4` layers | `ChunkedGridField` for threat, cavalry pressure, arrow danger, and morale auras (`~300–366 µs/sweep`, `2.5 µs` Tile-CoW capture) |
-| **Individual Soldiers** | 10,000–50,000+ soldiers | Host deterministic SoA reading their parent regiment's `committed_slots()`, formation anchor offsets, and local `ChunkedGridField` finite-difference gradients |
+| **Regiments & Heroes** | 40–400 regiments (`200 × 250 = 50,000` soldiers) | `Kernel` agents with Target-Paired IAUS, `ResourceMask` formation locks, `QuotaPool` siege/flank slots, and dynamic `set_agent_cadence` LOD (`< 0.25 ms` total AI, `< 2 MB` snapshots) |
+| **Influence & Siege Navigation** | `256 × 256 × 4` influence + `256 × 256 × 2` siege flow | `ChunkedGridField` (`sample_gradient`, `sample_batch`, `splat_stamps_batch`, `~300 µs/sweep`) + sliced reverse-Dijkstra `FlowField` (`sample_flow_batch`, `105.5 µs` mid-slice Tile-CoW restore) |
+| **Mass Individual Soldiers** | 10,000–50,000+ soldiers | `krisix-crowd::CrowdWorld` evaluating contiguous `(archetype, group)` runs with full-width cross-unit SIMD (`2.87 ms` at 4T for 50k soldiers, `3.4 µs` CoW restore) |
 
-Note that `ChunkedGridField` is a Neumann Laplace diffusion field rather than a Dijkstra/Eikonal maze flow field; dedicated deterministic `FlowField` navigation and compact cross-unit `krisix-crowd` extensions are planned as additive `v0.2.0` Depth-1 crates without breaking Wire v1 (`SectionKind` reserves `1..=99` for official authoritative sections).
+Recommended frame pipeline for tiered mass battles:
+
+1. **Commanders & Navigation (`krisix::Kernel` + `krisix-spatial::FlowField`)**: Run 50–200 regiments in `Kernel` sampling `ChunkedGridField::{sample_gradient, sample_batch}` and `FlowField::sample_flow_batch`. Slice `FlowField::step_slice(tick, budget)` across frames and publish at `F+1` via `prepare_commit` / `publish_commit`.
+2. **F+1 Order Projection**: After `Kernel::publish_commit`, project each regiment's committed tactical intent into `CrowdWorld::set_group_order(regiment_id, CrowdGroupOrder { action, priority, utility })` for tick `F+1`.
+3. **Mass Soldiers (`krisix-crowd::CrowdWorld`)**: Spawn soldiers of each regiment contiguously so 256-unit `CrowdPage`s form full-width homogeneous `(archetype, group)` SIMD runs. Fan out `plan.worker_range(w, num_workers)` across `1..=16` threads (entering `DeterministicFpGuard` on every worker). Use `CrowdWorld::despawn_units` for casualty volleys (mutates only top-level `alive_bits` with **zero** `CrowdPage` CoW copies) and `capture()` / `prepare_restore` for microsecond local rollback. See [`crates/krisix-crowd/examples/crowd_50k_regiments.rs`](../crates/krisix-crowd/examples/crowd_50k_regiments.rs).
 
 ---
 
@@ -486,18 +492,12 @@ Compare two full `KRISIXCP v1` snapshots at the same tick (materializing any del
 ```rust
 use krisix_cook::diff::diff_checkpoints;
 
-let options = decoded.diff_options();
+let options = decoded.diff_options()?;
 let report = diff_checkpoints(left_cp, right_cp, &limits, decoded.symbols.as_ref(), options)?;
 print!("{report}");
 ```
 
-### Tiered Total War–Scale Architecture (`Kernel` + `FlowField` + `CrowdWorld`)
-
-For 10,000–50,000-unit battles, separate **commanders/regiments** from **mass soldiers** rather than forcing 50,000 individual agents through target-paired quota arbitration:
-
-1. **Commanders / Regiments (`krisix::Kernel` + `krisix-spatial::FlowField`)**: Run 50–200 regiments in `Kernel` (with full IAUS, scopes, quotas, and optional HTN) sampling `ChunkedGridField::{sample_gradient, sample_batch}` and `FlowField::sample_flow_batch`. Slice `FlowField::step_slice(tick, budget)` across frames and publish at `F+1` via `prepare_commit` / `publish_commit`.
-2. **F+1 Order Projection**: After `Kernel::publish_commit`, project each regiment's committed tactical intent into `CrowdWorld::set_group_order(regiment_id, CrowdGroupOrder { action, priority, utility })` for tick `F+1`.
-3. **Mass Soldiers (`krisix-crowd::CrowdWorld`)**: Spawn soldiers of each regiment contiguously so 256-unit `CrowdPage`s form full-width homogeneous `(archetype, group)` SIMD runs. Fan out `plan.worker_range(w, num_workers)` across `1..=16` threads (entering `DeterministicFpGuard` on every worker). Use `CrowdWorld::despawn_units` for casualty volleys (mutates only top-level `alive_bits` with zero `CrowdPage` CoW copies) and `capture()` / `prepare_restore` for microsecond rollback (use `capture_with_digest()` only when an audited BLAKE3 digest is needed).
+You can also run the standalone diff CLI from the `sandbox/` workspace:
 
 ```sh
 cargo run --manifest-path sandbox/Cargo.toml --bin krisix_diff -- left.krisixcp right.krisixcp --bundle bundle.krisixbn

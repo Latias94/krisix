@@ -1,15 +1,14 @@
-# krisix-crowd
+# `krisix-crowd`
 
-Deterministic mass-crowd AI for [Krisix](https://crates.io/crates/krisix).
-The runtime depends only on `krisix` and `verim`. It uses `#![no_std]` and
-forbids unsafe code. Default features are empty. Enable `alloc` for owned
-storage and configuration decoding. The `std` feature includes `alloc`.
+**Deterministic `#![no_std]`, `#![forbid(unsafe_code)]` high-scale mass-crowd AI extension (10k–50k units) for [`krisix`](https://crates.io/crates/krisix).**
 
-## One tick and rollback
+`krisix-crowd` depends only on `krisix` and `verim`, with empty default features (`default = []`). It evaluates contiguous `(archetype, group)` runs with full-width cross-unit SIMD, projects committed commander decisions as F+1 regiment orders, and separates top-level `alive_bits`/`sleep_bits` from 256-unit CoW pages so mass casualties trigger **zero** unit-page copies.
 
-This example uses `alloc` to reserve storage before the first tick. For a
-fully borrowed simulation, use `CrowdWorld::from_buffers`,
-`CrowdSnapshot::from_buffers` and `CrowdBatchOutput::from_buffers`.
+[API Reference](https://docs.rs/krisix-crowd) · [Workspace README](https://github.com/Latias94/krisix) · [Host Integration Guide](https://github.com/Latias94/krisix/blob/main/docs/host-integration.md)
+
+## Quickstart
+
+This example uses `alloc` to reserve storage before the first tick. For a fully borrowed simulation, use `CrowdWorld::from_buffers`, `CrowdSnapshot::from_buffers`, and `CrowdBatchOutput::from_buffers`.
 
 ```rust
 # #[cfg(feature = "alloc")]
@@ -73,9 +72,11 @@ world.try_recycle(&mut saved)?;
    `plan.worker_range(i, count)` and output. Reserving `range.len() * 256`
    decisions per worker covers complete churn. Only changes are emitted.
 3. Call `run_batch` once per range. The batch input callback receives awake
-   units from a single archetype and group, in chunks of up to four or eight
-   lanes. Fill every output lane with a normalized score. The scalar fallback
-   and SIMD implementations use Core's validated IAUS operations.
+   units from a single archetype and group, in fixed logical blocks of up to
+   eight lanes (split across 4-lane or 8-lane SIMD sub-vectors internally so
+   multi-error reporting is ISA-invariant). Fill every output lane with a
+   normalized score. Both scalar and SIMD paths reuse Core's validated IAUS
+   primitives.
 4. Call `prepare_commit` with complete disjoint coverage in any order. Prepare
    every participating runtime before publishing any of them. Supply the same
    completed outputs to `publish_commit`. Publishing with a stale token or a
@@ -133,6 +134,19 @@ slots, page handles, epochs and worker assignments are excluded. State restore
 validates the entire stream and pool headroom before densely packing units in
 ID order. The input bytes must remain available until publication.
 
+Run the 10k-soldier multi-worker (`1T == 4T`) & zero-copy casualty example from a checkout:
+
+```sh
+cargo run -p krisix-crowd --features std --release --example crowd_50k_regiments
+```
+
+## Cargo Features
+
+| Feature | Default | Effect |
+| --- | --- | --- |
+| `alloc` | off | Enables `new_owned` / `new_shared`, owned snapshots/outputs, and owned config decoding. |
+| `std` | off | Implies `alloc` and forwards `verim/std` (runtime remains `#![no_std]`). |
+
 ## License
 
-Licensed under either of [MIT](https://github.com/Latias94/krisix/blob/main/LICENSE-MIT) or [Apache-2.0](https://github.com/Latias94/krisix/blob/main/LICENSE-APACHE), at your option.
+Dual-licensed under either [MIT](https://github.com/Latias94/krisix/blob/main/LICENSE-MIT) or [Apache-2.0](https://github.com/Latias94/krisix/blob/main/LICENSE-APACHE), at your option.
