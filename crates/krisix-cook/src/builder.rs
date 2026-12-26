@@ -543,7 +543,14 @@ impl BrainBuilder {
         }
     }
 
-    /// Lower, statically validate, and bind this builder into a runtime-ready [BuiltBrain].
+    /// Lower, statically validate, and bind this builder into a runtime-ready [`BuiltBrain`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CookError::CapacityExceeded`] on table overflow, [`CookError::InvalidHandle`] if
+    /// any scope/action/pool/slot handle was invalid, [`CookError::DuplicateBinding`] if an action
+    /// was bound twice to the same scope, or [`CookError::InvalidBrain`] if static/runtime brain
+    /// validation fails.
     pub fn build(self) -> Result<BuiltBrain, CookError> {
         lower_builder(self)
     }

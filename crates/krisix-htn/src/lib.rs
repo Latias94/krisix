@@ -17,13 +17,14 @@
 //!   Only completion or cancellation with that same key can settle the in-flight step.
 //! - **Rejection isolation**: When Core rejects a proposed step (`StepCommitOutcome::Rejected`),
 //!   the active cursor does not advance and `PlanAndExecute` effects are never applied.
-//! - **Wire v1**: [`wire_section`] supports `HTN_DOMAIN`, `HTN_PLANNER` and `HTN_PLANNER_SET`.
+//! - **Wire v1**: [`wire_section`] supports `HTN_DOMAIN`, `HTN_PLANNER`, and `HTN_PLANNER_SET`,
+//!   with zero-alloc `#![no_std]` codecs and `alloc` `encode_*_owned` / `decode_*_owned` helpers.
 //!
 //! # Feature Flags
 //!
 //! | Feature | Default | Effect |
 //! | --- | --- | --- |
-//! | `alloc` | off | Enables `new_owned` domain, planner, and snapshot constructors plus owned Wire v1 decode helpers. |
+//! | `alloc` | off | Enables `HtnPlanner::new_owned`, `HtnPlanner::new_shared` (`Arc`-backed `Send + Sync + 'static`), `O(1)` [`domain::CompiledDomain`] cloning, owned snapshots, and owned [`wire_section`] encode/decode helpers. |
 //! | `std` | off | Implies `alloc` (runtime remains `#![no_std]`). |
 //!
 //! # Quick Example (Bounded Plan, F+1 Commit & Rejection Isolation)

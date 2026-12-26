@@ -10,16 +10,19 @@
 //! # Guarantees
 //!
 //! - `#![no_std]` with empty `default = []` and `#![forbid(unsafe_code)]`.
-//! - Caller-owned slice construction (`Kernel::from_buffers`) or `alloc`-backed convenience constructors
-//!   (`Kernel::new_owned`), with zero hot-loop heap allocations after reservation.
+//! - Caller-owned slice construction ([`pipeline::Kernel::from_buffers`]) or `alloc`-backed owned /
+//!   `Arc`-shared `'static` constructors (`Kernel::new_owned`, `Kernel::new_shared`), with `O(1)`
+//!   `Arc`-backed [`brain::CompiledBrain`] cloning, `Send + Sync + 'static` owned runtimes, and
+//!   zero hot-loop heap allocations after reservation.
 //! - Mandatory `verim` deterministic arithmetic and five-backend SIMD parity (`Scalar4`, `Sse2`,
 //!   `Avx2`, `Neon`, `Wasm128`). Scope a [`verim::fp_guard::DeterministicFpGuard`] on every thread
 //!   that evaluates scoring or snapshots.
-//! - Single-commit 7-stage pipeline: `plan_tick -> run_batch -> prepare_commit / publish_commit`
-//!   (or single-threaded `tick_all`), worker-count and merge-order independent across `1..=16`
-//!   workers, atomic batch [`pipeline::Kernel::despawn_agents`], stateless reusable SIMD IAUS
-//!   primitives in [`iaus`], `TraceOff == TraceOn` observational tracing, and canonical BLAKE3
-//!   digests.
+//! - Single-commit 7-stage pipeline: [`pipeline::Kernel::plan_tick`] -> [`pipeline::Kernel::run_batch`]
+//!   -> [`pipeline::Kernel::prepare_commit`] / [`pipeline::Kernel::publish_commit`] (or
+//!   single-threaded [`pipeline::Kernel::tick_all`]), worker-count and merge-order independent
+//!   across `1..=16` workers, atomic batch [`pipeline::Kernel::despawn_agents`], stateless reusable
+//!   SIMD IAUS primitives in [`iaus`], `TraceOff == TraceOn` observational tracing, and canonical
+//!   BLAKE3 digests.
 //! - Companion crates: `krisix-spatial` (2.5D influence grids, sliced reverse-Dijkstra flow fields,
 //!   tactical graphs, EQS), `krisix-htn` (bounded total-order HTN planner), `krisix-crowd`
 //!   (10k–50k full-width SIMD crowd AI), and `krisix-cook` (offline builders, multi-diagnostics,
@@ -29,7 +32,7 @@
 //!
 //! | Feature | Default | Effect |
 //! | --- | --- | --- |
-//! | `alloc` | off | Enables `new_owned` constructors, owned Wire v1 decode/encode helpers, and [`pipeline::Kernel::alloc_batch_output`]. |
+//! | `alloc` | off | Enables `Kernel::new_owned`, `Kernel::new_shared`, `CompiledBrain::bind_owned`, `Kernel::alloc_snapshot`, `Kernel::alloc_batch_output`, and owned [`wire_codec`] encode/decode helpers (`encode_*_owned`, `decode_*_owned`). |
 //! | `std` | off | Implies `alloc` (runtime remains `#![no_std]`). |
 //!
 //! # Quick Example (`#![no_std]` + `alloc`)

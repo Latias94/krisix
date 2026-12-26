@@ -364,7 +364,13 @@ fn validate_and_index_nodes(
 
 #[cfg(feature = "alloc")]
 impl TacticalGraphField<'static> {
-    /// Validate a CSR topology (rejecting duplicate `TargetKey`s) and allocate fixed-capacity storage.
+    /// Validate a CSR topology (rejecting duplicate [`TargetKey`]s) and allocate fixed-capacity
+    /// storage.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpatialError::InvalidField`] if `config` or CSR topology invariants are invalid
+    /// (including duplicate node keys, out-of-range offsets/columns, or non-finite weights).
     pub fn new_owned(
         config: GraphConfig,
         nodes: &[TargetKey],
@@ -726,6 +732,10 @@ impl<'s> TacticalGraphField<'s> {
     }
 
     /// Validate phase of joint commit (ADR-0007). Publishes staged updates once `tick > completed_tick`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpatialError::RevisionOverflow`] if advancing [`FieldRevision`] would overflow `u64`.
     pub fn prepare_commit(&self, tick: Tick) -> Result<PreparedGraphCommit, SpatialError> {
         let publish_staged = self.has_staged_commit && tick.0 > self.staged_completed_tick;
         let next_revision = if publish_staged {

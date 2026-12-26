@@ -892,7 +892,12 @@ pub struct HtnPlanner<'d, 's> {
 
 #[cfg(feature = "alloc")]
 impl<'d> HtnPlanner<'d, 'static> {
-    /// Preallocate a fixed-capacity [HtnPlanner] using `alloc`.
+    /// Preallocate a fixed-capacity [`HtnPlanner`] using `alloc`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HtnError::InvalidLimits`] if `limits` contains any zero bound or cannot fit the
+    /// bound domain's fact count.
     pub fn new_owned(
         domain: &'d CompiledDomain<'d>,
         limits: PlannerLimits,
@@ -975,10 +980,15 @@ impl<'d> HtnPlanner<'d, 'static> {
 
 #[cfg(feature = "alloc")]
 impl HtnPlanner<'static, 'static> {
-    /// Preallocate a `'static` [HtnPlanner] backed by a shared `Arc<CompiledDomain<'static>>`.
+    /// Preallocate a `'static` [`HtnPlanner`] backed by a shared `Arc<CompiledDomain<'static>>`.
     ///
     /// Ideal for per-agent ECS `Component`s and level-scoped containers that require `'static`
     /// ownership without `Box::leak`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HtnError::InvalidLimits`] if `limits` contains any zero bound or cannot fit the
+    /// bound domain's fact count.
     pub fn new_shared(
         domain: alloc::sync::Arc<CompiledDomain<'static>>,
         limits: PlannerLimits,
@@ -989,7 +999,12 @@ impl HtnPlanner<'static, 'static> {
 }
 
 impl<'d, 's> HtnPlanner<'d, 's> {
-    /// Construct a pure `#![no_std]` zero-`alloc` [HtnPlanner] from caller-owned slices.
+    /// Construct a pure `#![no_std]` zero-`alloc` [`HtnPlanner`] from caller-owned slices.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HtnError::InvalidLimits`] if `limits` are invalid or any caller slice in `buffers`
+    /// is smaller than [`PlannerRequirements::compute`].
     pub fn from_buffers(
         domain: &'d CompiledDomain<'d>,
         limits: PlannerLimits,
@@ -1573,7 +1588,12 @@ impl<'d, 's> HtnPlanner<'d, 's> {
     /// Validate phase of joint Stage 5 commit (ADR-0007).
     ///
     /// An in-flight execution holds any staged replacement until matching completion
-    /// or cancellation. Conflicting outcomes return [HtnError::InvalidSettlement].
+    /// or cancellation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HtnError::InvalidSettlement`] if `step_outcome` conflicts with the active step or
+    /// its in-flight [`krisix::intent::FeedbackKey`].
     pub fn prepare_commit(
         &self,
         tick: Tick,
@@ -1619,14 +1639,22 @@ impl<'d, 's> HtnPlanner<'d, 's> {
         })
     }
 
-    /// Convenience standalone commit (`prepare_commit` + `publish_commit`).
+    /// Convenience standalone commit ([`Self::prepare_commit`] + [`Self::publish_commit`]).
+    ///
+    /// # Errors
+    ///
+    /// Forwards [`HtnError::InvalidSettlement`] from [`Self::prepare_commit`].
     pub fn commit(&mut self, tick: Tick, step_outcome: StepCommitOutcome) -> Result<(), HtnError> {
         let prepared = self.prepare_commit(tick, step_outcome)?;
         self.publish_commit(prepared);
         Ok(())
     }
 
-    /// Convenience standalone restore (`prepare_restore` + `publish_restore`).
+    /// Convenience standalone restore ([`Self::prepare_restore`] + [`Self::publish_restore`]).
+    ///
+    /// # Errors
+    ///
+    /// Forwards any validation error from [`Self::prepare_restore`] without mutating live state.
     pub fn restore(&mut self, slot: &HtnSnapshot<'_>) -> Result<(), HtnError> {
         let prepared = self.prepare_restore(slot)?;
         self.publish_restore(prepared);

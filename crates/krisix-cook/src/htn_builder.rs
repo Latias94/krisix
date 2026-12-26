@@ -371,7 +371,13 @@ impl HtnDomainBuilder {
         TaskHandle(id)
     }
 
-    /// Flatten and self-validate through `krisix_htn::domain::CompiledDomain::bind_owned`.
+    /// Flatten and self-validate through [`CompiledDomain::bind_owned`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CookError::CapacityExceeded`] on table overflow, [`CookError::InvalidHandle`] if
+    /// any fact or task handle was invalid, or [`CookError::Htn`] if runtime domain validation
+    /// fails.
     pub fn build(self) -> Result<BuiltHtnDomain, CookError> {
         if self.overflowed {
             return Err(CookError::CapacityExceeded);

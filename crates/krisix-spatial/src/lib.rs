@@ -19,14 +19,16 @@
 //!   bounded slicing, F+1 visibility, and [`graph::GraphSnapshot`] capture/restore.
 //! - [`eqs::EqsPool`]: Bounded sliced environment query pool with revision/deadline tracking,
 //!   deterministic Top-K revalidation, and [`eqs::EqsSnapshot`] capture/restore.
-//! - [`reservation`]: Helpers that turn spatial slots or EQS results into core `ActionProposal`s.
-//! - [`wire_section`]: Frozen Wire v1 `SPATIAL_GRID`, `SPATIAL_GRAPH`, `SPATIAL_EQS` and `SPATIAL_FLOW_FIELD` codecs.
+//! - [`reservation`]: Helpers that turn spatial slots or EQS results into core [`krisix::quota::ActionProposal`]s.
+//! - [`wire_section`]: Frozen Wire v1 `SPATIAL_GRID`, `SPATIAL_GRAPH`, `SPATIAL_EQS`, and
+//!   `SPATIAL_FLOW_FIELD` codecs, including single-runtime [`wire_section::restore_grid_wire`],
+//!   [`wire_section::restore_grid_delta`], and [`wire_section::restore_flow_wire`].
 //!
 //! # Feature Flags
 //!
 //! | Feature | Default | Effect |
 //! | --- | --- | --- |
-//! | `alloc` | off | Enables `new_owned` field/pool/snapshot constructors and owned Wire v1 decode helpers. |
+//! | `alloc` | off | Enables `new_owned` `Send + Sync + 'static` field/pool/snapshot constructors and one-line [`wire_section`] `encode_*_owned` helpers. |
 //! | `std` | off | Implies `alloc` (runtime remains `#![no_std]`). |
 //!
 //! # Quick Example (2.5D Diffusion, F+1 Commit & Tile-CoW Snapshot)

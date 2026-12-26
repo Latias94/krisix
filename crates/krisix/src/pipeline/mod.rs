@@ -945,6 +945,11 @@ impl<'b> Kernel<'b, 'static> {
     /// Preallocate all fixed-capacity kernel buffers once using `alloc`.
     ///
     /// After construction, no tick, snapshot, or restore path allocates.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KrisixError::InvalidInput`] if `config` has invalid limits, or
+    /// [`KrisixError::CapacityExceeded`] if computed buffer counts overflow `usize`.
     pub fn new_owned(
         brain: &'b CompiledBrain<'b>,
         config: KernelConfig,
@@ -1108,10 +1113,15 @@ impl<'b> Kernel<'b, 'static> {
 
 #[cfg(feature = "alloc")]
 impl Kernel<'static, 'static> {
-    /// Preallocate a `'static` [Kernel] backed by a shared `Arc<CompiledBrain<'static>>`.
+    /// Preallocate a `'static` [`Kernel`] backed by a shared `Arc<CompiledBrain<'static>>`.
     ///
     /// Ideal for ECS `Resource`s and level-scoped containers that require `'static` ownership
     /// without `Box::leak`. After construction, no tick, snapshot, or restore path allocates.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KrisixError::InvalidInput`] if `config` has invalid limits, or
+    /// [`KrisixError::CapacityExceeded`] if computed buffer counts overflow `usize`.
     pub fn new_shared(
         brain: alloc::sync::Arc<CompiledBrain<'static>>,
         config: KernelConfig,
@@ -1365,8 +1375,12 @@ impl<'b, 's> Kernel<'b, 's> {
     }
 
     /// Look up the staged Stage 3/4 arbitration verdict for `(agent, channel)` in `O(log W)`
-    /// before calling [Kernel::publish_commit]. Prefer the accepted replacement when a
+    /// before calling [`Kernel::publish_commit`]. Prefer the accepted replacement when a
     /// channel also has rejected proposals. Otherwise return its highest-ranked denial.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KrisixError::InvalidInput`] if `prepared` is stale or belongs to another kernel.
     pub fn prepared_verdict(
         &self,
         prepared: &PreparedCommit,
@@ -1397,6 +1411,10 @@ impl<'b, 's> Kernel<'b, 's> {
     /// `quota_lease_ticks` expiry, host invalidation, scope transition) and Stage 3/4
     /// same-channel or cross-channel `ResourceMask` preemptions. Returns `Ok(None)` when
     /// `key` is not currently live or survives (including same-pair renewal) across commit.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KrisixError::InvalidInput`] if `prepared` is stale or belongs to another kernel.
     pub fn prepared_exit(
         &self,
         prepared: &PreparedCommit,
@@ -1445,6 +1463,12 @@ impl<'b, 's> Kernel<'b, 's> {
     ///
     /// Truncates every slice to its exact validated capacity and zeroes internal generation stamps
     /// so reused or oversized caller slices are completely safe.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KrisixError::InvalidInput`] if `config` has invalid limits, or
+    /// [`KrisixError::CapacityExceeded`] if any caller slice in `buffers` is smaller than
+    /// [`KernelRequirements::compute`].
     pub fn from_buffers(
         brain: &'b CompiledBrain<'b>,
         config: KernelConfig,

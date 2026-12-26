@@ -504,7 +504,12 @@ pub struct OwnedBrainSpec {
 }
 
 impl<'a> CompiledBrain<'a> {
-    /// Validate and bind a borrowed [BrainSpec] without heap allocation.
+    /// Validate and bind a borrowed [`BrainSpec`] without heap allocation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KrisixError::InvalidBrain`] if any scope, action, consideration, LUT range,
+    /// transition, slot write, or quota pool violates structural or numeric invariants.
     pub fn bind(spec: BrainSpec<'a>) -> Result<Self, KrisixError> {
         validate_spec(&spec)?;
         let hash = compute_brain_hash(&spec);
@@ -636,7 +641,13 @@ impl<'a> CompiledBrain<'a> {
 
 #[cfg(feature = "alloc")]
 impl CompiledBrain<'static> {
-    /// Validate and bind an owned [OwnedBrainSpec].
+    /// Validate and bind an owned [`OwnedBrainSpec`], storing immutable tables in `Arc<[T]>`
+    /// for `O(1)` cloning.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KrisixError::InvalidBrain`] if any table violates [`CompiledBrain::bind`]
+    /// validation invariants.
     pub fn bind_owned(owned: OwnedBrainSpec) -> Result<Self, KrisixError> {
         let spec = BrainSpec {
             num_channels: owned.num_channels,

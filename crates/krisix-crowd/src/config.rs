@@ -184,6 +184,11 @@ pub struct CompiledCrowdConfig<'a> {
 
 impl<'a> CompiledCrowdConfig<'a> {
     /// Validate without allocating or copying any table.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CrowdError::InvalidConfig`] if tables are empty, action/archetype IDs are not
+    /// densely indexed, hysteresis is `< 1.0`, or any consideration / LUT range is invalid.
     pub fn bind(spec: CrowdConfigSpec<'a>) -> Result<Self, CrowdError> {
         Self {
             archetypes: RoBuf::borrowed(spec.archetypes),
@@ -269,7 +274,13 @@ impl<'a> CompiledCrowdConfig<'a> {
 
 #[cfg(feature = "alloc")]
 impl CompiledCrowdConfig<'static> {
-    /// Take ownership of tables and run the same validation as borrowed binding.
+    /// Take ownership of tables (backed by `Arc<[T]>` for `O(1)` cloning) and run the same
+    /// validation as [`CompiledCrowdConfig::bind`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CrowdError::InvalidConfig`] if any table violates [`CompiledCrowdConfig::bind`]
+    /// invariants.
     pub fn bind_owned(spec: OwnedCrowdConfigSpec) -> Result<Self, CrowdError> {
         Self {
             archetypes: RoBuf::owned(spec.archetypes.into_boxed_slice()),

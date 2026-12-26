@@ -4,8 +4,18 @@ impl<'b, 's> Kernel<'b, 's> {
     /// Stage 0 & Stage 1: freeze world observations, validate feedback, admit all five mandatory
     /// classes before optional work, and build a deterministic worker partition list.
     ///
-    /// On any error (`MandatoryOverload`, `UnhandledCompletion`, `InvalidInput`, `CapacityExceeded`),
-    /// committed state, pending queues, trace sink, and stage digests remain untouched.
+    /// On any error, committed state, pending queues, trace sink, and stage digests remain
+    /// untouched.
+    ///
+    /// # Errors
+    ///
+    /// - [`KrisixError::InvalidInput`]: `tick` is `u64::MAX`, regresses below
+    ///   [`Kernel::min_next_tick`], or a `WorldView` transition guard reads a non-canonical input.
+    /// - [`KrisixError::MandatoryOverload`]: any of the five mandatory classes or their sum
+    ///   exceeds [`MandatoryLimits`].
+    /// - [`KrisixError::UnhandledCompletion`]: a scope with `UnhandledCompletionPolicy::Error`
+    ///   finished without a matching transition.
+    /// - [`KrisixError::CapacityExceeded`]: staged transitions exceed preallocated capacity.
     pub fn plan_tick<W: WorldView + ?Sized, T: TraceSink + ?Sized>(
         &mut self,
         world: &W,
@@ -426,7 +436,15 @@ impl<'b, 's> Kernel<'b, 's> {
     /// Stage 2: purely read-only parallel batch evaluation over `range` of `plan.work_count`.
     ///
     /// Takes `&self` so callers may safely invoke disjoint ranges across `1..=N` worker threads
-    /// in any order and write only into private [BatchOutput] slices.
+    /// in any order and write only into private [`BatchOutput`] slices. Every participating thread
+    /// must hold an active [`verim::fp_guard::DeterministicFpGuard`].
+    ///
+    /// # Errors
+    ///
+    /// - [`KrisixError::InvalidInput`]: `plan` is stale or belongs to another kernel, `range` is
+    ///   out of bounds, or [`WorldView::read_input`] / [`WorldView::read_input_batch`] returns an
+    ///   invalid score.
+    /// - [`KrisixError::CapacityExceeded`]: `out` does not have enough proposal or trace slots.
     pub fn run_batch<W: WorldView + ?Sized>(
         &self,
         plan: &TickPlan,

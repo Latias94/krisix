@@ -261,10 +261,19 @@ fn directory(bytes: &[u8], limits: &WireLimits) -> ResultWire<Vec<SectionEntry>>
     Ok(entries)
 }
 
-/// Compare full checkpoints. Each requires CORE. Unknown required kinds fail parsing.
-/// Validate supported v1 payloads even when presence or version differs.
-/// Grid v1 stores only a configuration hash. Supply a matching grid configuration
-/// for floor, row and column labels, otherwise paths use linear indices per layer.
+/// Compare full `KRISIXCP v1` checkpoints without instantiating runtime engines.
+///
+/// Each checkpoint requires `SectionKind::CORE`; unknown required sections fail parsing.
+/// Supported v1 payloads are validated even when presence or version differs. Grid v1 stores only
+/// a configuration hash: supply a matching grid config in `options` (for example via
+/// [`crate::DecodedBundle::diff_options`]) for floor/row/column labels, otherwise paths use linear
+/// indices per layer.
+///
+/// # Errors
+///
+/// Returns [`CookError::Wire`] on invalid envelope framing, bad magic, unsupported required
+/// sections, or malformed payloads; or [`CookError::CapacityExceeded`] if decoding bounds in
+/// `limits` are exceeded.
 pub fn diff_checkpoints(
     left: &[u8],
     right: &[u8],

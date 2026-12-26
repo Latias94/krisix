@@ -343,6 +343,11 @@ impl CrowdWorld<'_> {
     }
 
     /// Start a new generation. A failed attempt leaves the existing plan intact.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CrowdError::InvalidState`] if `tick` is `u64::MAX`, regresses below
+    /// [`Self::min_next_tick`], or plan generations wrap.
     pub fn plan_tick(&mut self, tick: Tick) -> Result<CrowdPlan, CrowdError> {
         if tick.0 == u64::MAX || tick < self.min_next_tick {
             return Err(InvalidState);
@@ -366,6 +371,12 @@ impl CrowdWorld<'_> {
     }
 
     /// Score a disjoint range in a single SIMD dispatch with no authoritative writes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CrowdError::InvalidState`] if `plan` is stale or `page_range` is out of bounds,
+    /// [`CrowdError::CapacityExceeded`] if `out` has too few decision slots, or forwards any
+    /// [`CrowdWorldView`] input error (including [`CrowdError::InvalidInput`]).
     pub fn run_batch<W: CrowdWorldView + ?Sized>(
         &self,
         plan: &CrowdPlan,
@@ -425,6 +436,13 @@ impl CrowdWorld<'_> {
     }
 
     /// Check complete nonoverlapping coverage, deadlines and exact shared page demand.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CrowdError::InvalidState`] if `plan` is stale, `batches` are empty, exceed 16
+    /// workers, fail to partition `0..plan.page_count` without overlap/gaps, or overflow tick
+    /// deadlines; or [`CrowdError::CapacityExceeded`] if CoW free pages are insufficient for the
+    /// touched shared pages.
     pub fn prepare_commit(
         &self,
         plan: &CrowdPlan,
@@ -482,7 +500,12 @@ impl CrowdWorld<'_> {
         })
     }
 
-    /// Publish once. Panics before mutation for stale tokens or substituted worker runs.
+    /// Publish once, installing all prepared page decisions and advancing `min_next_tick`.
+    ///
+    /// # Panics
+    ///
+    /// Panics before mutation if `prepared` is stale, belongs to another world, or `batches` do
+    /// not match the exact worker runs validated by [`Self::prepare_commit`].
     pub fn publish_commit(
         &mut self,
         prepared: PreparedCrowdCommit,
@@ -516,6 +539,11 @@ impl CrowdWorld<'_> {
     }
 
     /// Execute a full plan on one thread, reusing the supplied output.
+    ///
+    /// # Errors
+    ///
+    /// Forwards any error from [`Self::plan_tick`], [`Self::run_batch`], or
+    /// [`Self::prepare_commit`] without mutating live world state.
     pub fn tick_all<W: CrowdWorldView + ?Sized>(
         &mut self,
         world: &W,

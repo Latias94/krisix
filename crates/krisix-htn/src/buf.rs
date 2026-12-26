@@ -1,4 +1,4 @@
-//! `#![no_std]` buffer wrapper supporting borrowed slices and fixed-capacity owned `Box<[T]>`.
+//! `#![no_std]` buffer wrappers supporting borrowed slices and fixed-capacity owned `Arc<[T]>` / `Box<[T]>`.
 
 #[cfg(feature = "alloc")]
 use alloc::{boxed::Box, sync::Arc, vec};

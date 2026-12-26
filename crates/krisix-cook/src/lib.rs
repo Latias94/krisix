@@ -2,12 +2,14 @@
 //!
 //! # Compilation passes
 //!
-//! 1. Declare scopes, actions and quotas with `BrainBuilder`. The optional `HtnDomainBuilder`
-//!    and `CrowdConfigBuilder` own separate tables and offline names.
+//! 1. Declare scopes, actions and quotas with `BrainBuilder` (see [`builder`]). The optional
+//!    `HtnDomainBuilder` and `CrowdConfigBuilder` own separate tables and offline names, with
+//!    `into_domain()` / `into_config()` ownership handoff for `new_shared`.
 //! 2. Call `diagnose()` to collect independent issues before `build()` lowers and binds the
 //!    tables. Use [`validate`] for the cross-asset `diagnose_bundle` pass.
-//! 3. Call `cook_brain` or `cook_bundle` to emit `CookedBundle`. Both cooking and decoding
-//!    enforce the same HTN action, target and quota contracts.
+//! 3. Call `cook_brain` or `cook_bundle` to emit `CookedBundle` (`AsRef<[u8]>`, `into_bytes`,
+//!    `From<CookedBundle> for Vec<u8>`). Both cooking and `decode_bundle` enforce the same HTN
+//!    action, target and quota contracts; `DecodedBundle` supports `O(1)` `Arc`-backed `Clone`.
 //! 4. Use `extract_debug_symbols_with_hash` or `DecodedBundle::diff_options` to associate
 //!    [`symbols`] with the correct Core brain when comparing `KRISIXCP v1` checkpoints.
 //!
@@ -503,6 +505,12 @@ impl DecodeOptions {
 /// When `htn` is enabled and `extras.htn_domain` is present, validates cross-asset consistency:
 /// every HTN primitive task's `ActionId` must exist in `built.brain` and satisfy its `targeted`
 /// and `keyed_by_target_slot` quota-pool contracts.
+///
+/// # Errors
+///
+/// Returns [`CookError::CrossAssetMismatch`] on HTN/Brain contract violations,
+/// [`CookError::CapacityExceeded`] if section counts exceed Wire v1 bounds, or forwards spatial,
+/// HTN, crowd, or wire encoding errors.
 #[cfg(feature = "alloc")]
 pub fn cook_bundle(
     built: &builder::BuiltBrain,
@@ -584,10 +592,16 @@ pub fn cook_bundle(
 
 /// Decode a `KRISIXBN v1` asset bundle in a single validated envelope pass.
 ///
-/// Uses [DecodeOptions] so the function signature remains identical across all Cargo feature
+/// Uses [`DecodeOptions`] so the function signature remains identical across all Cargo feature
 /// combinations (preserving Cargo feature additivity). When `htn` is enabled and a
 /// `SectionKind::HTN_DOMAIN` section is present, runs the exact same cross-asset validation
-/// against the decoded Core brain as [cook_bundle].
+/// against the decoded Core brain as [`cook_bundle`].
+///
+/// # Errors
+///
+/// Returns [`CookError::Wire`] on malformed framing, unknown required sections, bad magic, or
+/// unsupported schema versions; [`CookError::CrossAssetMismatch`] on HTN/Brain mismatch; or the
+/// corresponding extension/core validation error.
 #[cfg(feature = "alloc")]
 pub fn decode_bundle(
     bytes: &[u8],

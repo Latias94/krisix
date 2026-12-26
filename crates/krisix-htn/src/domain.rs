@@ -210,7 +210,12 @@ pub struct CompiledDomain<'a> {
 }
 
 impl<'a> CompiledDomain<'a> {
-    /// Validate and bind a borrowed `#![no_std]` [CompiledDomain].
+    /// Validate and bind a borrowed `#![no_std]` [`CompiledDomain`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HtnError::InvalidDomain`] if any task, method, subtask, condition, or effect
+    /// index or type violates domain schema invariants.
     pub fn bind(spec: DomainSpec<'a>) -> Result<Self, HtnError> {
         let max_method_subtasks = validate_spec(&spec)?;
         let hash = compute_domain_hash(&spec);
@@ -306,7 +311,13 @@ impl<'a> CompiledDomain<'a> {
 
 #[cfg(feature = "alloc")]
 impl CompiledDomain<'static> {
-    /// Validate and allocate an owned [CompiledDomain].
+    /// Validate and allocate an owned [`CompiledDomain`], storing immutable tables in `Arc<[T]>`
+    /// for `O(1)` cloning.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HtnError::InvalidDomain`] if any table violates [`CompiledDomain::bind`]
+    /// invariants.
     pub fn bind_owned(spec: DomainSpec<'_>) -> Result<Self, HtnError> {
         let max_method_subtasks = validate_spec(&spec)?;
         let hash = compute_domain_hash(&spec);

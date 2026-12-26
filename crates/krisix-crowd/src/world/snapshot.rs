@@ -157,13 +157,19 @@ impl CrowdWorld<'_> {
 
     /// Release retained pages and membership references from a snapshot owned by this world.
     ///
-    /// Panics if `snap` belongs to another world instance.
+    /// # Panics
+    ///
+    /// Panics if `snap` belongs to another [`CrowdWorld`] instance.
     pub fn recycle(&mut self, snap: &mut CrowdSnapshot<'_>) {
         self.try_recycle(snap)
             .expect("CrowdSnapshot belongs to another CrowdWorld instance");
     }
 
     /// Retain the live versions AND eagerly compute the canonical BLAKE3 digest.
+    ///
+    /// # Errors
+    ///
+    /// Forwards any error from [`Self::capture`].
     pub fn capture_with_digest(&mut self, snap: &mut CrowdSnapshot<'_>) -> Result<(), CrowdError> {
         self.capture(snap)?;
         let digest = self.canonical_digest();
@@ -173,6 +179,10 @@ impl CrowdWorld<'_> {
     }
 
     /// Release retained pages and the membership version. Empty slots are harmless.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CrowdError::RestoreFailed`] if `snap` belongs to another [`CrowdWorld`] instance.
     pub fn try_recycle(&mut self, snap: &mut CrowdSnapshot<'_>) -> Result<(), CrowdError> {
         if !snap.valid {
             return Ok(());
@@ -191,7 +201,13 @@ impl CrowdWorld<'_> {
     }
 
     /// Verify ownership, references, bitmap/order invariants, and (when captured via
-    /// [Self::capture_with_digest]) the full logical BLAKE3 digest.
+    /// [`Self::capture_with_digest`]) the full logical BLAKE3 digest.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CrowdError::RestoreFailed`] if `snap` is invalid, belongs to another world, has a
+    /// mismatched config hash or shape, or fails bitmap/order/digest checks; or
+    /// [`CrowdError::CapacityExceeded`] if page/index refcounts cannot be retained safely.
     pub fn prepare_restore<'a, 's>(
         &self,
         snap: &'a CrowdSnapshot<'s>,
@@ -272,6 +288,10 @@ impl CrowdWorld<'_> {
     }
 
     /// Install a validated version without consuming the retained slot.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `prepared` belongs to another [`CrowdWorld`] instance or a stale pool epoch.
     pub fn publish_restore(&mut self, prepared: PreparedCrowdRestore<'_, '_>) {
         let snap = prepared.snap;
         assert_eq!(self.instance_id, snap.pool_id);
@@ -295,10 +315,15 @@ impl CrowdWorld<'_> {
         self.digest = snap.digest;
     }
 
-    /// Single-runtime snapshot restore convenience (`prepare_restore` then `publish_restore`).
+    /// Single-runtime snapshot restore convenience ([`Self::prepare_restore`] then
+    /// [`Self::publish_restore`]).
     ///
-    /// For multi-subsystem atomic rollback, call [Self::prepare_restore] on every participant
+    /// For multi-subsystem atomic rollback, call [`Self::prepare_restore`] on every participant
     /// before publishing any of them.
+    ///
+    /// # Errors
+    ///
+    /// Forwards any error from [`Self::prepare_restore`] without mutating live state.
     pub fn restore(&mut self, snap: &CrowdSnapshot<'_>) -> Result<(), CrowdError> {
         let prepared = self.prepare_restore(snap)?;
         self.publish_restore(prepared);

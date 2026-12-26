@@ -9,6 +9,11 @@ impl<'b, 's> Kernel<'b, 's> {
     }
 
     /// Spawn a new live agent with stable `id` and `phase_slot`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KrisixError::InvalidInput`] if `id` is already live, or
+    /// [`KrisixError::CapacityExceeded`] if `max_agents` is reached.
     pub fn spawn_agent(&mut self, id: AgentId, phase_slot: PhaseSlot) -> Result<(), KrisixError> {
         self.spawn_agent_with_cadence(id, phase_slot, self.brain.default_cadence_period())
     }
@@ -16,6 +21,11 @@ impl<'b, 's> Kernel<'b, 's> {
     /// Spawn a new live agent with an explicit positive cadence period.
     ///
     /// Fail-closed: duplicate IDs or full capacity leave `next_activation_id` and state intact.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KrisixError::InvalidInput`] if `cadence_period == 0` or `id` is already live,
+    /// or [`KrisixError::CapacityExceeded`] if `max_agents` is reached or activation IDs wrap.
     pub fn spawn_agent_with_cadence(
         &mut self,
         id: AgentId,
@@ -90,6 +100,10 @@ impl<'b, 's> Kernel<'b, 's> {
 
     /// Despawn `id` using dense `swap_remove`, releasing all executions and quota leases
     /// while preserving the relocated agent's `PhaseSlot`, cadence, and state (ADR-0002).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KrisixError::InvalidInput`] if `id` is not currently live.
     pub fn despawn_agent(&mut self, id: AgentId) -> Result<(), KrisixError> {
         let Some(idx) = id_map_find(&self.id_map[..self.live_agents], id) else {
             return Err(KrisixError::InvalidInput);
@@ -468,7 +482,11 @@ impl<'b, 's> Kernel<'b, 's> {
         Ok(())
     }
 
-    /// Queue a host [ActionFeedback] record (consumed atomically only on successful commit).
+    /// Queue a host [`ActionFeedback`] record (consumed atomically only on successful commit).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KrisixError::MandatoryOverload`] if the pending feedback queue is full.
     pub fn push_feedback(&mut self, feedback: ActionFeedback) -> Result<(), KrisixError> {
         if self.pending_feedback_len >= self.pending_feedback.len() {
             return Err(KrisixError::MandatoryOverload);
@@ -479,6 +497,10 @@ impl<'b, 's> Kernel<'b, 's> {
     }
 
     /// Queue a mandatory host event (consumed atomically only on successful commit).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KrisixError::MandatoryOverload`] if the combined events/invalidations queue is full.
     pub fn push_event(&mut self, event: AgentEvent) -> Result<(), KrisixError> {
         if self
             .pending_events_len
@@ -503,6 +525,11 @@ impl<'b, 's> Kernel<'b, 's> {
     }
 
     /// Queue a mandatory channel or agent invalidation (consumed only on successful commit).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KrisixError::InvalidInput`] if `inv` references an out-of-range channel, or
+    /// [`KrisixError::MandatoryOverload`] if the combined events/invalidations queue is full.
     pub fn push_invalidation(&mut self, inv: AgentInvalidation) -> Result<(), KrisixError> {
         self.validate_invalidation(&inv)?;
         if self
@@ -519,6 +546,10 @@ impl<'b, 's> Kernel<'b, 's> {
     }
 
     /// Queue a mandatory extension obligation (EQS/HTN timeout or invalidation).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KrisixError::MandatoryOverload`] if the extension mandatory queue is full.
     pub fn push_extension_mandatory(
         &mut self,
         item: ExtensionMandatoryItem,
@@ -533,8 +564,13 @@ impl<'b, 's> Kernel<'b, 's> {
 
     /// Queue an external action proposal (e.g., from M3 HTN or M2 reservation) into single commit.
     ///
-    /// Validates static [crate::brain::ActionDef] invariants upfront so structurally invalid
+    /// Validates static [`crate::brain::ActionDef`] invariants upfront so structurally invalid
     /// proposals never enter the pending queue or poison snapshots.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KrisixError::InvalidInput`] if `proposal` violates action/channel/target/quota
+    /// invariants, or [`KrisixError::CapacityExceeded`] if `max_external_proposals` is reached.
     pub fn push_external_proposal(&mut self, proposal: ActionProposal) -> Result<(), KrisixError> {
         self.validate_proposal_static(&proposal)?;
         if self.pending_external_proposals_len >= self.pending_external_proposals.len() {

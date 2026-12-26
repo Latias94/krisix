@@ -418,7 +418,12 @@ pub struct EqsPool<'s> {
 
 #[cfg(feature = "alloc")]
 impl EqsPool<'static> {
-    /// Preallocate a fixed-capacity [EqsPool] using `alloc`.
+    /// Preallocate a fixed-capacity [`EqsPool`] using `alloc`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpatialError::InvalidField`] if `max_queries == 0` or `max_top_k == 0`, or
+    /// [`SpatialError::CapacityExceeded`] if required slice lengths overflow `usize`.
     pub fn new_owned(max_queries: usize, max_top_k: usize) -> Result<Self, SpatialError> {
         let req = EqsRequirements::compute(max_queries, max_top_k)?;
         Ok(Self {
@@ -483,6 +488,12 @@ impl<'s> EqsPool<'s> {
     }
 
     /// Submit a new sliced environment query bound to `source_stamp` at `now`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpatialError::InvalidField`] if `top_k == 0`, `top_k > max_top_k`, `timeout == 0`,
+    /// or deadline arithmetic overflows; or [`SpatialError::CapacityExceeded`] if all query slots
+    /// are occupied or query IDs wrap.
     pub fn submit(
         &mut self,
         request: EqsRequest,
@@ -809,14 +820,22 @@ impl<'s> EqsPool<'s> {
         self.max_queries
     }
 
-    /// Convenience standalone restore (`prepare_restore` + `publish_restore`).
+    /// Convenience standalone restore ([`Self::prepare_restore`] + [`Self::publish_restore`]).
+    ///
+    /// # Errors
+    ///
+    /// Forwards any validation error from [`Self::prepare_restore`] without mutating live queries.
     pub fn restore(&mut self, slot: &EqsSnapshot<'_>) -> Result<(), SpatialError> {
         let prepared = self.prepare_restore(slot)?;
         self.publish_restore(prepared);
         Ok(())
     }
 
-    /// Capture authoritative pool state into `slot` in canonical `EqsQueryId ASC` order.
+    /// Capture authoritative pool state into `slot` in canonical [`EqsQueryId`] ascending order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpatialError::CapacityExceeded`] if `slot` dimensions do not match this pool.
     pub fn capture(&self, slot: &mut EqsSnapshot<'_>) -> Result<(), SpatialError> {
         if slot.slots.len() != self.max_queries || slot.results.len() != self.results.len() {
             return Err(SpatialError::CapacityExceeded);

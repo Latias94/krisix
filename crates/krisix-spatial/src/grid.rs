@@ -1453,8 +1453,13 @@ impl<'s> ChunkedGridField<'s> {
     /// (layer, portal) transfer, including a blocked transfer, costs one unit.
     ///
     /// Uses the zero-flux Neumann wall-masked `verim::simd::Simd` stencil. Results are written
-    /// only into the staged back buffer and become readable at `F+1` via `prepare_commit` /
-    /// `publish_commit`. Fails closed with zero mutation if CoW pages are exhausted.
+    /// only into the staged back buffer and become readable at `F+1` via [`Self::prepare_commit`] /
+    /// [`Self::publish_commit`]. Fails closed with zero mutation if CoW pages are exhausted.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpatialError::CapacityExceeded`] if Tile-CoW page allocation cannot acquire a
+    /// writable back page without mutating a shared snapshot page.
     pub fn step_slice(
         &mut self,
         tick: Tick,
@@ -1712,6 +1717,10 @@ impl<'s> ChunkedGridField<'s> {
     }
 
     /// Validate phase of joint commit (ADR-0007). Publishes staged updates once `tick > completed_tick`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpatialError::RevisionOverflow`] if advancing [`FieldRevision`] would overflow `u64`.
     pub fn prepare_commit(&self, tick: Tick) -> Result<PreparedGridCommit, SpatialError> {
         let publish_staged = self.has_staged_commit && tick.0 > self.staged_completed_tick;
         let next_revision = if publish_staged {
@@ -1756,7 +1765,11 @@ impl<'s> ChunkedGridField<'s> {
         }
     }
 
-    /// Convenience standalone commit (`prepare_commit` + `publish_commit`).
+    /// Convenience standalone commit ([`Self::prepare_commit`] + [`Self::publish_commit`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpatialError::RevisionOverflow`] if advancing [`FieldRevision`] would overflow `u64`.
     pub fn commit(&mut self, tick: Tick) -> Result<FieldRevision, SpatialError> {
         let prepared = self.prepare_commit(tick)?;
         let rev = prepared.next_revision;
@@ -1764,7 +1777,11 @@ impl<'s> ChunkedGridField<'s> {
         Ok(rev)
     }
 
-    /// Convenience standalone restore (`prepare_restore` + `publish_restore`).
+    /// Convenience standalone restore ([`Self::prepare_restore`] + [`Self::publish_restore`]).
+    ///
+    /// # Errors
+    ///
+    /// Forwards any validation error from [`Self::prepare_restore`] without mutating live state.
     pub fn restore(&mut self, slot: &GridSnapshot<'_>) -> Result<(), SpatialError> {
         let prepared = self.prepare_restore(slot)?;
         self.publish_restore(prepared);
@@ -1772,6 +1789,12 @@ impl<'s> ChunkedGridField<'s> {
     }
 
     /// Capture logical state + Tile-CoW page handles into `slot` without copying cold pixels.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpatialError::InvalidField`] if `slot` belongs to a different grid pool, or
+    /// [`SpatialError::CapacityExceeded`] if `slot` buffers are undersized or tile refcounts
+    /// reach `u32` limits.
     pub fn capture(&mut self, slot: &mut GridSnapshot<'_>) -> Result<(), SpatialError> {
         if slot.valid && slot.owner_pool_id != Some(self.pool_id) {
             return Err(SpatialError::InvalidField);
@@ -1824,6 +1847,10 @@ impl<'s> ChunkedGridField<'s> {
     }
 
     /// Capture Tile-CoW page handles AND eagerly compute the canonical BLAKE3 digest.
+    ///
+    /// # Errors
+    ///
+    /// Forwards any error from [`Self::capture`].
     pub fn capture_with_digest(&mut self, slot: &mut GridSnapshot<'_>) -> Result<(), SpatialError> {
         self.capture(slot)?;
         slot.canonical_digest = Some(self.canonical_digest());
@@ -1831,6 +1858,12 @@ impl<'s> ChunkedGridField<'s> {
     }
 
     /// Validate phase of joint atomic restore (ADR-0007).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpatialError::InvalidField`] if `slot` is invalid, belongs to another grid pool,
+    /// fails internal invariant checks, or fails its canonical BLAKE3 digest check (when captured
+    /// via [`Self::capture_with_digest`]).
     pub fn prepare_restore<'a, 'snap>(
         &self,
         slot: &'a GridSnapshot<'snap>,
@@ -1878,7 +1911,12 @@ impl<'s> ChunkedGridField<'s> {
         })
     }
 
-    /// Publish the validated snapshot. Panics if prepared for another instance or stale epoch.
+    /// Publish the validated snapshot.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `prepared` was created for a different [`ChunkedGridField`] instance or a stale
+    /// commit epoch.
     pub fn publish_restore(&mut self, prepared: PreparedGridRestore<'_, '_>) {
         assert_eq!(
             prepared.pool_id, self.pool_id,
@@ -1925,6 +1963,10 @@ impl<'s> ChunkedGridField<'s> {
     }
 
     /// Checked release of Tile-CoW page references owned by `slot`, rejecting foreign snapshots.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpatialError::InvalidField`] if `slot` belongs to a different grid pool.
     pub fn try_recycle(&mut self, slot: &mut GridSnapshot<'_>) -> Result<(), SpatialError> {
         if !slot.valid {
             return Ok(());

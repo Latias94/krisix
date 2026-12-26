@@ -272,6 +272,13 @@ impl CrowdConfigBuilder {
         out
     }
     /// Flatten in declaration order and bind through the runtime validator.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CookError::CapacityExceeded`] if table indices overflow,
+    /// [`CookError::InvalidHandle`] if any archetype or action handle was invalid,
+    /// [`CookError::DuplicateBinding`] if an action was bound twice to the same archetype, or
+    /// [`CookError::Crowd`] if runtime validation fails.
     pub fn build(self) -> Result<BuiltCrowdConfig, CookError> {
         if self.overflowed {
             return Err(CookError::CapacityExceeded);

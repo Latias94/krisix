@@ -1157,7 +1157,10 @@ impl<'s> FlowField<'s> {
     }
 
     /// Publish a validated decision, returning whether the front changed.
-    /// Panics before mutation for stale or foreign tokens.
+    ///
+    /// # Panics
+    ///
+    /// Panics before mutation if `prepared` belongs to another [`FlowField`] instance or is stale.
     pub fn publish_commit(&mut self, prepared: PreparedFlowCommit) -> bool {
         self.assert_current(prepared.pool_id, prepared.pool_epoch);
         if prepared.will_publish {
@@ -1173,19 +1176,28 @@ impl<'s> FlowField<'s> {
         prepared.will_publish
     }
 
-    /// Single-runtime F+1 commit convenience (`prepare_commit` then `publish_commit`).
+    /// Single-runtime F+1 commit convenience ([`Self::prepare_commit`] then [`Self::publish_commit`]).
     ///
-    /// For multi-subsystem atomic commits, call [Self::prepare_commit] on every participant before
+    /// For multi-subsystem atomic commits, call [`Self::prepare_commit`] on every participant before
     /// publishing any of them.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpatialError::RevisionOverflow`] if advancing [`FieldRevision`] would overflow `u64`.
     pub fn commit(&mut self, tick: Tick) -> Result<bool, SpatialError> {
         let prepared = self.prepare_commit(tick)?;
         Ok(self.publish_commit(prepared))
     }
 
-    /// Single-runtime snapshot restore convenience (`prepare_restore` then `publish_restore`).
+    /// Single-runtime snapshot restore convenience ([`Self::prepare_restore`] then
+    /// [`Self::publish_restore`]).
     ///
-    /// For multi-subsystem atomic rollback, call [Self::prepare_restore] on every participant
+    /// For multi-subsystem atomic rollback, call [`Self::prepare_restore`] on every participant
     /// before publishing any of them.
+    ///
+    /// # Errors
+    ///
+    /// Forwards any validation error from [`Self::prepare_restore`] without mutating live state.
     pub fn restore(&mut self, slot: &FlowFieldSnapshot<'_>) -> Result<(), SpatialError> {
         let prepared = self.prepare_restore(slot)?;
         self.publish_restore(prepared);
@@ -1244,8 +1256,14 @@ impl<'s> FlowField<'s> {
     }
 
     /// Retain both page tables and copy logical topology and continuation into a slot
-    /// without computing a full-field BLAKE3 digest (use [Self::capture_with_digest] for
+    /// without computing a full-field BLAKE3 digest (use [`Self::capture_with_digest`] for
     /// audited snapshots).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpatialError::InvalidField`] if `slot` has a mismatched config hash or belongs to
+    /// another [`FlowField`] pool, or [`SpatialError::CapacityExceeded`] if page refcounts reach
+    /// their limit.
     pub fn capture(&mut self, slot: &mut FlowFieldSnapshot<'_>) -> Result<(), SpatialError> {
         if slot.config_hash != self.config_hash || slot.owner.is_some_and(|id| id != self.pool_id) {
             return Err(InvalidField);
@@ -1264,6 +1282,10 @@ impl<'s> FlowField<'s> {
     }
 
     /// Retain both page tables AND eagerly compute the canonical BLAKE3 digest.
+    ///
+    /// # Errors
+    ///
+    /// Forwards any error from [`Self::capture`].
     pub fn capture_with_digest(
         &mut self,
         slot: &mut FlowFieldSnapshot<'_>,
@@ -1274,6 +1296,10 @@ impl<'s> FlowField<'s> {
     }
 
     /// Release both page tables. Releasing an empty slot is a no-op.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpatialError::InvalidField`] if `slot` belongs to another [`FlowField`] pool.
     pub fn try_recycle(&mut self, slot: &mut FlowFieldSnapshot<'_>) -> Result<(), SpatialError> {
         let Some(id) = slot.owner else {
             return Ok(());
@@ -1290,16 +1316,26 @@ impl<'s> FlowField<'s> {
         Ok(())
     }
 
-    /// Release a slot, panicking if it belongs to another field.
+    /// Release a slot, releasing retained Tile-CoW page references back to this field.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `slot` belongs to a different [`FlowField`] instance.
     pub fn recycle(&mut self, slot: &mut FlowFieldSnapshot<'_>) {
         self.try_recycle(slot).expect("foreign flow snapshot");
     }
 
     /// Validate a live snapshot and bind publication to the current pool epoch.
     ///
-    /// Local snapshots created via [Self::capture] are verified in `O(tiles)` via pool ownership,
+    /// Local snapshots created via [`Self::capture`] are verified in `O(tiles)` via pool ownership,
     /// config hash, refcount bounds, and metadata invariants. Snapshots captured via
-    /// [Self::capture_with_digest] additionally run full edge-graph and BLAKE3 verification.
+    /// [`Self::capture_with_digest`] additionally run full edge-graph and BLAKE3 verification.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpatialError::InvalidField`] if `slot` is invalid, belongs to another pool, has a
+    /// mismatched config hash, or fails invariant / digest verification; or
+    /// [`SpatialError::CapacityExceeded`] if page refcounts cannot be retained safely.
     pub fn prepare_restore<'a, 'snap>(
         &self,
         slot: &'a FlowFieldSnapshot<'snap>,
@@ -1334,7 +1370,10 @@ impl<'s> FlowField<'s> {
     }
 
     /// Restore immutable handles and rebuild the heap in logical cell order.
-    /// Panics before mutation for stale or foreign tokens.
+    ///
+    /// # Panics
+    ///
+    /// Panics before mutation if `prepared` belongs to another [`FlowField`] instance or is stale.
     pub fn publish_restore(&mut self, prepared: PreparedFlowRestore<'_, '_>) {
         self.assert_current(prepared.pool_id, prepared.pool_epoch);
         let src = &prepared.slot.state;

@@ -313,6 +313,11 @@ pub struct CrowdWorld<'s> {
 
 impl<'s> CrowdWorld<'s> {
     /// Initialize an empty world in caller buffers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CrowdError::InvalidConfig`] if `cfg` dimensions are invalid, or
+    /// [`CrowdError::CapacityExceeded`] if any caller slice in `b` is undersized.
     pub fn from_buffers(
         config: &'s CompiledCrowdConfig<'s>,
         cfg: CrowdWorldConfig,
@@ -396,6 +401,11 @@ impl<'s> CrowdWorld<'s> {
     }
 
     /// Reserve world storage once, borrowing immutable tables.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CrowdError::InvalidConfig`] if `cfg` dimensions are invalid, or
+    /// [`CrowdError::CapacityExceeded`] if index sizing overflows.
     #[cfg(feature = "alloc")]
     pub fn new_owned(
         config: &'s CompiledCrowdConfig<'s>,

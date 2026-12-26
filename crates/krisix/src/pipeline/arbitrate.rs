@@ -43,11 +43,18 @@ fn coalesce(rows: &mut [(LeaseKey, u32)]) -> usize {
 impl<'b, 's> Kernel<'b, 's> {
     /// Stages 3 & 4 (Prepare phase of the ADR-0007 joint publication barrier):
     /// validates all worker and external proposals, resolves per-agent channels and atomic
-    /// `ResourceMask`s, arbitrates global `QuotaPool` leases (crediting self-preempted leases),
-    /// and validates output capacities.
+    /// [`crate::intent::ResourceMask`]s, arbitrates global quota leases (crediting self-preempted
+    /// leases), and validates output capacities.
     ///
     /// Retryable on failure: uses an isolated `prepare_gen` so a failed `prepare_commit` (or
     /// sibling extension failure) never corrupts Stage 1 state or committed queues.
+    ///
+    /// # Errors
+    ///
+    /// - [`KrisixError::InvalidInput`]: `plan` is stale, any [`BatchOutput`] failed or belongs to
+    ///   another plan, or `batches` fail to partition `0..plan.work_count` with zero overlap/gaps.
+    /// - [`KrisixError::CapacityExceeded`]: merged proposals, quota leases, or committed events
+    ///   exceed preallocated kernel storage.
     pub fn prepare_commit(
         &mut self,
         plan: &TickPlan,

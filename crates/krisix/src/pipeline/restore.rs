@@ -55,7 +55,13 @@ fn validate_counts(
 }
 
 impl<'b, 's> Kernel<'b, 's> {
-    /// Capture complete authoritative state into a preallocated [KrisixSnapshot] without allocating.
+    /// Capture complete authoritative state into a preallocated [`KrisixSnapshot`] without
+    /// allocating.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KrisixError::CapacityExceeded`] if any slice inside `slot` is smaller than the
+    /// live agent, lease, queue, or event counts.
     pub fn capture_snapshot(&self, slot: &mut KrisixSnapshot<'_>) -> Result<(), KrisixError> {
         let num_ch = usize::from(self.brain.num_channels());
         let tr_stride = self.brain.transient_slots().len();
@@ -165,7 +171,13 @@ impl<'b, 's> Kernel<'b, 's> {
     /// Validate phase of atomic restore (ADR-0007).
     ///
     /// Any error leaves live state and pending queues 100% untouched. The returned token borrows
-    /// `slot` until [Kernel::publish_restore] consumes it, preventing mismatched-slot publication.
+    /// `slot` until [`Kernel::publish_restore`] consumes it, preventing mismatched-slot publication.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KrisixError::RestoreFailed`] if `slot` is invalid, mismatched with this kernel's
+    /// brain hash or [`KernelConfig`], violates internal invariants, or fails its canonical BLAKE3
+    /// digest check.
     pub fn prepare_restore<'a, 'snap>(
         &self,
         slot: &'a KrisixSnapshot<'snap>,
@@ -484,6 +496,11 @@ impl<'b, 's> Kernel<'b, 's> {
     /// Infallible publish phase of atomic restore (ADR-0007): installs the exact snapshot borrowed
     /// by `prepared` and deterministically rebuilds all derived indexes (`id_map`, `SleepBitset`,
     /// `active_lease_slots`, and deadline heaps).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `prepared` was created for a different [`Kernel`] instance or an incompatible
+    /// snapshot generation.
     pub fn publish_restore(&mut self, prepared: PreparedRestore<'_, '_>) {
         let slot = prepared.slot;
         assert!(slot.valid, "invalid KrisixSnapshot");
@@ -619,7 +636,13 @@ impl<'b, 's> Kernel<'b, 's> {
             .copy_from_slice(&slot.committed_events[..slot.committed_events_len]);
     }
 
-    /// Convenience single-participant restore (`prepare_restore` then `publish_restore`).
+    /// Convenience single-participant restore ([`Kernel::prepare_restore`] then
+    /// [`Kernel::publish_restore`]).
+    ///
+    /// # Errors
+    ///
+    /// Forwards [`KrisixError::RestoreFailed`] from [`Kernel::prepare_restore`] without mutating
+    /// committed state.
     pub fn restore_snapshot(&mut self, slot: &KrisixSnapshot<'_>) -> Result<(), KrisixError> {
         let prepared = self.prepare_restore(slot)?;
         self.publish_restore(prepared);

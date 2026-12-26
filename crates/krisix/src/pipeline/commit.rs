@@ -548,7 +548,13 @@ impl<'b, 's> Kernel<'b, 's> {
         }
     }
 
-    /// Convenience single-participant commit executing `prepare_commit` then `publish_commit`.
+    /// Convenience single-participant commit executing [`Kernel::prepare_commit`] then
+    /// [`Kernel::publish_commit`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KrisixError::InvalidInput`] if `digests` is `Some(_)` without matching
+    /// `plan_tick` digest recording, or forwards any error from [`Kernel::prepare_commit`].
     pub fn commit_tick<T: TraceSink + ?Sized>(
         &mut self,
         plan: &TickPlan,
@@ -563,7 +569,13 @@ impl<'b, 's> Kernel<'b, 's> {
         Ok(self.publish_commit(prepared, batches, trace, digests))
     }
 
-    /// Convenience serial tick (`plan_tick` -> single `run_batch` -> `commit_tick`).
+    /// Convenience serial tick ([`Kernel::plan_tick`] -> single [`Kernel::run_batch`] ->
+    /// [`Kernel::prepare_commit`] -> [`Kernel::publish_commit`]).
+    ///
+    /// # Errors
+    ///
+    /// Forwards any error from [`Kernel::plan_tick`], [`Kernel::run_batch`], or
+    /// [`Kernel::prepare_commit`] without mutating committed kernel state.
     #[allow(clippy::too_many_arguments)]
     pub fn tick_all<W: WorldView + ?Sized, T: TraceSink + ?Sized>(
         &mut self,
