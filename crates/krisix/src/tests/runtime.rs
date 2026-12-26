@@ -214,12 +214,13 @@ fn slot_pool_filters_entities_and_cooldown_forbids_retargeting() {
     let mut k = kernel(&brain, 1);
     let original = TargetKey::Slot(SlotId(2));
     let other = TargetKey::Slot(SlotId(1));
-    let world = World(&[
+    let candidates = [
         Candidate {
             target: TargetKey::Entity(1),
         },
         Candidate { target: original },
-    ]);
+    ];
+    let world = World(&candidates);
     tick(&mut k, 0, 1, &world);
     let exec = k.active_execution(AGENT, ChannelId(0)).unwrap();
     assert_eq!(exec.target, original);
@@ -229,7 +230,8 @@ fn slot_pool_filters_entities_and_cooldown_forbids_retargeting() {
         ..proposal(actions[0])
     })
     .unwrap();
-    tick(&mut k, 1, 1, &World(&[Candidate { target: other }]));
+    let other_candidates = [Candidate { target: other }];
+    tick(&mut k, 1, 1, &World(&other_candidates));
     assert_eq!(k.active_execution(AGENT, ChannelId(0)), Some(exec));
     assert_eq!(tick(&mut k, 2, 1, &world).quotas_renewed, 1);
 }

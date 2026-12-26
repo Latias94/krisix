@@ -910,6 +910,7 @@ fn worker_counts_and_reversed_submission_are_wire_identical() {
                 let mut batches: Vec<_> = (0..workers)
                     .map(|i| w.alloc_batch_output(plan.worker_range(i, workers).len()))
                     .collect();
+                #[cfg(not(target_arch = "wasm32"))]
                 std::thread::scope(|scope| {
                     let world = &w;
                     for (i, b) in batches.iter_mut().enumerate() {
@@ -927,6 +928,17 @@ fn worker_counts_and_reversed_submission_are_wire_identical() {
                         });
                     }
                 });
+                #[cfg(target_arch = "wasm32")]
+                for (i, b) in batches.iter_mut().enumerate() {
+                    w.run_batch(
+                        &plan,
+                        plan.worker_range(i, workers),
+                        &Inputs(t),
+                        SimdMode::Auto,
+                        b,
+                    )
+                    .unwrap();
+                }
                 if reverse {
                     batches.reverse();
                 }

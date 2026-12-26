@@ -290,6 +290,7 @@ fn worker_partitions_and_reversed_merge_are_bit_exact() {
             .map(|i| w.alloc_batch_output(plan.worker_range(i, count).len()))
             .collect();
         let world = &w;
+        #[cfg(not(target_arch = "wasm32"))]
         std::thread::scope(|scope| {
             for (i, out) in batches.iter_mut().enumerate() {
                 let range = plan.worker_range(i, count);
@@ -301,6 +302,13 @@ fn worker_partitions_and_reversed_merge_are_bit_exact() {
                 });
             }
         });
+        #[cfg(target_arch = "wasm32")]
+        for (i, out) in batches.iter_mut().enumerate() {
+            let range = plan.worker_range(i, count);
+            world
+                .run_batch(&plan, range, &Full, SimdMode::Auto, out)
+                .unwrap();
+        }
         batches.reverse();
         let token = w.prepare_commit(&plan, &batches).unwrap();
         assert_eq!(token.changed_count(), 4112);

@@ -842,7 +842,7 @@ fn extra_check_htn_rejection_cancellation_rewind() -> (bool, String) {
         assert_eq!(p.current_step().map(|s| (s.action, s.target)), next);
         assert_eq!(p.active_plan_remaining().len(), MISSION.len() - count);
         assert!(p.active_step_key().is_none());
-        let mut fresh = HtnPlanner::new_owned(&dom, lim, agent).unwrap();
+        let mut fresh = HtnPlanner::new_owned(dom, lim, agent).unwrap();
         fresh.set_fact(f_step.0, facts[0]).unwrap();
         fresh.set_fact(f_ready.0, facts[1]).unwrap();
         assert_eq!(
@@ -855,7 +855,7 @@ fn extra_check_htn_rejection_cancellation_rewind() -> (bool, String) {
         );
         assert_eq!(fresh.current_step(), p.current_step());
     };
-    let mut p = HtnPlanner::new_owned(&dom, lim, agent).unwrap();
+    let mut p = HtnPlanner::new_owned(dom, lim, agent).unwrap();
     assert_eq!(plan(&mut p), PlanOutcome::Ready);
     let mut snap = p.alloc_snapshot();
     let mut core_snap = k.alloc_snapshot().unwrap();

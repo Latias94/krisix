@@ -355,7 +355,7 @@ mod soak {
                 .unwrap();
         }
         let eqs = EqsPool::new_owned(8, 2).unwrap();
-        let htn = HtnPlanner::new_owned(&h_dom, h_lim, AgentId(1)).unwrap();
+        let htn = HtnPlanner::new_owned(h_dom, h_lim, AgentId(1)).unwrap();
 
         let mut k_snap = k.alloc_snapshot().unwrap();
         let mut g_snap = grid.alloc_snapshot().unwrap();
