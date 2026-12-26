@@ -5,7 +5,7 @@
 //! `krisix-spatial` (`ChunkedGridField` masked 2.5D Neumann SIMD diffusion + refcounted Tile-CoW
 //! `GridSnapshot` rollback ring).
 
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use krisix::{
     prelude::*,
@@ -399,17 +399,16 @@ pub fn build_demo_brain() -> BuiltBrain {
     b.build().unwrap()
 }
 
-fn demo_assets() -> (&'static BuiltBrain, &'static DebugSymbolTable) {
-    static ASSETS: OnceLock<(&'static BuiltBrain, DebugSymbolTable)> = OnceLock::new();
-    let (built, symbols) = ASSETS.get_or_init(|| {
-        let leaked: &'static BuiltBrain = Box::leak(Box::new(build_demo_brain()));
-        let cooked = cook_brain(leaked, true).unwrap();
+fn demo_assets() -> &'static (Arc<CompiledBrain<'static>>, DebugSymbolTable) {
+    static ASSETS: OnceLock<(Arc<CompiledBrain<'static>>, DebugSymbolTable)> = OnceLock::new();
+    ASSETS.get_or_init(|| {
+        let built = build_demo_brain();
+        let cooked = cook_brain(&built, true).unwrap();
         let symbols = extract_debug_symbols(&cooked.0, &WireLimits::default())
             .unwrap()
             .unwrap();
-        (leaked, symbols)
-    });
-    (*built, symbols)
+        (Arc::new(built.brain), symbols)
+    })
 }
 
 fn build_demo_grid() -> ChunkedGridField<'static> {
@@ -601,10 +600,10 @@ impl SquadSession {
     /// Initialize a fresh 12-unit causal tactical squad session at tick 0.
     pub fn new() -> Self {
         let _guard = DeterministicFpGuard::enter();
-        let (built, _) = demo_assets();
-        let mut kernel = Kernel::new_owned(
-            &built.brain,
-            KernelConfig::for_brain(&built.brain, SQUAD_AGENT_COUNT, 32),
+        let (brain, _) = demo_assets();
+        let mut kernel = Kernel::new_shared(
+            Arc::clone(brain),
+            KernelConfig::for_brain(brain, SQUAD_AGENT_COUNT, 32),
         )
         .unwrap();
         for id in 1..=(SQUAD_AGENT_COUNT as u64) {
@@ -1159,10 +1158,10 @@ pub fn run_sandbox_scenario_with_mode(
     }
 
     let _guard = DeterministicFpGuard::enter();
-    let (built, symbols) = demo_assets();
-    let mut k = Kernel::new_owned(
-        &built.brain,
-        KernelConfig::for_brain(&built.brain, agent_count, 64),
+    let (brain, symbols) = demo_assets();
+    let mut k = Kernel::new_shared(
+        Arc::clone(brain),
+        KernelConfig::for_brain(brain, agent_count, 64),
     )
     .unwrap();
     for id in 1..=(agent_count as u64) {

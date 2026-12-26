@@ -805,10 +805,30 @@ pub struct PreparedHtnRestore<'a, 'snap> {
     slot: &'a HtnSnapshot<'snap>,
 }
 
+#[derive(Debug)]
+enum DomainRef<'d> {
+    Borrowed(&'d CompiledDomain<'d>),
+    #[cfg(feature = "alloc")]
+    Shared(alloc::sync::Arc<CompiledDomain<'static>>),
+}
+
+impl<'d> core::ops::Deref for DomainRef<'d> {
+    type Target = CompiledDomain<'d>;
+
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Borrowed(domain) => domain,
+            #[cfg(feature = "alloc")]
+            Self::Shared(domain) => domain,
+        }
+    }
+}
+
 /// Bounded total-order HTN planner for one agent bound to a [CompiledDomain].
 #[derive(Debug)]
 pub struct HtnPlanner<'d, 's> {
-    domain: &'d CompiledDomain<'d>,
+    domain: DomainRef<'d>,
     limits: PlannerLimits,
     req: PlannerRequirements,
     agent: AgentId,
@@ -878,7 +898,15 @@ impl<'d> HtnPlanner<'d, 'static> {
         limits: PlannerLimits,
         agent: AgentId,
     ) -> Result<Self, HtnError> {
-        let req = PlannerRequirements::compute(domain, limits)?;
+        Self::new_with_domain(DomainRef::Borrowed(domain), limits, agent)
+    }
+
+    fn new_with_domain(
+        domain: DomainRef<'d>,
+        limits: PlannerLimits,
+        agent: AgentId,
+    ) -> Result<Self, HtnError> {
+        let req = PlannerRequirements::compute(&domain, limits)?;
         let mut committed_facts = MutBuf::owned_filled(req.facts, FactValue::default());
         let mut shadow_facts = MutBuf::owned_filled(req.facts, FactValue::default());
         for (i, f) in domain.facts().iter().enumerate() {
@@ -941,7 +969,22 @@ impl<'d> HtnPlanner<'d, 'static> {
 
     /// Allocate a matching reusable [HtnSnapshot].
     pub fn alloc_snapshot(&self) -> HtnSnapshot<'static> {
-        HtnSnapshot::with_requirements(self.domain, self.limits, self.req)
+        HtnSnapshot::with_requirements(&self.domain, self.limits, self.req)
+    }
+}
+
+#[cfg(feature = "alloc")]
+impl HtnPlanner<'static, 'static> {
+    /// Preallocate a `'static` [HtnPlanner] backed by a shared `Arc<CompiledDomain<'static>>`.
+    ///
+    /// Ideal for per-agent ECS `Component`s and level-scoped containers that require `'static`
+    /// ownership without `Box::leak`.
+    pub fn new_shared(
+        domain: alloc::sync::Arc<CompiledDomain<'static>>,
+        limits: PlannerLimits,
+        agent: AgentId,
+    ) -> Result<Self, HtnError> {
+        Self::new_with_domain(DomainRef::Shared(domain), limits, agent)
     }
 }
 
@@ -1003,7 +1046,7 @@ impl<'d, 's> HtnPlanner<'d, 's> {
         apt.fill(StackTask::default());
 
         Ok(Self {
-            domain,
+            domain: DomainRef::Borrowed(domain),
             limits,
             req,
             agent,
@@ -1148,8 +1191,9 @@ impl<'d, 's> HtnPlanner<'d, 's> {
     }
 
     /// Borrow the bound [CompiledDomain].
-    pub const fn domain(&self) -> &'d CompiledDomain<'d> {
-        self.domain
+    #[inline]
+    pub fn domain(&self) -> &CompiledDomain<'_> {
+        &self.domain
     }
 
     /// Borrow the remaining unexecuted steps of the active plan (`&active_plan()[active_cursor()..]`).

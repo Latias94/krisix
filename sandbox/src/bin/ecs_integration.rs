@@ -11,7 +11,7 @@
 //!   `DebugSymbolTable` trace/intent hydration.
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, sync::Arc};
 
 use krisix::{
     prelude::*,
@@ -63,7 +63,29 @@ impl WorldView for GameEcsWorld {
             _ => 0.2,
         };
         let base = 0.4 + ((agent.0 + self.tick) % 3) as f32 * 0.05 + bonus;
-        NormalizedScore::try_new(if base > 1.0 { 1.0 } else { base })
+        Ok(NormalizedScore::clamp_finite(base))
+    }
+
+    fn read_input_batch(
+        &self,
+        agent: AgentId,
+        targets: &[TargetKey],
+        _input: InputKey,
+        out: &mut [f32],
+    ) -> Result<(), KrisixError> {
+        if out.len() < targets.len() {
+            return Err(KrisixError::CapacityExceeded);
+        }
+        let agent_base = 0.4 + ((agent.0 + self.tick) % 3) as f32 * 0.05;
+        for (dst, &target) in out[..targets.len()].iter_mut().zip(targets.iter()) {
+            let bonus = match target {
+                TargetKey::Slot(SlotId(s)) => (s as f32) * 0.15,
+                _ => 0.2,
+            };
+            let raw = agent_base + bonus;
+            *dst = if raw > 1.0 { 1.0 } else { raw };
+        }
+        Ok(())
     }
 
     fn gather_candidates(&self, _agent: AgentId, _action: ActionId) -> CandidateBatch<'_> {
@@ -131,6 +153,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     b.add_input_name(InputKey(0), "cover_score");
     b.add_input_name(InputKey(1), "radio_urgency");
     b.add_input_name(InputKey(2), "steering_drive");
+    b.optimize_scope_action_order();
     let built_core = b.build()?;
 
     let mut hb = HtnDomainBuilder::new();
@@ -181,9 +204,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &limits,
         DecodeOptions::new().with_spatial(FieldLayoutSkew(256), 32),
     )?;
-    let brain = decoded.brain;
+    let brain = Arc::new(decoded.brain);
     let local_grid_cfg = decoded.spatial_grid.expect("grid config present");
-    let htn_dom = decoded.htn_domain.expect("htn domain present");
+    let htn_dom = Arc::new(decoded.htn_domain.expect("htn domain present"));
     let symbols = decoded.symbols.expect("debug symbols present");
 
     // 3. Construct host ECS world with single-component `KrisixAgent`s.
@@ -211,10 +234,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         tick: 0,
     };
 
-    let mut kernel = Kernel::new_owned(&brain, KernelConfig::for_brain(&brain, 8, 16))?;
+    let mut kernel: Kernel<'static, 'static> =
+        Kernel::new_shared(Arc::clone(&brain), KernelConfig::for_brain(&brain, 8, 16))?;
     for a in &ecs.agents {
         kernel.spawn_agent(a.id, a.phase)?;
     }
+    // Dynamic AI LOD example: keep far-away Agent(3) at cadence 2 without despawning it.
+    kernel.set_agent_cadence(AgentId(3), 2)?;
+    assert_eq!(kernel.agent_cadence_period(AgentId(3)), Some(2));
+    kernel.set_agent_cadence(AgentId(3), 1)?;
     let mut grid = ChunkedGridField::new_owned(local_grid_cfg)?;
     grid.splat_stamp(
         0,
@@ -259,7 +287,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         max_plan_steps: 4,
         max_undo_entries: 8,
     };
-    let mut htn = HtnPlanner::new_owned(&htn_dom, h_lim, AgentId(1))?;
+    let mut htn: HtnPlanner<'static, 'static> =
+        HtnPlanner::new_shared(Arc::clone(&htn_dom), h_lim, AgentId(1))?;
     htn.begin_plan(TaskId(0), Tick(0), TickDelta(5), false)?;
 
     let mut batch = kernel.alloc_batch_output(true);
@@ -299,14 +328,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut proposed_step = None;
         if let Some(step) = htn.current_step()
             && !htn.is_active_step_in_flight()
-            && let Some(prop) = htn.propose_current_step(
-                &brain.actions()[usize::from(step.action.0)],
-                UtilityValue::ONE,
-                false,
-            )?
+            && let Some(action_def) = brain.action(step.action)
+            && let Some(prop) = htn.propose_current_step(action_def, UtilityValue::ONE, false)?
         {
             kernel.push_external_proposal(prop)?;
             proposed_step = Some(step);
+        }
+
+        // Settle the in-flight HTN step once it has run for one tick.
+        if t == 3
+            && let Some(active_key) = htn.active_step_key()
+        {
+            kernel.push_feedback(ActionFeedback {
+                key: active_key,
+                status: TaskStatus::Success,
+            })?;
         }
 
         let plan = kernel.plan_tick(&ecs, Tick(t), 8, &mut trace, None)?;
@@ -320,10 +356,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             &mut batch,
         )?;
 
-        // Joint Stage 5 atomic barrier: inspect `prepared_verdict` BEFORE publishing Core!
+        // Joint Stage 5 atomic barrier: inspect `prepared_verdict` & `prepared_exit` BEFORE publish!
         let pk = kernel.prepare_commit(&plan, core::slice::from_ref(&batch))?;
         let htn_outcome = if let Some(step) = proposed_step {
-            let action = &brain.actions()[usize::from(step.action.0)];
+            let action = brain.action(step.action).ok_or("unknown action")?;
             match kernel.prepared_verdict(&pk, htn.agent(), action.channel)? {
                 Some(v) if v.accepted && v.action == step.action && v.target == step.target => {
                     StepCommitOutcome::AcceptedInFlight(
@@ -331,6 +367,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     )
                 }
                 _ => StepCommitOutcome::Rejected,
+            }
+        } else if let Some(active_key) = htn.active_step_key() {
+            match kernel.prepared_exit(&pk, active_key)? {
+                Some(ExitReason::Success) => StepCommitOutcome::StepCompleted(active_key),
+                Some(ExitReason::Failure | ExitReason::Invalidated | ExitReason::Preempted) => {
+                    StepCommitOutcome::Cancelled(active_key)
+                }
+                None => StepCommitOutcome::None,
             }
         } else {
             StepCommitOutcome::None
@@ -342,8 +386,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         // Reconcile the current state even when no new Enter edge was emitted.
         for slot in kernel.committed_slots() {
-            if brain.actions()[usize::from(slot.action.0)].delivery
-                == ActionDeliveryPolicy::Continuous
+            if brain
+                .action(slot.action)
+                .is_some_and(|a| a.delivery == ActionDeliveryPolicy::Continuous)
             {
                 let agent = ecs
                     .agents
@@ -391,7 +436,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     assert_eq!(continuous_enters, 3);
     assert_eq!(continuous_updates, 12);
-    assert_eq!(dedup_ledger.len(), 2);
+    assert_eq!(
+        htn.committed_facts()[usize::from(f_moved.0.0)],
+        FactValue::Integer(1)
+    );
     assert_eq!(settled_effects, 3);
     assert!(deferred_queue.is_empty());
 

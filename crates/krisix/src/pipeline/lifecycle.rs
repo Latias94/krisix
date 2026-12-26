@@ -219,6 +219,26 @@ impl<'b, 's> Kernel<'b, 's> {
         Ok(())
     }
 
+    /// Update an agent's positive optional-cadence period dynamically (for AI LOD / significance).
+    ///
+    /// Preserves live executions, cooldowns, slots, and quota leases. Invalidates any uncommitted
+    /// [TickPlan] or [PreparedCommit], matching `set_agent_sleep`.
+    pub fn set_agent_cadence(
+        &mut self,
+        agent: AgentId,
+        cadence_period: u32,
+    ) -> Result<(), KrisixError> {
+        if cadence_period == 0 {
+            return Err(KrisixError::InvalidInput);
+        }
+        let Some(idx) = id_map_find(&self.id_map[..self.live_agents], agent) else {
+            return Err(KrisixError::InvalidInput);
+        };
+        self.agents[idx.0 as usize].cadence_period = cadence_period;
+        self.planned_tick = None;
+        Ok(())
+    }
+
     /// Validate whether `feedback` matches a currently live execution (ADR-0002, ADR-0006).
     pub fn validate_feedback(&self, feedback: ActionFeedback) -> Result<(), KrisixError> {
         let Some(exec) = self.active_execution(feedback.key.agent, feedback.key.channel) else {

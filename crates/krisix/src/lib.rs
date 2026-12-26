@@ -202,6 +202,7 @@ pub mod prelude {
             KrisixSnapshot, PreparedRestore, SnapshotBuffers, SnapshotContract,
             SnapshotRequirements, StageDigestEntry, StageId,
         },
+        state::ActiveExecution,
         tick::{Tick, TickDelta},
         wire::{
             EnvelopeView, KRISIXBN_MAGIC, KRISIXCP_MAGIC, KRISIXDL_MAGIC, SectionFlags,

@@ -551,6 +551,12 @@ impl<'a> CompiledBrain<'a> {
         &self.scopes
     }
 
+    /// Look up a bound scope by [ScopeId].
+    #[inline]
+    pub fn scope(&self, id: ScopeId) -> Option<&ScopeDef> {
+        self.scopes.get(usize::from(id.0))
+    }
+
     /// Bound scope-action table.
     pub fn scope_actions(&self) -> &[ActionId] {
         &self.scope_actions
@@ -559,6 +565,12 @@ impl<'a> CompiledBrain<'a> {
     /// Bound action table.
     pub fn actions(&self) -> &[ActionDef] {
         &self.actions
+    }
+
+    /// Look up a bound action by [ActionId].
+    #[inline]
+    pub fn action(&self, id: ActionId) -> Option<&ActionDef> {
+        self.actions.get(usize::from(id.0))
     }
 
     /// Bound consideration table.
@@ -594,6 +606,12 @@ impl<'a> CompiledBrain<'a> {
     /// Quota pool declarations.
     pub fn quota_pools(&self) -> &[QuotaPoolDef] {
         &self.quota_pools
+    }
+
+    /// Look up a bound quota pool by [PoolId].
+    #[inline]
+    pub fn quota_pool(&self, id: PoolId) -> Option<&QuotaPoolDef> {
+        self.quota_pools.get(usize::from(id.0))
     }
 
     /// Borrow a validated [BrainSpec] view of this brain.

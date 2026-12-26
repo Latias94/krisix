@@ -263,32 +263,16 @@ impl<'b, 's> Kernel<'b, 's> {
             self.mark_mandatory_agent(dense, stamp, &mut work_len);
             match inv.channel {
                 Some(ch) if ch.0 < self.brain.num_channels() => {
-                    let flat = self.channel_flat_index(dense, ch);
-                    if let Some(exec) = self.channels[flat] {
-                        let (_, _, exited) = self.effective_agent_scope_and_exit(dense, stamp, ch);
-                        if !exited {
-                            self.stage_channel_exit(dense, stamp, ch, ExitReason::Invalidated);
-                            if exec.lease_slot != NO_LEASE_SLOT {
-                                self.stage1_lease_released_gen[exec.lease_slot as usize] = stamp;
-                            }
-                        }
-                    }
+                    self.stage_active_channel_exit(dense, stamp, ch, ExitReason::Invalidated);
                 }
                 None => {
                     for c in 0..self.brain.num_channels() {
-                        let ch = ChannelId(c);
-                        let flat = self.channel_flat_index(dense, ch);
-                        if let Some(exec) = self.channels[flat] {
-                            let (_, _, exited) =
-                                self.effective_agent_scope_and_exit(dense, stamp, ch);
-                            if !exited {
-                                self.stage_channel_exit(dense, stamp, ch, ExitReason::Invalidated);
-                                if exec.lease_slot != NO_LEASE_SLOT {
-                                    self.stage1_lease_released_gen[exec.lease_slot as usize] =
-                                        stamp;
-                                }
-                            }
-                        }
+                        self.stage_active_channel_exit(
+                            dense,
+                            stamp,
+                            ChannelId(c),
+                            ExitReason::Invalidated,
+                        );
                     }
                 }
                 _ => {}
@@ -516,11 +500,74 @@ impl<'b, 's> Kernel<'b, 's> {
             #[inline(always)]
             fn call<S: Simd>(self, s: S) -> Self::Output {
                 let mut target_scratch = [TargetKey::None; 64];
-                let mut agent_y_cache = [0.0_f32; 16];
+                let mut agent_y_cache = [0.0_f32; AGENT_CACHE_LEN];
                 let kernel = self.kernel;
+                let brain = kernel.brain();
                 let plan = self.plan;
-                let num_ch = kernel.brain.num_channels();
-                let ac_stride = kernel.brain.actions().len();
+                let actions = brain.actions();
+                let ac_stride = actions.len();
+
+                #[derive(Clone, Copy)]
+                struct ScopeChannelCache {
+                    scope: ScopeId,
+                    valid: bool,
+                    ch_mask: u32,
+                    contiguous: bool,
+                    ranges: [(u32, u32); 32],
+                }
+
+                impl ScopeChannelCache {
+                    #[cold]
+                    #[inline(never)]
+                    fn refresh<'a>(
+                        &mut self,
+                        brain: &'a CompiledBrain<'_>,
+                        scope: ScopeId,
+                    ) -> Result<&'a [ActionId], KrisixError> {
+                        let scope_def = &brain.scopes()[usize::from(scope.0)];
+                        let scope_actions = scope_def
+                            .actions
+                            .slice(brain.scope_actions())
+                            .ok_or(KrisixError::InvalidBrain)?;
+                        let actions = brain.actions();
+                        let mut mask = 0u32;
+                        let mut contiguous = true;
+                        let mut prev_ch: Option<u8> = None;
+                        for (idx, &aid) in scope_actions.iter().enumerate() {
+                            let act = actions
+                                .get(usize::from(aid.0))
+                                .ok_or(KrisixError::InvalidBrain)?;
+                            let ch = act.channel.0;
+                            let bit = 1u32 << ch;
+                            let idx_u32 = idx as u32;
+                            if prev_ch == Some(ch) {
+                                self.ranges[usize::from(ch)].1 = idx_u32 + 1;
+                            } else if (mask & bit) != 0 {
+                                contiguous = false;
+                            } else {
+                                mask |= bit;
+                                self.ranges[usize::from(ch)] = (idx_u32, idx_u32 + 1);
+                            }
+                            prev_ch = Some(ch);
+                        }
+                        self.scope = scope;
+                        self.valid = true;
+                        self.ch_mask = mask;
+                        self.contiguous = contiguous;
+                        Ok(scope_actions)
+                    }
+                }
+
+                // Cache per-scope active channel bitmask and contiguous channel sub-ranges across
+                // agents so empty channels are skipped and grouped scopes avoid rescanning actions.
+                let mut cache = ScopeChannelCache {
+                    scope: ScopeId(0),
+                    valid: false,
+                    ch_mask: 0,
+                    contiguous: false,
+                    ranges: [(0, 0); 32],
+                };
+                let mut cached_scope_actions: &[ActionId] = &[];
 
                 for wi in self.work {
                     let dense = wi.agent_idx.0 as usize;
@@ -536,15 +583,16 @@ impl<'b, 's> Kernel<'b, 's> {
                         0
                     };
 
-                    let scope_def = &kernel.brain.scopes()[usize::from(eff_scope.0)];
-                    let scope_actions = scope_def
-                        .actions
-                        .slice(kernel.brain.scope_actions())
-                        .ok_or(KrisixError::InvalidBrain)?;
+                    if !cache.valid || cache.scope != eff_scope {
+                        cached_scope_actions = cache.refresh(brain, eff_scope)?;
+                    }
                     let agent_cooldowns =
                         &kernel.cooldowns[dense * ac_stride..(dense + 1) * ac_stride];
 
-                    for c in 0..num_ch {
+                    let mut ch_mask = cache.ch_mask;
+                    while ch_mask != 0 {
+                        let c = ch_mask.trailing_zeros() as u8;
+                        ch_mask &= ch_mask - 1;
                         let channel = ChannelId(c);
                         let flat = kernel.channel_flat_index(dense, channel);
                         let channel_exited = (exited_mask & (1u32 << c)) != 0;
@@ -581,10 +629,17 @@ impl<'b, 's> Kernel<'b, 's> {
                             !kernel.exited_with_cooldown(dense, exited_mask, aid)
                         };
 
+                        let ch_actions = if cache.contiguous {
+                            let (start, end) = cache.ranges[usize::from(c)];
+                            &cached_scope_actions[start as usize..end as usize]
+                        } else {
+                            cached_scope_actions
+                        };
+
                         let winner = score_channel_actions_with_simd::<PRUNED, _, _>(
                             s,
-                            kernel.brain,
-                            scope_actions,
+                            brain,
+                            ch_actions,
                             channel,
                             wi.agent_id,
                             is_ready,
@@ -596,7 +651,7 @@ impl<'b, 's> Kernel<'b, 's> {
                         )?;
 
                         if let Some(cand) = winner {
-                            let action_def = &kernel.brain.actions()[usize::from(cand.action.0)];
+                            let action_def = &actions[usize::from(cand.action.0)];
                             self.out.push_proposal(ActionProposal {
                                 agent: wi.agent_id,
                                 channel,
@@ -732,6 +787,25 @@ impl<'b, 's> Kernel<'b, 's> {
         }
     }
 
+    fn stage_active_channel_exit(
+        &mut self,
+        dense: usize,
+        stamp: u64,
+        ch: ChannelId,
+        reason: ExitReason,
+    ) {
+        let flat = self.channel_flat_index(dense, ch);
+        if let Some(exec) = self.channels[flat] {
+            let (_, _, exited) = self.effective_agent_scope_and_exit(dense, stamp, ch);
+            if !exited {
+                self.stage_channel_exit(dense, stamp, ch, reason);
+                if exec.lease_slot != NO_LEASE_SLOT {
+                    self.stage1_lease_released_gen[exec.lease_slot as usize] = stamp;
+                }
+            }
+        }
+    }
+
     fn stage_scope_entry(
         &mut self,
         dense: usize,
@@ -742,17 +816,7 @@ impl<'b, 's> Kernel<'b, 's> {
         let new_act = self.alloc_staged_activation_id()?;
         let num_ch = self.brain.num_channels();
         for c in 0..num_ch {
-            let ch = ChannelId(c);
-            let flat = self.channel_flat_index(dense, ch);
-            if let Some(exec) = self.channels[flat] {
-                let (_, _, already_exited) = self.effective_agent_scope_and_exit(dense, stamp, ch);
-                if !already_exited {
-                    self.stage_channel_exit(dense, stamp, ch, ExitReason::Invalidated);
-                    if exec.lease_slot != NO_LEASE_SLOT {
-                        self.stage1_lease_released_gen[exec.lease_slot as usize] = stamp;
-                    }
-                }
-            }
+            self.stage_active_channel_exit(dense, stamp, ChannelId(c), ExitReason::Invalidated);
         }
         let ov = self.ensure_override(dense, stamp);
         ov.scope_changed = true;
@@ -809,7 +873,7 @@ impl<'b, 's> Kernel<'b, 's> {
             world,
         };
         if let Some((tr_idx, tr)) = select_best_transition(
-            self.brain,
+            &self.brain,
             eff_scope,
             &ctx,
             TransitionFilter::CompletionOnly,
@@ -859,7 +923,7 @@ impl<'b, 's> Kernel<'b, 's> {
                 staged_transitions_head: head,
                 world,
             };
-            let Some((tr_idx, tr)) = select_best_transition(self.brain, eff_scope, &ctx, filter)?
+            let Some((tr_idx, tr)) = select_best_transition(&self.brain, eff_scope, &ctx, filter)?
             else {
                 return Ok(());
             };

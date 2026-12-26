@@ -439,12 +439,15 @@ impl BrainBuilder {
                 match (da, db) {
                     (Some(da), Some(db)) => {
                         let inc_ceil = |d: &ActionDraft| {
-                            let scaled = UtilityValue::try_new(
+                            if d.weight == UtilityValue::ZERO {
+                                return UtilityValue::ZERO;
+                            }
+                            let scaled = UtilityValue::saturate_nonnegative(
                                 d.weight.get() * d.hysteresis_multiplier.get(),
+                            );
+                            UtilityValue::saturate_nonnegative(
+                                scaled.get() + d.hysteresis_additive.get(),
                             )
-                            .unwrap_or(UtilityValue::MAX);
-                            UtilityValue::try_new(scaled.get() + d.hysteresis_additive.get())
-                                .unwrap_or(UtilityValue::MAX)
                         };
                         da.channel
                             .cmp(&db.channel)

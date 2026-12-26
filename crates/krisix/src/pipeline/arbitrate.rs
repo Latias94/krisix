@@ -15,6 +15,17 @@ struct FrozenOccupancy {
     leases: usize,
 }
 
+#[inline(always)]
+fn sort_small_by<T>(slice: &mut [T], mut cmp: impl FnMut(&T, &T) -> core::cmp::Ordering) {
+    if slice.len() == 2 {
+        if cmp(&slice[1], &slice[0]) == core::cmp::Ordering::Less {
+            slice.swap(0, 1);
+        }
+    } else if slice.len() > 2 && !slice.is_sorted_by(|a, b| cmp(a, b).is_le()) {
+        slice.sort_unstable_by(cmp);
+    }
+}
+
 fn coalesce(rows: &mut [(LeaseKey, u32)]) -> usize {
     rows.sort_unstable_by_key(|row| row.0);
     let mut len = 0;
@@ -139,22 +150,8 @@ impl<'b, 's> Kernel<'b, 's> {
         // sort only each agent's tiny slice instead of running a global `O(N log N)` sort.
         let proposals = &mut self.merged_proposals[..merged_len];
         if proposals.is_sorted_by_key(|p| p.agent) {
-            let mut start = 0usize;
-            while start < merged_len {
-                let agent = proposals[start].agent;
-                let mut end = start + 1;
-                while end < merged_len && proposals[end].agent == agent {
-                    end += 1;
-                }
-                let slice = &mut proposals[start..end];
-                if slice.len() == 2 {
-                    if slice[1].cmp_local(&slice[0]) == core::cmp::Ordering::Greater {
-                        slice.swap(0, 1);
-                    }
-                } else if slice.len() > 2 && !slice.is_sorted_by(|a, b| b.cmp_local(a).is_le()) {
-                    slice.sort_unstable_by(|a, b| b.cmp_local(a));
-                }
-                start = end;
+            for slice in proposals.chunk_by_mut(|a, b| a.agent == b.agent) {
+                sort_small_by(slice, |a, b| b.cmp_local(a));
             }
         } else {
             proposals.sort_unstable_by(|a, b| a.agent.cmp(&b.agent).then_with(|| b.cmp_local(a)));
@@ -184,7 +181,11 @@ impl<'b, 's> Kernel<'b, 's> {
             cursor = end;
         }
         let stage3_digest = if plan.record_digests {
-            Self::hash_local_winners(tick, &self.local_winners[..merged_len])
+            Self::hash_local_winners(
+                tick,
+                &self.merged_proposals[..merged_len],
+                &self.local_winners[..merged_len],
+            )
         } else {
             [0; 32]
         };
@@ -239,49 +240,42 @@ impl<'b, 's> Kernel<'b, 's> {
         // Sort winners in canonical commit order now so we can compute exact per-agent union of
         // preempted channels without double counting and prepare Stage 4 digest deterministically.
         // Because `merged_proposals` is sorted by `agent ASC` and compaction preserves order,
-        // `local_winners[..winners_len]` is already grouped by `agent ASC`: sort per-agent slices only.
-        let winners_slice = &mut self.local_winners[..winners_len];
-        debug_assert!(winners_slice.is_sorted_by_key(|w| w.proposal.agent));
-        let order = |a: &LocalWinner, b: &LocalWinner| {
-            (a.proposal.channel, !a.accepted())
-                .cmp(&(b.proposal.channel, !b.accepted()))
-                .then_with(|| b.proposal.cmp_local(&a.proposal))
-        };
-        let mut w_start = 0usize;
-        while w_start < winners_len {
-            let agent = winners_slice[w_start].proposal.agent;
-            let mut w_end = w_start + 1;
-            while w_end < winners_len && winners_slice[w_end].proposal.agent == agent {
-                w_end += 1;
+        // `local_winners[..winners_len]` is already grouped by `agent_idx`: sort per-agent slices only.
+        {
+            let proposals = &self.merged_proposals[..merged_len];
+            let winners_slice = &mut self.local_winners[..winners_len];
+            debug_assert!(
+                winners_slice.is_sorted_by_key(|w| proposals[w.proposal_index as usize].agent)
+            );
+            let order = |a: &LocalWinner, b: &LocalWinner| {
+                let pa = &proposals[a.proposal_index as usize];
+                let pb = &proposals[b.proposal_index as usize];
+                (pa.channel, !a.accepted())
+                    .cmp(&(pb.channel, !b.accepted()))
+                    .then_with(|| pb.cmp_local(pa))
+            };
+            for slice in winners_slice.chunk_by_mut(|a, b| a.agent_idx == b.agent_idx) {
+                sort_small_by(slice, order);
             }
-            let slice = &mut winners_slice[w_start..w_end];
-            if slice.len() == 2 {
-                if order(&slice[1], &slice[0]) == core::cmp::Ordering::Less {
-                    slice.swap(0, 1);
-                }
-            } else if slice.len() > 2 && !slice.is_sorted_by(|a, b| order(a, b).is_le()) {
-                slice.sort_unstable_by(order);
-            }
-            w_start = w_end;
         }
         let mut next_exec_id = self.next_execution_id;
         let mut wi = 0usize;
         while wi < winners_len {
-            let agent = self.local_winners[wi].proposal.agent;
-            let dense = self.local_winners[wi].agent_idx.0 as usize;
+            let agent_idx = self.local_winners[wi].agent_idx;
+            let dense = agent_idx.0 as usize;
             let mut agent_preempt_union = 0u32;
-            while wi < winners_len && self.local_winners[wi].proposal.agent == agent {
+            while wi < winners_len && self.local_winners[wi].agent_idx == agent_idx {
                 let w = &mut self.local_winners[wi];
+                let prop = self.merged_proposals[w.proposal_index as usize];
                 if !w.accepted() {
-                    w.assigned_feedback_key = None;
+                    w.assigned_execution = ExecutionId(0);
                 } else if w.is_same_pair_renewal {
                     let flat = dense * usize::from(self.brain.num_channels())
-                        + usize::from(w.proposal.channel.0);
+                        + usize::from(prop.channel.0);
                     let incumbent = self.channels[flat].ok_or(KrisixError::InvalidInput)?;
-                    w.assigned_feedback_key =
-                        Some(incumbent.feedback_key(agent, w.proposal.channel));
+                    w.assigned_execution = incumbent.execution_id;
                 } else {
-                    let action = &self.brain.actions()[usize::from(w.proposal.action.0)];
+                    let action = &self.brain.actions()[usize::from(prop.action.0)];
                     if tick.checked_add(action.min_commit_ticks).is_none() {
                         return Err(KrisixError::InvalidInput);
                     }
@@ -290,22 +284,11 @@ impl<'b, 's> Kernel<'b, 's> {
                     {
                         return Err(KrisixError::InvalidInput);
                     }
-                    let ov = &self.staged_overrides[dense];
-                    let eff_act = if ov.stamp == stamp && ov.scope_changed {
-                        ov.new_activation
-                    } else {
-                        self.agents[dense].activation_id
-                    };
                     let exec_id = ExecutionId(next_exec_id);
                     next_exec_id = next_exec_id
                         .checked_add(1)
                         .ok_or(KrisixError::CapacityExceeded)?;
-                    w.assigned_feedback_key = Some(FeedbackKey {
-                        agent,
-                        activation: eff_act,
-                        channel: w.proposal.channel,
-                        execution: exec_id,
-                    });
+                    w.assigned_execution = exec_id;
                     agent_preempt_union |= w.preempted_mask;
                     new_exec_count += 1;
                     expected_events += 1;
@@ -322,7 +305,11 @@ impl<'b, 's> Kernel<'b, 's> {
         }
 
         let stage4_digest = if plan.record_digests {
-            Self::hash_stage4_verdicts(tick, &self.local_winners[..winners_len])
+            Self::hash_stage4_verdicts(
+                tick,
+                &self.merged_proposals[..merged_len],
+                &self.local_winners[..winners_len],
+            )
         } else {
             [0u8; 32]
         };
@@ -451,15 +438,15 @@ impl<'b, 's> Kernel<'b, 's> {
                 Decision::Accepted
             };
             self.local_winners[i] = LocalWinner {
-                proposal: p,
-                agent_idx: idx,
-                preempted_mask: mask,
-                decision,
-                is_same_pair_renewal: renewal.is_some(),
-                assigned_lease_slot: renewal.map_or(NO_LEASE_SLOT, |e| e.lease_slot),
+                assigned_execution: ExecutionId(0),
                 assigned_lease_id: renewal.map_or(0, |e| e.lease_id),
                 assigned_lease_expires: Tick(0),
-                assigned_feedback_key: None,
+                proposal_index: i as u32,
+                agent_idx: idx,
+                preempted_mask: mask,
+                assigned_lease_slot: renewal.map_or(NO_LEASE_SLOT, |e| e.lease_slot),
+                is_same_pair_renewal: renewal.is_some(),
+                decision,
             };
         }
     }
@@ -594,7 +581,7 @@ impl<'b, 's> Kernel<'b, 's> {
             if matches!(w.decision, Decision::Blocked | Decision::Denied) {
                 continue;
             }
-            let p = w.proposal;
+            let p = self.merged_proposals[w.proposal_index as usize];
             let Some(pool) = p.quota_pool else {
                 continue;
             };
@@ -668,10 +655,12 @@ impl<'b, 's> Kernel<'b, 's> {
                 let w = self.local_winners[i];
                 if w.accepted() && w.preempted_mask != 0 {
                     let dense = w.agent_idx.0 as usize;
-                    for c in 0..num_ch {
-                        if (w.preempted_mask & (1u32 << c)) != 0
-                            && let Some(exec) =
-                                self.channels[dense * usize::from(num_ch) + usize::from(c)]
+                    let mut mask = w.preempted_mask;
+                    while mask != 0 {
+                        let c = mask.trailing_zeros() as u8;
+                        mask &= mask - 1;
+                        if let Some(exec) =
+                            self.channels[dense * usize::from(num_ch) + usize::from(c)]
                             && exec.lease_slot != NO_LEASE_SLOT
                             && self.leases[exec.lease_slot as usize].active
                             && self.leases[exec.lease_slot as usize].lease_id == exec.lease_id
@@ -732,25 +721,24 @@ impl<'b, 's> Kernel<'b, 's> {
                 let mut self_freed_slots = [NO_LEASE_SLOT; 32];
                 let mut self_freed_len = 0usize;
                 let mut self_freed_same_key = 0u32;
-                if w_preempted != 0 {
-                    for c in 0..num_ch {
-                        if (w_preempted & (1u32 << c)) != 0
-                            && let Some(exec) =
-                                self.channels[dense * usize::from(num_ch) + usize::from(c)]
-                            && exec.lease_slot != NO_LEASE_SLOT
+                let mut mask = w_preempted;
+                while mask != 0 {
+                    let c = mask.trailing_zeros() as u8;
+                    mask &= mask - 1;
+                    if let Some(exec) = self.channels[dense * usize::from(num_ch) + usize::from(c)]
+                        && exec.lease_slot != NO_LEASE_SLOT
+                    {
+                        let s = exec.lease_slot as usize;
+                        let lease = self.leases[s];
+                        if lease.active
+                            && lease.lease_id == exec.lease_id
+                            && self.stage1_lease_released_gen[s] != stamp
+                            && (self.prepare_lease_released_gen[s] >> 1) != prep_gen
                         {
-                            let s = exec.lease_slot as usize;
-                            let lease = self.leases[s];
-                            if lease.active
-                                && lease.lease_id == exec.lease_id
-                                && self.stage1_lease_released_gen[s] != stamp
-                                && (self.prepare_lease_released_gen[s] >> 1) != prep_gen
-                            {
-                                self_freed_slots[self_freed_len] = exec.lease_slot;
-                                self_freed_len += 1;
-                                if lease.key == req.key {
-                                    self_freed_same_key += 1;
-                                }
+                            self_freed_slots[self_freed_len] = exec.lease_slot;
+                            self_freed_len += 1;
+                            if lease.key == req.key {
+                                self_freed_same_key += 1;
                             }
                         }
                     }

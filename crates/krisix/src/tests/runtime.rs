@@ -782,5 +782,255 @@ fn per_agent_arbitration_sort_matches_global_order_across_four_channels_and_reve
     assert_eq!(e_ext_ord, e_ext_rev);
 }
 
+#[test]
+fn shared_arc_kernel_is_static_and_bit_exact_with_borrowed() {
+    extern crate alloc;
+    use alloc::sync::Arc;
+
+    let _guard = DeterministicFpGuard::enter();
+    let actions = [action(0, 0, 10, 0b01, None), action(1, 1, 5, 0b10, None)];
+    let scopes = [ScopeDef {
+        actions: IndexRange::new(0, 2),
+        ..ROOT[0]
+    }];
+    let brain = Arc::new(
+        CompiledBrain::bind_owned(crate::brain::OwnedBrainSpec {
+            num_channels: 2,
+            root_scope: ScopeId(0),
+            default_cadence_period: 1,
+            scopes: scopes.into(),
+            scope_actions: IDS[..2].into(),
+            actions: actions.into(),
+            considerations: [].into(),
+            lut_table: [].into(),
+            transitions: [].into(),
+            slot_writes: [].into(),
+            transient_slots: [].into(),
+            persistent_slots: [].into(),
+            quota_pools: [].into(),
+        })
+        .unwrap(),
+    );
+    let cfg = KernelConfig::for_brain(&brain, 4, 4);
+    let mut borrowed = Kernel::new_owned(&brain, cfg).unwrap();
+    let mut shared: Kernel<'static, 'static> = Kernel::new_shared(Arc::clone(&brain), cfg).unwrap();
+    assert_eq!(shared.brain().hash(), brain.hash());
+
+    borrowed.spawn_agent(AGENT, PhaseSlot(0)).unwrap();
+    shared.spawn_agent(AGENT, PhaseSlot(0)).unwrap();
+    tick(&mut borrowed, 0, 4, &EMPTY);
+    tick(&mut shared, 0, 4, &EMPTY);
+
+    assert_eq!(borrowed.canonical_digest(), shared.canonical_digest());
+    assert_eq!(borrowed.committed_slots(), shared.committed_slots());
+    assert_eq!(borrowed.committed_events(), shared.committed_events());
+
+    let mut snap = shared.alloc_snapshot().unwrap();
+    shared.capture_snapshot(&mut snap).unwrap();
+    assert_eq!(snap.canonical_digest(), borrowed.canonical_digest());
+}
+
+#[test]
+fn set_agent_cadence_updates_lod_and_preserves_state() {
+    let _guard = DeterministicFpGuard::enter();
+    let actions = [action(0, 0, 10, 0, None)];
+    let brain = CompiledBrain::bind(BrainSpec {
+        num_channels: 1,
+        actions: &actions,
+        scope_actions: &IDS[..1],
+        ..spec(&ROOT, &[])
+    })
+    .unwrap();
+    let mut k = kernel(&brain, 1);
+    assert_eq!(k.agent_cadence_period(AGENT), Some(1));
+    assert_eq!(k.agent_cadence_period(AgentId(99)), None);
+    assert_eq!(
+        k.set_agent_cadence(AGENT, 0),
+        Err(KrisixError::InvalidInput)
+    );
+    assert_eq!(
+        k.set_agent_cadence(AgentId(99), 4),
+        Err(KrisixError::InvalidInput)
+    );
+
+    // Run tick 0 to install an execution, then lower LOD to period 4.
+    tick(&mut k, 0, 4, &EMPTY);
+    let exec_before = k.active_execution(AGENT, ChannelId(0)).unwrap();
+    k.set_agent_cadence(AGENT, 4).unwrap();
+    assert_eq!(k.agent_cadence_period(AGENT), Some(4));
+    assert_eq!(k.active_execution(AGENT, ChannelId(0)), Some(exec_before));
+
+    // Tick 1..=3 do not match `phase_slot(0) % 4 == 0`; tick 4 evaluates again.
+    for t in 1..=3 {
+        let rep = tick(&mut k, t, 4, &EMPTY);
+        assert_eq!(
+            rep.optional_count, 0,
+            "tick {t} should skip cadence=4 agent"
+        );
+    }
+    let rep4 = tick(&mut k, 4, 4, &EMPTY);
+    assert_eq!(rep4.optional_count, 1);
+
+    // Promote back to period 1 and verify tick 5 evaluates immediately.
+    k.set_agent_cadence(AGENT, 1).unwrap();
+    assert_eq!(k.agent_cadence_period(AGENT), Some(1));
+    let rep5 = tick(&mut k, 5, 4, &EMPTY);
+    assert_eq!(rep5.optional_count, 1);
+}
+
+#[test]
+fn prepared_exit_reports_stage1_cross_channel_preemption_and_renewal() {
+    let _guard = DeterministicFpGuard::enter();
+    struct SelectiveWorld;
+    impl WorldView for SelectiveWorld {
+        fn read_input(
+            &self,
+            _: AgentId,
+            _: TargetKey,
+            input: InputKey,
+        ) -> Result<NormalizedScore, KrisixError> {
+            Ok(if input == InputKey(99) {
+                NormalizedScore::ZERO
+            } else {
+                NormalizedScore::ONE
+            })
+        }
+    }
+
+    let considerations = [crate::brain::ConsiderationDef {
+        source: InputSource::Agent(InputKey(99)),
+        domain_min: NormalizedScore::ZERO,
+        domain_max: NormalizedScore::ONE,
+        curve: ResponseCurve::identity(),
+    }];
+    let mut ch0_timed = action(0, 0, 10, 0b01, None);
+    ch0_timed.max_duration_ticks = Some(TickDelta(2));
+    let mut ch1_conflict = action(1, 1, 20, 0b01, None);
+    ch1_conflict.considerations = IndexRange::new(0, 1);
+    let ch1_low = action(2, 1, 5, 0b10, None);
+    let actions = [ch0_timed, ch1_conflict, ch1_low];
+    let scopes = [ScopeDef {
+        actions: IndexRange::new(0, 3),
+        ..ROOT[0]
+    }];
+    let scope_actions = [ActionId(0), ActionId(1), ActionId(2)];
+    let brain = CompiledBrain::bind(BrainSpec {
+        num_channels: 2,
+        actions: &actions,
+        considerations: &considerations,
+        scope_actions: &scope_actions,
+        ..spec(&scopes, &[])
+    })
+    .unwrap();
+
+    // 1. Start ch0_timed (mask 0b01, max_duration=2) and ch1_low (mask 0b10) on tick 0.
+    let mut k = kernel(&brain, 2);
+    let mut batch = k.alloc_batch_output(false);
+    let mut trace = NoopTrace;
+    k.tick_all(
+        &SelectiveWorld,
+        Tick(0),
+        4,
+        SimdMode::Auto,
+        ScoringMode::Pruned,
+        &mut batch,
+        &mut trace,
+        None,
+    )
+    .unwrap();
+    let key0 = k
+        .active_execution(AGENT, ChannelId(0))
+        .unwrap()
+        .feedback_key(AGENT, ChannelId(0));
+    let key1 = k
+        .active_execution(AGENT, ChannelId(1))
+        .unwrap()
+        .feedback_key(AGENT, ChannelId(1));
+
+    // 2. Tick 1: same-pair renewal -> `prepared_exit` returns `Ok(None)` for both live keys.
+    let plan1 = k
+        .plan_tick(&SelectiveWorld, Tick(1), 4, &mut trace, None)
+        .unwrap();
+    batch.clear(false);
+    k.run_batch(
+        &plan1,
+        0..plan1.work_count,
+        &SelectiveWorld,
+        SimdMode::Auto,
+        ScoringMode::Pruned,
+        &mut batch,
+    )
+    .unwrap();
+    let pk1 = k
+        .prepare_commit(&plan1, core::slice::from_ref(&batch))
+        .unwrap();
+    assert_eq!(k.prepared_exit(&pk1, key0).unwrap(), None);
+    assert_eq!(k.prepared_exit(&pk1, key1).unwrap(), None);
+
+    // 3. Cross-channel `ResourceMask` preemption: inject ch1_conflict (prio 20, mask 0b01) on ch1
+    //    which preempts BOTH ch0_timed (via mask 0b01) and ch1_low (same channel) BEFORE publish!
+    k.push_external_proposal(proposal(ch1_conflict)).unwrap();
+    let pk1_preempt = k
+        .prepare_commit(&plan1, core::slice::from_ref(&batch))
+        .unwrap();
+    assert_eq!(
+        k.prepared_exit(&pk1_preempt, key0).unwrap(),
+        Some(ExitReason::Preempted)
+    );
+    assert_eq!(
+        k.prepared_exit(&pk1_preempt, key1).unwrap(),
+        Some(ExitReason::Preempted)
+    );
+    // Stale prepared commit token is rejected.
+    assert_eq!(k.prepared_exit(&pk1, key0), Err(KrisixError::InvalidInput));
+    // Abandon the external proposal and publish the normal renewal on tick 1 instead.
+    k.clear_pending_external_proposals();
+    let pk1_clean = k
+        .prepare_commit(&plan1, core::slice::from_ref(&batch))
+        .unwrap();
+    let _ = k.publish_commit(pk1_clean, core::slice::from_ref(&batch), &mut trace, None);
+
+    // 4. Tick 2: `ch0_timed` hits Stage 1 `max_duration_ticks` timeout, and `key1` receives
+    //    Stage 0 `TaskStatus::Success` feedback — both observed via `prepared_exit` before publish!
+    k.push_feedback(ActionFeedback {
+        key: key1,
+        status: TaskStatus::Success,
+    })
+    .unwrap();
+    let plan2 = k
+        .plan_tick(&SelectiveWorld, Tick(2), 0, &mut trace, None)
+        .unwrap();
+    batch.clear(false);
+    k.run_batch(
+        &plan2,
+        0..plan2.work_count,
+        &SelectiveWorld,
+        SimdMode::Auto,
+        ScoringMode::Pruned,
+        &mut batch,
+    )
+    .unwrap();
+    let pk2 = k
+        .prepare_commit(&plan2, core::slice::from_ref(&batch))
+        .unwrap();
+    assert_eq!(
+        k.prepared_exit(&pk2, key0).unwrap(),
+        Some(ExitReason::Invalidated)
+    );
+    assert_eq!(
+        k.prepared_exit(&pk2, key1).unwrap(),
+        Some(ExitReason::Success)
+    );
+    let _ = k.publish_commit(pk2, core::slice::from_ref(&batch), &mut trace, None);
+    assert!(
+        k.committed_events()
+            .contains(&IntentEvent::Exit(key0, ExitReason::Invalidated))
+    );
+    assert!(
+        k.committed_events()
+            .contains(&IntentEvent::Exit(key1, ExitReason::Success))
+    );
+}
+
 mod delta;
 mod quota_scale;

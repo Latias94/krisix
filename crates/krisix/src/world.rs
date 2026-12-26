@@ -9,6 +9,7 @@ use crate::{
 };
 
 /// A potential target whose axes are read through [WorldView::read_input].
+#[repr(transparent)]
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct Candidate {
     /// Stable target identity.
@@ -92,8 +93,9 @@ pub trait WorldView {
     /// Read an optional spatial observation for a contiguous chunk of candidates into `out`.
     ///
     /// Implementations must populate `out[..targets.len()]` matching [Self::spatial_probe]
-    /// element-for-element regardless of `targets.len()`. The default implementation delegates
-    /// to [Self::spatial_probe].
+    /// element-for-element regardless of `targets.len()`, returning [KrisixError::CapacityExceeded]
+    /// if `out.len() < targets.len()`. The default implementation delegates to
+    /// [Self::spatial_probe].
     #[inline]
     fn spatial_probe_batch(
         &self,
@@ -101,7 +103,10 @@ pub trait WorldView {
         agent: AgentId,
         targets: &[TargetKey],
         out: &mut [ProbeResult],
-    ) {
+    ) -> Result<(), KrisixError> {
+        if out.len() < targets.len() {
+            return Err(KrisixError::CapacityExceeded);
+        }
         for (slot, &target) in out.iter_mut().zip(targets.iter()) {
             *slot = self.spatial_probe(SpatialProbe {
                 kind,
@@ -109,6 +114,7 @@ pub trait WorldView {
                 target,
             });
         }
+        Ok(())
     }
 }
 

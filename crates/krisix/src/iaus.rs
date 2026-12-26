@@ -345,6 +345,7 @@ pub(crate) fn conservative_prune_acc_threshold(
     }
 
     let mv = min_viable.get();
+    let min_normal_bits = f32::MIN_POSITIVE.to_bits();
     if !is_incumbent && aggregation == Aggregation::CompensatedProduct && consideration_count > 1 {
         // `g_real(a) = a*(2 - 1/n) - (1 - 1/n)*a^2 <= a*((2n - 1)/n)` for all `a in [0, 1]`.
         // Single-division fast path for non-incumbent `CompensatedProduct` in normal float range.
@@ -357,19 +358,13 @@ pub(crate) fn conservative_prune_acc_threshold(
             if !est.is_finite() || est <= 0.0 {
                 return 0.0;
             }
-            let min_normal_bits = f32::MIN_POSITIVE.to_bits();
             let bits = est.to_bits();
             if bits <= min_normal_bits.saturating_add(8) {
                 return 0.0;
             }
             let t = f32::from_bits(bits - 8);
-            let lhs_hi = next_up_f32(next_up_f32(next_up_f32(next_up_f32(t * denom))));
-            if lhs_hi < next_down_f32(rhs) {
-                return if t < f32::MIN_POSITIVE {
-                    0.0
-                } else {
-                    max_zero_f32(t)
-                };
+            if next_up_4_ulps(t * denom) < next_down_f32(rhs) {
+                return t;
             }
             return 0.0;
         }
@@ -400,7 +395,6 @@ pub(crate) fn conservative_prune_acc_threshold(
         if !est.is_finite() || est <= 0.0 {
             return 0.0;
         }
-        let min_normal_bits = f32::MIN_POSITIVE.to_bits();
         let bits = est.to_bits();
         if bits <= min_normal_bits.saturating_add(8) {
             return 0.0;
@@ -409,16 +403,9 @@ pub(crate) fn conservative_prune_acc_threshold(
         let mut t = f32::from_bits(bits - 8);
         let mut steps = 0u8;
         while t > 0.0 {
-            let lin_upper = min_f32(
-                1.0,
-                next_up_f32(next_up_f32(next_up_f32(next_up_f32(t * factor)))),
-            );
+            let lin_upper = min_f32(1.0, next_up_4_ulps(t * factor));
             if apply_weight_and_hysteresis(lin_upper, action, is_incumbent) < min_viable {
-                return if t < f32::MIN_POSITIVE {
-                    0.0
-                } else {
-                    max_zero_f32(t)
-                };
+                return t;
             }
             if steps >= 8 {
                 return 0.0;
@@ -449,6 +436,35 @@ pub(crate) fn conservative_prune_acc_threshold(
     }
 }
 
+#[inline(always)]
+fn next_up_4_ulps(x: f32) -> f32 {
+    next_up_f32(next_up_f32(next_up_f32(next_up_f32(x))))
+}
+
+#[inline(always)]
+fn apply_probe_result(
+    res: ProbeResult,
+    on_unavailable: UnavailableProbePolicy,
+    lane: usize,
+    raw_inputs: &mut [f32; MAX_SIMD_LANES],
+    probe_alive_mask: &mut u32,
+    viable_mask: &mut u32,
+) {
+    match res {
+        ProbeResult::Sample(score) => raw_inputs[lane] = score.get(),
+        ProbeResult::Unavailable => match on_unavailable {
+            UnavailableProbePolicy::RejectCandidate => {
+                let clear = !(1u32 << lane);
+                *probe_alive_mask &= clear;
+                *viable_mask &= clear;
+            }
+            UnavailableProbePolicy::Fallback(score) => {
+                raw_inputs[lane] = score.get();
+            }
+        },
+    }
+}
+
 /// Apply action weight and optional incumbent hysteresis in fixed non-FMA order.
 ///
 /// A zero base utility (consideration veto) remains zero even for an incumbent.
@@ -476,7 +492,7 @@ pub(crate) fn apply_weight_and_hysteresis(
     }
 }
 
-const AGENT_CACHE_LEN: usize = 16;
+pub(crate) const AGENT_CACHE_LEN: usize = 16;
 
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
@@ -665,44 +681,49 @@ fn score_action_targets_simd<const PRUNED: bool, S: Simd, W: WorldView + ?Sized>
                         let mut raw_inputs = [0.0_f32; MAX_SIMD_LANES];
                         if viable_mask == full_mask {
                             let mut probes = [ProbeResult::Unavailable; MAX_SIMD_LANES];
-                            world.spatial_probe_batch(kind, agent, chunk, &mut probes[..chunk_len]);
+                            if chunk_len == S::LANES {
+                                world.spatial_probe_batch(
+                                    kind,
+                                    agent,
+                                    &chunk[..S::LANES],
+                                    &mut probes[..S::LANES],
+                                )?;
+                            } else {
+                                world.spatial_probe_batch(
+                                    kind,
+                                    agent,
+                                    chunk,
+                                    &mut probes[..chunk_len],
+                                )?;
+                            }
                             for (lane, &res) in probes[..chunk_len].iter().enumerate() {
-                                match res {
-                                    ProbeResult::Sample(score) => raw_inputs[lane] = score.get(),
-                                    ProbeResult::Unavailable => match on_unavailable {
-                                        UnavailableProbePolicy::RejectCandidate => {
-                                            let clear = !(1u32 << lane);
-                                            probe_alive_mask &= clear;
-                                            viable_mask &= clear;
-                                        }
-                                        UnavailableProbePolicy::Fallback(score) => {
-                                            raw_inputs[lane] = score.get();
-                                        }
-                                    },
-                                }
+                                apply_probe_result(
+                                    res,
+                                    on_unavailable,
+                                    lane,
+                                    &mut raw_inputs,
+                                    &mut probe_alive_mask,
+                                    &mut viable_mask,
+                                );
                             }
                         } else {
                             let mut m = viable_mask;
                             while m != 0 {
                                 let lane = m.trailing_zeros() as usize;
                                 m &= m - 1;
-                                match world.spatial_probe(SpatialProbe {
+                                let res = world.spatial_probe(SpatialProbe {
                                     kind,
                                     agent,
                                     target: chunk[lane],
-                                }) {
-                                    ProbeResult::Sample(score) => raw_inputs[lane] = score.get(),
-                                    ProbeResult::Unavailable => match on_unavailable {
-                                        UnavailableProbePolicy::RejectCandidate => {
-                                            let clear = !(1u32 << lane);
-                                            probe_alive_mask &= clear;
-                                            viable_mask &= clear;
-                                        }
-                                        UnavailableProbePolicy::Fallback(score) => {
-                                            raw_inputs[lane] = score.get();
-                                        }
-                                    },
-                                }
+                                });
+                                apply_probe_result(
+                                    res,
+                                    on_unavailable,
+                                    lane,
+                                    &mut raw_inputs,
+                                    &mut probe_alive_mask,
+                                    &mut viable_mask,
+                                );
                             }
                         }
                         if viable_mask == 0 {
@@ -950,7 +971,7 @@ pub(crate) fn score_channel_actions_with_simd<
         if !action.targeted {
             if let Some(lock) = commit_lock
                 && action.priority <= lock.priority
-                && (aid != lock.action || TargetKey::None != lock.target)
+                && TargetKey::None != lock.target
             {
                 continue;
             }

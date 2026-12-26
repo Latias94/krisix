@@ -12,19 +12,22 @@
 //! - `htn_builder` (under `alloc` + `htn`): Fluent `HtnDomainBuilder` and `PrimitiveDraft`.
 //! - [`cook_brain`], [`cook_bundle`], [`decode_bundle`]: Cross-asset validation and single-pass
 //!   `KRISIXBN v1` bundle encoding/decoding.
+//! - [`diff`] (under `alloc`): Structural `KRISIXCP v1` / `KRISIXDL v1` checkpoint diffing
+//!   (`diff_checkpoints`, `CheckpointDiff`, `SectionDiff`, `FieldDiff`).
 //! - [`symbols`]: Optional `DEBUG_SYMBOLS` section extraction and trace/intent hydration.
 //! - `serde` feature: Enables `serde::Serialize` / `serde::Deserialize` on `CookedBrain` and
-//!   `DebugSymbolTable`, and `serde::Serialize` on `HydratedTrace`.
+//!   `DebugSymbolTable`, and `serde::Serialize` on `HydratedTrace`, `CheckpointDiff`,
+//!   `SectionComparison`, `SectionDiff`, and `FieldDiff`.
 //!
 //! # Feature Flags
 //!
 //! | Feature | Default | Effect |
 //! | --- | --- | --- |
 //! | `std` | **on** | Implies `alloc`. |
-//! | `alloc` | via `std` | Enables builders, `cook_brain`, `cook_bundle`, `decode_bundle`, and `symbols`. |
+//! | `alloc` | via `std` | Enables builders, `cook_brain`, `cook_bundle`, `decode_bundle`, `diff`, and `symbols`. |
 //! | `spatial` | off | Enables `SPATIAL_GRID` sections in `BundleExtras`, `DecodeOptions`, and `DecodedBundle`. |
 //! | `htn` | off | Enables `htn_builder` and cross-validated `HTN_DOMAIN` bundle sections. |
-//! | `serde` | off | Adds `serde` traits on `CookedBrain`, `DebugSymbolTable`, and `HydratedTrace`. |
+//! | `serde` | off | Adds `serde` traits on `CookedBrain`, `DebugSymbolTable`, `HydratedTrace`, and checkpoint diff reports. |
 //!
 //! # Quick Example (Build, Cook, Decode, Run & Hydrate)
 //!
@@ -270,50 +273,7 @@ pub fn cook_brain(
     built: &builder::BuiltBrain,
     include_symbols: bool,
 ) -> Result<CookedBrain, CookError> {
-    let core_len = brain_payload_len(&built.brain).map_err(CookError::Wire)?;
-    let mut core_payload = vec![0u8; core_len];
-    let n = encode_brain_payload(&built.brain, &mut core_payload).map_err(CookError::Wire)?;
-    core_payload.truncate(n);
-
-    let sym_payload = if include_symbols {
-        Some(built.symbols.encode_payload()?)
-    } else {
-        None
-    };
-
-    let section_count = 1u32 + u32::from(sym_payload.is_some());
-    let dir_bytes = (section_count as usize)
-        .checked_mul(24)
-        .ok_or(CookError::Wire(WireError::Overflow))?;
-    let total_len = 16usize
-        .checked_add(dir_bytes)
-        .and_then(|n| n.checked_add(core_payload.len()))
-        .and_then(|n| n.checked_add(sym_payload.as_ref().map_or(0, Vec::len)))
-        .ok_or(CookError::Wire(WireError::Overflow))?;
-    let mut env = vec![0u8; total_len];
-    let mut writer =
-        SectionWriter::new(&mut env, KRISIXBN_MAGIC, section_count).map_err(CookError::Wire)?;
-    writer
-        .push(
-            SectionKind::CORE,
-            CORE_SCHEMA_VERSION,
-            SectionFlags::REQUIRED,
-            &core_payload,
-        )
-        .map_err(CookError::Wire)?;
-    if let Some(ref sym) = sym_payload {
-        writer
-            .push(
-                SectionKind::DEBUG_SYMBOLS,
-                symbols::DEBUG_SYMBOLS_SCHEMA_VERSION,
-                SectionFlags::OPTIONAL,
-                sym,
-            )
-            .map_err(CookError::Wire)?;
-    }
-    let finished_len = writer.finish().map_err(CookError::Wire)?.len();
-    env.truncate(finished_len);
-    Ok(CookedBrain(env))
+    cook_bundle(built, BundleExtras::new().with_symbols(include_symbols))
 }
 
 /// Optional extension sections bundled into a unified `KRISIXBN v1` envelope.

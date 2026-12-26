@@ -240,9 +240,18 @@ pub mod prelude {
     pub use crate::{
         CandidateSource, EqsQueryId, EqsStatus, FieldLayoutSkew, FieldRevision, FieldSample,
         FieldSourceId, SourceStamp, SpatialError, UpdatePolicy,
-        eqs::{EqsPool, EqsRequest, EqsRestartPolicy, EqsResult, EqsSnapshot},
-        graph::{GraphConfig, GraphSnapshot, TacticalGraphField},
-        grid::{ChunkedGridField, FloorPortal, GridConfig, GridSnapshot},
+        eqs::{
+            EqsBuffers, EqsPool, EqsQuerySlot, EqsRequest, EqsRequirements, EqsRestartPolicy,
+            EqsResult, EqsSnapshot, EqsSnapshotBuffers, PreparedEqsRestore,
+        },
+        graph::{
+            GraphBuffers, GraphConfig, GraphRequirements, GraphSnapshot, GraphSnapshotBuffers,
+            PreparedGraphCommit, PreparedGraphRestore, TacticalGraphField,
+        },
+        grid::{
+            ChunkedGridField, FloorPortal, GridBuffers, GridConfig, GridRequirements, GridSnapshot,
+            GridSnapshotBuffers, PreparedGridCommit, PreparedGridRestore,
+        },
         reservation::{build_slot_reservation_proposal, propose_reservation_from_eqs},
     };
 }

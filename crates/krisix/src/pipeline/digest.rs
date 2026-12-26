@@ -42,7 +42,7 @@ impl<'b, 's> Kernel<'b, 's> {
 
             let t_slice = &self.transient_slots[dense * tr_stride..(dense + 1) * tr_stride];
             for s_idx in 0..tr_stride {
-                let val = read_transient_slot(self.brain, a.activation_id, t_slice, s_idx as u16)
+                let val = read_transient_slot(&self.brain, a.activation_id, t_slice, s_idx as u16)
                     .unwrap_or(SlotValue::Bool(false));
                 val.hash_into(&mut h);
             }
@@ -142,25 +142,33 @@ impl<'b, 's> Kernel<'b, 's> {
         h.finalize()
     }
 
-    pub(super) fn hash_local_winners(tick: Tick, winners: &[LocalWinner]) -> [u8; 32] {
+    pub(super) fn hash_local_winners(
+        tick: Tick,
+        proposals: &[ActionProposal],
+        winners: &[LocalWinner],
+    ) -> [u8; 32] {
         let mut h = CanonicalHasher::new(b"stage.3.local.v1");
         h.update(&tick.0.to_le_bytes());
         let selected = winners.iter().filter(|w| w.decision != Decision::Blocked);
         h.update(&(selected.clone().count() as u64).to_le_bytes());
         for w in selected {
-            hash_proposal(&w.proposal, &mut h);
+            hash_proposal(&proposals[w.proposal_index as usize], &mut h);
             h.update(&w.preempted_mask.to_le_bytes());
             h.update(&[u8::from(w.is_same_pair_renewal), u8::from(w.accepted())]);
         }
         h.finalize()
     }
 
-    pub(super) fn hash_stage4_verdicts(tick: Tick, winners: &[LocalWinner]) -> [u8; 32] {
+    pub(super) fn hash_stage4_verdicts(
+        tick: Tick,
+        proposals: &[ActionProposal],
+        winners: &[LocalWinner],
+    ) -> [u8; 32] {
         let mut h = CanonicalHasher::new(b"stage.4.quota.v1");
         h.update(&tick.0.to_le_bytes());
         h.update(&(winners.len() as u64).to_le_bytes());
         for w in winners {
-            hash_proposal(&w.proposal, &mut h);
+            hash_proposal(&proposals[w.proposal_index as usize], &mut h);
             h.update(&w.preempted_mask.to_le_bytes());
             h.update(&[u8::from(w.is_same_pair_renewal), u8::from(w.accepted())]);
             h.update(&w.assigned_lease_id.to_le_bytes());

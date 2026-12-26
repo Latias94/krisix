@@ -58,7 +58,7 @@ impl NormalizedScore {
 
     /// Clamp a finite value onto `[0.0, 1.0]` with exact subnormal and zero canonicalization.
     #[inline(always)]
-    pub(crate) fn clamp_finite(value: f32) -> Self {
+    pub fn clamp_finite(value: f32) -> Self {
         if value.is_nan() || value <= 0.0 {
             Self::ZERO
         } else if value >= 1.0 {
@@ -106,6 +106,15 @@ impl Ord for NormalizedScore {
     }
 }
 
+impl TryFrom<f32> for NormalizedScore {
+    type Error = KrisixError;
+
+    #[inline]
+    fn try_from(value: f32) -> Result<Self, Self::Error> {
+        Self::try_new(value)
+    }
+}
+
 /// Finite nonnegative utility after weighting.
 #[derive(Debug, Clone, Copy)]
 pub struct UtilityValue(f32);
@@ -136,7 +145,7 @@ impl UtilityValue {
 
     /// Saturate a nonnegative value (including `+inf` from finite products) into `[0.0, f32::MAX]`.
     #[inline(always)]
-    pub(crate) fn saturate_nonnegative(value: f32) -> Self {
+    pub fn saturate_nonnegative(value: f32) -> Self {
         if value.is_nan() || value <= 0.0 {
             Self::ZERO
         } else if value >= f32::MAX || value.is_infinite() {
@@ -181,5 +190,21 @@ impl Ord for UtilityValue {
     #[inline(always)]
     fn cmp(&self, other: &Self) -> Ordering {
         self.0.to_bits().cmp(&other.0.to_bits())
+    }
+}
+
+impl From<NormalizedScore> for UtilityValue {
+    #[inline(always)]
+    fn from(score: NormalizedScore) -> Self {
+        Self(score.get())
+    }
+}
+
+impl TryFrom<f32> for UtilityValue {
+    type Error = KrisixError;
+
+    #[inline]
+    fn try_from(value: f32) -> Result<Self, Self::Error> {
+        Self::try_new(value)
     }
 }

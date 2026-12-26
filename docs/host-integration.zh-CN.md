@@ -76,11 +76,46 @@ Krisix 是纯 Rust 的**决策微内核（Decision Microkernel）**，而不是�
 在大规模群体场景（如 RTS / MMO 万人级单位）中，可通过两项可选且零破坏的优化大幅降低宿主回调开销，同时严格维持跨指令集逐位一致：
 
 1. **覆写 `WorldView::read_input_batch` 与 `WorldView::spatial_probe_batch`。**
-   - `read_input_batch(&self, agent, targets, input, out: &mut [f32])` 可将按 `AgentId` 查 ECS/黑表的开销摊销到每个 SIMD chunk 仅一次（4-lane 后端为 4 个目标，AVX2 为 8 个目标），并允许无早退 `?` 分支的直线循环被 LLVM 自动向量化。返回后内核会在 SIMD 寄存器内一次性完成 `[0.0, 1.0]` 有穷校验（拒绝 NaN、±Inf 与负次正规数）及 `-0.0`/次正规数归零。
+   - `read_input_batch(&self, agent, targets, input, out: &mut [f32]) -> Result<(), KrisixError>` 可将按 `AgentId` 查 ECS/黑表的开销摊销到每个 SIMD chunk 仅一次（4-lane 后端为 4 个目标，AVX2 为 8 个目标），并允许无早退 `?` 分支的直线循环被 LLVM 自动向量化。两个批量接口在 `out.len() < targets.len()` 时均须返回 `Err(KrisixError::CapacityExceeded)`。返回后内核会在 SIMD 寄存器内一次性完成 `[0.0, 1.0]` 有穷校验（拒绝 NaN、±Inf 与负次正规数）及 `-0.0`/次正规数归零。
    - **确定性契约**：每个写入的 `out[i]` 必须与 `Self::read_input(agent, targets[i], input)` 逐位一致，不得依赖 `targets.len()`（不同 SIMD 后端宽度不同），且严禁使用硬件 FMA 或非 IEEE 近似指令。
-   - 仅当整 chunk 全部存活时才会调用 `spatial_probe_batch`；一旦前序维度已剪掉部分目标，内核会自动退回单点 `spatial_probe`，确保已淘汰目标绝不触发昂贵的射线或空间探针。
+   - 仅当整 chunk 全部存活时才会调用 `spatial_probe_batch(&self, kind, agent, targets, out) -> Result<(), KrisixError>`；一旦前序维度已剪掉部分目标，内核会自动退回单点 `spatial_probe`，确保已淘汰目标绝不触发昂贵的射线或空间探针。
 2. **构建前调用 `BrainBuilder::optimize_scope_action_order()`。**
-   - 将每个作用域内的动作按 `(channel 升序, weight 降序, 现任上限降序, priority 降序, ActionId 升序)` 重排，让高权重动作先建立高下界，使低权重动作在 `gather_candidates` 之前即可零轴整跳过。由于 `scope_actions` 顺序计入 `brain_hash`，该优化为显式可选，不调用时完全保留原始哈希。
+   - 接收 `&mut self`（在消耗性 `.build()?` 之前作为语句调用），将每个作用域内的动作按 `(channel 升序, weight 降序, 现任上限降序, priority 降序, ActionId 升序)` 重排：高权重动作先建立高下界使低权重动作在 `gather_candidates` 之前零轴整跳过，且按通道连续分组消除 `run_batch` 跨通道重复扫描。由于 `scope_actions` 顺序计入 `brain_hash`，该优化为显式可选，不调用时完全保留原始哈希。
+
+```rust
+impl WorldView for FastWorld {
+    fn read_input(
+        &self,
+        agent: AgentId,
+        target: TargetKey,
+        input: InputKey,
+    ) -> Result<NormalizedScore, KrisixError> {
+        let raw = self.eval_axis(agent, target, input);
+        NormalizedScore::try_new(raw)
+    }
+
+    fn read_input_batch(
+        &self,
+        agent: AgentId,
+        targets: &[TargetKey],
+        input: InputKey,
+        out: &mut [f32],
+    ) -> Result<(), KrisixError> {
+        if out.len() < targets.len() {
+            return Err(KrisixError::CapacityExceeded);
+        }
+        let agent_state = self.lookup_agent(agent)?;
+        for (dst, &target) in out[..targets.len()].iter_mut().zip(targets.iter()) {
+            *dst = self.eval_axis_with_state(agent_state, target, input);
+        }
+        Ok(())
+    }
+}
+
+// 离线烘焙阶段（在 `.build()` 前调用）：
+builder.optimize_scope_action_order();
+let built = builder.build()?;
+```
 
 ---
 
@@ -140,7 +175,8 @@ MandatoryCapacity >=
 
 - 强制工作永远在消耗可选步频预算（`optional_budget`）**之前**全部准入。
 - 各队列的推入操作和 `plan_tick` 都可能返回 `KrisixError::MandatoryOverload`。宿主应保留被拒的输入，准入失败会保留此前已入队的输入。
-- 可在调用 `plan_tick` 前通过 `pending_feedback_len()`、`pending_events_len()`、`pending_invalidations_len()`、`pending_external_proposals_len()` 监控队列水位。
+- 可在调用 `plan_tick` 前通过 `pending_feedback_len()`、`pending_events_len()`、`pending_invalidations_len()`、`pending_extension_mandatory_len()` 与 `pending_external_proposals_len()` 监控全部五类队列水位。
+- 需在不销毁 Agent 的前提下动态调整 AI LOD / 关注度频率时，可搭配 `Kernel::set_agent_sleep(id, sleeping)` 与 `Kernel::set_agent_cadence(id, period)`（以及 `agent_cadence_period(id)`）实时调节步频周期（`1 -> 4 -> 16`），完整保留当前执行、冷却、槽位与租约状态。
 
 ### `GridConfig::tile_pool_pages` 容量规划
 
@@ -152,7 +188,7 @@ cfg.tile_pool_pages = cfg.min_tile_pool_pages()? * (rollback_ring_slots + 1);
 
 ### `#![no_std]` 外部切片模式 vs. `alloc` 托管模式
 
-- **启用 `features = ["alloc"]`**：直接使用 `Kernel::new_owned`、`kernel.alloc_snapshot()`、`kernel.alloc_batch_output(...)`、`ChunkedGridField::new_owned`、`grid.alloc_snapshot()`、`HtnPlanner::new_owned`、`HtnSnapshot::new_owned`。
+- **启用 `features = ["alloc"]`**：直接使用 `Kernel::new_owned` / `Kernel::new_shared(Arc<CompiledBrain<'static>>, ...)`（支持 `'static` ECS `Resource` 零 `Box::leak` 所有权）、`kernel.alloc_snapshot()`、`kernel.alloc_batch_output(...)`、`ChunkedGridField::new_owned`、`grid.alloc_snapshot()`、`HtnPlanner::new_owned` / `HtnPlanner::new_shared(Arc<CompiledDomain<'static>>, ...)` 与 `HtnSnapshot::new_owned`。
 - **调用方提供缓冲区**时可使用空默认特性。用 `KernelRequirements::compute(&brain, kernel_cfg)?`、`grid_cfg.requirements()?` 和 `krisix_htn::planner::PlannerRequirements::compute(&domain, limits)?` 计算切片容量，再用 `Kernel::from_buffers`、`ChunkedGridField::from_buffers` 和 `HtnPlanner::from_buffers` 绑定。
 
 ---
@@ -180,21 +216,20 @@ cfg.tile_pool_pages = cfg.min_tile_pool_pages()? * (rollback_ring_slots + 1);
    let mut proposed_step = None;
    if let Some(step) = planner.current_step()
        && !planner.is_active_step_in_flight()
-       && let Some(proposal) = planner.propose_current_step(
-           &brain.actions()[usize::from(step.action.0)], UtilityValue::ONE, false,
-       )?
+       && let Some(action_def) = brain.action(step.action)
+       && let Some(proposal) = planner.propose_current_step(action_def, UtilityValue::ONE, false)?
    {
        kernel.push_external_proposal(proposal)?;
        proposed_step = Some(step);
    }
    ```
 
-5. **评估 Core 并准备联合决策。** 调用一次 `kernel.plan_tick`，对每个工作区间执行 `kernel.run_batch`。发布前按所提动作的通道查询裁决，同时核对动作和目标。已提案却没有裁决时返回 `Rejected`。仅当没有提案且没有在途步骤结算时使用 `None`。下例的 `settlement: Option<ActionFeedback>` 只包含通过第 6 节检查、已入队且匹配 `planner.active_step_key()` 的反馈。若步骤被抢占，取消时也要使用同一个键。
+5. **评估 Core 并准备联合决策。** 调用一次 `kernel.plan_tick`，对每个工作区间执行 `kernel.run_batch`。发布前对新提交的步骤查询 `kernel.prepared_verdict`（同时核对动作和目标），对在途步骤 `planner.active_step_key()` 查询 `kernel.prepared_exit`。`prepared_exit` 在发布前统一覆盖**所有**退出原因——包括 Stage 0/1 反馈完成、`max_duration_ticks` 超时、`quota_lease_ticks` 到期、宿主失效、作用域切换以及 Stage 3/4 同通道或跨通道 `ResourceMask` 抢占，彻底消除 1 帧取消延迟并闭合 ADR-0007 联合屏障。
 
    ```rust
    let prepared_k = kernel.prepare_commit(&plan, &batches)?;
    let outcome = if let Some(step) = proposed_step {
-       let action = &brain.actions()[usize::from(step.action.0)];
+       let action = brain.action(step.action).ok_or("unknown action")?;
        match kernel.prepared_verdict(&prepared_k, planner.agent(), action.channel)? {
            Some(verdict) if verdict.accepted
                && verdict.action == step.action && verdict.target == step.target => {
@@ -203,14 +238,16 @@ cfg.tile_pool_pages = cfg.min_tile_pool_pages()? * (rollback_ring_slots + 1);
            }
            _ => StepCommitOutcome::Rejected,
        }
-   } else {
-       match settlement {
-           Some(ActionFeedback { key, status: TaskStatus::Success }) =>
-               StepCommitOutcome::StepCompleted(key),
-           Some(ActionFeedback { key, status: TaskStatus::Failure }) =>
-               StepCommitOutcome::Cancelled(key),
-           _ => StepCommitOutcome::None,
+   } else if let Some(active_key) = planner.active_step_key() {
+       match kernel.prepared_exit(&prepared_k, active_key)? {
+           Some(ExitReason::Success) => StepCommitOutcome::StepCompleted(active_key),
+           Some(ExitReason::Failure | ExitReason::Invalidated | ExitReason::Preempted) => {
+               StepCommitOutcome::Cancelled(active_key)
+           }
+           None => StepCommitOutcome::None,
        }
+   } else {
+       StepCommitOutcome::None
    };
    let prepared_h = planner.prepare_commit(tick, outcome)?;
    let report = kernel.publish_commit(prepared_k, &batches, &mut trace, digests.as_mut());
@@ -266,7 +303,7 @@ planner.publish_restore(ph);
 
 | `EffectDelivery` | 宿主推荐处理方式 | 典型场景 |
 | --- | --- | --- |
-| `Continuous` | 每帧遍历 `kernel.committed_slots()`，筛选 `brain.actions()[usize::from(slot.action.0)].delivery == ActionDeliveryPolicy::Continuous`。每个槽位每帧执行一次，包括进入帧。 | 移动朝向、瞄准姿态、循环动画状态、举盾开关。 |
+| `Continuous` | 每帧遍历 `kernel.committed_slots()`，筛选 `brain.action(slot.action).is_some_and(|a| a.delivery == ActionDeliveryPolicy::Continuous)`。每个槽位每帧执行一次，包括进入帧。 | 移动朝向、瞄准姿态、循环动画状态、举盾开关。 |
 | `DeduplicatedEdge` | 维护有界 `EffectId` 账本（`effect_id -> executed_tick`）：仅当账本中不存在该 `EffectId` 时触发一次副作用，待帧号低于结算线后裁剪旧条目。 | 枪口火光、受击音效、一次性抛射物特效、提示弹窗。 |
 | `DeferredUntilSettlement` | 按 `(tick, slot.key)` 暂存队列，仅当该帧确认不再回滚（`tick <= settled_tick`）后才真正执行。 | 权威经济结算、成就写入、埋点统计、外部 RPC 调用。 |
 
@@ -278,6 +315,7 @@ Krisix 刻意不将 `bevy_ecs` 引入发布 crate，以便无缝服务于自研�
 
 ```rust
 // 在你的游戏 crate 中（同时依赖 `bevy` 与 `krisix`）：
+use std::sync::Arc;
 use bevy::prelude::*;
 use krisix::prelude::*;
 
@@ -289,10 +327,17 @@ pub struct KrisixAgent {
 
 #[derive(Resource)]
 pub struct AiRuntime {
-    // 持有 `CompiledBrain` 与 `Kernel`、可复用 `BatchOutput` 以及快照环。
+    // 通过 `Arc<CompiledBrain<'static>>` 与 `Kernel::new_shared` 获得原生 `'static` 所有权
+    // （无需 `Box::leak`，切换关卡直接 Drop 释放内存）。
+    pub brain: Arc<CompiledBrain<'static>>,
+    pub kernel: Kernel<'static, 'static>,
+    pub batch: BatchOutput<'static>,
     pub tick: u64,
     pub trace_enabled: bool,
 }
+
+// 单单位 HTN 规划器同理可通过 `HtnPlanner::new_shared(Arc::clone(&domain), ...)`
+// 直接作为 `'static` ECS Component 或表项存放，彻底消除自引用生命周期问题。
 
 // 推荐的 FixedUpdate 系统执行顺序：
 // 1. `sync_krisix_spawn_despawn`：按确定性的 `AgentId` 排序同步增删 Agent（严禁依赖 HashMap 或 Archetype 遍历顺序）。
@@ -304,6 +349,19 @@ pub struct AiRuntime {
 > **提示**：在调用 `spawn_agent`、`despawn_agent`、`push_event`、`push_feedback` 或构造 `CandidateBatch` 前，请务必按 `AgentId` / `TargetKey` 排序，避免 ECS Archetype 物理遍历顺序泄漏到确定性输入中。
 
 移除 Agent 时，在推进查询或复用 ID 前配对调用 `kernel.despawn_agent(id)?` 和 `eqs.cancel_agent_queries(id)`。`EqsPool::cancel_agent_queries` 会释放该 Agent 的全部查询槽位，避免过期唤醒。构建 Bevy 只读视图之前先发布上帧空间结果，移动之后再暂存下一轮扩散。
+
+### 大规模战场 / 《全面战争》级万人架构（10,000–50,000+ 单位）
+
+**切勿**将 50,000 个独立单兵直接注册为 `Kernel` Agent——每个 `Kernel` Agent 都带有完整多通道状态、冷却、槽位、配额仲裁与全量拷贝回滚快照（50k 代理下内存约 `55–150 MB`），且无目标/单目标单兵动作会导致水平目标 SIMD 通道空转 75%–87.5%。推荐复用《全面战争》与《最高指挥官》的分层指挥模式：
+
+| 战场层级 | 典型规模 | Krisix `v0.1.0` 对应落点 |
+| --- | --- | --- |
+| **军团 / 战区指挥官** | 2–8 支军队 | `HtnPlanner` + `TacticalGraphField` + `EqsPool`（0.2–2 Hz 宏观命令） |
+| **编制 / 团级单位与武将** | 40–400 个编制（`200 × 160 = 32,000` 士兵） | `Kernel` Agent（Target-Paired IAUS、`ResourceMask` 阵型互斥锁、`QuotaPool` 攻城/侧翼槽位、动态 `set_agent_cadence` LOD；全量 AI `< 0.25 ms`，快照 `< 2 MB`） |
+| **战场战术势场** | `256 × 256 × 4` 多层网格 | `ChunkedGridField`（威胁、骑兵冲锋压力、箭雨、士气光环；约 `300–366 µs/sweep`，Tile-CoW 捕获 `2.5 µs`） |
+| **单兵执行层** | 10,000–50,000+ 士兵 | 宿主确定性 SoA 读取父编制的 `committed_slots()`、阵型槽锚点与 `ChunkedGridField` 局部有限差分梯度 |
+
+注意当前 `ChunkedGridField` 为 Neumann Laplace 扩散势场而非迷宫级 Dijkstra/Eikonal 集成流场；面向复杂攻城寻路的确定性 `FlowField` 以及紧凑跨个体 SoA 扩展 `krisix-crowd` 规划在 `v0.2.0` 作为增量 Depth-1 crate 引入，不破坏 Wire v1（`SectionKind` 已为官方权威段预留 `1..=99` 号段）。
 
 ---
 
@@ -450,7 +508,8 @@ cargo run --manifest-path sandbox/Cargo.toml --bin krisix_diff -- left.krisixcp 
 - [ ] 所有来自 ECS/网络的输入（`spawn_agent`、`push_event`、`push_feedback`、`gather_candidates`）均按稳定键（`AgentId` / `TargetKey`）排序。
 - [ ] `MandatoryLimits` 满足 ADR-0004 五类最坏并发上界（含休眠 Agent）。
 - [ ] `GridConfig::tile_pool_pages` 在 `min_tile_pool_pages()` 基础上预留了快照余量，且回滚环覆写旧槽前均调用了 `grid.try_recycle`。
-- [ ] 前台写入前发布 F+1 空间结果。Core 和 HTN 联合发布前通过 `kernel.prepared_verdict` 校验本帧已提交的 HTN 提案。按数据源 ID 和修订号复核 EQS 结果。
+- [ ] 前台写入前发布 F+1 空间结果。Core 和 HTN 联合发布前通过 `kernel.prepared_verdict` 校验新提交的 HTN 提案，并通过 `kernel.prepared_exit` 检查在途步骤的完成、超时或跨通道抢占。按数据源 ID 和修订号复核 EQS 结果。
+- [ ] 若覆写了 `WorldView::read_input_batch` / `spatial_probe_batch`，须在 4-lane 与 8-lane chunk 长度下验证与标量 `read_input` / `spatial_probe` 逐比特一致，并在 `out` 缓冲区不足时返回 `CapacityExceeded`。
 - [ ] 回滚恢复遵循全员 `prepare_restore -> publish_restore`，递增 `host_branch_epoch` 并在重演前作废废弃分支的注册。
 - [ ] `DeduplicatedEdge` 经 `EffectId` 账本去重，`DeferredUntilSettlement` 等到 `tick <= settled_tick` 后执行。
 - [ ] 发布版资产剥离了 `DEBUG_SYMBOLS`（`with_symbols(false)`），开发与 CI 保留符号用于追踪水合。

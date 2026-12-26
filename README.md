@@ -30,7 +30,7 @@ Four crates ship together at `v0.1.0` with maximum dependency DAG depth 2:
 | 0 | [`krisix`](crates/krisix) | `#![no_std]`, `default = []` | Identity, canonical scores, target-paired IAUS SIMD scoring, hierarchical scopes, 7-stage `Kernel`, global `QuotaPool` leases, snapshots, Wire v1 codecs |
 | 1 | [`krisix-spatial`](crates/krisix-spatial) | `#![no_std]`, `default = []` | Masked 2.5D chunked influence grids with chunk-direct SIMD Neumann diffusion and refcounted Tile-CoW snapshots, CSR tactical graphs, sliced F+1 EQS pool, Wire v1 sections |
 | 1 | [`krisix-htn`](crates/krisix-htn) | `#![no_std]`, `default = []` | Bounded total-order HTN planner with flat undo stack, F+1 step publication, atomic plan continuation, Wire v1 sections |
-| 2 | [`krisix-cook`](crates/krisix-cook) | `default = ["std"]` | Fluent `BrainBuilder` and `HtnDomainBuilder`, cross-asset validation, `cook_bundle` / `decode_bundle`, optional `DebugSymbolTable`, and optional `serde` on `CookedBrain`, `DebugSymbolTable`, and `HydratedTrace` |
+| 2 | [`krisix-cook`](crates/krisix-cook) | `default = ["std"]` | Fluent `BrainBuilder` and `HtnDomainBuilder`, cross-asset validation, `cook_bundle` / `decode_bundle`, optional `DebugSymbolTable`, structural `diff_checkpoints`, and optional `serde` on `CookedBrain`, `DebugSymbolTable`, `HydratedTrace`, and checkpoint diff reports |
 
 ## Quickstart
 
@@ -121,7 +121,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-For multi-threaded `plan_tick -> run_batch -> prepare_commit / publish_commit`, joint `krisix-spatial` + `krisix-htn` commit barriers via `Kernel::prepared_verdict`, `reelback-core` rollback rings, `EffectDelivery` ledgers, and Bevy ECS adapters, see the [Host Integration Guide](docs/host-integration.md).
+For multi-threaded `plan_tick -> run_batch -> prepare_commit / publish_commit`, `'static` `Arc`-backed `Kernel::new_shared` / `HtnPlanner::new_shared`, joint `krisix-spatial` + `krisix-htn` commit and cancellation barriers via `Kernel::prepared_verdict` + `Kernel::prepared_exit`, high-throughput `WorldView::read_input_batch` + `BrainBuilder::optimize_scope_action_order`, large-scale 10k–50k battlefield patterns, `reelback-core` rollback rings, `EffectDelivery` ledgers, and Bevy ECS adapters, see the [Host Integration Guide](docs/host-integration.md).
 
 ## Verification & Performance Snapshot
 
@@ -139,8 +139,8 @@ All numbers below were measured in `--release` on a single core of an Apple M4 (
 
 | Workload | Result (p50 / p99) | Hot-Loop Allocs | Baseline / Gate |
 | --- | --- | --- | --- |
-| B1/B2 Full: 10,000 awake agents × 8 actions × 4 targets × 4 axes (full 7-stage kernel, 1 worker) | `5.44 ms` / `5.64 ms` (`4.72 ms` w/ `optimize_scope_action_order`) | `0` | `Pruned == Exhaustive` exact (`plan 36 µs` + `run_batch 4.70 ms` + `prepare 356 µs` + `publish 304 µs`; `~0.54 µs / agent·tick`) |
-| B1/B2 Multi-worker scaling (`1 / 2 / 4 / 8` scoped threads, `10,000` agents) | `5.33` / `3.07` / `2.02` / `1.84 ms` | `0` | `run_batch` scales `4.05×` (`1.16 ms` at 8 workers); bit-exact digest parity across all worker counts |
+| B1/B2 Full: 10,000 awake agents × 8 actions × 4 targets × 4 axes (full 7-stage kernel, 1 worker) | `5.44 ms` / `5.64 ms` (`4.72 ms` w/ `optimize_scope_action_order`; `prepare 282 µs` w/ 48 B `LocalWinner`) | `0` | `Pruned == Exhaustive` exact; `read_input_batch` + `optimize_scope_action_order` cuts `run_batch` and skips cross-channel rescans |
+| B1/B2 Multi-worker scaling (`1 / 2 / 4 / 8` scoped threads, `10,000` agents) | `5.33` / `3.07` / `2.02` / `1.84 ms` | `0` | `run_batch` scales `~4×` at 8 workers; bit-exact digest parity across all worker counts |
 | B3/B4 Full sleep scalability (`active = 200`, `sleepers = 0 / 5k / 20k / 50k`) | `107` / `106` / `106` / `107 µs` | `0` | Flat `O(active)` scaling across 50,000 sleepers |
 | B5 Full mandatory-only overload (`10,000` agents, `optional = 0`, `224` mandatory) | `22.8 µs` | `0` | Atomic fail-closed overload preservation |
 | B7 Full quota contention (`10,000` workers competing for `16`-capacity pool) | `1.06 ms` / `1.15 ms` | `0` | Frozen occupancy cache + batched denials with aging fairness |

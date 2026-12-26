@@ -37,10 +37,11 @@ See the [benchmark contract](bench/README.md) for qualification gates.
 2. **`run_batch`** evaluates eligible action-target pairs in read-only batches.
    Each worker writes its assigned proposals. Slices of heavy spatial or
    planning work from frame F can contribute results starting at F+1.
-3. **`commit_tick`** resolves channel and resource masks per agent, then
-   global quotas in stable order. Validate all participants, prepare all
-   changes and publish once. The host receives committed intent slots and
-   events. Observational tracing leaves that trajectory unchanged.
+3. **`prepare_commit` / `publish_commit`** (or single-participant `commit_tick`) resolves
+   channel and resource masks per agent, then global quotas in stable order. Multi-subsystem
+   hosts inspect `Kernel::prepared_verdict` and `Kernel::prepared_exit` after `prepare_commit`,
+   validate and prepare every participating extension, and publish once. The host receives
+   committed intent slots and events. Observational tracing leaves that trajectory unchanged.
 
 An unsuccessful transaction preserves the prior world and queued feedback.
 A rejected action cannot advance a planner cursor or acquire a lease.
@@ -55,11 +56,13 @@ follows the same joint publication barrier as commit. Rebind surviving
 executions and retire abandoned host callbacks. Canonical BLAKE3 digests cover
 logical state independently of physical storage and callback registration epochs.
 
-`KRISIXBN v1` carries cooked brains. `KRISIXCP v1` carries portable checkpoints.
-A fixed header precedes a sorted section directory. Core checks framing and
-core sections. Extensions own their payload validation, binding, encoding
-and restore. Reject unknown required sections and bounds-check optional
-sections before skipping them. The [authoritative state inventory and Wire v1 format](docs/adr/0008-authoritative-state-and-wire-evolution.md)
+`KRISIXBN v1` carries cooked brains. `KRISIXCP v1` carries portable full checkpoints
+(including multi-agent `HTN_PLANNER_SET` containers), and `KRISIXDL v1` carries sparse
+incremental Core and Tile-CoW Grid deltas. A fixed header precedes a sorted section directory.
+Core checks framing and core sections. Extensions own their payload validation, binding,
+encoding and restore. Reject unknown required sections and bounds-check optional sections
+before skipping them. Offline `krisix_cook::diff::diff_checkpoints` reports structured field
+and bit-level differences across checkpoints. The [authoritative state inventory and Wire v1 format](docs/adr/0008-authoritative-state-and-wire-evolution.md)
 are frozen with checked-in compatibility fixtures for `v0.1.0`.
 
 ## Path to v0.1.0

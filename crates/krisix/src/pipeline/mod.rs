@@ -19,7 +19,9 @@ use crate::{
     brain::{ActionDeliveryPolicy, CompiledBrain, SlotValue, TransitionTrigger},
     buf::MutBuf,
     error::KrisixError,
-    iaus::{ChannelIncumbent, CommitLock, ScoringMode, score_channel_actions_with_simd},
+    iaus::{
+        AGENT_CACHE_LEN, ChannelIncumbent, CommitLock, ScoringMode, score_channel_actions_with_simd,
+    },
     identity::{
         ActionId, ActivationId, AgentId, AgentIdx, ChannelId, ExecutionId, PhaseSlot, ScopeId,
         TargetKey,
@@ -705,20 +707,28 @@ enum Decision {
     Denied,
 }
 
-impl LocalWinner {
-    fn verdict(&self) -> PreparedProposalVerdict {
-        PreparedProposalVerdict {
-            agent: self.proposal.agent,
-            channel: self.proposal.channel,
-            action: self.proposal.action,
-            target: self.proposal.target,
-            accepted: self.accepted(),
-            is_same_pair_renewal: self.is_same_pair_renewal,
-            preempted_mask: self.preempted_mask,
-            feedback_key: self.assigned_feedback_key,
+#[derive(Debug)]
+enum BrainRef<'b> {
+    Borrowed(&'b CompiledBrain<'b>),
+    #[cfg(feature = "alloc")]
+    Shared(alloc::sync::Arc<CompiledBrain<'static>>),
+}
+
+impl<'b> core::ops::Deref for BrainRef<'b> {
+    type Target = CompiledBrain<'b>;
+
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Borrowed(brain) => brain,
+            #[cfg(feature = "alloc")]
+            Self::Shared(brain) => brain,
         }
     }
+}
 
+impl LocalWinner {
+    #[inline(always)]
     fn accepted(&self) -> bool {
         self.decision == Decision::Accepted
     }
@@ -727,21 +737,22 @@ impl LocalWinner {
 /// Opaque Stage 3 local arbitration scratch entry for caller-owned `#![no_std]` [KernelBuffers].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct LocalWinner {
-    proposal: ActionProposal,
-    agent_idx: AgentIdx,
-    /// Bitmask of channels preempted if this proposal is accepted.
-    preempted_mask: u32,
-    /// Whether this proposal renews the exact live execution on `proposal.channel`.
-    is_same_pair_renewal: bool,
-    decision: Decision,
-    /// Granted/renewed lease slot assigned in Stage 4 (`NO_LEASE_SLOT` if none).
-    assigned_lease_slot: u32,
-    /// Assigned lease ID (for newly granted leases).
+    /// Pre-assigned execution ID for accepted winners (`ExecutionId(0)` when denied/blocked).
+    assigned_execution: ExecutionId,
+    /// Assigned lease ID (for newly granted or renewed leases).
     assigned_lease_id: u64,
     /// Assigned absolute lease expiry tick.
     assigned_lease_expires: Tick,
-    /// Pre-assigned execution feedback key for accepted winners (populated in `prepare_commit`).
-    assigned_feedback_key: Option<FeedbackKey>,
+    /// Index into `Kernel::merged_proposals`.
+    proposal_index: u32,
+    agent_idx: AgentIdx,
+    /// Bitmask of channels preempted if this proposal is accepted.
+    preempted_mask: u32,
+    /// Granted/renewed lease slot assigned in Stage 4 (`NO_LEASE_SLOT` if none).
+    assigned_lease_slot: u32,
+    /// Whether this proposal renews the exact live execution on its channel.
+    is_same_pair_renewal: bool,
+    decision: Decision,
 }
 
 /// Borrowed mutable slice bundle for constructing a zero-allocation `#![no_std]` [Kernel].
@@ -834,7 +845,7 @@ pub struct KernelBuffers<'s> {
 #[derive(Debug)]
 pub struct Kernel<'b, 's> {
     instance_id: u64,
-    brain: &'b CompiledBrain<'b>,
+    brain: BrainRef<'b>,
     config: KernelConfig,
     min_next_tick: Tick,
     next_activation_id: u64,
@@ -921,7 +932,11 @@ impl<'b> Kernel<'b, 'static> {
         brain: &'b CompiledBrain<'b>,
         config: KernelConfig,
     ) -> Result<Self, KrisixError> {
-        let req = KernelRequirements::compute(brain, config)?;
+        Self::new_with_brain(BrainRef::Borrowed(brain), config)
+    }
+
+    fn new_with_brain(brain: BrainRef<'b>, config: KernelConfig) -> Result<Self, KrisixError> {
+        let req = KernelRequirements::compute(&brain, config)?;
         let default_fb = ActionFeedback {
             key: crate::intent::FeedbackKey {
                 agent: AgentId(0),
@@ -1069,15 +1084,30 @@ impl<'b> Kernel<'b, 'static> {
 
     /// Allocate a matching reusable owned [KrisixSnapshot] for this kernel.
     pub fn alloc_snapshot(&self) -> Result<KrisixSnapshot<'static>, KrisixError> {
-        let req = KernelRequirements::compute(self.brain, self.config)?;
+        let req = KernelRequirements::compute(&self.brain, self.config)?;
         Ok(KrisixSnapshot::new_owned(req.snapshot))
+    }
+}
+
+#[cfg(feature = "alloc")]
+impl Kernel<'static, 'static> {
+    /// Preallocate a `'static` [Kernel] backed by a shared `Arc<CompiledBrain<'static>>`.
+    ///
+    /// Ideal for ECS `Resource`s and level-scoped containers that require `'static` ownership
+    /// without `Box::leak`. After construction, no tick, snapshot, or restore path allocates.
+    pub fn new_shared(
+        brain: alloc::sync::Arc<CompiledBrain<'static>>,
+        config: KernelConfig,
+    ) -> Result<Self, KrisixError> {
+        Self::new_with_brain(BrainRef::Shared(brain), config)
     }
 }
 
 impl<'b, 's> Kernel<'b, 's> {
     /// Bound compiled brain.
-    pub const fn brain(&self) -> &'b CompiledBrain<'b> {
-        self.brain
+    #[inline]
+    pub fn brain(&self) -> &CompiledBrain<'_> {
+        &self.brain
     }
 
     /// Kernel capacity configuration.
@@ -1132,7 +1162,7 @@ impl<'b, 's> Kernel<'b, 's> {
         let stride = self.brain.transient_slots().len();
         let slice = &self.transient_slots[idx * stride..(idx + 1) * stride];
         read_transient_slot(
-            self.brain,
+            &self.brain,
             self.agents[idx].activation_id,
             slice,
             slot_index,
@@ -1159,6 +1189,12 @@ impl<'b, 's> Kernel<'b, 's> {
     pub fn agent_phase_slot(&self, agent: AgentId) -> Option<PhaseSlot> {
         let idx = id_map_find(&self.id_map[..self.live_agents], agent)?.0 as usize;
         Some(self.agents[idx].phase_slot)
+    }
+
+    /// Return an agent's current positive optional-cadence period.
+    pub fn agent_cadence_period(&self, agent: AgentId) -> Option<u32> {
+        let idx = id_map_find(&self.id_map[..self.live_agents], agent)?.0 as usize;
+        Some(self.agents[idx].cadence_period)
     }
 
     /// Return an agent's current waiting age for `pool`.
@@ -1263,6 +1299,41 @@ impl<'b, 's> Kernel<'b, 's> {
         Ok(())
     }
 
+    fn winner_verdict(&self, stamp: u64, w: &LocalWinner) -> PreparedProposalVerdict {
+        let prop = self.merged_proposals[w.proposal_index as usize];
+        let accepted = w.accepted();
+        let feedback_key = if !accepted {
+            None
+        } else if w.is_same_pair_renewal {
+            let flat = self.channel_flat_index(w.agent_idx.0 as usize, prop.channel);
+            self.channels[flat].map(|inc| inc.feedback_key(prop.agent, prop.channel))
+        } else {
+            let dense = w.agent_idx.0 as usize;
+            let ov = &self.staged_overrides[dense];
+            let activation = if ov.stamp == stamp && ov.scope_changed {
+                ov.new_activation
+            } else {
+                self.agents[dense].activation_id
+            };
+            Some(FeedbackKey {
+                agent: prop.agent,
+                activation,
+                channel: prop.channel,
+                execution: w.assigned_execution,
+            })
+        };
+        PreparedProposalVerdict {
+            agent: prop.agent,
+            channel: prop.channel,
+            action: prop.action,
+            target: prop.target,
+            accepted,
+            is_same_pair_renewal: w.is_same_pair_renewal,
+            preempted_mask: w.preempted_mask,
+            feedback_key,
+        }
+    }
+
     /// Inspect all Stage 3/4 arbitration verdicts staged in `prepared` before calling
     /// [Kernel::publish_commit].
     pub fn prepared_verdicts<'a>(
@@ -1270,9 +1341,10 @@ impl<'b, 's> Kernel<'b, 's> {
         prepared: &PreparedCommit,
     ) -> Result<impl ExactSizeIterator<Item = PreparedProposalVerdict> + 'a, KrisixError> {
         self.validate_prepared_commit(prepared)?;
+        let stamp = prepared.plan_gen;
         Ok(self.local_winners[..self.staged_local_winners_len]
             .iter()
-            .map(LocalWinner::verdict))
+            .map(move |w| self.winner_verdict(stamp, w)))
     }
 
     /// Look up the staged Stage 3/4 arbitration verdict for `(agent, channel)` in `O(log W)`
@@ -1286,16 +1358,70 @@ impl<'b, 's> Kernel<'b, 's> {
     ) -> Result<Option<PreparedProposalVerdict>, KrisixError> {
         self.validate_prepared_commit(prepared)?;
         let winners = &self.local_winners[..self.staged_local_winners_len];
+        let proposals = &self.merged_proposals;
         // Accepted replacements precede denials on the same channel.
-        let pos =
-            winners.partition_point(|w| (w.proposal.agent, w.proposal.channel) < (agent, channel));
-        let Some(w) = winners
-            .get(pos)
-            .filter(|w| (w.proposal.agent, w.proposal.channel) == (agent, channel))
-        else {
+        let pos = winners.partition_point(|w| {
+            let p = &proposals[w.proposal_index as usize];
+            (p.agent, p.channel) < (agent, channel)
+        });
+        let Some(w) = winners.get(pos).filter(|w| {
+            let p = &proposals[w.proposal_index as usize];
+            (p.agent, p.channel) == (agent, channel)
+        }) else {
             return Ok(None);
         };
-        Ok(Some(w.verdict()))
+        Ok(Some(self.winner_verdict(prepared.plan_gen, w)))
+    }
+
+    /// Query whether an active execution identified by `key` will exit during
+    /// [Kernel::publish_commit], returning the exact [ExitReason] that will be emitted.
+    ///
+    /// Covers both Stage 1 exits (feedback completion, `max_duration_ticks` timeout,
+    /// `quota_lease_ticks` expiry, host invalidation, scope transition) and Stage 3/4
+    /// same-channel or cross-channel `ResourceMask` preemptions. Returns `Ok(None)` when
+    /// `key` is not currently live or survives (including same-pair renewal) across commit.
+    pub fn prepared_exit(
+        &self,
+        prepared: &PreparedCommit,
+        key: FeedbackKey,
+    ) -> Result<Option<ExitReason>, KrisixError> {
+        self.validate_prepared_commit(prepared)?;
+        if key.channel.0 >= self.brain.num_channels() {
+            return Ok(None);
+        }
+        let Some(idx) = id_map_find(&self.id_map[..self.live_agents], key.agent) else {
+            return Ok(None);
+        };
+        let dense = idx.0 as usize;
+        let flat = self.channel_flat_index(dense, key.channel);
+        let Some(exec) = self.channels[flat] else {
+            return Ok(None);
+        };
+        if self.agents[dense].activation_id != key.activation
+            || exec.activation_id != key.activation
+            || exec.execution_id != key.execution
+        {
+            return Ok(None);
+        }
+        let bit = 1u32 << key.channel.0;
+        let ov = &self.staged_overrides[dense];
+        if ov.stamp == prepared.plan_gen && (ov.exited_channel_mask & bit) != 0 {
+            return Ok(Some(ov.exit_reasons[usize::from(key.channel.0)]));
+        }
+        let winners = &self.local_winners[..self.staged_local_winners_len];
+        let proposals = &self.merged_proposals;
+        let mut pos =
+            winners.partition_point(|w| proposals[w.proposal_index as usize].agent < key.agent);
+        while let Some(w) = winners.get(pos) {
+            if proposals[w.proposal_index as usize].agent != key.agent {
+                break;
+            }
+            if w.accepted() && !w.is_same_pair_renewal && (w.preempted_mask & bit) != 0 {
+                return Ok(Some(ExitReason::Preempted));
+            }
+            pos += 1;
+        }
+        Ok(None)
     }
 
     /// Construct a kernel over caller-provided `#![no_std]` buffers.
@@ -1372,7 +1498,7 @@ impl<'b, 's> Kernel<'b, 's> {
 
         Ok(Self {
             instance_id: next_instance_id()?,
-            brain,
+            brain: BrainRef::Borrowed(brain),
             config,
             min_next_tick: Tick(0),
             next_activation_id: 1,

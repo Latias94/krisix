@@ -830,7 +830,10 @@ fn batch_input_and_spatial_probe_batch_match_scalar_and_respect_early_exit_error
             agent: AgentId,
             targets: &[TargetKey],
             out: &mut [ProbeResult],
-        ) {
+        ) -> Result<(), KrisixError> {
+            if out.len() < targets.len() {
+                return Err(KrisixError::CapacityExceeded);
+            }
             if !self.use_batch {
                 for (dst, &target) in out[..targets.len()].iter_mut().zip(targets.iter()) {
                     *dst = self.spatial_probe(SpatialProbe {
@@ -839,7 +842,7 @@ fn batch_input_and_spatial_probe_batch_match_scalar_and_respect_early_exit_error
                         target,
                     });
                 }
-                return;
+                return Ok(());
             }
             self.batch_probe_calls.fetch_add(1, Ordering::Relaxed);
             for (dst, &target) in out[..targets.len()].iter_mut().zip(targets.iter()) {
@@ -851,6 +854,7 @@ fn batch_input_and_spatial_probe_batch_match_scalar_and_respect_early_exit_error
                     _ => ProbeResult::Unavailable,
                 };
             }
+            Ok(())
         }
     }
 
@@ -1011,5 +1015,139 @@ fn batch_input_and_spatial_probe_batch_match_scalar_and_respect_early_exit_error
             high_best,
         ),
         Err(KrisixError::InvalidInput)
+    );
+
+    // Overridden `spatial_probe_batch` must fail closed on undersized `out` slices.
+    let mut short = [ProbeResult::Unavailable; 2];
+    assert_eq!(
+        bad_world.spatial_probe_batch(ProbeKind(0), AgentId(7), &targets[..4], &mut short),
+        Err(KrisixError::CapacityExceeded)
+    );
+}
+
+#[test]
+fn local_winner_layout_and_primitive_ergonomics() {
+    use crate::{
+        pipeline::LocalWinner,
+        world::{Candidate, WorldView},
+    };
+
+    assert!(
+        core::mem::size_of::<LocalWinner>() <= 48,
+        "LocalWinner regressed above 48 bytes: {}",
+        core::mem::size_of::<LocalWinner>()
+    );
+    assert_eq!(
+        core::mem::size_of::<Candidate>(),
+        core::mem::size_of::<TargetKey>()
+    );
+    assert_eq!(
+        core::mem::align_of::<Candidate>(),
+        core::mem::align_of::<TargetKey>()
+    );
+
+    // `NormalizedScore` / `UtilityValue` conversions and public clamping helpers.
+    let ns = NormalizedScore::try_from(0.75_f32).unwrap();
+    assert_eq!(UtilityValue::from(ns).to_bits(), ns.to_bits());
+    assert_eq!(
+        NormalizedScore::try_from(1.5_f32),
+        Err(KrisixError::InvalidInput)
+    );
+    assert_eq!(
+        UtilityValue::try_from(-0.1_f32),
+        Err(KrisixError::InvalidInput)
+    );
+    assert_eq!(NormalizedScore::clamp_finite(2.0), NormalizedScore::ONE);
+    assert_eq!(NormalizedScore::clamp_finite(-0.0).to_bits(), 0);
+    assert_eq!(
+        NormalizedScore::clamp_finite(f32::NAN),
+        NormalizedScore::ZERO
+    );
+    assert_eq!(
+        UtilityValue::saturate_nonnegative(f32::INFINITY),
+        UtilityValue::MAX
+    );
+    assert_eq!(UtilityValue::saturate_nonnegative(-5.0), UtilityValue::ZERO);
+
+    // Typed `CompiledBrain` lookup getters.
+    let scopes = [scope(0, 0, 0)];
+    let actions = [ActionDef {
+        id: ActionId(0),
+        channel: ChannelId(0),
+        targeted: false,
+        priority: 1,
+        resources: ResourceMask(0),
+        considerations: IndexRange::new(0, 0),
+        aggregation: Aggregation::Product,
+        weight: UtilityValue::ONE,
+        hysteresis_multiplier: UtilityValue::ONE,
+        hysteresis_additive: UtilityValue::ZERO,
+        min_commit_ticks: TickDelta(0),
+        max_duration_ticks: None,
+        cooldown_ticks: TickDelta(0),
+        quota_pool: None,
+        quota_lease_ticks: TickDelta(0),
+        delivery: ActionDeliveryPolicy::Continuous,
+    }];
+    let pools = [crate::brain::QuotaPoolDef {
+        id: crate::identity::PoolId(0),
+        capacity: 2,
+        keyed_by_target_slot: false,
+    }];
+    let brain = CompiledBrain::bind(BrainSpec {
+        num_channels: 1,
+        root_scope: ScopeId(0),
+        default_cadence_period: 1,
+        scopes: &scopes,
+        scope_actions: &[ActionId(0)],
+        actions: &actions,
+        considerations: &[],
+        lut_table: &[],
+        transitions: &[],
+        slot_writes: &[],
+        transient_slots: &[],
+        persistent_slots: &[],
+        quota_pools: &pools,
+    })
+    .unwrap();
+    assert_eq!(brain.scope(ScopeId(0)).unwrap().id, ScopeId(0));
+    assert!(brain.scope(ScopeId(1)).is_none());
+    assert_eq!(brain.action(ActionId(0)).unwrap().id, ActionId(0));
+    assert!(brain.action(ActionId(1)).is_none());
+    assert_eq!(
+        brain
+            .quota_pool(crate::identity::PoolId(0))
+            .unwrap()
+            .capacity,
+        2
+    );
+    assert!(brain.quota_pool(crate::identity::PoolId(1)).is_none());
+
+    // Verify `dyn WorldView` object safety still compiles with `spatial_probe_batch -> Result`.
+    struct Stub;
+    impl WorldView for Stub {
+        fn read_input(
+            &self,
+            _: AgentId,
+            _: TargetKey,
+            _: InputKey,
+        ) -> Result<NormalizedScore, KrisixError> {
+            Ok(NormalizedScore::ZERO)
+        }
+    }
+    let dyn_world: &dyn WorldView = &Stub;
+    let mut probes = [ProbeResult::Unavailable; 1];
+    assert_eq!(
+        dyn_world.spatial_probe_batch(ProbeKind(0), AgentId(1), &[TargetKey::None], &mut probes),
+        Ok(())
+    );
+    assert_eq!(
+        dyn_world.spatial_probe_batch(
+            ProbeKind(0),
+            AgentId(1),
+            &[TargetKey::None, TargetKey::None],
+            &mut probes,
+        ),
+        Err(KrisixError::CapacityExceeded)
     );
 }

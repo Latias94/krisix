@@ -21,7 +21,6 @@ impl<'b, 's> Kernel<'b, 's> {
         let stamp = prepared.plan_gen;
         let prep_gen = prepared.prepare_gen;
         let tick = prepared.tick;
-        let num_ch = self.brain.num_channels();
         let tr_stride = self.brain.transient_slots().len();
         let pe_stride = self.brain.persistent_slots().len();
 
@@ -98,22 +97,23 @@ impl<'b, 's> Kernel<'b, 's> {
             }
 
             // Publish Stage 1 channel exits in ascending ChannelId order.
-            for c in 0..num_ch {
-                if (ov.exited_channel_mask & (1u32 << c)) != 0 {
-                    let ch = ChannelId(c);
-                    let flat = self.channel_flat_index(dense, ch);
-                    if let Some(exec) = self.channels[flat].take() {
-                        self.exec_heap.remove(
-                            &mut self.exec_heap_nodes,
-                            &mut self.exec_heap_pos,
-                            flat as u32,
-                        );
-                        self.start_cooldown(dense, exec.action, tick);
-                        self.push_committed_event(IntentEvent::Exit(
-                            exec.feedback_key(wi.agent_id, ch),
-                            ov.exit_reasons[usize::from(c)],
-                        ));
-                    }
+            let mut exit_mask = ov.exited_channel_mask;
+            while exit_mask != 0 {
+                let c = exit_mask.trailing_zeros() as u8;
+                exit_mask &= exit_mask - 1;
+                let ch = ChannelId(c);
+                let flat = self.channel_flat_index(dense, ch);
+                if let Some(exec) = self.channels[flat].take() {
+                    self.exec_heap.remove(
+                        &mut self.exec_heap_nodes,
+                        &mut self.exec_heap_pos,
+                        flat as u32,
+                    );
+                    self.start_cooldown(dense, exec.action, tick);
+                    self.push_committed_event(IntentEvent::Exit(
+                        exec.feedback_key(wi.agent_id, ch),
+                        ov.exit_reasons[usize::from(c)],
+                    ));
                 }
             }
 
@@ -135,7 +135,7 @@ impl<'b, 's> Kernel<'b, 's> {
                             &mut self.persistent_slots[dense * pe_stride..(dense + 1) * pe_stride];
                         for &w in writes {
                             let _ =
-                                apply_slot_write(self.brain, node.activation, t_slice, p_slice, w);
+                                apply_slot_write(&self.brain, node.activation, t_slice, p_slice, w);
                         }
                     }
                 }
@@ -152,10 +152,11 @@ impl<'b, 's> Kernel<'b, 's> {
         let mut wi = 0usize;
 
         while wi < win_len {
-            let agent = self.local_winners[wi].proposal.agent;
-            let dense = self.local_winners[wi].agent_idx.0 as usize;
+            let agent_idx = self.local_winners[wi].agent_idx;
+            let dense = agent_idx.0 as usize;
+            let agent = self.agents[dense].id;
             let mut agent_end = wi + 1;
-            while agent_end < win_len && self.local_winners[agent_end].proposal.agent == agent {
+            while agent_end < win_len && self.local_winners[agent_end].agent_idx == agent_idx {
                 agent_end += 1;
             }
             let agent_events_start = self.committed_events_len;
@@ -168,24 +169,22 @@ impl<'b, 's> Kernel<'b, 's> {
                     preempt_union |= w.preempted_mask;
                 }
             }
-            if preempt_union != 0 {
-                for c in 0..num_ch {
-                    if (preempt_union & (1u32 << c)) != 0 {
-                        let ch = ChannelId(c);
-                        let flat = self.channel_flat_index(dense, ch);
-                        if let Some(old_exec) = self.channels[flat].take() {
-                            self.exec_heap.remove(
-                                &mut self.exec_heap_nodes,
-                                &mut self.exec_heap_pos,
-                                flat as u32,
-                            );
-                            self.start_cooldown(dense, old_exec.action, tick);
-                            self.push_committed_event(IntentEvent::Exit(
-                                old_exec.feedback_key(agent, ch),
-                                ExitReason::Preempted,
-                            ));
-                        }
-                    }
+            while preempt_union != 0 {
+                let c = preempt_union.trailing_zeros() as u8;
+                preempt_union &= preempt_union - 1;
+                let ch = ChannelId(c);
+                let flat = self.channel_flat_index(dense, ch);
+                if let Some(old_exec) = self.channels[flat].take() {
+                    self.exec_heap.remove(
+                        &mut self.exec_heap_nodes,
+                        &mut self.exec_heap_pos,
+                        flat as u32,
+                    );
+                    self.start_cooldown(dense, old_exec.action, tick);
+                    self.push_committed_event(IntentEvent::Exit(
+                        old_exec.feedback_key(agent, ch),
+                        ExitReason::Preempted,
+                    ));
                 }
             }
 
@@ -193,11 +192,10 @@ impl<'b, 's> Kernel<'b, 's> {
             // Phase 3B: Renew leases and install accepted executions.
             for k in wi..agent_end {
                 let w = self.local_winners[k];
-                let prop = w.proposal;
-
                 if !w.accepted() {
                     continue;
                 }
+                let prop = self.merged_proposals[w.proposal_index as usize];
 
                 if w.is_same_pair_renewal {
                     if w.assigned_lease_slot != NO_LEASE_SLOT {
@@ -222,15 +220,11 @@ impl<'b, 's> Kernel<'b, 's> {
                 }
 
                 // Start the new execution with the exact pre-assigned monotonic ExecutionId.
-                let assigned = w
-                    .assigned_feedback_key
-                    .expect("accepted non-renewal winner has pre-assigned feedback key");
-                let exec_id = assigned.execution;
+                let exec_id = w.assigned_execution;
                 debug_assert_eq!(exec_id.0, self.next_execution_id);
                 self.next_execution_id += 1;
                 let agent_hdr = self.agents[dense];
-                debug_assert_eq!(assigned.activation, agent_hdr.activation_id);
-                let action_def = &self.brain.actions()[usize::from(prop.action.0)];
+                let action_def = self.brain.actions()[usize::from(prop.action.0)];
                 let commit_until = tick
                     .checked_add(action_def.min_commit_ticks)
                     .unwrap_or(Tick(u64::MAX));
@@ -398,7 +392,8 @@ impl<'b, 's> Kernel<'b, 's> {
             if !w.accepted() || w.is_same_pair_renewal {
                 continue;
             }
-            let key = (w.proposal.agent, w.proposal.channel);
+            let prop = self.merged_proposals[w.proposal_index as usize];
+            let key = (prop.agent, prop.channel);
             let mut found = false;
             if kept_cursor < kept_len {
                 let ck = (
@@ -440,10 +435,9 @@ impl<'b, 's> Kernel<'b, 's> {
             }
             if !found {
                 let dense = w.agent_idx.0 as usize;
-                let flat = self.channel_flat_index(dense, w.proposal.channel);
+                let flat = self.channel_flat_index(dense, prop.channel);
                 if let Some(exec) = self.channels[flat] {
-                    self.committed_slots[total_slots] =
-                        exec.intent_slot(w.proposal.agent, w.proposal.channel);
+                    self.committed_slots[total_slots] = exec.intent_slot(prop.agent, prop.channel);
                     total_slots += 1;
                 }
             }
@@ -590,7 +584,7 @@ impl<'b, 's> Kernel<'b, 's> {
         const DENIAL: u32 = 2;
         let mut len = 0;
         for w in &self.local_winners[range] {
-            if let Some(pool) = w.proposal.quota_pool
+            if let Some(pool) = self.merged_proposals[w.proposal_index as usize].quota_pool
                 && !w.is_same_pair_renewal
             {
                 self.lease_occupancy_scratch[len] = (
@@ -662,6 +656,10 @@ impl<'b, 's> Kernel<'b, 's> {
     }
 
     fn push_committed_event(&mut self, event: IntentEvent) {
+        debug_assert!(
+            self.committed_events_len < self.committed_events.len(),
+            "prepare_commit expected_events undercounted committed_events"
+        );
         if self.committed_events_len < self.committed_events.len() {
             self.committed_events[self.committed_events_len] = event;
             self.committed_events_len += 1;

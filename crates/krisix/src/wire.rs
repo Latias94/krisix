@@ -17,6 +17,11 @@ const HEADER: usize = 16;
 const ENTRY: usize = 24;
 
 /// Stable section identifier.
+///
+/// Numbering reservations for forward-compatible Wire v1 evolution:
+/// - `1..=99`: official Krisix authoritative sections (`SectionFlags::REQUIRED`).
+/// - `100..=199`: official Krisix optional metadata sections (`SectionFlags::OPTIONAL`).
+/// - `0x8000_0000..=u32::MAX`: host-defined custom extension sections.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct SectionKind(pub u32);
 

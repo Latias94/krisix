@@ -30,7 +30,7 @@ Krisix 将**决策仲裁**与宿主游戏循环清晰解耦：宿主掌控世界
 | 0 | [`krisix`](crates/krisix) | `#![no_std]`, `default = []` | 稳定身份、规范分数、Target-Paired IAUS 水平 SIMD 评分、层次作用域、7 阶段 `Kernel`、全局 `QuotaPool` 租约、热快照与 Wire v1 编解码 |
 | 1 | [`krisix-spatial`](crates/krisix-spatial) | `#![no_std]`, `default = []` | 掩码 2.5D 分块影响力场（块直通 SIMD Neumann 扩散与引用计数 Tile-CoW 快照）、CSR 战术图、分片 F+1 EQS 查询池与 Wire v1 段 |
 | 1 | [`krisix-htn`](crates/krisix-htn) | `#![no_std]`, `default = []` | 有界全序 HTN 规划器（扁平撤销栈、F+1 步发布、原子延续与拒收隔离）与 Wire v1 段 |
-| 2 | [`krisix-cook`](crates/krisix-cook) | `default = ["std"]` | 流式 `BrainBuilder` 与 `HtnDomainBuilder`、跨资产校验、`cook_bundle` / `decode_bundle`、可选 `DebugSymbolTable`，以及仅限于 `CookedBrain` / `DebugSymbolTable` / `HydratedTrace` 的可选 `serde` 支持 |
+| 2 | [`krisix-cook`](crates/krisix-cook) | `default = ["std"]` | 流式 `BrainBuilder` 与 `HtnDomainBuilder`、跨资产校验、`cook_bundle` / `decode_bundle`、可选 `DebugSymbolTable`、结构化 `diff_checkpoints`，以及仅限于 `CookedBrain` / `DebugSymbolTable` / `HydratedTrace` 与检查点 diff 报告的可选 `serde` 支持 |
 
 ## 快速上手
 
@@ -121,7 +121,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-如需了解多线程 `plan_tick -> run_batch -> prepare_commit / publish_commit`、基于 `Kernel::prepared_verdict` 的 `krisix-spatial` + `krisix-htn` 联合提交屏障、`reelback-core` 回滚环、`EffectDelivery` 去重账本及 Bevy ECS 单组件适配蓝图，请阅读 [宿主接入最佳实践指南](docs/host-integration.zh-CN.md)。
+如需了解多线程 `plan_tick -> run_batch -> prepare_commit / publish_commit`、基于 `Arc` 的 `'static` `Kernel::new_shared` / `HtnPlanner::new_shared`、基于 `Kernel::prepared_verdict` 与 `Kernel::prepared_exit` 的 `krisix-spatial` + `krisix-htn` 联合提交与取消屏障、高吞吐 `WorldView::read_input_batch` 与 `BrainBuilder::optimize_scope_action_order`、万人级大规模战场分层模式、`reelback-core` 回滚环、`EffectDelivery` 去重账本及 Bevy ECS 单组件适配蓝图，请阅读 [宿主接入最佳实践指南](docs/host-integration.zh-CN.md)。
 
 ## 验证与性能快照
 
@@ -139,8 +139,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 | 工作负载 | 实测结果（p50 / p99） | 热路径分配 | 基线 / 验收结果 |
 | --- | --- | --- | --- |
-| B1/B2 全量：10,000 活跃 Agent × 8 动作 × 4 目标 × 4 轴（完整 7 阶段内核，单核） | `5.44 ms` / `5.64 ms`（`optimize_scope_action_order` 下 `4.72 ms`） | `0` | 全帧 `Pruned == Exhaustive` 精确一致（`plan 36 µs` + `run_batch 4.70 ms` + `prepare 356 µs` + `publish 304 µs`，约 `0.54 µs / Agent·tick`） |
-| B1/B2 多核并行扩展（`1 / 2 / 4 / 8` 线程，`10,000` Agent） | `5.33` / `3.07` / `2.02` / `1.84 ms` | `0` | `run_batch` 8 核扩展 `4.05×`（`1.16 ms`）；所有线程数状态摘要逐位一致 |
+| B1/B2 全量：10,000 活跃 Agent × 8 动作 × 4 目标 × 4 轴（完整 7 阶段内核，单核） | `5.44 ms` / `5.64 ms`（`optimize_scope_action_order` 下 `4.72 ms`；48 B `LocalWinner` 下 `prepare 282 µs`） | `0` | 全帧 `Pruned == Exhaustive` 精确一致；搭配 `read_input_batch` 与 `optimize_scope_action_order` 进一步减少 `run_batch` 与跨通道扫描 |
+| B1/B2 多核并行扩展（`1 / 2 / 4 / 8` 线程，`10,000` Agent） | `5.33` / `3.07` / `2.02` / `1.84 ms` | `0` | `run_batch` 8 核扩展约 `4×`；所有线程数状态摘要逐位一致 |
 | B3/B4 全量休眠可扩展性（`active = 200`，`sleepers = 0 / 5k / 20k / 50k`） | `107` / `106` / `106` / `107 µs` | `0` | 50,000 休眠单位下平坦 `O(active)` 扩展 |
 | B5 全量纯强制工作过载（`10,000` Agent，`optional = 0`，`224` 强制项） | `22.8 µs` | `0` | 过载原子保底、状态与队列零损 |
 | B7 全量配额争抢（`10,000` Worker 争抢 `16` 容量池） | `1.06 ms` / `1.15 ms` | `0` | 冻结占用缓存 + 连续拒绝批处理 + 老化防饿死 |

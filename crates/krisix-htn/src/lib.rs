@@ -306,10 +306,13 @@ pub mod prelude {
     pub use crate::{
         EffectType, FactKey, FactKind, FactValue, HtnError, PlanOutcome, PlannerLimits,
         domain::{
-            CompiledDomain, DomainSpec, FactCondition, FactEffect, FactEffectOp, MethodDef,
-            TaskDef, TaskId,
+            CompiledDomain, DomainSpec, FactCondition, FactDef, FactEffect, FactEffectOp,
+            MethodDef, TaskDef, TaskId,
         },
-        planner::{HtnPlanner, HtnSnapshot, PlanStep, StepCommitOutcome},
+        planner::{
+            HtnPlanner, HtnSnapshot, PlanStep, PlannerBuffers, PlannerRequirements,
+            PreparedHtnCommit, PreparedHtnRestore, StepCommitOutcome,
+        },
         wire_section::{HtnPlannerSetEntry, HtnPlannerSetIter, HtnPlannerSetView},
     };
 }

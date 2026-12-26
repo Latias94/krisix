@@ -76,11 +76,46 @@ Cross-ISA bit-exact parity (`Scalar4`, `Sse2`, `Avx2`, `Neon`, `Wasm128`) depend
 For high agent counts (e.g. RTS or MMO crowds), two optional, zero-breaking optimizations eliminate per-lane host overhead while preserving bit-exact cross-ISA parity:
 
 1. **Override `WorldView::read_input_batch` and `WorldView::spatial_probe_batch`.**
-   - `read_input_batch(&self, agent, targets, input, out: &mut [f32])` amortizes per-agent ECS/table lookups once per SIMD chunk (`4` lanes on `Scalar4`/`Sse2`/`Neon`/`Wasm128`, `8` lanes on `Avx2`) and lets straight-line loops auto-vectorize without per-lane `?` early returns. Krisix validates `[0.0, 1.0]` finiteness (rejecting NaN, ±Inf, and negative subnormals) and flushes `-0.0`/subnormals to `+0.0` in SIMD after the call.
+   - `read_input_batch(&self, agent, targets, input, out: &mut [f32]) -> Result<(), KrisixError>` amortizes per-agent ECS/table lookups once per SIMD chunk (`4` lanes on `Scalar4`/`Sse2`/`Neon`/`Wasm128`, `8` lanes on `Avx2`) and lets straight-line loops auto-vectorize without per-lane `?` early returns. Both batch methods must return `Err(KrisixError::CapacityExceeded)` when `out.len() < targets.len()`. Krisix validates `[0.0, 1.0]` finiteness (rejecting NaN, ±Inf, and negative subnormals) and flushes `-0.0`/subnormals to `+0.0` in SIMD after `read_input_batch`.
    - **Determinism contract**: Every element written to `out[i]` must match `Self::read_input(agent, targets[i], input)` bit-for-bit regardless of `targets.len()`. Avoid hardware FMA or non-IEEE approximations.
-   - `spatial_probe_batch` is invoked automatically when all lanes in a chunk are viable; once earlier axes prune lanes, Krisix falls back to per-lane `spatial_probe` so pruned targets never pay for expensive raycasts or EQS probes.
+   - `spatial_probe_batch(&self, kind, agent, targets, out: &mut [ProbeResult]) -> Result<(), KrisixError>` is invoked automatically when all lanes in a chunk are viable; once earlier axes prune lanes, Krisix falls back to per-lane `spatial_probe` so pruned targets never pay for expensive raycasts or EQS probes.
 2. **Call `BrainBuilder::optimize_scope_action_order()` before `build()`.**
-   - Sorts each scope's action list by `(channel ASC, weight DESC, incumbent_ceiling DESC, priority DESC, ActionId ASC)` so high-ceiling actions establish strong lower bounds first and allow zero-axis pruning to skip dominated actions before `gather_candidates`. Because `scope_actions` order is part of `brain_hash`, this pass is opt-in and preserves exact authored hashes when omitted.
+   - Takes `&mut self` (invoke as a statement before consuming `builder.build()?`) and sorts each scope's action list by `(channel ASC, weight DESC, incumbent_ceiling DESC, priority DESC, ActionId ASC)`. High-ceiling actions establish strong lower bounds first so zero-axis pruning skips dominated actions before `gather_candidates`, and contiguous per-channel grouping eliminates cross-channel rescanning inside `run_batch`. Because `scope_actions` order is part of `brain_hash`, this pass is opt-in and preserves exact authored hashes when omitted.
+
+```rust
+impl WorldView for FastWorld {
+    fn read_input(
+        &self,
+        agent: AgentId,
+        target: TargetKey,
+        input: InputKey,
+    ) -> Result<NormalizedScore, KrisixError> {
+        let raw = self.eval_axis(agent, target, input);
+        NormalizedScore::try_new(raw)
+    }
+
+    fn read_input_batch(
+        &self,
+        agent: AgentId,
+        targets: &[TargetKey],
+        input: InputKey,
+        out: &mut [f32],
+    ) -> Result<(), KrisixError> {
+        if out.len() < targets.len() {
+            return Err(KrisixError::CapacityExceeded);
+        }
+        let agent_state = self.lookup_agent(agent)?;
+        for (dst, &target) in out[..targets.len()].iter_mut().zip(targets.iter()) {
+            *dst = self.eval_axis_with_state(agent_state, target, input);
+        }
+        Ok(())
+    }
+}
+
+// Offline cook step (call before `.build()`):
+builder.optimize_scope_action_order();
+let built = builder.build()?;
+```
 
 ---
 
@@ -140,7 +175,8 @@ MandatoryCapacity >=
 
 - Mandatory work is always admitted **before** spending the optional cadence budget.
 - Check each queue push and `plan_tick` for `KrisixError::MandatoryOverload`. Keep rejected inputs in host storage. Failed admission preserves previously queued inputs.
-- Use `Kernel::pending_feedback_len()`, `pending_events_len()`, `pending_invalidations_len()`, and `pending_external_proposals_len()` to monitor queue watermarks before calling `plan_tick`.
+- Use `Kernel::pending_feedback_len()`, `pending_events_len()`, `pending_invalidations_len()`, `pending_extension_mandatory_len()`, and `pending_external_proposals_len()` to monitor all five queue watermarks before calling `plan_tick`.
+- For dynamic AI LOD / significance scaling without despawning agents, combine `Kernel::set_agent_sleep(id, sleeping)` with `Kernel::set_agent_cadence(id, period)` (and `agent_cadence_period(id)`) to dial optional update frequency (`1 -> 4 -> 16`) while keeping executions, cooldowns, slots, and leases intact.
 
 ### `GridConfig::tile_pool_pages` Sizing
 
@@ -152,7 +188,7 @@ cfg.tile_pool_pages = cfg.min_tile_pool_pages()? * (rollback_ring_slots + 1);
 
 ### `#![no_std]` Borrowed Mode vs. `alloc` Owned Mode
 
-- **With `features = ["alloc"]`**: Use `Kernel::new_owned`, `kernel.alloc_snapshot()`, `kernel.alloc_batch_output(...)`, `ChunkedGridField::new_owned`, `grid.alloc_snapshot()`, `HtnPlanner::new_owned`, and `HtnSnapshot::new_owned`.
+- **With `features = ["alloc"]`**: Use `Kernel::new_owned` / `Kernel::new_shared(Arc<CompiledBrain<'static>>, ...)` (for `'static` ECS `Resource` ownership without `Box::leak`), `kernel.alloc_snapshot()`, `kernel.alloc_batch_output(...)`, `ChunkedGridField::new_owned`, `grid.alloc_snapshot()`, `HtnPlanner::new_owned` / `HtnPlanner::new_shared(Arc<CompiledDomain<'static>>, ...)`, and `HtnSnapshot::new_owned`.
 - **Caller-owned buffers** work with empty default features. Size the slices with `KernelRequirements::compute(&brain, kernel_cfg)?`, `grid_cfg.requirements()?` and `krisix_htn::planner::PlannerRequirements::compute(&domain, limits)?`. Bind them with `Kernel::from_buffers`, `ChunkedGridField::from_buffers` and `HtnPlanner::from_buffers`.
 
 ---
@@ -180,21 +216,20 @@ cfg.tile_pool_pages = cfg.min_tile_pool_pages()? * (rollback_ring_slots + 1);
    let mut proposed_step = None;
    if let Some(step) = planner.current_step()
        && !planner.is_active_step_in_flight()
-       && let Some(proposal) = planner.propose_current_step(
-           &brain.actions()[usize::from(step.action.0)], UtilityValue::ONE, false,
-       )?
+       && let Some(action_def) = brain.action(step.action)
+       && let Some(proposal) = planner.propose_current_step(action_def, UtilityValue::ONE, false)?
    {
        kernel.push_external_proposal(proposal)?;
        proposed_step = Some(step);
    }
    ```
 
-5. **Evaluate Core and prepare the joint decision.** Call `kernel.plan_tick` once, then run `kernel.run_batch` for each worker range. Before publishing, query the submitted action's channel and compare both action and target. A missing verdict for a submitted step means `Rejected`. Use `None` when no step was proposed and no in-flight step settled. Here `settlement: Option<ActionFeedback>` contains only feedback admitted for `planner.active_step_key()` after the checks in section 6. Use that same key for cancellation on preemption.
+5. **Evaluate Core and prepare the joint decision.** Call `kernel.plan_tick` once, then run `kernel.run_batch` for each worker range. Before publishing, inspect `kernel.prepared_verdict` for any submitted step (comparing both `action` and `target`) and `kernel.prepared_exit` for any in-flight `planner.active_step_key()`. `prepared_exit` covers **all** exits before publication—Stage 0/1 feedback completion, `max_duration_ticks` timeout, `quota_lease_ticks` expiry, host invalidation, scope transition, and Stage 3/4 same-channel or cross-channel `ResourceMask` preemption—closing the ADR-0007 cancellation barrier with zero 1-tick lag.
 
    ```rust
    let prepared_k = kernel.prepare_commit(&plan, &batches)?;
    let outcome = if let Some(step) = proposed_step {
-       let action = &brain.actions()[usize::from(step.action.0)];
+       let action = brain.action(step.action).ok_or("unknown action")?;
        match kernel.prepared_verdict(&prepared_k, planner.agent(), action.channel)? {
            Some(verdict) if verdict.accepted
                && verdict.action == step.action && verdict.target == step.target => {
@@ -203,14 +238,16 @@ cfg.tile_pool_pages = cfg.min_tile_pool_pages()? * (rollback_ring_slots + 1);
            }
            _ => StepCommitOutcome::Rejected,
        }
-   } else {
-       match settlement {
-           Some(ActionFeedback { key, status: TaskStatus::Success }) =>
-               StepCommitOutcome::StepCompleted(key),
-           Some(ActionFeedback { key, status: TaskStatus::Failure }) =>
-               StepCommitOutcome::Cancelled(key),
-           _ => StepCommitOutcome::None,
+   } else if let Some(active_key) = planner.active_step_key() {
+       match kernel.prepared_exit(&prepared_k, active_key)? {
+           Some(ExitReason::Success) => StepCommitOutcome::StepCompleted(active_key),
+           Some(ExitReason::Failure | ExitReason::Invalidated | ExitReason::Preempted) => {
+               StepCommitOutcome::Cancelled(active_key)
+           }
+           None => StepCommitOutcome::None,
        }
+   } else {
+       StepCommitOutcome::None
    };
    let prepared_h = planner.prepare_commit(tick, outcome)?;
    let report = kernel.publish_commit(prepared_k, &batches, &mut trace, digests.as_mut());
@@ -267,7 +304,7 @@ Match `IntentEvent::Enter(slot, delivery)`. The `IntentSlot` carries `slot.key`,
 
 | `EffectDelivery` | Recommended Host Strategy | Examples |
 | --- | --- | --- |
-| `Continuous` | Each tick, iterate `kernel.committed_slots()` and select `brain.actions()[usize::from(slot.action.0)].delivery == ActionDeliveryPolicy::Continuous`. Apply once per slot, including the entry tick. | Steering target, aim pose, looping locomotion state, shield-up flag. |
+| `Continuous` | Each tick, iterate `kernel.committed_slots()` and select `brain.action(slot.action).is_some_and(|a| a.delivery == ActionDeliveryPolicy::Continuous)`. Apply once per slot, including the entry tick. | Steering target, aim pose, looping locomotion state, shield-up flag. |
 | `DeduplicatedEdge` | Maintain a bounded host `EffectId` ledger (`effect_id -> executed_tick`). Fire the side effect only if `effect_id` is absent from the ledger; prune entries older than the rollback window once settled. | Weapon muzzle flash, hit-confirm audio, one-shot projectile VFX, cooldown popups. |
 | `DeferredUntilSettlement` | Queue the side effect keyed by `(tick, slot.key)` and execute it only once `tick <= settled_tick` (cannot be rolled back anymore). | Authoritative economy writes, achievements, analytics, external RPCs. |
 
@@ -279,6 +316,7 @@ Krisix intentionally omits `bevy_ecs` from its published crates so it works equa
 
 ```rust
 // In your game crate (depends on `bevy` and `krisix`):
+use std::sync::Arc;
 use bevy::prelude::*;
 use krisix::prelude::*;
 
@@ -290,11 +328,17 @@ pub struct KrisixAgent {
 
 #[derive(Resource)]
 pub struct AiRuntime {
-    // Store the owned `CompiledBrain<'static>` alongside a self-contained or
-    // boxed-leaked/owner-managed `Kernel`, plus reusable `BatchOutput` and snapshot ring.
+    // `'static` ownership via `Arc<CompiledBrain<'static>>` and `Kernel::new_shared`
+    // (no `Box::leak` required; reload levels cleanly by dropping `AiRuntime`).
+    pub brain: Arc<CompiledBrain<'static>>,
+    pub kernel: Kernel<'static, 'static>,
+    pub batch: BatchOutput<'static>,
     pub tick: u64,
     pub trace_enabled: bool,
 }
+
+// Per-agent HTN planners can similarly use `HtnPlanner::new_shared(Arc::clone(&domain), ...)`
+// directly inside a `'static` ECS Component or table without self-referential lifetimes.
 
 // Recommended FixedUpdate system ordering:
 // 1. `sync_krisix_spawn_despawn`: spawn/despawn newly added/removed `KrisixAgent` entities
@@ -310,6 +354,19 @@ pub struct AiRuntime {
 > **Tip**: Sort any ECS query output by `KrisixAgent.id` (`AgentId`) before calling `spawn_agent`, `despawn_agent`, `push_event`, or `push_feedback`. Bevy archetype iteration order is physical layout order and must never leak into simulation input ordering.
 
 When despawning an agent, call `kernel.despawn_agent(id)?` and `eqs.cancel_agent_queries(id)` together before stepping queries or reusing the ID. `EqsPool::cancel_agent_queries` releases all of that agent's query slots and prevents late wakeups. Publish previous spatial work before projecting the Bevy read view, then stage the next pass after movement.
+
+### Large-Scale / Total War Battles (10,000–50,000+ Units)
+
+Do **not** register 50,000 raw individual soldiers as separate `Kernel` agents—each `Kernel` agent carries full multi-channel state, cooldowns, slots, quota arbitration, and full-copy rollback snapshots (`~55–150 MB` at 50k agents), and untargeted/1-target soldier actions leave 75%–87.5% of horizontal target-SIMD lanes idle. Instead, mirror the hierarchical command model used in *Total War* and *Supreme Commander*:
+
+| Battlefield Tier | Cardinality | Krisix `v0.1.0` Mapping |
+| --- | --- | --- |
+| **Army / Theater Commander** | 2–8 armies | `HtnPlanner` + `TacticalGraphField` + `EqsPool` (0.2–2 Hz strategic orders) |
+| **Regiments & Heroes** | 40–400 regiments (`200 × 160 = 32,000` soldiers) | `Kernel` agents with Target-Paired IAUS, `ResourceMask` formation locks, `QuotaPool` siege/flank slots, and dynamic `set_agent_cadence` LOD (`< 0.25 ms` total AI, `< 2 MB` snapshots) |
+| **Tactical Influence Fields** | `256 × 256 × 4` layers | `ChunkedGridField` for threat, cavalry pressure, arrow danger, and morale auras (`~300–366 µs/sweep`, `2.5 µs` Tile-CoW capture) |
+| **Individual Soldiers** | 10,000–50,000+ soldiers | Host deterministic SoA reading their parent regiment's `committed_slots()`, formation anchor offsets, and local `ChunkedGridField` finite-difference gradients |
+
+Note that `ChunkedGridField` is a Neumann Laplace diffusion field rather than a Dijkstra/Eikonal maze flow field; dedicated deterministic `FlowField` navigation and compact cross-unit `krisix-crowd` extensions are planned as additive `v0.2.0` Depth-1 crates without breaking Wire v1 (`SectionKind` reserves `1..=99` for official authoritative sections).
 
 ---
 
@@ -456,7 +513,8 @@ cargo run --manifest-path sandbox/Cargo.toml --bin krisix_diff -- left.krisixcp 
 - [ ] All ECS/network inputs (`spawn_agent`, `push_event`, `push_feedback`, `gather_candidates`) are fed in canonical deterministic order (sorted by `AgentId` / `TargetKey`).
 - [ ] `MandatoryLimits` satisfies the ADR-0004 five-class simultaneous bound including sleepers.
 - [ ] `GridConfig::tile_pool_pages` includes headroom above `min_tile_pool_pages()`, and the rollback ring calls `grid.try_recycle` before overwriting old slots.
-- [ ] Publish F+1 spatial results before front edits. Check `kernel.prepared_verdict` for submitted HTN steps before joint Core/HTN publication. Revalidate EQS results against the live source stamp.
+- [ ] Publish F+1 spatial results before front edits. Check `kernel.prepared_verdict` for submitted HTN steps and `kernel.prepared_exit` for active in-flight steps before joint Core/HTN publication. Revalidate EQS results against the live source stamp.
+- [ ] Any overridden `WorldView::read_input_batch` / `spatial_probe_batch` is tested for bit-exact parity against scalar `read_input` / `spatial_probe` across both 4-lane and 8-lane chunk lengths and fails closed on undersized `out` buffers.
 - [ ] Rollback recovery calls `prepare_restore` on **all** participants before `publish_restore`, bumps `host_branch_epoch`, and retires abandoned registrations before replay.
 - [ ] `DeduplicatedEdge` effects are deduplicated by `EffectId`, and `DeferredUntilSettlement` effects wait for `tick <= settled_tick`.
 - [ ] Shipping assets strip `DEBUG_SYMBOLS` (`with_symbols(false)`), while dev/CI retains them for trace hydration.

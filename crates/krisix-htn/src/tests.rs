@@ -968,3 +968,31 @@ fn planner_set_view_binds_mixed_domain_headers_and_borrows_exact_records() {
     wire.push(0);
     assert!(HtnPlannerSetView::parse(&wire).is_err());
 }
+
+#[test]
+fn shared_arc_planner_is_static_and_bit_exact_with_borrowed() {
+    extern crate alloc;
+    use alloc::sync::Arc;
+
+    let domain = Arc::new(trial_domain());
+    let limits = PlannerLimits {
+        max_expansions: 128,
+        ..ROLLBACK_LIMITS
+    };
+    let mut owned = HtnPlanner::new_owned(&domain, limits, AgentId(7)).unwrap();
+    let mut shared: HtnPlanner<'static, 'static> =
+        HtnPlanner::new_shared(Arc::clone(&domain), limits, AgentId(7)).unwrap();
+    assert_eq!(shared.domain().hash(), domain.hash());
+
+    owned
+        .begin_plan(TaskId(0), Tick(0), TickDelta(10), false)
+        .unwrap();
+    shared
+        .begin_plan(TaskId(0), Tick(0), TickDelta(10), false)
+        .unwrap();
+    assert_eq!(owned.step_plan(Tick(0), 64), shared.step_plan(Tick(0), 64));
+    assert_eq!(owned.canonical_digest(), shared.canonical_digest());
+    let mut snap = shared.alloc_snapshot();
+    shared.capture(&mut snap).unwrap();
+    assert_eq!(snap.canonical_digest(), owned.canonical_digest());
+}
