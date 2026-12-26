@@ -1,4 +1,4 @@
-//! Lowering a [crate::builder::BrainBuilder] into a validated flat [krisix::brain::CompiledBrain].
+//! Lowering a `BrainBuilder` into a validated flat [krisix::brain::CompiledBrain].
 
 #[cfg(feature = "alloc")]
 use alloc::vec::Vec;
@@ -12,7 +12,7 @@ use krisix::brain::{
 #[cfg(feature = "alloc")]
 use crate::{
     CookError,
-    builder::{BrainBuilder, BuiltBrain},
+    builder::{BrainBuilder, BuiltBrain, TransitionDraft},
     validate::map_bind_error,
 };
 
@@ -22,18 +22,26 @@ pub(crate) fn lower_builder(builder: BrainBuilder) -> Result<BuiltBrain, CookErr
         return Err(CookError::CapacityExceeded);
     }
     if builder.invalid_handle {
-        return Err(CookError::InvalidBrain);
+        return Err(CookError::InvalidHandle);
+    }
+    if builder.duplicate_binding {
+        return Err(CookError::DuplicateBinding);
     }
     let root_scope = builder.root_scope.ok_or(CookError::InvalidBrain)?;
     let scope_count = builder.scopes.len();
+
+    // Compute exact scope depths before consuming drafts.
+    let depths = builder
+        .scopes
+        .iter()
+        .map(|scope| scope_depth(&builder, scope))
+        .collect::<Result<Vec<_>, _>>()?;
 
     // Flatten considerations per action.
     let mut considerations: Vec<ConsiderationDef> = Vec::new();
     let mut actions: Vec<ActionDef> = Vec::with_capacity(builder.actions.len());
     for (idx, draft) in builder.actions.into_iter().enumerate() {
-        let start = u32::try_from(considerations.len()).map_err(|_| CookError::CapacityExceeded)?;
-        let len =
-            u32::try_from(draft.considerations.len()).map_err(|_| CookError::CapacityExceeded)?;
+        let range = table_range(considerations.len(), draft.considerations.len())?;
         considerations.extend(draft.considerations);
         actions.push(ActionDef {
             id: krisix::identity::ActionId(idx as u16),
@@ -45,7 +53,7 @@ pub(crate) fn lower_builder(builder: BrainBuilder) -> Result<BuiltBrain, CookErr
             weight: draft.weight,
             hysteresis_multiplier: draft.hysteresis_multiplier,
             hysteresis_additive: draft.hysteresis_additive,
-            considerations: IndexRange::new(start, len),
+            considerations: range,
             min_commit_ticks: draft.min_commit_ticks,
             cooldown_ticks: draft.cooldown_ticks,
             max_duration_ticks: draft.max_duration_ticks,
@@ -55,27 +63,6 @@ pub(crate) fn lower_builder(builder: BrainBuilder) -> Result<BuiltBrain, CookErr
         });
     }
 
-    // Compute exact scope depths before consuming drafts.
-    let mut depths: Vec<u16> = Vec::with_capacity(scope_count);
-    for scope in &builder.scopes {
-        let mut cursor = scope.parent;
-        let mut depth = 0u16;
-        while let Some(pid) = cursor {
-            depth = depth.checked_add(1).ok_or(CookError::InvalidBrain)?;
-            if usize::from(depth) > krisix::brain::MAX_SCOPE_DEPTH
-                || usize::from(depth) > scope_count
-            {
-                return Err(CookError::InvalidBrain);
-            }
-            let parent = builder
-                .scopes
-                .get(usize::from(pid.0))
-                .ok_or(CookError::InvalidBrain)?;
-            cursor = parent.parent;
-        }
-        depths.push(depth);
-    }
-
     // Flatten scopes, scope_actions, transitions, and slot_writes.
     let mut scope_actions = Vec::new();
     let mut transitions = Vec::new();
@@ -83,38 +70,21 @@ pub(crate) fn lower_builder(builder: BrainBuilder) -> Result<BuiltBrain, CookErr
     let mut scopes = Vec::with_capacity(scope_count);
 
     for (idx, draft) in builder.scopes.into_iter().enumerate() {
-        let act_start =
-            u32::try_from(scope_actions.len()).map_err(|_| CookError::CapacityExceeded)?;
-        let act_len =
-            u32::try_from(draft.actions.len()).map_err(|_| CookError::CapacityExceeded)?;
+        let action_range = table_range(scope_actions.len(), draft.actions.len())?;
         scope_actions.extend(draft.actions);
-
-        let tr_start = u32::try_from(transitions.len()).map_err(|_| CookError::CapacityExceeded)?;
-        let tr_len =
-            u32::try_from(draft.transitions.len()).map_err(|_| CookError::CapacityExceeded)?;
+        let transition_range = table_range(transitions.len(), draft.transitions.len())?;
         for tr in draft.transitions {
-            let sw_start =
-                u32::try_from(slot_writes.len()).map_err(|_| CookError::CapacityExceeded)?;
-            let sw_len =
-                u32::try_from(tr.slot_writes.len()).map_err(|_| CookError::CapacityExceeded)?;
+            let range = table_range(slot_writes.len(), tr.slot_writes.len())?;
+            transitions.push(tr.definition(range));
             slot_writes.extend(tr.slot_writes);
-            transitions.push(TransitionDef {
-                from: tr.from,
-                to: tr.to,
-                tier: tr.tier,
-                priority: tr.priority,
-                declaration_order: tr.declaration_order,
-                trigger: tr.trigger,
-                slot_writes: IndexRange::new(sw_start, sw_len),
-            });
         }
 
         scopes.push(ScopeDef {
             id: draft.id,
             parent: draft.parent,
             depth: depths[idx],
-            actions: IndexRange::new(act_start, act_len),
-            transitions: IndexRange::new(tr_start, tr_len),
+            actions: action_range,
+            transitions: transition_range,
             unhandled_completion: draft.unhandled_completion,
             failure_target: draft.failure_target,
         });
@@ -152,4 +122,50 @@ pub(crate) fn lower_builder(builder: BrainBuilder) -> Result<BuiltBrain, CookErr
         brain,
         symbols: builder.symbols,
     })
+}
+
+#[cfg(feature = "alloc")]
+pub(crate) fn scope_depth(
+    builder: &BrainBuilder,
+    scope: &crate::builder::ScopeDraft,
+) -> Result<u16, CookError> {
+    let mut cursor = scope.parent;
+    let mut depth = 0u16;
+    while let Some(pid) = cursor {
+        depth += 1;
+        if usize::from(depth) >= krisix::brain::MAX_SCOPE_DEPTH
+            || usize::from(depth) >= builder.scopes.len()
+        {
+            return Err(CookError::InvalidBrain);
+        }
+        cursor = builder
+            .scopes
+            .get(usize::from(pid.0))
+            .ok_or(CookError::InvalidHandle)?
+            .parent;
+    }
+    Ok(depth)
+}
+
+#[cfg(feature = "alloc")]
+impl TransitionDraft {
+    pub(crate) fn definition(&self, slot_writes: IndexRange) -> TransitionDef {
+        TransitionDef {
+            from: self.from,
+            to: self.to,
+            tier: self.tier,
+            priority: self.priority,
+            declaration_order: self.declaration_order,
+            trigger: self.trigger,
+            slot_writes,
+        }
+    }
+}
+
+#[cfg(feature = "alloc")]
+pub(crate) fn table_range(offset: usize, count: usize) -> Result<IndexRange, CookError> {
+    let start = u32::try_from(offset).map_err(|_| CookError::CapacityExceeded)?;
+    let len = u32::try_from(count).map_err(|_| CookError::CapacityExceeded)?;
+    start.checked_add(len).ok_or(CookError::CapacityExceeded)?;
+    Ok(IndexRange::new(start, len))
 }

@@ -1,7 +1,7 @@
 //! Ergonomic typed offline builder for compiled Krisix brains.
 
 #[cfg(feature = "alloc")]
-use alloc::{string::String, vec::Vec};
+use alloc::{collections::BTreeSet, string::String, vec::Vec};
 
 #[cfg(feature = "alloc")]
 use krisix::{
@@ -43,11 +43,11 @@ pub struct TransientSlotHandle(pub u16);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PersistentSlotHandle(pub u16);
 
-/// Handle to a pre-baked lookup table registered in a [BrainBuilder].
+/// Handle to baked samples in the originating Core or Crowd builder.
 #[cfg(feature = "alloc")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LutHandle {
-    /// Offset in the brain's flat LUT table.
+    /// Offset in the originating builder's flat LUT table.
     pub offset: u32,
     /// Number of samples.
     pub len: u16,
@@ -62,6 +62,23 @@ impl LutHandle {
             len: self.len,
         }
     }
+}
+
+#[cfg(feature = "alloc")]
+pub(crate) fn append_lut(
+    table: &mut Vec<NormalizedScore>,
+    samples: &[NormalizedScore],
+) -> Result<LutHandle, CookError> {
+    if samples.len() < 2 {
+        return Err(CookError::InvalidBrain);
+    }
+    let len = u16::try_from(samples.len()).map_err(|_| CookError::CapacityExceeded)?;
+    let offset = u32::try_from(table.len()).map_err(|_| CookError::CapacityExceeded)?;
+    offset
+        .checked_add(u32::from(len))
+        .ok_or(CookError::CapacityExceeded)?;
+    table.extend_from_slice(samples);
+    Ok(LutHandle { offset, len })
 }
 
 /// Fluent specification of one action prior to lowering.
@@ -262,6 +279,10 @@ pub struct BrainBuilder {
     pub(crate) symbols: DebugSymbolTable,
     pub(crate) overflowed: bool,
     pub(crate) invalid_handle: bool,
+    pub(crate) handle_errors: validate::CookDiagnostics,
+    pub(crate) duplicate_binding: bool,
+    bindings: BTreeSet<(ScopeId, ActionId)>,
+    pub(crate) duplicates: BTreeSet<(ScopeId, ActionId)>,
 }
 
 #[cfg(feature = "alloc")]
@@ -281,6 +302,10 @@ impl BrainBuilder {
             symbols: DebugSymbolTable::default(),
             overflowed: false,
             invalid_handle: false,
+            handle_errors: validate::CookDiagnostics::default(),
+            duplicate_binding: false,
+            bindings: BTreeSet::new(),
+            duplicates: BTreeSet::new(),
         }
     }
 
@@ -338,16 +363,7 @@ impl BrainBuilder {
 
     /// Register a validated lookup table (at least 2 samples).
     pub fn add_lut(&mut self, samples: &[NormalizedScore]) -> Result<LutHandle, CookError> {
-        if samples.len() < 2 || samples.len() > usize::from(u16::MAX) {
-            return Err(CookError::InvalidBrain);
-        }
-        let offset =
-            u32::try_from(self.lut_table.len()).map_err(|_| CookError::CapacityExceeded)?;
-        self.lut_table.extend_from_slice(samples);
-        Ok(LutHandle {
-            offset,
-            len: samples.len() as u16,
-        })
+        append_lut(&mut self.lut_table, samples)
     }
 
     /// Register a lookup table and statically enforce monotonicity.
@@ -366,6 +382,11 @@ impl BrainBuilder {
             return ActionHandle(ActionId(u16::MAX));
         }
         let id = ActionId(self.actions.len() as u16);
+        if let Some(pool) = draft.quota_pool
+            && usize::from(pool.0) >= self.quota_pools.len()
+        {
+            self.reject_handle(name, pool);
+        }
         self.actions.push(draft);
         self.symbols.actions.insert(id, String::from(name));
         ActionHandle(id)
@@ -386,6 +407,11 @@ impl BrainBuilder {
         if self.root_scope.is_none() {
             self.root_scope = Some(id);
         }
+        if let Some(h) = parent
+            && usize::from(h.0.0) >= self.scopes.len()
+        {
+            self.reject_handle(name, h.0);
+        }
         self.scopes.push(ScopeDraft {
             id,
             parent: parent.map(|p| p.0),
@@ -398,26 +424,54 @@ impl BrainBuilder {
         ScopeHandle(id)
     }
 
+    fn reject_handle(&mut self, subject: &str, id: impl core::fmt::Debug) {
+        self.invalid_handle = true;
+        self.handle_errors.error(
+            validate::DiagnosticCode::InvalidHandle,
+            subject,
+            alloc::format!("Unknown {id:?} at point of use"),
+        );
+    }
+
     /// Explicitly select the root scope entered on agent spawn.
     pub fn set_root_scope(&mut self, scope: ScopeHandle) {
+        if usize::from(scope.0.0) >= self.scopes.len() {
+            self.reject_handle("root_scope", scope.0);
+            return;
+        }
         self.root_scope = Some(scope.0);
     }
 
-    /// Set the explicit destination scope used by `UnhandledCompletionPolicy::FailScope`.
+    /// Set the explicit destination scope used by UnhandledCompletionPolicy::FailScope.
     pub fn set_failure_target(&mut self, scope: ScopeHandle, target: ScopeHandle) {
+        if usize::from(target.0.0) >= self.scopes.len() {
+            self.reject_handle("failure target", target.0);
+        }
         if let Some(s) = self.scopes.get_mut(usize::from(scope.0.0)) {
             s.failure_target = Some(target.0);
         } else {
-            self.invalid_handle = true;
+            self.reject_handle("failure source", scope.0);
         }
     }
 
-    /// Attach an eligible action to `scope`.
+    /// Attach an eligible action to a scope once. Repeated bindings block compilation.
     pub fn scope_action(&mut self, scope: ScopeHandle, action: ActionHandle) {
-        if let Some(s) = self.scopes.get_mut(usize::from(scope.0.0)) {
+        let valid = usize::from(action.0.0) < self.actions.len();
+        if !valid {
+            self.reject_handle("scope action", action.0);
+        }
+        let Some(s) = self.scopes.get_mut(usize::from(scope.0.0)) else {
+            self.reject_handle("scope action", scope.0);
+            return;
+        };
+        if !valid {
+            return;
+        }
+        if self.bindings.insert((scope.0, action.0)) {
             s.actions.push(action.0);
         } else {
-            self.invalid_handle = true;
+            self.duplicate_binding = true;
+            self.duplicates.insert((scope.0, action.0));
         }
     }
 
@@ -434,30 +488,23 @@ impl BrainBuilder {
         let actions = &self.actions;
         for scope in &mut self.scopes {
             scope.actions.sort_unstable_by(|&a, &b| {
-                let da = actions.get(usize::from(a.0));
-                let db = actions.get(usize::from(b.0));
-                match (da, db) {
-                    (Some(da), Some(db)) => {
-                        let inc_ceil = |d: &ActionDraft| {
-                            if d.weight == UtilityValue::ZERO {
-                                return UtilityValue::ZERO;
-                            }
-                            let scaled = UtilityValue::saturate_nonnegative(
-                                d.weight.get() * d.hysteresis_multiplier.get(),
-                            );
-                            UtilityValue::saturate_nonnegative(
-                                scaled.get() + d.hysteresis_additive.get(),
-                            )
-                        };
-                        da.channel
-                            .cmp(&db.channel)
-                            .then_with(|| db.weight.cmp(&da.weight))
-                            .then_with(|| inc_ceil(db).cmp(&inc_ceil(da)))
-                            .then_with(|| db.priority.cmp(&da.priority))
-                            .then_with(|| a.cmp(&b))
+                let da = &actions[usize::from(a.0)];
+                let db = &actions[usize::from(b.0)];
+                let inc_ceil = |d: &ActionDraft| {
+                    if d.weight == UtilityValue::ZERO {
+                        return UtilityValue::ZERO;
                     }
-                    _ => a.cmp(&b),
-                }
+                    let scaled = UtilityValue::saturate_nonnegative(
+                        d.weight.get() * d.hysteresis_multiplier.get(),
+                    );
+                    UtilityValue::saturate_nonnegative(scaled.get() + d.hysteresis_additive.get())
+                };
+                da.channel
+                    .cmp(&db.channel)
+                    .then_with(|| db.weight.cmp(&da.weight))
+                    .then_with(|| inc_ceil(db).cmp(&inc_ceil(da)))
+                    .then_with(|| db.priority.cmp(&da.priority))
+                    .then_with(|| a.cmp(&b))
             });
         }
         self
@@ -473,6 +520,9 @@ impl BrainBuilder {
         trigger: TransitionTrigger,
         slot_writes: &[SlotWrite],
     ) {
+        if usize::from(to.0.0) >= self.scopes.len() {
+            self.reject_handle("transition target", to.0);
+        }
         if let Some(s) = self.scopes.get_mut(usize::from(from.0.0)) {
             if s.transitions.len() >= usize::from(u16::MAX) {
                 self.overflowed = true;
@@ -489,7 +539,7 @@ impl BrainBuilder {
                 slot_writes: slot_writes.to_vec(),
             });
         } else {
-            self.invalid_handle = true;
+            self.reject_handle("transition source", from.0);
         }
     }
 

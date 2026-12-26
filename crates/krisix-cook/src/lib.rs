@@ -1,33 +1,26 @@
-//! Offline brain cooking, Wire v1 `KRISIXBN v1` asset emission, and debug symbol hydration.
+//! Author and validate Krisix assets offline, emit Wire v1 bundles, and inspect checkpoints.
 //!
-//! `krisix-cook` sits at depth 2 of the Krisix workspace DAG and is the **only** published crate
-//! that may depend on both `krisix-spatial` and `krisix-htn`, and the **only** crate that exposes
-//! optional `serde` support. Runtime games can either cook assets offline in build tools and load
-//! only the lightweight `KRISIXBN v1` bytes at runtime, or embed `krisix-cook` directly in tools
-//! and editor sandboxes.
+//! # Compilation passes
 //!
-//! # Modules & Capabilities
+//! 1. Declare scopes, actions and quotas with `BrainBuilder`. The optional `HtnDomainBuilder`
+//!    and `CrowdConfigBuilder` own separate tables and offline names.
+//! 2. Call `diagnose()` to collect independent issues before `build()` lowers and binds the
+//!    tables. Use [`validate`] for the cross-asset `diagnose_bundle` pass.
+//! 3. Call `cook_brain` or `cook_bundle` to emit `CookedBundle`. Both cooking and decoding
+//!    enforce the same HTN action, target and quota contracts.
+//! 4. Use `extract_debug_symbols_with_hash` or `DecodedBundle::diff_options` to associate
+//!    [`symbols`] with the correct Core brain when comparing `KRISIXCP v1` checkpoints.
 //!
-//! - [`builder`]: Fluent [`builder::BrainBuilder`] and [`builder::ActionDraft`] authoring API.
-//! - `htn_builder` (under `alloc` + `htn`): Fluent `HtnDomainBuilder` and `PrimitiveDraft`.
-//! - [`cook_brain`], [`cook_bundle`], [`decode_bundle`]: Cross-asset validation and single-pass
-//!   `KRISIXBN v1` bundle encoding/decoding.
-//! - [`diff`] (under `alloc`): Structural `KRISIXCP v1` checkpoint diffing
-//!   (`diff_checkpoints`, `CheckpointDiff`, `SectionDiff`, `FieldDiff`).
-//! - [`symbols`]: Optional `DEBUG_SYMBOLS` section extraction and trace/intent hydration.
-//! - `serde` feature: Enables `serde::Serialize` / `serde::Deserialize` on `CookedBrain` and
-//!   `DebugSymbolTable`, and `serde::Serialize` on `HydratedTrace`, `CheckpointDiff`,
-//!   `SectionComparison`, `SectionDiff`, and `FieldDiff`.
+//! # Features
 //!
-//! # Feature Flags
-//!
-//! | Feature | Default | Effect |
-//! | --- | --- | --- |
-//! | `std` | **on** | Implies `alloc`. |
-//! | `alloc` | via `std` | Enables builders, `cook_brain`, `cook_bundle`, `decode_bundle`, `diff`, and `symbols`. |
-//! | `spatial` | off | Enables `SPATIAL_GRID` sections in `BundleExtras`, `DecodeOptions`, and `DecodedBundle`. |
-//! | `htn` | off | Enables `htn_builder` and cross-validated `HTN_DOMAIN` bundle sections. |
-//! | `serde` | off | Adds `serde` traits on `CookedBrain`, `DebugSymbolTable`, `HydratedTrace`, and checkpoint diff reports. |
+//! | Feature | Effect |
+//! | --- | --- |
+//! | `std` | Enabled by default. Includes `alloc` and forwards standard library support. |
+//! | `alloc` | Builders, diagnostic passes, bundle codecs, symbols and checkpoint comparison. |
+//! | `spatial` | Grid assets and structural grid, graph, EQS and flow checkpoint comparison. |
+//! | `htn` | HTN domain authoring, cross-asset validation and planner checkpoint comparison. |
+//! | `crowd` | Crowd configuration authoring and keyed crowd state comparison. |
+//! | `serde` | Round trips for bundles, symbols and diagnostics, plus trace and diff serialization. |
 //!
 //! # Quick Example (Build, Cook, Decode, Run & Hydrate)
 //!
@@ -51,6 +44,7 @@
 //! );
 //! bb.scope_action(root, patrol);
 //! bb.add_input_name(InputKey(0), "alertness");
+//! assert!(!bb.diagnose().has_errors());
 //! let built = bb.build()?;
 //!
 //! let mut hb = HtnDomainBuilder::new();
@@ -67,7 +61,7 @@
 //! )?;
 //!
 //! // 3. Decode the bundle in one pass at runtime (fixed arity across all feature sets).
-//! let decoded = decode_bundle(&cooked.0, &WireLimits::default(), DecodeOptions::new())?;
+//! let decoded = decode_bundle(cooked.as_bytes(), &WireLimits::default(), DecodeOptions::new())?;
 //! assert_eq!(decoded.brain.hash(), built.brain.hash());
 //! assert_eq!(
 //!     decoded.symbols.as_ref().unwrap().input_name(InputKey(0)),
@@ -146,7 +140,8 @@
 //! # #[cfg(not(all(feature = "alloc", feature = "htn")))]
 //! # fn main() {}
 //! ```
-#![cfg_attr(not(feature = "std"), no_std)]
+#![cfg_attr(all(doctest,feature="alloc",feature="crowd"),doc=include_str!("../README.md"))]
+#![no_std]
 #![forbid(unsafe_code)]
 
 #[cfg(feature = "alloc")]
@@ -164,9 +159,16 @@ use krisix::{
 
 /// Asset validation and output errors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum CookError {
     /// Invalid action, scope or input binding.
     InvalidBrain,
+    /// A handle was invalid at its point of use.
+    InvalidHandle,
+    /// The same action was attached twice to one scope or archetype.
+    DuplicateBinding,
+    /// Individually valid assets have incompatible action or target contracts.
+    CrossAssetMismatch,
     /// Asset exceeds a declared bound.
     CapacityExceeded,
     /// Invalid spatial definition.
@@ -175,6 +177,9 @@ pub enum CookError {
     /// Invalid planner definition.
     #[cfg(feature = "htn")]
     Htn(krisix_htn::HtnError),
+    /// Invalid crowd definition.
+    #[cfg(feature = "crowd")]
+    Crowd(krisix_crowd::CrowdError),
     /// Output envelope error.
     Wire(WireError),
 }
@@ -199,15 +204,27 @@ impl From<krisix_htn::HtnError> for CookError {
     }
 }
 
+#[cfg(feature = "crowd")]
+impl From<krisix_crowd::CrowdError> for CookError {
+    fn from(e: krisix_crowd::CrowdError) -> Self {
+        Self::Crowd(e)
+    }
+}
+
 impl core::fmt::Display for CookError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            Self::InvalidBrain => f.write_str("krisix-cook invalid brain or cross-asset binding"),
+            Self::InvalidBrain => f.write_str("krisix-cook invalid brain"),
+            Self::InvalidHandle => f.write_str("invalid builder handle"),
+            Self::DuplicateBinding => f.write_str("duplicate action binding"),
+            Self::CrossAssetMismatch => f.write_str("incompatible cross-asset binding"),
             Self::CapacityExceeded => f.write_str("krisix-cook asset exceeds declared capacity"),
             #[cfg(feature = "spatial")]
             Self::Spatial(e) => write!(f, "krisix-cook spatial error: {e}"),
             #[cfg(feature = "htn")]
             Self::Htn(e) => write!(f, "krisix-cook HTN error: {e}"),
+            #[cfg(feature = "crowd")]
+            Self::Crowd(e) => write!(f, "krisix-cook crowd error: {e}"),
             Self::Wire(e) => write!(f, "krisix-cook wire error: {e}"),
         }
     }
@@ -220,18 +237,30 @@ impl core::error::Error for CookError {
             Self::Spatial(e) => Some(e),
             #[cfg(feature = "htn")]
             Self::Htn(e) => Some(e),
+            #[cfg(feature = "crowd")]
+            Self::Crowd(e) => Some(e),
             Self::Wire(e) => Some(e),
             _ => None,
         }
     }
 }
 
-/// Owned cooked brain bytes (`KRISIXBN v1`). Binding still validates all required sections.
+/// Owned asset bundle bytes (`KRISIXBN v1`). Binding still validates all required sections.
 #[cfg(feature = "alloc")]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CookedBrain(pub Vec<u8>);
+pub struct CookedBundle(pub Vec<u8>);
+
+#[cfg(feature = "alloc")]
+impl CookedBundle {
+    /// Borrow the entire Wire v1 envelope.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
 
 pub mod builder;
+#[cfg(all(feature = "alloc", feature = "crowd"))]
+pub mod crowd_builder;
 #[cfg(feature = "alloc")]
 pub mod diff;
 #[cfg(all(feature = "alloc", feature = "htn"))]
@@ -243,13 +272,18 @@ pub mod validate;
 /// Commonly imported types for authoring and cooking Krisix assets offline.
 pub mod prelude {
     pub use crate::CookError;
+    #[cfg(all(feature = "alloc", feature = "crowd"))]
+    pub use crate::crowd_builder::{
+        BuiltCrowdConfig, CrowdActionDraft, CrowdActionHandle, CrowdArchetypeHandle,
+        CrowdConfigBuilder,
+    };
     #[cfg(all(feature = "alloc", feature = "htn"))]
     pub use crate::htn_builder::{
         BuiltHtnDomain, FactHandle, HtnDomainBuilder, PrimitiveDraft, TaskHandle,
     };
     #[cfg(feature = "alloc")]
     pub use crate::{
-        BundleExtras, CookedBrain, DecodeOptions, DecodedBundle,
+        BundleExtras, CookedBundle, DecodeOptions, DecodedBundle, ExtractedSymbols,
         builder::{
             ActionDraft, ActionHandle, BrainBuilder, BuiltBrain, LutHandle, PersistentSlotHandle,
             PoolHandle, ScopeHandle, TransientSlotHandle,
@@ -259,8 +293,11 @@ pub mod prelude {
             self, CheckpointDiff, DiffOptions, FieldDiff, SectionComparison, SectionDiff,
             diff_checkpoints,
         },
-        extract_debug_symbols,
+        extract_debug_symbols, extract_debug_symbols_with_hash,
         symbols::{DebugSymbolTable, HydratedTrace},
+        validate::{
+            CookDiagnostic, CookDiagnostics, DiagnosticCode, DiagnosticSeverity, diagnose_bundle,
+        },
     };
 }
 
@@ -272,23 +309,27 @@ pub mod prelude {
 pub fn cook_brain(
     built: &builder::BuiltBrain,
     include_symbols: bool,
-) -> Result<CookedBrain, CookError> {
+) -> Result<CookedBundle, CookError> {
     cook_bundle(built, BundleExtras::new().with_symbols(include_symbols))
 }
 
 /// Optional extension sections bundled into a unified `KRISIXBN v1` envelope.
 #[cfg(feature = "alloc")]
 #[derive(Debug, Default)]
+#[non_exhaustive]
 pub struct BundleExtras<'a> {
     /// Optional spatial 2.5D grid config (encoded as `REQUIRED` `SectionKind::SPATIAL_GRID`,
     /// strictly excluding physical `FieldLayoutSkew` and page pool sizing).
     #[cfg(feature = "spatial")]
-    pub spatial_grid: Option<&'a krisix_spatial::grid::GridConfig>,
+    spatial_grid: Option<&'a krisix_spatial::grid::GridConfig>,
     /// Optional compiled HTN domain (encoded as `REQUIRED` `SectionKind::HTN_DOMAIN`).
     #[cfg(feature = "htn")]
-    pub htn_domain: Option<&'a htn_builder::BuiltHtnDomain>,
+    htn_domain: Option<&'a htn_builder::BuiltHtnDomain>,
+    /// Optional compiled crowd config (encoded as `REQUIRED` `SectionKind::CROWD_CONFIG`).
+    #[cfg(feature = "crowd")]
+    crowd_config: Option<&'a crowd_builder::BuiltCrowdConfig>,
     /// Whether to append optional `SectionKind::DEBUG_SYMBOLS`.
-    pub include_symbols: bool,
+    include_symbols: bool,
     _marker: core::marker::PhantomData<&'a ()>,
 }
 
@@ -301,6 +342,8 @@ impl<'a> BundleExtras<'a> {
             spatial_grid: None,
             #[cfg(feature = "htn")]
             htn_domain: None,
+            #[cfg(feature = "crowd")]
+            crowd_config: None,
             include_symbols: false,
             _marker: core::marker::PhantomData,
         }
@@ -320,6 +363,32 @@ impl<'a> BundleExtras<'a> {
         self
     }
 
+    /// Attach a required crowd configuration section.
+    #[cfg(feature = "crowd")]
+    pub const fn with_crowd_config(mut self, crowd: &'a crowd_builder::BuiltCrowdConfig) -> Self {
+        self.crowd_config = Some(crowd);
+        self
+    }
+    /// Whether to include offline symbols.
+    pub const fn include_symbols(&self) -> bool {
+        self.include_symbols
+    }
+
+    /// Borrow the attached spatial grid.
+    #[cfg(feature = "spatial")]
+    pub const fn spatial_grid(&self) -> Option<&'a krisix_spatial::grid::GridConfig> {
+        self.spatial_grid
+    }
+    /// Borrow the attached htn domain.
+    #[cfg(feature = "htn")]
+    pub const fn htn_domain(&self) -> Option<&'a htn_builder::BuiltHtnDomain> {
+        self.htn_domain
+    }
+    /// Borrow the attached crowd config.
+    #[cfg(feature = "crowd")]
+    pub const fn crowd_config(&self) -> Option<&'a crowd_builder::BuiltCrowdConfig> {
+        self.crowd_config
+    }
     /// Toggle inclusion of the optional `SectionKind::DEBUG_SYMBOLS` table.
     pub const fn with_symbols(mut self, include: bool) -> Self {
         self.include_symbols = include;
@@ -330,6 +399,7 @@ impl<'a> BundleExtras<'a> {
 /// Decoded contents of a `KRISIXBN v1` asset bundle loaded via [decode_bundle].
 #[cfg(feature = "alloc")]
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct DecodedBundle {
     /// Validated Core compiled brain.
     pub brain: krisix::brain::CompiledBrain<'static>,
@@ -339,8 +409,24 @@ pub struct DecodedBundle {
     /// Optional validated compiled HTN domain.
     #[cfg(feature = "htn")]
     pub htn_domain: Option<krisix_htn::domain::CompiledDomain<'static>>,
+    /// Optional validated compiled crowd config.
+    #[cfg(feature = "crowd")]
+    pub crowd_config: Option<krisix_crowd::CompiledCrowdConfig<'static>>,
     /// Optional offline debug symbol table (never affects simulation state).
     pub symbols: Option<symbols::DebugSymbolTable>,
+}
+
+#[cfg(feature = "alloc")]
+impl DecodedBundle {
+    /// Bind checkpoint names to this brain and resolve coordinates with its grid.
+    pub fn diff_options(&self) -> Result<diff::DiffOptions, CookError> {
+        let opts = diff::DiffOptions::new().with_symbols_brain_hash(self.brain.hash());
+        #[cfg(feature = "spatial")]
+        if let Some(grid) = &self.spatial_grid {
+            return opts.with_grid_config(grid);
+        }
+        Ok(opts)
+    }
 }
 
 /// Local host options for [decode_bundle] (keeps arity fixed across Cargo feature combinations).
@@ -388,72 +474,7 @@ impl DecodeOptions {
     }
 }
 
-/// Shared cross-asset validator verifying that every HTN primitive task matches its bound Core
-/// action's existence, `targeted` contract, and `keyed_by_target_slot` quota-pool requirement.
-#[cfg(all(feature = "alloc", feature = "htn"))]
-fn validate_htn_against_brain(
-    brain: &krisix::brain::CompiledBrain<'_>,
-    facts: &[krisix_htn::domain::FactDef],
-    tasks: &[krisix_htn::domain::TaskDef],
-    effects: &[krisix_htn::domain::FactEffect],
-) -> Result<(), CookError> {
-    use krisix::identity::TargetKey;
-    use krisix_htn::{FactValue, domain::FactEffectOp};
-
-    // A different primitive may write a target consumed by a slot-keyed action.
-    let mut slot_facts = vec![false; facts.len()];
-    for task in tasks {
-        if let krisix_htn::domain::TaskDef::Primitive {
-            action,
-            default_target,
-            target_fact,
-            ..
-        } = *task
-        {
-            let Some(act_def) = brain.actions().get(usize::from(action.0)) else {
-                return Err(CookError::InvalidBrain);
-            };
-            let keyed = act_def
-                .quota_pool
-                .and_then(|id| brain.quota_pools().get(usize::from(id.0)))
-                .is_some_and(|pool| pool.keyed_by_target_slot);
-            if let Some(fk) = target_fact {
-                let Some(fdef) = facts.get(usize::from(fk.0)) else {
-                    return Err(CookError::InvalidBrain);
-                };
-                if fdef.kind != krisix_htn::FactKind::Target || !act_def.targeted {
-                    return Err(CookError::InvalidBrain);
-                }
-                if keyed {
-                    if !matches!(
-                        fdef.default,
-                        FactValue::Target(TargetKey::Slot(_) | TargetKey::None)
-                    ) {
-                        return Err(CookError::InvalidBrain);
-                    }
-                    slot_facts[usize::from(fk.0)] = true;
-                }
-            } else if act_def.targeted != (default_target != TargetKey::None)
-                || (keyed && !matches!(default_target, TargetKey::Slot(_)))
-            {
-                return Err(CookError::InvalidBrain);
-            }
-        }
-    }
-    for effect in effects {
-        if slot_facts.get(usize::from(effect.key.0)) == Some(&true)
-            && matches!(
-                effect.op,
-                FactEffectOp::Set(FactValue::Target(TargetKey::Entity(_) | TargetKey::Cell(_)))
-            )
-        {
-            return Err(CookError::InvalidBrain);
-        }
-    }
-    Ok(())
-}
-
-/// Cook a full `KRISIXBN v1` asset bundle containing Core brain plus optional Spatial, HTN, and
+/// Cook a full `KRISIXBN v1` asset bundle containing Core brain plus optional Spatial, HTN, Crowd and
 /// debug symbol sections in strictly ascending `SectionKind` directory order.
 ///
 /// When `htn` is enabled and `extras.htn_domain` is present, validates cross-asset consistency:
@@ -463,74 +484,60 @@ fn validate_htn_against_brain(
 pub fn cook_bundle(
     built: &builder::BuiltBrain,
     extras: BundleExtras<'_>,
-) -> Result<CookedBrain, CookError> {
+) -> Result<CookedBundle, CookError> {
     #[cfg(feature = "htn")]
     if let Some(dom) = extras.htn_domain {
-        validate_htn_against_brain(&built.brain, dom.facts(), dom.tasks(), dom.effects())?;
+        validate::validate_htn_against_brain(&built.brain, dom.domain())?;
     }
 
-    let core_len = brain_payload_len(&built.brain).map_err(CookError::Wire)?;
-    let mut core_payload = vec![0u8; core_len];
-    let n = encode_brain_payload(&built.brain, &mut core_payload).map_err(CookError::Wire)?;
+    let mut core_payload = vec![0; brain_payload_len(&built.brain)?];
+    let n = encode_brain_payload(&built.brain, &mut core_payload)?;
     core_payload.truncate(n);
-
-    #[cfg(feature = "spatial")]
-    let spatial_payload = match extras.spatial_grid {
-        Some(cfg) => {
-            let slen = krisix_spatial::wire_section::grid_config_payload_len(cfg)
-                .map_err(CookError::Spatial)?;
-            let mut buf = vec![0u8; slen];
-            let wn = krisix_spatial::wire_section::encode_grid_config(cfg, &mut buf)
-                .map_err(CookError::Spatial)?;
-            buf.truncate(wn);
-            Some(buf)
-        }
-        None => None,
-    };
-
-    #[cfg(feature = "htn")]
-    let htn_payload = match extras.htn_domain {
-        Some(dom) => Some(dom.encode_wire_payload()?),
-        None => None,
-    };
-
-    let sym_payload = if extras.include_symbols {
-        Some(built.symbols.encode_payload()?)
-    } else {
-        None
-    };
-
-    let mut sections: Vec<(SectionKind, u16, SectionFlags, Vec<u8>)> = Vec::new();
-    sections.push((
+    let mut sections = vec![(
         SectionKind::CORE,
         CORE_SCHEMA_VERSION,
         SectionFlags::REQUIRED,
         core_payload,
-    ));
+    )];
     #[cfg(feature = "spatial")]
-    if let Some(p) = spatial_payload {
+    if let Some(cfg) = extras.spatial_grid {
+        use krisix_spatial::wire_section::{
+            SPATIAL_SCHEMA_VERSION, encode_grid_config, grid_config_payload_len,
+        };
+        let mut bytes = vec![0; grid_config_payload_len(cfg)?];
+        let n = encode_grid_config(cfg, &mut bytes)?;
+        bytes.truncate(n);
         sections.push((
             SectionKind::SPATIAL_GRID,
-            krisix_spatial::wire_section::SPATIAL_SCHEMA_VERSION,
+            SPATIAL_SCHEMA_VERSION,
             SectionFlags::REQUIRED,
-            p,
+            bytes,
         ));
     }
     #[cfg(feature = "htn")]
-    if let Some(p) = htn_payload {
+    if let Some(domain) = extras.htn_domain {
         sections.push((
             SectionKind::HTN_DOMAIN,
             krisix_htn::wire_section::HTN_SCHEMA_VERSION,
             SectionFlags::REQUIRED,
-            p,
+            domain.encode_wire_payload()?,
         ));
     }
-    if let Some(p) = sym_payload {
+    #[cfg(feature = "crowd")]
+    if let Some(crowd) = extras.crowd_config {
+        sections.push((
+            SectionKind::CROWD_CONFIG,
+            krisix_crowd::CROWD_SCHEMA_VERSION,
+            SectionFlags::REQUIRED,
+            crowd.encode_wire_payload()?,
+        ));
+    }
+    if extras.include_symbols {
         sections.push((
             SectionKind::DEBUG_SYMBOLS,
             symbols::DEBUG_SYMBOLS_SCHEMA_VERSION,
             SectionFlags::OPTIONAL,
-            p,
+            built.symbols.encode_payload()?,
         ));
     }
 
@@ -541,19 +548,15 @@ pub fn cook_bundle(
             .checked_add(s.3.len())
             .ok_or(CookError::Wire(WireError::Overflow))?;
     }
-    let total_len =
-        SectionWriter::envelope_len(section_count, payload_total).map_err(CookError::Wire)?;
+    let total_len = SectionWriter::envelope_len(section_count, payload_total)?;
     let mut env = vec![0u8; total_len];
-    let mut writer =
-        SectionWriter::new(&mut env, KRISIXBN_MAGIC, section_count).map_err(CookError::Wire)?;
+    let mut writer = SectionWriter::new(&mut env, KRISIXBN_MAGIC, section_count)?;
     for (kind, ver, flags, payload) in &sections {
-        writer
-            .push(*kind, *ver, *flags, payload)
-            .map_err(CookError::Wire)?;
+        writer.push(*kind, *ver, *flags, payload)?;
     }
-    let finished_len = writer.finish().map_err(CookError::Wire)?.len();
+    let finished_len = writer.finish()?.len();
     env.truncate(finished_len);
-    Ok(CookedBrain(env))
+    Ok(CookedBundle(env))
 }
 
 /// Decode a `KRISIXBN v1` asset bundle in a single validated envelope pass.
@@ -581,23 +584,17 @@ pub fn decode_bundle(
         if kind == SectionKind::HTN_DOMAIN && ver == krisix_htn::wire_section::HTN_SCHEMA_VERSION {
             return true;
         }
+        #[cfg(feature = "crowd")]
+        if kind == SectionKind::CROWD_CONFIG && ver == krisix_crowd::CROWD_SCHEMA_VERSION {
+            return true;
+        }
         let _ = (kind, ver);
         false
-    })
-    .map_err(CookError::Wire)?;
+    })?;
     if view.header().magic != KRISIXBN_MAGIC {
         return Err(CookError::Wire(WireError::InvalidMagic));
     }
-    let (core_entry, core_payload) =
-        view.section_entry(SectionKind::CORE)
-            .ok_or(CookError::Wire(WireError::MissingSection(
-                SectionKind::CORE,
-            )))?;
-    if core_entry.schema_version != CORE_SCHEMA_VERSION {
-        return Err(CookError::Wire(WireError::UnsupportedVersion));
-    }
-    let brain = krisix::wire_codec::decode_brain_payload_owned(core_payload)
-        .map_err(validate::map_bind_error)?;
+    let brain = decode_core(&view)?;
 
     #[cfg(feature = "spatial")]
     let spatial_grid = match view.section_entry(SectionKind::SPATIAL_GRID) {
@@ -605,14 +602,11 @@ pub fn decode_bundle(
             if e.schema_version != krisix_spatial::wire_section::SPATIAL_SCHEMA_VERSION {
                 return Err(CookError::Wire(WireError::UnsupportedVersion));
             }
-            Some(
-                krisix_spatial::wire_section::decode_grid_config(
-                    payload,
-                    options.spatial_skew,
-                    options.spatial_tile_pool_pages,
-                )
-                .map_err(CookError::Spatial)?,
-            )
+            Some(krisix_spatial::wire_section::decode_grid_config(
+                payload,
+                options.spatial_skew,
+                options.spatial_tile_pool_pages,
+            )?)
         }
         None => None,
     };
@@ -623,14 +617,25 @@ pub fn decode_bundle(
             if e.schema_version != krisix_htn::wire_section::HTN_SCHEMA_VERSION {
                 return Err(CookError::Wire(WireError::UnsupportedVersion));
             }
-            let dom = krisix_htn::wire_section::decode_domain_payload_owned(payload)
-                .map_err(CookError::Htn)?;
-            validate_htn_against_brain(&brain, dom.facts(), dom.tasks(), dom.effects())?;
+            let dom = krisix_htn::wire_section::decode_domain_payload_owned(payload)?;
+            validate::validate_htn_against_brain(&brain, &dom)?;
             Some(dom)
         }
         None => None,
     };
 
+    #[cfg(feature = "crowd")]
+    let crowd_config = match view.section_entry(SectionKind::CROWD_CONFIG) {
+        Some((e, payload)) => {
+            if e.schema_version != krisix_crowd::CROWD_SCHEMA_VERSION {
+                return Err(WireError::UnsupportedVersion.into());
+            }
+            Some(krisix_crowd::wire_section::decode_crowd_config_owned(
+                payload,
+            )?)
+        }
+        None => None,
+    };
     let symbols = match view.section_entry(SectionKind::DEBUG_SYMBOLS) {
         Some((e, payload)) if e.schema_version == symbols::DEBUG_SYMBOLS_SCHEMA_VERSION => {
             Some(symbols::DebugSymbolTable::decode_payload(payload)?)
@@ -646,8 +651,52 @@ pub fn decode_bundle(
         spatial_grid,
         #[cfg(feature = "htn")]
         htn_domain,
+        #[cfg(feature = "crowd")]
+        crowd_config,
         symbols,
     })
+}
+
+#[cfg(feature = "alloc")]
+fn decode_core(
+    view: &EnvelopeView<'_>,
+) -> Result<krisix::brain::CompiledBrain<'static>, CookError> {
+    let (core_entry, core_payload) =
+        view.section_entry(SectionKind::CORE)
+            .ok_or(CookError::Wire(WireError::MissingSection(
+                SectionKind::CORE,
+            )))?;
+    if core_entry.schema_version != CORE_SCHEMA_VERSION {
+        return Err(CookError::Wire(WireError::UnsupportedVersion));
+    }
+    krisix::wire_codec::decode_brain_payload_owned(core_payload).map_err(validate::map_bind_error)
+}
+
+/// Offline names paired with their validated source brain.
+#[cfg(feature = "alloc")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtractedSymbols {
+    /// Canonical hash of the Core brain in the same bundle.
+    pub brain_hash: [u8; 32],
+    /// Decoded offline symbol table.
+    pub symbols: symbols::DebugSymbolTable,
+}
+
+/// Extract names and verify the Core payload hash without loading extensions.
+#[cfg(feature = "alloc")]
+pub fn extract_debug_symbols_with_hash(
+    bytes: &[u8],
+    limits: &WireLimits,
+) -> Result<Option<ExtractedSymbols>, CookError> {
+    let view = EnvelopeView::parse_with_support(bytes, limits, |_, _| true)?;
+    let Some(symbols) = extract_symbols(&view)? else {
+        return Ok(None);
+    };
+    let brain_hash = decode_core(&view)?.hash();
+    Ok(Some(ExtractedSymbols {
+        brain_hash,
+        symbols,
+    }))
 }
 
 /// Extract and decode the optional `SectionKind::DEBUG_SYMBOLS` table from a `KRISIXBN v1` asset.
@@ -659,8 +708,14 @@ pub fn extract_debug_symbols(
     bytes: &[u8],
     limits: &WireLimits,
 ) -> Result<Option<symbols::DebugSymbolTable>, CookError> {
-    let view =
-        EnvelopeView::parse_with_support(bytes, limits, |_, _| true).map_err(CookError::Wire)?;
+    let view = EnvelopeView::parse_with_support(bytes, limits, |_, _| true)?;
+    extract_symbols(&view)
+}
+
+#[cfg(feature = "alloc")]
+fn extract_symbols(
+    view: &EnvelopeView<'_>,
+) -> Result<Option<symbols::DebugSymbolTable>, CookError> {
     if view.header().magic != KRISIXBN_MAGIC {
         return Err(CookError::Wire(WireError::InvalidMagic));
     }
@@ -674,29 +729,29 @@ pub fn extract_debug_symbols(
 }
 
 #[cfg(feature = "serde")]
-impl serde::Serialize for CookedBrain {
+impl serde::Serialize for CookedBundle {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_bytes(&self.0)
     }
 }
 
 #[cfg(feature = "serde")]
-impl<'de> serde::Deserialize<'de> for CookedBrain {
+impl<'de> serde::Deserialize<'de> for CookedBundle {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct BytesVisitor;
         impl<'de> serde::de::Visitor<'de> for BytesVisitor {
-            type Value = CookedBrain;
+            type Value = CookedBundle;
 
             fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
                 f.write_str("a byte buffer or sequence of u8 containing a KRISIXBN v1 envelope")
             }
 
             fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
-                Ok(CookedBrain(v.to_vec()))
+                Ok(CookedBundle(v.to_vec()))
             }
 
             fn visit_byte_buf<E: serde::de::Error>(self, v: Vec<u8>) -> Result<Self::Value, E> {
-                Ok(CookedBrain(v))
+                Ok(CookedBundle(v))
             }
 
             fn visit_seq<A: serde::de::SeqAccess<'de>>(
@@ -707,7 +762,7 @@ impl<'de> serde::Deserialize<'de> for CookedBrain {
                 while let Some(b) = seq.next_element::<u8>()? {
                     out.push(b);
                 }
-                Ok(CookedBrain(out))
+                Ok(CookedBundle(out))
             }
         }
         deserializer.deserialize_byte_buf(BytesVisitor)
@@ -769,7 +824,7 @@ mod target_fact_tests {
                 let (built, domain) = assets(default, write);
                 assert_eq!(
                     cook_bundle(&built, BundleExtras::new().with_htn_domain(&domain)),
-                    Err(CookError::InvalidBrain)
+                    Err(CookError::CrossAssetMismatch)
                 );
                 // Encode the individually valid sections without invoking cook_bundle.
                 let htn = domain.encode_wire_payload().unwrap();
@@ -789,7 +844,7 @@ mod target_fact_tests {
                         DecodeOptions::new()
                     )
                     .unwrap_err(),
-                    CookError::InvalidBrain
+                    CookError::CrossAssetMismatch
                 );
             }
         }
@@ -835,4 +890,51 @@ mod target_fact_tests {
             CookError::Wire(WireError::UnsupportedVersion)
         );
     }
+    #[cfg(feature = "spatial")]
+    pub(super) fn grid_config() -> krisix_spatial::grid::GridConfig {
+        use krisix_spatial::prelude::*;
+        GridConfig {
+            chunk_size: 2,
+            chunks_x: 2,
+            chunks_y: 1,
+            floors: 2,
+            layers: 2,
+            origin_chunk_x: -1,
+            origin_chunk_y: 0,
+            update_policy: UpdatePolicy::EveryTick,
+            diffusion: 0.0,
+            decay: 0.0,
+            max_portals: 2,
+            tile_pool_pages: 32,
+            layout_skew: FieldLayoutSkew(0),
+        }
+    }
+
+    #[cfg(feature = "spatial")]
+    #[test]
+    fn frozen_v1_bundle() {
+        let _fp = DeterministicFpGuard::enter();
+        let (built, domain) = assets(TargetKey::Slot(SlotId(7)), Some(TargetKey::None));
+        let grid = grid_config();
+        let bytes = cook_bundle(
+            &built,
+            BundleExtras::new()
+                .with_spatial_grid(&grid)
+                .with_htn_domain(&domain)
+                .with_symbols(true),
+        )
+        .unwrap();
+        let mut h = krisix::snapshot::CanonicalHasher::new(b"cook.v1.fixture");
+        h.update(&bytes.0);
+        assert_eq!(
+            h.finalize(),
+            [
+                65, 147, 155, 67, 206, 188, 226, 23, 246, 42, 248, 172, 58, 169, 39, 182, 211, 114,
+                208, 172, 248, 115, 107, 95, 26, 62, 76, 159, 4, 221, 14, 64
+            ]
+        );
+    }
 }
+
+#[cfg(all(test, feature = "alloc"))]
+mod tests;
