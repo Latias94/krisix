@@ -40,6 +40,21 @@ use krisix_spatial::{
 };
 use verim::{fp_guard::DeterministicFpGuard, simd::SimdMode};
 
+static B1_CANDS: [Candidate; 4] = [
+    Candidate {
+        target: TargetKey::Slot(SlotId(1)),
+    },
+    Candidate {
+        target: TargetKey::Slot(SlotId(2)),
+    },
+    Candidate {
+        target: TargetKey::Slot(SlotId(3)),
+    },
+    Candidate {
+        target: TargetKey::Slot(SlotId(4)),
+    },
+];
+
 struct BenchWorld {
     tick: u64,
 }
@@ -67,21 +82,64 @@ impl WorldView for BenchWorld {
 
     #[inline]
     fn gather_candidates(&self, _agent: AgentId, _action: ActionId) -> CandidateBatch<'_> {
-        static CANDS: [Candidate; 4] = [
-            Candidate {
-                target: TargetKey::Slot(SlotId(1)),
-            },
-            Candidate {
-                target: TargetKey::Slot(SlotId(2)),
-            },
-            Candidate {
-                target: TargetKey::Slot(SlotId(3)),
-            },
-            Candidate {
-                target: TargetKey::Slot(SlotId(4)),
-            },
-        ];
-        CandidateBatch(&CANDS)
+        CandidateBatch(&B1_CANDS)
+    }
+}
+
+struct BatchBenchWorld {
+    tick: u64,
+}
+
+impl WorldView for BatchBenchWorld {
+    #[inline]
+    fn read_input(
+        &self,
+        agent: AgentId,
+        target: TargetKey,
+        input: InputKey,
+    ) -> Result<NormalizedScore, KrisixError> {
+        BenchWorld { tick: self.tick }.read_input(agent, target, input)
+    }
+
+    #[inline]
+    fn read_input_batch(
+        &self,
+        agent: AgentId,
+        targets: &[TargetKey],
+        input: InputKey,
+        out: &mut [f32],
+    ) -> Result<(), KrisixError> {
+        let n = targets.len();
+        if out.len() < n {
+            return Err(KrisixError::CapacityExceeded);
+        }
+        let base = agent.0.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ u64::from(input.0).wrapping_mul(0x94D0_49BB_1331_11EB)
+            ^ self.tick.wrapping_mul(0x517C_C1B7_2722_0A95);
+        let mut offset = 0usize;
+        while offset < n {
+            let chunk_n = (n - offset).min(8);
+            let mut hi = [0u32; 8];
+            for i in 0..chunk_n {
+                let tid = match targets[offset + i] {
+                    TargetKey::Slot(SlotId(s)) => u64::from(s),
+                    TargetKey::Entity(e) => e,
+                    _ => 0,
+                };
+                let mix = base ^ tid.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                hi[i] = (mix >> 48) as u32;
+            }
+            for i in 0..chunk_n {
+                out[offset + i] = (hi[i] as f32) / 65535.0;
+            }
+            offset += chunk_n;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn gather_candidates(&self, _agent: AgentId, _action: ActionId) -> CandidateBatch<'_> {
+        CandidateBatch(&B1_CANDS)
     }
 }
 
@@ -277,12 +335,91 @@ fn bench_b1_b2(quick: bool) {
         us(st_exh.p50_ns) / safe_us(us(st_opt.p50_ns)),
     );
 
+    // Phase 2 `WorldView::read_input_batch` (bit-exact digest parity vs scalar `BenchWorld`).
+    let mut k_bw = Kernel::new_owned(&built.brain, KernelConfig::uniform(agents, 64)).unwrap();
+    let mut k_bw_opt =
+        Kernel::new_owned(&built_opt.brain, KernelConfig::uniform(agents, 64)).unwrap();
+    for i in 1..=agents as u64 {
+        k_bw.spawn_agent(AgentId(i), PhaseSlot(i as u32)).unwrap();
+        k_bw_opt
+            .spawn_agent(AgentId(i), PhaseSlot(i as u32))
+            .unwrap();
+    }
+    let mut b_bw = BatchOutput::new_owned(agents * 2 + 16, agents * 2 + 16, false);
+    let mut bw_ns = Vec::with_capacity(ticks);
+    let mut bw_batch_ns = Vec::with_capacity(ticks);
+    let mut bw_opt_ns = Vec::with_capacity(ticks);
+    for t in 0..=(ticks as u64) {
+        let w = BatchBenchWorld { tick: t };
+        let t0 = Instant::now();
+        let plan = k_bw
+            .plan_tick(&w, Tick(t), agents as u32, &mut trace, None)
+            .unwrap();
+        let tb0 = Instant::now();
+        b_bw.clear(false);
+        k_bw.run_batch(
+            &plan,
+            0..plan.work_count,
+            &w,
+            SimdMode::Auto,
+            ScoringMode::Pruned,
+            &mut b_bw,
+        )
+        .unwrap();
+        let tb1 = Instant::now();
+        let prepared = k_bw
+            .prepare_commit(&plan, std::slice::from_ref(&b_bw))
+            .unwrap();
+        let _ = k_bw.publish_commit(prepared, std::slice::from_ref(&b_bw), &mut trace, None);
+        let t_end = Instant::now();
+
+        let to0 = Instant::now();
+        let _ = k_bw_opt
+            .tick_all(
+                &w,
+                Tick(t),
+                agents as u32,
+                SimdMode::Auto,
+                ScoringMode::Pruned,
+                &mut b_bw,
+                &mut trace,
+                None,
+            )
+            .unwrap();
+        let to1 = Instant::now();
+        if t != 0 {
+            bw_ns.push(t_end.duration_since(t0).as_nanos() as u64);
+            bw_batch_ns.push(tb1.duration_since(tb0).as_nanos() as u64);
+            bw_opt_ns.push(to1.duration_since(to0).as_nanos() as u64);
+        }
+    }
+    assert_eq!(
+        k_bw.canonical_digest(),
+        k_pruned.canonical_digest(),
+        "read_input_batch digest mismatch vs scalar BenchWorld"
+    );
+    assert_eq!(
+        k_bw_opt.committed_slots(),
+        k_pruned.committed_slots(),
+        "read_input_batch + optimize_scope_action_order winners mismatch"
+    );
+    let st_bw = SampleStats::from_nanos(&bw_ns);
+    let st_bw_bat = SampleStats::from_nanos(&bw_batch_ns);
+    let st_bw_opt = SampleStats::from_nanos(&bw_opt_ns);
+    println!(
+        "  [read_input_batch] digest==scalar=OK | default {} (run_batch p50={:.1}us, {:.2}x vs scalar) | +action-order {}",
+        st_bw.fmt_us(),
+        us(st_bw_bat.p50_ns),
+        total_p50 / safe_us(us(st_bw.p50_ns)),
+        st_bw_opt.fmt_us(),
+    );
+
     // Multi-core worker scaling (`1 / 2 / 4 / 8` scoped worker threads, bit-exact digest parity).
     let scale_ticks = if quick { 4 } else { 10 };
     let mut ref_digest = None;
     let mut base_total_us = 0.0_f64;
     let mut base_batch_us = 0.0_f64;
-    println!("  [worker scaling] agents={agents} ticks={scale_ticks}:");
+    println!("  [worker scaling (read_input_batch)] agents={agents} ticks={scale_ticks}:");
     for &workers in &[1usize, 2, 4, 8] {
         let mut kw = Kernel::new_owned(&built.brain, KernelConfig::uniform(agents, 64)).unwrap();
         for i in 1..=agents as u64 {
@@ -295,7 +432,7 @@ fn bench_b1_b2(quick: bool) {
         let mut s_total_ns = Vec::with_capacity(scale_ticks);
         let mut s_batch_ns = Vec::with_capacity(scale_ticks);
         for t in 0..=(scale_ticks as u64) {
-            let w = BenchWorld { tick: t };
+            let w = BatchBenchWorld { tick: t };
             let t0 = Instant::now();
             let plan = kw
                 .plan_tick(&w, Tick(t), agents as u32, &mut trace, None)

@@ -102,6 +102,42 @@ impl WorldView for TaskAWorld {
         };
         NormalizedScore::try_new(task_a_input(agent.0, tid, input.0, self.tick))
     }
+
+    #[inline]
+    fn read_input_batch(
+        &self,
+        agent: AgentId,
+        targets: &[TargetKey],
+        input: InputKey,
+        out: &mut [f32],
+    ) -> Result<(), KrisixError> {
+        let n = targets.len();
+        if out.len() < n {
+            return Err(KrisixError::CapacityExceeded);
+        }
+        let base = agent.0.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ u64::from(input.0).wrapping_mul(0x94D0_49BB_1331_11EB)
+            ^ self.tick.wrapping_mul(0x517C_C1B7_2722_0A95);
+        let mut offset = 0usize;
+        while offset < n {
+            let chunk_n = (n - offset).min(8);
+            let mut hi = [0u32; 8];
+            for i in 0..chunk_n {
+                let tid = match targets[offset + i] {
+                    TargetKey::Slot(SlotId(s)) => u64::from(s),
+                    _ => 0,
+                };
+                let mix = base ^ tid.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                hi[i] = (mix >> 48) as u32;
+            }
+            for i in 0..chunk_n {
+                out[offset + i] = (hi[i] as f32) / 65535.0;
+            }
+            offset += chunk_n;
+        }
+        Ok(())
+    }
+
     #[inline]
     fn gather_candidates(&self, _agent: AgentId, _action: ActionId) -> CandidateBatch<'_> {
         static CANDS: [Candidate; 4] = [

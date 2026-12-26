@@ -147,7 +147,7 @@ All numbers below were measured in `--release` on a single core of an Apple M4 (
 | B8 Full `256 × 256 × 4` open grid diffusion | `300 µs` / `319 µs` | `0` | `Auto (Neon) == Scalar4` bit-exact (`~873 M cells/s`) |
 | B11 Full HTN (`32` planners × `64` work units/tick) | `11.3 µs` / `12.0 µs` | `0` | Slice-invariant fine-grained work budgeting, F+1 visibility |
 | B12/D5 Full `256`-agent 5-subsystem 8-frame rollback burst (1 restore + 8 ticks + 8 captures) | `4.53 ms` / `4.63 ms` | `0` | Joint capture `p99 = 376 µs`, joint restore `p99 = 409 µs`, bit-exact |
-| Shootout Task A: 10,000 agents × 4 actions × 4 targets × 4 axes (full 7-stage kernel) | `3.65 ms` / `4.59 ms` | `0` | 10,000/10,000 exact winners vs handwritten scalar eval-only baseline (`410 µs`, no lifecycle/leases) |
+| Shootout Task A: 10,000 agents × 4 actions × 4 targets × 4 axes (full 7-stage kernel + `read_input_batch`) | `2.53 ms` / `2.88 ms` | `0` | 10,000/10,000 exact winners vs handwritten scalar eval-only baseline (`318 µs`, no lifecycle/leases) |
 | Shootout Task B: `256 × 256 × 4` masked influence diffusion + snapshot | `366 µs` sweep / `2.50 µs` capture | `0` | Capture 7.0× faster than `Vec::clone` (`17.4 µs`, 8 allocs); exact peak `3.04364` |
 | Shootout Task C: 200× backtracking HTN decompositions | `0.08 µs` / `0.17 µs` | `0` | 2.1× faster p50, 6.9× tighter p99 vs recursive `Vec`-cloning baseline (1,800 allocs) |
 | L5 Synthetic Playtester (`playtester`) | 4/4 controls PASS, 4/4 mutants DETECTED | — | Plus 3/3 starvation, livelock, and independent HTN fault-rewind oracle gates |

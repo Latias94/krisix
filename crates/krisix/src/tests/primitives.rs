@@ -528,3 +528,488 @@ fn agent_input_hoisting_caches_across_chunks_and_respects_probe_rejection() {
     );
     assert_eq!(world_err.agent_reads.load(Ordering::Relaxed), 1);
 }
+
+#[test]
+fn batch_input_validation_matches_normalized_score_on_every_edge_bit_pattern() {
+    use crate::{
+        brain::{
+            ActionDef, ActionDeliveryPolicy, Aggregation, BrainSpec, CompiledBrain, IndexRange,
+            InputSource, ResponseCurve,
+        },
+        iaus::{ScoringMode, score_action_targets},
+        identity::{ChannelId, SlotId},
+        intent::ResourceMask,
+        score::{NormalizedScore, UtilityValue},
+        tick::TickDelta,
+        world::WorldView,
+    };
+
+    struct EdgeBatchWorld {
+        raw_lane: f32,
+        bad_lane_idx: usize,
+    }
+
+    impl WorldView for EdgeBatchWorld {
+        fn read_input(
+            &self,
+            _agent: AgentId,
+            _target: TargetKey,
+            _input: InputKey,
+        ) -> Result<NormalizedScore, KrisixError> {
+            NormalizedScore::try_new(0.5)
+        }
+
+        fn read_input_batch(
+            &self,
+            _agent: AgentId,
+            targets: &[TargetKey],
+            _input: InputKey,
+            out: &mut [f32],
+        ) -> Result<(), KrisixError> {
+            if out.len() < targets.len() {
+                return Err(KrisixError::CapacityExceeded);
+            }
+            for (i, dst) in out[..targets.len()].iter_mut().enumerate() {
+                *dst = if i == self.bad_lane_idx {
+                    self.raw_lane
+                } else {
+                    0.5
+                };
+            }
+            Ok(())
+        }
+    }
+
+    let considerations = [ConsiderationDef {
+        source: InputSource::TargetPaired(InputKey(0)),
+        domain_min: NormalizedScore::ZERO,
+        domain_max: NormalizedScore::ONE,
+        curve: ResponseCurve::Linear {
+            y0: NormalizedScore::ZERO,
+            y1: NormalizedScore::ONE,
+        },
+    }];
+    let actions = [ActionDef {
+        id: ActionId(0),
+        channel: ChannelId(0),
+        priority: 1,
+        resources: ResourceMask(0),
+        targeted: true,
+        aggregation: Aggregation::Product,
+        weight: UtilityValue::ONE,
+        hysteresis_multiplier: UtilityValue::ONE,
+        hysteresis_additive: UtilityValue::ZERO,
+        considerations: IndexRange::new(0, 1),
+        min_commit_ticks: TickDelta(0),
+        cooldown_ticks: TickDelta(0),
+        max_duration_ticks: None,
+        quota_pool: None,
+        quota_lease_ticks: TickDelta(0),
+        delivery: ActionDeliveryPolicy::Continuous,
+    }];
+    let scopes = [ScopeDef {
+        actions: IndexRange::new(0, 1),
+        ..scope(0, 0, 0)
+    }];
+    let scope_actions = [ActionId(0)];
+    let brain = CompiledBrain::bind(BrainSpec {
+        num_channels: 1,
+        root_scope: ScopeId(0),
+        default_cadence_period: 1,
+        scopes: &scopes,
+        scope_actions: &scope_actions,
+        actions: &actions,
+        considerations: &considerations,
+        lut_table: &[],
+        transitions: &[],
+        slot_writes: &[],
+        transient_slots: &[],
+        persistent_slots: &[],
+        quota_pools: &[],
+    })
+    .unwrap();
+
+    // Default `read_input_batch` checks output capacity cleanly.
+    struct DefaultOnlyWorld;
+    impl WorldView for DefaultOnlyWorld {
+        fn read_input(
+            &self,
+            _agent: AgentId,
+            _target: TargetKey,
+            _input: InputKey,
+        ) -> Result<NormalizedScore, KrisixError> {
+            Ok(NormalizedScore::ONE)
+        }
+    }
+    let two_targets = [TargetKey::Slot(SlotId(1)), TargetKey::Slot(SlotId(2))];
+    let mut short_out = [0.0_f32; 1];
+    assert_eq!(
+        DefaultOnlyWorld.read_input_batch(AgentId(1), &two_targets, InputKey(0), &mut short_out),
+        Err(KrisixError::CapacityExceeded)
+    );
+
+    let edge_bits: [u32; 18] = [
+        0x0000_0000, // +0.0
+        0x8000_0000, // -0.0
+        0x0000_0001, // smallest positive subnormal
+        0x007F_FFFF, // largest positive subnormal
+        f32::MIN_POSITIVE.to_bits(),
+        0.5_f32.to_bits(),
+        0x3F7F_FFFF, // 1.0.next_down()
+        1.0_f32.to_bits(),
+        0x3F80_0001, // 1.0.next_up()
+        f32::INFINITY.to_bits(),
+        0x7FC0_0000, // +qNaN
+        0x7F80_0001, // +sNaN
+        0x8000_0001, // smallest negative subnormal (must reject!)
+        0x807F_FFFF, // largest negative subnormal (must reject!)
+        (-f32::MIN_POSITIVE).to_bits(),
+        (-1.0_f32).to_bits(),
+        f32::NEG_INFINITY.to_bits(),
+        0xFFC0_0000, // -qNaN
+    ];
+
+    let all_targets = [
+        TargetKey::Slot(SlotId(1)),
+        TargetKey::Slot(SlotId(2)),
+        TargetKey::Slot(SlotId(3)),
+        TargetKey::Slot(SlotId(4)),
+        TargetKey::Slot(SlotId(5)),
+    ];
+
+    for &bits in &edge_bits {
+        let raw = f32::from_bits(bits);
+        let expected_valid = NormalizedScore::try_new(raw);
+        for chunk_len in [1usize, 3, 4, 5] {
+            let bad_idx = chunk_len - 1;
+            let world = EdgeBatchWorld {
+                raw_lane: raw,
+                bad_lane_idx: if bad_idx < 4 { bad_idx } else { 0 },
+            };
+            let dyn_world: &dyn WorldView = &world;
+            for mode in [SimdMode::Scalar4, SimdMode::Wide4, SimdMode::Auto] {
+                for scoring in [ScoringMode::Exhaustive, ScoringMode::Pruned] {
+                    let res = score_action_targets(
+                        &brain,
+                        &brain.actions()[0],
+                        AgentId(1),
+                        &all_targets[..chunk_len],
+                        None,
+                        dyn_world,
+                        mode,
+                        scoring,
+                        None,
+                    );
+                    match expected_valid {
+                        Ok(canon) => {
+                            let cand = res.expect("valid edge float must be accepted");
+                            if chunk_len == 1 {
+                                if canon == NormalizedScore::ZERO {
+                                    assert_eq!(cand, None, "bits={bits:#010x}");
+                                } else {
+                                    assert_eq!(
+                                        cand.unwrap().utility.to_bits(),
+                                        canon.to_bits(),
+                                        "bits={bits:#010x}"
+                                    );
+                                }
+                            } else {
+                                assert!(cand.is_some());
+                            }
+                        }
+                        Err(err) => {
+                            assert_eq!(
+                                res,
+                                Err(err),
+                                "invalid edge float bits={bits:#010x} must fail (len={chunk_len}, mode={mode:?}, scoring={scoring:?})"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn batch_input_and_spatial_probe_batch_match_scalar_and_respect_early_exit_errors() {
+    use crate::{
+        brain::{
+            ActionDef, ActionDeliveryPolicy, Aggregation, BrainSpec, CompiledBrain, IndexRange,
+            InputSource, ResponseCurve, UnavailableProbePolicy,
+        },
+        iaus::{ScoringMode, score_action_targets},
+        identity::{ChannelId, ProbeKind, SlotId},
+        intent::ResourceMask,
+        score::{NormalizedScore, UtilityValue},
+        tick::TickDelta,
+        world::{ProbeResult, SpatialProbe, WorldView},
+    };
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    struct DualWorld {
+        use_batch: bool,
+        inject_bad_axis0: bool,
+        batch_input_calls: AtomicUsize,
+        batch_probe_calls: AtomicUsize,
+        scalar_probe_calls: AtomicUsize,
+    }
+
+    impl DualWorld {
+        fn raw_val(agent: AgentId, target: TargetKey, input: InputKey) -> f32 {
+            let tid = match target {
+                TargetKey::Slot(SlotId(s)) => u64::from(s),
+                _ => 0,
+            };
+            let mix = agent.0.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                ^ tid.wrapping_mul(0xBF58_476D_1CE4_E5B9)
+                ^ u64::from(input.0).wrapping_mul(0x94D0_49BB_1331_11EB);
+            ((mix >> 48) as f32) / 65535.0
+        }
+    }
+
+    impl WorldView for DualWorld {
+        fn read_input(
+            &self,
+            agent: AgentId,
+            target: TargetKey,
+            input: InputKey,
+        ) -> Result<NormalizedScore, KrisixError> {
+            if self.inject_bad_axis0 && input == InputKey(1) && target == TargetKey::Slot(SlotId(2))
+            {
+                return Err(KrisixError::InvalidInput);
+            }
+            NormalizedScore::try_new(Self::raw_val(agent, target, input))
+        }
+
+        fn read_input_batch(
+            &self,
+            agent: AgentId,
+            targets: &[TargetKey],
+            input: InputKey,
+            out: &mut [f32],
+        ) -> Result<(), KrisixError> {
+            if out.len() < targets.len() {
+                return Err(KrisixError::CapacityExceeded);
+            }
+            if !self.use_batch {
+                for (dst, &target) in out[..targets.len()].iter_mut().zip(targets.iter()) {
+                    *dst = self.read_input(agent, target, input)?.get();
+                }
+                return Ok(());
+            }
+            self.batch_input_calls.fetch_add(1, Ordering::Relaxed);
+            for (dst, &target) in out[..targets.len()].iter_mut().zip(targets.iter()) {
+                *dst = if self.inject_bad_axis0
+                    && input == InputKey(1)
+                    && target == TargetKey::Slot(SlotId(2))
+                {
+                    1.25
+                } else {
+                    Self::raw_val(agent, target, input)
+                };
+            }
+            Ok(())
+        }
+
+        fn spatial_probe(&self, probe: SpatialProbe) -> ProbeResult {
+            self.scalar_probe_calls.fetch_add(1, Ordering::Relaxed);
+            match probe.target {
+                // Reject slot 3 so subsequent `TargetPaired` axes skip slot 3 cleanly.
+                TargetKey::Slot(SlotId(3)) => ProbeResult::Unavailable,
+                TargetKey::Slot(SlotId(s)) => {
+                    ProbeResult::Sample(NormalizedScore::try_new((s as f32) / 20.0).unwrap())
+                }
+                _ => ProbeResult::Unavailable,
+            }
+        }
+
+        fn spatial_probe_batch(
+            &self,
+            kind: ProbeKind,
+            agent: AgentId,
+            targets: &[TargetKey],
+            out: &mut [ProbeResult],
+        ) {
+            if !self.use_batch {
+                for (dst, &target) in out[..targets.len()].iter_mut().zip(targets.iter()) {
+                    *dst = self.spatial_probe(SpatialProbe {
+                        kind,
+                        agent,
+                        target,
+                    });
+                }
+                return;
+            }
+            self.batch_probe_calls.fetch_add(1, Ordering::Relaxed);
+            for (dst, &target) in out[..targets.len()].iter_mut().zip(targets.iter()) {
+                *dst = match target {
+                    TargetKey::Slot(SlotId(3)) => ProbeResult::Unavailable,
+                    TargetKey::Slot(SlotId(s)) => {
+                        ProbeResult::Sample(NormalizedScore::try_new((s as f32) / 20.0).unwrap())
+                    }
+                    _ => ProbeResult::Unavailable,
+                };
+            }
+        }
+    }
+
+    let considerations = [
+        ConsiderationDef {
+            source: InputSource::TargetPaired(InputKey(1)),
+            domain_min: NormalizedScore::ZERO,
+            domain_max: NormalizedScore::ONE,
+            curve: ResponseCurve::Polynomial {
+                exponent: 2,
+                y0: NormalizedScore::ZERO,
+                y1: NormalizedScore::ONE,
+            },
+        },
+        ConsiderationDef {
+            source: InputSource::SpatialProbe {
+                kind: ProbeKind(1),
+                on_unavailable: UnavailableProbePolicy::RejectCandidate,
+            },
+            domain_min: NormalizedScore::ZERO,
+            domain_max: NormalizedScore::ONE,
+            curve: ResponseCurve::Linear {
+                y0: NormalizedScore::ZERO,
+                y1: NormalizedScore::ONE,
+            },
+        },
+        ConsiderationDef {
+            source: InputSource::TargetPaired(InputKey(2)),
+            domain_min: NormalizedScore::ZERO,
+            domain_max: NormalizedScore::ONE,
+            curve: ResponseCurve::Smoothstep {
+                y0: NormalizedScore::ZERO,
+                y1: NormalizedScore::ONE,
+            },
+        },
+    ];
+    let actions = [ActionDef {
+        id: ActionId(0),
+        channel: ChannelId(0),
+        priority: 3,
+        resources: ResourceMask(0),
+        targeted: true,
+        aggregation: Aggregation::CompensatedProduct,
+        weight: UtilityValue::try_new(1.25).unwrap(),
+        hysteresis_multiplier: UtilityValue::ONE,
+        hysteresis_additive: UtilityValue::ZERO,
+        considerations: IndexRange::new(0, 3),
+        min_commit_ticks: TickDelta(0),
+        cooldown_ticks: TickDelta(0),
+        max_duration_ticks: None,
+        quota_pool: None,
+        quota_lease_ticks: TickDelta(0),
+        delivery: ActionDeliveryPolicy::Continuous,
+    }];
+    let scopes = [ScopeDef {
+        actions: IndexRange::new(0, 1),
+        ..scope(0, 0, 0)
+    }];
+    let scope_actions = [ActionId(0)];
+    let brain = CompiledBrain::bind(BrainSpec {
+        num_channels: 1,
+        root_scope: ScopeId(0),
+        default_cadence_period: 1,
+        scopes: &scopes,
+        scope_actions: &scope_actions,
+        actions: &actions,
+        considerations: &considerations,
+        lut_table: &[],
+        transitions: &[],
+        slot_writes: &[],
+        transient_slots: &[],
+        persistent_slots: &[],
+        quota_pools: &[],
+    })
+    .unwrap();
+
+    let targets: [TargetKey; 13] =
+        core::array::from_fn(|i| TargetKey::Slot(SlotId((i + 1) as u32)));
+    for len in 0..=targets.len() {
+        let scalar_world = DualWorld {
+            use_batch: false,
+            inject_bad_axis0: false,
+            batch_input_calls: AtomicUsize::new(0),
+            batch_probe_calls: AtomicUsize::new(0),
+            scalar_probe_calls: AtomicUsize::new(0),
+        };
+        let batch_world = DualWorld {
+            use_batch: true,
+            inject_bad_axis0: false,
+            batch_input_calls: AtomicUsize::new(0),
+            batch_probe_calls: AtomicUsize::new(0),
+            scalar_probe_calls: AtomicUsize::new(0),
+        };
+        let expected = score_action_targets(
+            &brain,
+            &brain.actions()[0],
+            AgentId(7),
+            &targets[..len],
+            None,
+            &scalar_world,
+            SimdMode::Scalar4,
+            ScoringMode::Exhaustive,
+            None,
+        )
+        .unwrap();
+        for mode in [SimdMode::Scalar4, SimdMode::Wide4, SimdMode::Auto] {
+            for scoring in [ScoringMode::Exhaustive, ScoringMode::Pruned] {
+                let got = score_action_targets(
+                    &brain,
+                    &brain.actions()[0],
+                    AgentId(7),
+                    &targets[..len],
+                    None,
+                    &batch_world,
+                    mode,
+                    scoring,
+                    None,
+                )
+                .unwrap();
+                assert_eq!(
+                    got, expected,
+                    "len={len}, mode={mode:?}, scoring={scoring:?}"
+                );
+            }
+        }
+        if len > 0 {
+            assert!(batch_world.batch_input_calls.load(Ordering::Relaxed) > 0);
+            assert!(batch_world.batch_probe_calls.load(Ordering::Relaxed) > 0);
+        }
+    }
+
+    // Even when `Pruned` early-exits right after axis 0 (e.g. high `best` threshold),
+    // deferred SIMD validation MUST still surface `Err(InvalidInput)` for axis 0's bad float.
+    let bad_world = DualWorld {
+        use_batch: true,
+        inject_bad_axis0: true,
+        batch_input_calls: AtomicUsize::new(0),
+        batch_probe_calls: AtomicUsize::new(0),
+        scalar_probe_calls: AtomicUsize::new(0),
+    };
+    let high_best = Some(crate::iaus::ScoredCandidate {
+        action: ActionId(0),
+        target: TargetKey::Slot(SlotId(99)),
+        priority: 3,
+        is_incumbent: false,
+        utility: UtilityValue::try_new(1.24).unwrap(),
+    });
+    assert_eq!(
+        score_action_targets(
+            &brain,
+            &brain.actions()[0],
+            AgentId(7),
+            &targets[..4],
+            None,
+            &bad_world,
+            SimdMode::Auto,
+            ScoringMode::Pruned,
+            high_best,
+        ),
+        Err(KrisixError::InvalidInput)
+    );
+}

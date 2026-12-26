@@ -71,6 +71,17 @@ Krisix 是纯 Rust 的**决策微内核（Decision Microkernel）**，而不是�
 
 `ScoringMode::Pruned` 要求每个符合条件的动作与目标组合都能通过 `WorldView::read_input` 取得有效输入。剪枝可能跳过部分读取及其错误。请在评分前校验输入，或在测试中用 `ScoringMode::Exhaustive` 覆盖所有评分轴。输入有效时，两种模式选出的胜者一致。
 
+### 高吞吐 `WorldView` 批量读与离线动作重排
+
+在大规模群体场景（如 RTS / MMO 万人级单位）中，可通过两项可选且零破坏的优化大幅降低宿主回调开销，同时严格维持跨指令集逐位一致：
+
+1. **覆写 `WorldView::read_input_batch` 与 `WorldView::spatial_probe_batch`。**
+   - `read_input_batch(&self, agent, targets, input, out: &mut [f32])` 可将按 `AgentId` 查 ECS/黑表的开销摊销到每个 SIMD chunk 仅一次（4-lane 后端为 4 个目标，AVX2 为 8 个目标），并允许无早退 `?` 分支的直线循环被 LLVM 自动向量化。返回后内核会在 SIMD 寄存器内一次性完成 `[0.0, 1.0]` 有穷校验（拒绝 NaN、±Inf 与负次正规数）及 `-0.0`/次正规数归零。
+   - **确定性契约**：每个写入的 `out[i]` 必须与 `Self::read_input(agent, targets[i], input)` 逐位一致，不得依赖 `targets.len()`（不同 SIMD 后端宽度不同），且严禁使用硬件 FMA 或非 IEEE 近似指令。
+   - 仅当整 chunk 全部存活时才会调用 `spatial_probe_batch`；一旦前序维度已剪掉部分目标，内核会自动退回单点 `spatial_probe`，确保已淘汰目标绝不触发昂贵的射线或空间探针。
+2. **构建前调用 `BrainBuilder::optimize_scope_action_order()`。**
+   - 将每个作用域内的动作按 `(channel 升序, weight 降序, 现任上限降序, priority 降序, ActionId 升序)` 重排，让高权重动作先建立高下界，使低权重动作在 `gather_candidates` 之前即可零轴整跳过。由于 `scope_actions` 顺序计入 `brain_hash`，该优化为显式可选，不调用时完全保留原始哈希。
+
 ---
 
 ## 3. 资产管线（`KRISIXBN v1`）、跨资产校验与符号剥离

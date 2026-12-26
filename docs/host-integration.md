@@ -71,6 +71,17 @@ Cross-ISA bit-exact parity (`Scalar4`, `Sse2`, `Avx2`, `Neon`, `Wasm128`) depend
 
 `ScoringMode::Pruned` requires valid `WorldView::read_input` results for every eligible action and target pair. Pruning can skip reads and their errors. Validate inputs before scoring or use `ScoringMode::Exhaustive` to exercise every axis during testing. With valid inputs both modes select the same winner.
 
+### High-Throughput `WorldView` Batching & Offline Action Ordering
+
+For high agent counts (e.g. RTS or MMO crowds), two optional, zero-breaking optimizations eliminate per-lane host overhead while preserving bit-exact cross-ISA parity:
+
+1. **Override `WorldView::read_input_batch` and `WorldView::spatial_probe_batch`.**
+   - `read_input_batch(&self, agent, targets, input, out: &mut [f32])` amortizes per-agent ECS/table lookups once per SIMD chunk (`4` lanes on `Scalar4`/`Sse2`/`Neon`/`Wasm128`, `8` lanes on `Avx2`) and lets straight-line loops auto-vectorize without per-lane `?` early returns. Krisix validates `[0.0, 1.0]` finiteness (rejecting NaN, ±Inf, and negative subnormals) and flushes `-0.0`/subnormals to `+0.0` in SIMD after the call.
+   - **Determinism contract**: Every element written to `out[i]` must match `Self::read_input(agent, targets[i], input)` bit-for-bit regardless of `targets.len()`. Avoid hardware FMA or non-IEEE approximations.
+   - `spatial_probe_batch` is invoked automatically when all lanes in a chunk are viable; once earlier axes prune lanes, Krisix falls back to per-lane `spatial_probe` so pruned targets never pay for expensive raycasts or EQS probes.
+2. **Call `BrainBuilder::optimize_scope_action_order()` before `build()`.**
+   - Sorts each scope's action list by `(channel ASC, weight DESC, incumbent_ceiling DESC, priority DESC, ActionId ASC)` so high-ceiling actions establish strong lower bounds first and allow zero-axis pruning to skip dominated actions before `gather_candidates`. Because `scope_actions` order is part of `brain_hash`, this pass is opt-in and preserves exact authored hashes when omitted.
+
 ---
 
 ## 3. Asset Pipeline (`KRISIXBN v1`), Cross-Validation & Symbol Stripping

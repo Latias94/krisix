@@ -78,6 +78,35 @@ fn flush_subnormal_exact_simd<S: Simd>(s: S, x: S::F32s) -> S::F32s {
     s.select(zero_or_sub, s.splat_f32(0.0), x)
 }
 
+/// Validate every lane is finite and within `[0.0, 1.0]` (accepting `-0.0` and positive
+/// subnormals, rejecting NaN, ±Inf, negative normals, and negative subnormals even under
+/// hardware FTZ) and return `(valid_mask, canonical_safe_values)`.
+///
+/// Invalid lanes map to `+0.0` in the returned vector so downstream curve evaluation never
+/// observes NaN/Inf/out-of-range floats while callers defer a single `s.bitmask` check until
+/// the end of the chunk (zero per-axis SIMD-to-GPR stalls).
+#[inline(always)]
+pub(crate) fn validate_and_canonicalize_batch_lane<S: Simd>(
+    s: S,
+    x: S::F32s,
+) -> (S::Mask, S::F32s) {
+    let bits = s.f32_to_bits(x);
+    let sign_mask = s.splat_u32(0x8000_0000);
+    let zero_u32 = s.splat_u32(0);
+    // Non-negative bit pattern (sign == 0) OR exact `-0.0` (`0x8000_0000`).
+    // Rejects negative normals, negative subnormals (even if FTZ=1), `-inf`, and `-NaN`.
+    let nonneg_or_neg_zero = s.mask_or(
+        s.cmp_eq_u32(s.bit_and_u32(bits, sign_mask), zero_u32),
+        s.cmp_eq_u32(bits, sign_mask),
+    );
+    // `x <= 1.0` rejects `> 1.0`, `+inf`, and `+NaN`.
+    let valid = s.mask_and(nonneg_or_neg_zero, s.cmp_le(x, s.splat_f32(1.0)));
+    let exp_bits = s.bit_and_u32(bits, s.splat_u32(0x7F80_0000));
+    let zero_or_sub = s.cmp_eq_u32(exp_bits, zero_u32);
+    let keep_x = s.mask_andnot(zero_or_sub, valid);
+    (valid, s.select(keep_x, x, s.splat_f32(0.0)))
+}
+
 /// Clamp finite lane values to `[0.0, 1.0]` with exact subnormal and zero canonicalization.
 #[inline(always)]
 fn clamp_canonical01_simd<S: Simd>(s: S, x: S::F32s) -> S::F32s {
@@ -577,6 +606,8 @@ fn score_action_targets_simd<const PRUNED: bool, S: Simd, W: WorldView + ?Sized>
 
         let mut acc = s.splat_f32(1.0);
         let mut pruned_all = false;
+        let mut batch_all_valid = s.cmp_eq_u32(s.splat_u32(0), s.splat_u32(0));
+        let mut used_batch_read = false;
 
         'cons: for (c_idx, cons) in considerations.iter().enumerate() {
             let mut is_agent_miss = false;
@@ -594,12 +625,27 @@ fn score_action_targets_simd<const PRUNED: bool, S: Simd, W: WorldView + ?Sized>
                     }
                     InputSource::TargetPaired(key) => {
                         let mut raw_inputs = [0.0_f32; MAX_SIMD_LANES];
-                        if probe_alive_mask == full_mask && chunk_len == S::LANES {
-                            let mut lane = 0usize;
-                            while lane < S::LANES {
-                                raw_inputs[lane] = world.read_input(agent, chunk[lane], key)?.get();
-                                lane += 1;
+                        if probe_alive_mask == full_mask {
+                            if chunk_len == S::LANES {
+                                world.read_input_batch(
+                                    agent,
+                                    &chunk[..S::LANES],
+                                    key,
+                                    &mut raw_inputs[..S::LANES],
+                                )?;
+                            } else {
+                                world.read_input_batch(
+                                    agent,
+                                    chunk,
+                                    key,
+                                    &mut raw_inputs[..chunk_len],
+                                )?;
                             }
+                            let (valid_m, canon_v) =
+                                validate_and_canonicalize_batch_lane(s, s.load_f32s(&raw_inputs));
+                            batch_all_valid = s.mask_and(batch_all_valid, valid_m);
+                            used_batch_read = true;
+                            canon_v
                         } else {
                             let mut m = probe_alive_mask;
                             while m != 0 {
@@ -607,35 +653,56 @@ fn score_action_targets_simd<const PRUNED: bool, S: Simd, W: WorldView + ?Sized>
                                 m &= m - 1;
                                 raw_inputs[lane] = world.read_input(agent, chunk[lane], key)?.get();
                             }
+                            s.load_f32s(&raw_inputs)
                         }
-                        s.load_f32s(&raw_inputs)
                     }
                     InputSource::SpatialProbe {
                         kind,
                         on_unavailable,
                     } => {
-                        // Only invoke potentially expensive spatial probes on still-viable lanes.
+                        // Batch-probe when every lane is viable; otherwise probe only surviving
+                        // lanes so pruned candidates never pay for expensive spatial queries.
                         let mut raw_inputs = [0.0_f32; MAX_SIMD_LANES];
-                        let mut m = viable_mask;
-                        while m != 0 {
-                            let lane = m.trailing_zeros() as usize;
-                            m &= m - 1;
-                            match world.spatial_probe(SpatialProbe {
-                                kind,
-                                agent,
-                                target: chunk[lane],
-                            }) {
-                                ProbeResult::Sample(score) => raw_inputs[lane] = score.get(),
-                                ProbeResult::Unavailable => match on_unavailable {
-                                    UnavailableProbePolicy::RejectCandidate => {
-                                        let clear = !(1u32 << lane);
-                                        probe_alive_mask &= clear;
-                                        viable_mask &= clear;
-                                    }
-                                    UnavailableProbePolicy::Fallback(score) => {
-                                        raw_inputs[lane] = score.get();
-                                    }
-                                },
+                        if viable_mask == full_mask {
+                            let mut probes = [ProbeResult::Unavailable; MAX_SIMD_LANES];
+                            world.spatial_probe_batch(kind, agent, chunk, &mut probes[..chunk_len]);
+                            for (lane, &res) in probes[..chunk_len].iter().enumerate() {
+                                match res {
+                                    ProbeResult::Sample(score) => raw_inputs[lane] = score.get(),
+                                    ProbeResult::Unavailable => match on_unavailable {
+                                        UnavailableProbePolicy::RejectCandidate => {
+                                            let clear = !(1u32 << lane);
+                                            probe_alive_mask &= clear;
+                                            viable_mask &= clear;
+                                        }
+                                        UnavailableProbePolicy::Fallback(score) => {
+                                            raw_inputs[lane] = score.get();
+                                        }
+                                    },
+                                }
+                            }
+                        } else {
+                            let mut m = viable_mask;
+                            while m != 0 {
+                                let lane = m.trailing_zeros() as usize;
+                                m &= m - 1;
+                                match world.spatial_probe(SpatialProbe {
+                                    kind,
+                                    agent,
+                                    target: chunk[lane],
+                                }) {
+                                    ProbeResult::Sample(score) => raw_inputs[lane] = score.get(),
+                                    ProbeResult::Unavailable => match on_unavailable {
+                                        UnavailableProbePolicy::RejectCandidate => {
+                                            let clear = !(1u32 << lane);
+                                            probe_alive_mask &= clear;
+                                            viable_mask &= clear;
+                                        }
+                                        UnavailableProbePolicy::Fallback(score) => {
+                                            raw_inputs[lane] = score.get();
+                                        }
+                                    },
+                                }
                             }
                         }
                         if viable_mask == 0 {
@@ -679,6 +746,12 @@ fn score_action_targets_simd<const PRUNED: bool, S: Simd, W: WorldView + ?Sized>
                     break 'cons;
                 }
             }
+        }
+
+        // Single deferred SIMD-to-GPR validation check per chunk (covers both full and early-exit
+        // paths so invalid batch inputs are always rejected deterministically).
+        if used_batch_read && (s.bitmask(batch_all_valid) & full_mask) != full_mask {
+            return Err(KrisixError::InvalidInput);
         }
 
         if !pruned_all {

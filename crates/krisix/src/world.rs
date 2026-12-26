@@ -50,6 +50,35 @@ pub trait WorldView {
         input: InputKey,
     ) -> Result<NormalizedScore, KrisixError>;
 
+    /// Read one target-paired input axis for a contiguous chunk of candidates into `out`.
+    ///
+    /// Implementations must populate `out[..targets.len()]` with finite values in `[0.0, 1.0]`
+    /// matching [Self::read_input] bit-for-bit on every element, independent of `targets.len()`
+    /// (which varies between 4-lane and 8-lane SIMD backends). Avoid hardware FMA or non-IEEE
+    /// approximations. The runtime validates finiteness and `[0.0, 1.0]` bounds (rejecting
+    /// negative subnormals and NaNs with [KrisixError::InvalidInput]) and flushes `-0.0` and
+    /// positive binary32 subnormals to `+0.0` in SIMD after the call.
+    ///
+    /// The default implementation delegates element-by-element to [Self::read_input]. Override
+    /// this method in high-throughput hosts to amortize per-agent lookups and fill `out` with
+    /// straight-line SIMD or auto-vectorized arithmetic without per-lane early-return branches.
+    #[inline]
+    fn read_input_batch(
+        &self,
+        agent: AgentId,
+        targets: &[TargetKey],
+        input: InputKey,
+        out: &mut [f32],
+    ) -> Result<(), KrisixError> {
+        if out.len() < targets.len() {
+            return Err(KrisixError::CapacityExceeded);
+        }
+        for (slot, &target) in out.iter_mut().zip(targets.iter()) {
+            *slot = self.read_input(agent, target, input)?.get();
+        }
+        Ok(())
+    }
+
     /// Borrow a stable candidate set.
     fn gather_candidates(&self, _agent: AgentId, _action: ActionId) -> CandidateBatch<'_> {
         CandidateBatch::default()
@@ -58,6 +87,28 @@ pub trait WorldView {
     /// Read an optional spatial observation.
     fn spatial_probe(&self, _probe: SpatialProbe) -> ProbeResult {
         ProbeResult::Unavailable
+    }
+
+    /// Read an optional spatial observation for a contiguous chunk of candidates into `out`.
+    ///
+    /// Implementations must populate `out[..targets.len()]` matching [Self::spatial_probe]
+    /// element-for-element regardless of `targets.len()`. The default implementation delegates
+    /// to [Self::spatial_probe].
+    #[inline]
+    fn spatial_probe_batch(
+        &self,
+        kind: ProbeKind,
+        agent: AgentId,
+        targets: &[TargetKey],
+        out: &mut [ProbeResult],
+    ) {
+        for (slot, &target) in out.iter_mut().zip(targets.iter()) {
+            *slot = self.spatial_probe(SpatialProbe {
+                kind,
+                agent,
+                target,
+            });
+        }
     }
 }
 
