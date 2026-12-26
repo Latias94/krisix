@@ -310,7 +310,7 @@ fn append<T>(table: &mut Vec<T>, items: Vec<T>) -> Result<IndexRange, CookError>
 }
 
 /// Validated crowd configuration with offline names kept outside Wire v1.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct BuiltCrowdConfig {
     config: CompiledCrowdConfig<'static>,
     archetype_names: BTreeMap<CrowdArchetypeId, String>,
@@ -320,6 +320,23 @@ impl BuiltCrowdConfig {
     /// Borrow runtime-ready tables.
     pub fn config(&self) -> &CompiledCrowdConfig<'static> {
         &self.config
+    }
+
+    /// Consume this built crowd asset and take ownership of the `'static` compiled config
+    /// (for direct wrapping in `Arc::new(...)` with `CrowdWorld::new_shared`).
+    pub fn into_config(self) -> CompiledCrowdConfig<'static> {
+        self.config
+    }
+
+    /// Consume this built crowd asset into its runtime tables and authoring name maps.
+    pub fn into_parts(
+        self,
+    ) -> (
+        CompiledCrowdConfig<'static>,
+        BTreeMap<CrowdArchetypeId, String>,
+        BTreeMap<CrowdActionId, String>,
+    ) {
+        (self.config, self.archetype_names, self.action_names)
     }
     /// Canonical hash of the compiled tables.
     pub fn config_hash(&self) -> [u8; 32] {

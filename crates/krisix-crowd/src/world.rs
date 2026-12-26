@@ -723,6 +723,11 @@ impl<'s> CrowdWorld<'s> {
             .ok()
             .map(|i| self.group_orders[i].1)
     }
+
+    /// Borrow all active projected regiment orders in ascending commander `AgentId` order.
+    pub fn group_orders(&self) -> &[(AgentId, CrowdGroupOrder)] {
+        &self.group_orders[..self.order_count]
+    }
 }
 
 #[cfg(feature = "alloc")]

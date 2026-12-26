@@ -6,6 +6,9 @@
 //! page indices, `pool_id`, and `cow_copy_count` so checkpoints restore bit-exact across arbitrary
 //! memory layouts and ISAs.
 
+#[cfg(feature = "alloc")]
+use alloc::{vec, vec::Vec};
+
 use krisix::{
     identity::{AgentId, CellKey},
     score::{NormalizedScore, UtilityValue},
@@ -1434,4 +1437,97 @@ pub fn prepare_flow_wire_restore<'a>(
 /// if the token is stale or belongs to another field.
 pub fn publish_flow_wire_restore(field: &mut FlowField<'_>, prepared: PreparedFlowWireRestore<'_>) {
     field.install_wire(prepared.token, &prepared.view);
+}
+
+/// Single-runtime `SPATIAL_GRID` wire restore convenience (`prepare_grid_wire_restore` then
+/// `publish_grid_wire_restore`).
+pub fn restore_grid_wire(
+    field: &mut ChunkedGridField<'_>,
+    payload: &[u8],
+) -> Result<(), SpatialError> {
+    let prepared = prepare_grid_wire_restore(field, payload)?;
+    publish_grid_wire_restore(field, prepared);
+    Ok(())
+}
+
+/// Single-runtime `KRISIXDL v1` grid delta restore convenience (`prepare_grid_delta_restore` then
+/// `publish_grid_delta_restore`).
+pub fn restore_grid_delta(
+    field: &mut ChunkedGridField<'_>,
+    payload: &[u8],
+) -> Result<(), SpatialError> {
+    let prepared = prepare_grid_delta_restore(field, payload)?;
+    publish_grid_delta_restore(field, prepared);
+    Ok(())
+}
+
+/// Single-runtime `SPATIAL_FLOW_FIELD` wire restore convenience (`prepare_flow_wire_restore` then
+/// `publish_flow_wire_restore`).
+pub fn restore_flow_wire(field: &mut FlowField<'_>, payload: &[u8]) -> Result<(), SpatialError> {
+    let prepared = prepare_flow_wire_restore(field, payload)?;
+    publish_flow_wire_restore(field, prepared);
+    Ok(())
+}
+
+/// Encode a `SPATIAL_GRID` config payload into a freshly allocated `Vec<u8>`.
+#[cfg(feature = "alloc")]
+pub fn encode_grid_config_owned(cfg: &GridConfig) -> Result<Vec<u8>, SpatialError> {
+    let len = grid_config_payload_len(cfg)?;
+    let mut buf = vec![0u8; len];
+    let written = encode_grid_config(cfg, &mut buf)?;
+    buf.truncate(written);
+    Ok(buf)
+}
+
+/// Encode a `SPATIAL_GRID` checkpoint payload into a freshly allocated `Vec<u8>`.
+#[cfg(feature = "alloc")]
+pub fn encode_grid_checkpoint_owned(field: &ChunkedGridField<'_>) -> Result<Vec<u8>, SpatialError> {
+    let len = grid_checkpoint_len(field)?;
+    let mut buf = vec![0u8; len];
+    let written = encode_grid_checkpoint(field, &mut buf)?;
+    buf.truncate(written);
+    Ok(buf)
+}
+
+/// Encode a `KRISIXDL v1` `SPATIAL_GRID` delta payload into a freshly allocated `Vec<u8>`.
+#[cfg(feature = "alloc")]
+pub fn encode_grid_delta_owned(
+    base: &GridSnapshot<'_>,
+    target: &ChunkedGridField<'_>,
+) -> Result<Vec<u8>, SpatialError> {
+    let len = grid_delta_len(base, target)?;
+    let mut buf = vec![0u8; len];
+    let written = encode_grid_delta(base, target, &mut buf)?;
+    buf.truncate(written);
+    Ok(buf)
+}
+
+/// Encode a `SPATIAL_GRAPH` checkpoint payload into a freshly allocated `Vec<u8>`.
+#[cfg(feature = "alloc")]
+pub fn encode_graph_checkpoint_owned(snap: &GraphSnapshot<'_>) -> Result<Vec<u8>, SpatialError> {
+    let len = graph_checkpoint_len(snap)?;
+    let mut buf = vec![0u8; len];
+    let written = encode_graph_checkpoint(snap, &mut buf)?;
+    buf.truncate(written);
+    Ok(buf)
+}
+
+/// Encode a `SPATIAL_EQS` checkpoint payload into a freshly allocated `Vec<u8>`.
+#[cfg(feature = "alloc")]
+pub fn encode_eqs_checkpoint_owned(snap: &EqsSnapshot<'_>) -> Result<Vec<u8>, SpatialError> {
+    let len = eqs_checkpoint_len(snap)?;
+    let mut buf = vec![0u8; len];
+    let written = encode_eqs_checkpoint(snap, &mut buf)?;
+    buf.truncate(written);
+    Ok(buf)
+}
+
+/// Encode a `SPATIAL_FLOW_FIELD` checkpoint payload into a freshly allocated `Vec<u8>`.
+#[cfg(feature = "alloc")]
+pub fn encode_flow_checkpoint_owned(field: &FlowField<'_>) -> Result<Vec<u8>, SpatialError> {
+    let len = flow_checkpoint_len(field)?;
+    let mut buf = vec![0u8; len];
+    let written = encode_flow_checkpoint(field, &mut buf)?;
+    buf.truncate(written);
+    Ok(buf)
 }

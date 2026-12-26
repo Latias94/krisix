@@ -112,7 +112,7 @@ use krisix::{
 };
 
 /// Logical version of the committed field.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FieldRevision(pub u64);
 
 impl FieldRevision {
@@ -139,7 +139,7 @@ impl FieldSourceId {
 }
 
 /// Identifies the candidate enumeration used to score a query.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SourceStamp {
     /// Logical field identity.
     pub source_id: FieldSourceId,
@@ -163,7 +163,7 @@ pub trait CandidateSource {
 }
 
 /// When the field requests an update.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum UpdatePolicy {
     /// Advance each simulation step.
     EveryTick,
@@ -177,7 +177,7 @@ pub enum UpdatePolicy {
 }
 
 /// Physical buffer displacement in bytes, excluded from wire and digests.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct FieldLayoutSkew(pub u32);
 
 /// Replayable query handle.
@@ -185,7 +185,7 @@ pub struct FieldLayoutSkew(pub u32);
 pub struct EqsQueryId(pub u64);
 
 /// Lifecycle of a sliced environment query.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum EqsStatus {
     /// Awaiting more work.

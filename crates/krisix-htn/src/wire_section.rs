@@ -1131,6 +1131,36 @@ pub fn decode_htn_planner_set_into(
     result
 }
 
+/// Encode an `HTN_DOMAIN` payload into a freshly allocated `Vec<u8>`.
+#[cfg(feature = "alloc")]
+pub fn encode_domain_payload_owned(domain: &CompiledDomain<'_>) -> Result<Vec<u8>, HtnError> {
+    let len = domain_payload_len(domain)?;
+    let mut buf = alloc::vec![0u8; len];
+    let written = encode_domain_payload(domain, &mut buf)?;
+    buf.truncate(written);
+    Ok(buf)
+}
+
+/// Encode a single-planner `HTN_PLANNER` checkpoint payload into a freshly allocated `Vec<u8>`.
+#[cfg(feature = "alloc")]
+pub fn encode_htn_checkpoint_owned(snap: &HtnSnapshot<'_>) -> Result<Vec<u8>, HtnError> {
+    let len = htn_checkpoint_len(snap)?;
+    let mut buf = alloc::vec![0u8; len];
+    let written = encode_htn_checkpoint(snap, &mut buf)?;
+    buf.truncate(written);
+    Ok(buf)
+}
+
+/// Encode a multi-agent `HTN_PLANNER_SET` checkpoint payload into a freshly allocated `Vec<u8>`.
+#[cfg(feature = "alloc")]
+pub fn encode_htn_planner_set_owned(snaps: &[&HtnSnapshot<'_>]) -> Result<Vec<u8>, HtnError> {
+    let len = htn_planner_set_len(snaps)?;
+    let mut buf = alloc::vec![0u8; len];
+    let written = encode_htn_planner_set(snaps, &mut buf)?;
+    buf.truncate(written);
+    Ok(buf)
+}
+
 #[test]
 fn fact_errors_distinguish_invalid_scores_from_bad_framing() {
     for value in [-0.0, f32::from_bits(1), 2.0, f32::INFINITY, f32::NAN] {

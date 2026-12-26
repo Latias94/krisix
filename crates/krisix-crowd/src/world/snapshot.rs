@@ -16,7 +16,7 @@ pub struct CrowdSnapshotBuffers<'s> {
 
 /// A retained rollback slot. Recycle it with its owning world before dropping it.
 #[derive(Debug)]
-#[must_use]
+#[must_use = "recycle CrowdSnapshot via CrowdWorld::recycle or try_recycle before dropping to avoid leaking page pool slots"]
 pub struct CrowdSnapshot<'s> {
     alive_bits: MutBuf<'s, u64>,
     sleep_bits: MutBuf<'s, u64>,
@@ -155,6 +155,14 @@ impl CrowdWorld<'_> {
         Ok(())
     }
 
+    /// Release retained pages and membership references from a snapshot owned by this world.
+    ///
+    /// Panics if `snap` belongs to another world instance.
+    pub fn recycle(&mut self, snap: &mut CrowdSnapshot<'_>) {
+        self.try_recycle(snap)
+            .expect("CrowdSnapshot belongs to another CrowdWorld instance");
+    }
+
     /// Retain the live versions AND eagerly compute the canonical BLAKE3 digest.
     pub fn capture_with_digest(&mut self, snap: &mut CrowdSnapshot<'_>) -> Result<(), CrowdError> {
         self.capture(snap)?;
@@ -285,5 +293,15 @@ impl CrowdWorld<'_> {
         self.min_next_tick = snap.min_next_tick;
         self.invalidate();
         self.digest = snap.digest;
+    }
+
+    /// Single-runtime snapshot restore convenience (`prepare_restore` then `publish_restore`).
+    ///
+    /// For multi-subsystem atomic rollback, call [Self::prepare_restore] on every participant
+    /// before publishing any of them.
+    pub fn restore(&mut self, snap: &CrowdSnapshot<'_>) -> Result<(), CrowdError> {
+        let prepared = self.prepare_restore(snap)?;
+        self.publish_restore(prepared);
+        Ok(())
     }
 }

@@ -10,6 +10,7 @@ use verim::fp_guard::DeterministicFpGuard;
 
 mod decisions;
 mod doc_recipes;
+mod host_ergonomics;
 mod hostile_matrix;
 mod m1_contracts;
 

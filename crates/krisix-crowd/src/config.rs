@@ -80,6 +80,21 @@ impl From<WireError> for CrowdError {
     }
 }
 
+impl From<krisix::error::KrisixError> for CrowdError {
+    fn from(e: krisix::error::KrisixError) -> Self {
+        match e {
+            krisix::error::KrisixError::InvalidBrain => Self::InvalidConfig,
+            krisix::error::KrisixError::InvalidInput => Self::InvalidInput,
+            krisix::error::KrisixError::CapacityExceeded
+            | krisix::error::KrisixError::MandatoryOverload => Self::CapacityExceeded,
+            krisix::error::KrisixError::RestoreFailed => Self::RestoreFailed,
+            krisix::error::KrisixError::Wire(w) => Self::Wire(w),
+            krisix::error::KrisixError::UnhandledCompletion
+            | krisix::error::KrisixError::StaleFeedback => Self::InvalidState,
+        }
+    }
+}
+
 /// One normalized input axis.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CrowdConsideration {
@@ -157,7 +172,7 @@ pub struct OwnedCrowdConfigSpec {
 }
 
 /// Validated immutable tables shared by any number of simulations.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct CompiledCrowdConfig<'a> {
     archetypes: RoBuf<'a, CrowdArchetypeDef>,
     archetype_actions: RoBuf<'a, CrowdActionId>,

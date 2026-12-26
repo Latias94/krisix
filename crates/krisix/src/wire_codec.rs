@@ -1477,6 +1477,16 @@ pub fn decode_core_checkpoint_into(
     decode_snapshot_payload_into(payload, dst)
 }
 
+/// Encode a raw Core brain section payload into a freshly allocated `Vec<u8>`.
+#[cfg(feature = "alloc")]
+pub fn encode_brain_payload_owned(brain: &CompiledBrain<'_>) -> Result<Vec<u8>, WireError> {
+    let payload_len = brain_payload_len(brain)?;
+    let mut buf = alloc::vec![0u8; payload_len];
+    let written = encode_brain_payload(brain, &mut buf)?;
+    buf.truncate(written);
+    Ok(buf)
+}
+
 /// Encode a single-section `KRISIXBN v1` brain envelope into a freshly allocated `Vec<u8>`.
 #[cfg(feature = "alloc")]
 pub fn encode_brain_envelope_owned(brain: &CompiledBrain<'_>) -> Result<Vec<u8>, WireError> {
@@ -1502,6 +1512,16 @@ pub fn encode_core_checkpoint_owned(snap: &KrisixSnapshot<'_>) -> Result<Vec<u8>
     let total = SectionWriter::envelope_len(1, payload_len)?;
     let mut buf = alloc::vec![0u8; total];
     encode_core_checkpoint(snap, &mut buf)?;
+    Ok(buf)
+}
+
+/// Encode a raw Core snapshot section payload into a freshly allocated `Vec<u8>`.
+#[cfg(feature = "alloc")]
+pub fn encode_snapshot_payload_owned(snap: &KrisixSnapshot<'_>) -> Result<Vec<u8>, KrisixError> {
+    let payload_len = snapshot_payload_len(snap)?;
+    let mut buf = alloc::vec![0u8; payload_len];
+    let written = encode_snapshot_payload(snap, &mut buf)?;
+    buf.truncate(written);
     Ok(buf)
 }
 
@@ -1792,4 +1812,31 @@ pub fn apply_core_delta_envelope_into(
         KrisixError::CapacityExceeded => WireError::OutOfBounds,
         _ => WireError::InvalidFlags,
     })
+}
+
+/// Encode a raw `KRISIXDL v1` Core delta section payload into a freshly allocated `Vec<u8>`.
+#[cfg(feature = "alloc")]
+pub fn encode_core_delta_owned(
+    base: &KrisixSnapshot<'_>,
+    target: &KrisixSnapshot<'_>,
+) -> Result<Vec<u8>, WireError> {
+    let payload_len = core_delta_len(base, target)?;
+    let mut buf = alloc::vec![0u8; payload_len];
+    let written = encode_core_delta(base, target, &mut buf)?;
+    buf.truncate(written);
+    Ok(buf)
+}
+
+/// Encode a single-section `KRISIXDL v1` Core delta envelope into a freshly allocated `Vec<u8>`.
+#[cfg(feature = "alloc")]
+pub fn encode_core_delta_envelope_owned(
+    base: &KrisixSnapshot<'_>,
+    target: &KrisixSnapshot<'_>,
+) -> Result<Vec<u8>, WireError> {
+    let payload_len = core_delta_len(base, target)?;
+    let total = SectionWriter::envelope_len(1, payload_len)?;
+    let mut buf = alloc::vec![0u8; total];
+    let written = encode_core_delta_envelope(base, target, &mut buf)?;
+    buf.truncate(written);
+    Ok(buf)
 }

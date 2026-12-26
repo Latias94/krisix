@@ -126,7 +126,7 @@ use krisix::{identity::TargetKey, score::NormalizedScore, wire::WireError};
 pub struct FactKey(pub u16);
 
 /// Value projected by the host or staged in shadow facts.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FactValue {
     /// Predicate.
     Bool(bool),
@@ -145,7 +145,7 @@ impl Default for FactValue {
 }
 
 /// Static schema type of one fact slot.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum FactKind {
     /// Boolean predicate.
@@ -172,7 +172,7 @@ impl FactValue {
 }
 
 /// Visibility of a planner effect.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum EffectType {
     /// Update only shadow facts.
@@ -182,7 +182,7 @@ pub enum EffectType {
 }
 
 /// Hard limits per planning request.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct PlannerLimits {
     /// Maximum task nesting.
     pub max_depth: u16,
@@ -199,7 +199,7 @@ pub struct PlannerLimits {
 }
 
 /// Result of planning or arbitration.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum PlanOutcome {
     /// A candidate plan is available.

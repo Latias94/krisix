@@ -260,6 +260,25 @@ impl CookedBundle {
     pub fn as_bytes(&self) -> &[u8] {
         &self.0
     }
+
+    /// Consume the bundle and return the owned Wire v1 bytes.
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.0
+    }
+}
+
+#[cfg(feature = "alloc")]
+impl AsRef<[u8]> for CookedBundle {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+#[cfg(feature = "alloc")]
+impl From<CookedBundle> for Vec<u8> {
+    fn from(bundle: CookedBundle) -> Self {
+        bundle.0
+    }
 }
 
 pub mod builder;
@@ -402,7 +421,7 @@ impl<'a> BundleExtras<'a> {
 
 /// Decoded contents of a `KRISIXBN v1` asset bundle loaded via [decode_bundle].
 #[cfg(feature = "alloc")]
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct DecodedBundle {
     /// Validated Core compiled brain.

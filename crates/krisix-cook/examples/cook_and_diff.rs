@@ -43,7 +43,7 @@ impl CrowdWorldView for FlatCrowd {
         _group: CrowdGroup,
         _input: InputKey,
     ) -> Result<NormalizedScore, CrowdError> {
-        Ok(NormalizedScore::clamp_finite(self.0))
+        Ok(NormalizedScore::try_new(self.0)?)
     }
 }
 

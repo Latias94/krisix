@@ -2,12 +2,12 @@
 
 use core::ops::{Deref, DerefMut};
 
-/// Read-only fixed slice backed by borrowed memory or a one-time `alloc` box.
+/// Read-only fixed slice backed by borrowed memory or a shared immutable `Arc<[T]>`.
 #[derive(Debug)]
 pub(crate) enum RoBuf<'a, T> {
     Borrowed(&'a [T]),
     #[cfg(feature = "alloc")]
-    Owned(alloc::boxed::Box<[T]>),
+    Owned(alloc::sync::Arc<[T]>),
 }
 
 impl<'a, T> RoBuf<'a, T> {
@@ -19,7 +19,7 @@ impl<'a, T> RoBuf<'a, T> {
     #[cfg(feature = "alloc")]
     #[inline]
     pub(crate) fn owned(boxed: alloc::boxed::Box<[T]>) -> Self {
-        Self::Owned(boxed)
+        Self::Owned(alloc::sync::Arc::from(boxed))
     }
 }
 
@@ -31,7 +31,18 @@ impl<T> Deref for RoBuf<'_, T> {
         match self {
             Self::Borrowed(slice) => slice,
             #[cfg(feature = "alloc")]
-            Self::Owned(boxed) => boxed,
+            Self::Owned(shared) => shared,
+        }
+    }
+}
+
+impl<T> Clone for RoBuf<'_, T> {
+    #[inline]
+    fn clone(&self) -> Self {
+        match self {
+            Self::Borrowed(slice) => Self::Borrowed(slice),
+            #[cfg(feature = "alloc")]
+            Self::Owned(shared) => Self::Owned(alloc::sync::Arc::clone(shared)),
         }
     }
 }

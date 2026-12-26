@@ -101,6 +101,23 @@ impl BuiltHtnDomain {
     pub fn domain(&self) -> &CompiledDomain<'static> {
         &self.domain
     }
+
+    /// Consume this built domain and take ownership of the `'static` compiled tables
+    /// (for direct wrapping in `Arc::new(...)` with `HtnPlanner::new_shared`).
+    pub fn into_domain(self) -> CompiledDomain<'static> {
+        self.domain
+    }
+
+    /// Consume this built domain into its runtime tables and authoring name maps.
+    pub fn into_parts(
+        self,
+    ) -> (
+        CompiledDomain<'static>,
+        BTreeMap<FactKey, String>,
+        BTreeMap<TaskId, String>,
+    ) {
+        (self.domain, self.fact_names, self.task_names)
+    }
     /// Canonical identity of the compiled tables.
     pub fn hash(&self) -> [u8; 32] {
         self.domain.hash()

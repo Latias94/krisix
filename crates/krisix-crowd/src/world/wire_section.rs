@@ -553,3 +553,33 @@ pub fn publish_crowd_wire_restore(
     world.invalidate();
     world.digest = Some(prepared.digest);
 }
+
+/// Single-runtime `CROWD_STATE` wire restore convenience (`prepare_crowd_wire_restore` then
+/// `publish_crowd_wire_restore`).
+pub fn restore_crowd_wire(world: &mut CrowdWorld<'_>, payload: &[u8]) -> Result<(), CrowdError> {
+    let prepared = prepare_crowd_wire_restore(world, payload)?;
+    publish_crowd_wire_restore(world, prepared);
+    Ok(())
+}
+
+/// Encode a `CROWD_CONFIG` payload into a freshly allocated `Vec<u8>`.
+#[cfg(feature = "alloc")]
+pub fn encode_crowd_config_owned(
+    config: &CompiledCrowdConfig<'_>,
+) -> Result<alloc::vec::Vec<u8>, CrowdError> {
+    let len = crowd_config_payload_len(config)?;
+    let mut buf = alloc::vec![0u8; len];
+    let written = encode_crowd_config_payload(config, &mut buf)?;
+    buf.truncate(written);
+    Ok(buf)
+}
+
+/// Encode a `CROWD_STATE` checkpoint payload into a freshly allocated `Vec<u8>`.
+#[cfg(feature = "alloc")]
+pub fn encode_crowd_state_owned(world: &CrowdWorld<'_>) -> Result<alloc::vec::Vec<u8>, CrowdError> {
+    let len = crowd_state_payload_len(world)?;
+    let mut buf = alloc::vec![0u8; len];
+    let written = encode_crowd_state_payload(world, &mut buf)?;
+    buf.truncate(written);
+    Ok(buf)
+}

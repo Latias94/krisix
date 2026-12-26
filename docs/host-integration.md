@@ -142,7 +142,7 @@ let cooked = cook_bundle(
 
 // Runtime single-pass loading:
 let decoded = decode_bundle(
-    &cooked.0,
+    cooked.as_bytes(),
     &WireLimits::default(),
     DecodeOptions::new().with_spatial(FieldLayoutSkew(0), tile_pool_pages),
 )?;
@@ -151,7 +151,7 @@ let decoded = decode_bundle(
 ### Key Asset Practices
 
 - **Cross-asset HTN validation**: `cook_bundle` and `decode_bundle` verify that every HTN primitive `ActionId` exists in `BuiltBrain`, that targeted actions supply a valid `TargetKey` or `FactKind::Target` slot, and that untargeted actions do not pass stray targets. For a slot-keyed quota pool, the dynamic target fact must default to `TargetKey::Slot(_)` or the unset sentinel `TargetKey::None`. The same rule applies to all `Set` effects on that fact. Supply a slot before planning because `propose_current_step` rejects an unset target.
-- **Asset decoding** requires `alloc` for `krisix::wire_codec::decode_brain_*_owned` and `krisix_cook::decode_bundle(bytes, limits, options)`. For Core-only assets use `decode_brain_envelope_owned` without the cooker. For the example above enable `alloc`, `spatial` and `htn` on `krisix-cook`. `DecodeOptions` supplies local layout and pool capacity, both excluded from digests.
+- **Asset decoding** requires `alloc` for `krisix::wire_codec::decode_brain_*_owned` and `krisix_cook::decode_bundle(bytes, limits, options)`. For Core-only assets use `decode_brain_envelope_owned` without the cooker. For the example above enable `alloc`, `spatial` and `htn` on `krisix-cook`. `DecodeOptions` supplies local layout and pool capacity, both excluded from digests. `CompiledBrain`, `CompiledDomain`, `CompiledCrowdConfig`, and `DecodedBundle` back owned tables with `Arc<[T]>` for `O(1)` `Clone`; when building in-process, move tables directly into `Arc::new(...)` via `BuiltHtnDomain::into_domain()` / `BuiltCrowdConfig::into_config()` for `new_shared` runtimes.
 - **Allocation-free checkpoint loading** works in `#![no_std]` with caller-provided storage. `EnvelopeView::parse_with_limits` supports required Core schema 1. Use `EnvelopeView::parse_with_support` to admit the exact extension kinds and versions your host can decode. See section 8 for payload decoders.
 - **Debug symbol hydration**: Keep `DEBUG_SYMBOLS` in dev/staging builds and hydrate `TraceEvent`, `IntentSlot`, and `IntentEvent` records with `DebugSymbolTable::{hydrate_trace, hydrate_intent_slot, hydrate_intent_event}` for readable logs, overlays, and desync diffs.
 
@@ -159,7 +159,7 @@ let decoded = decode_bundle(
 
 ## 4. Capacity Sizing & Zero-Allocation Setup
 
-All three runtime crates (`krisix`, `krisix-spatial`, `krisix-htn`) allocate **zero** heap memory on hot paths once constructed.
+All four runtime crates (`krisix`, `krisix-spatial`, `krisix-htn`, `krisix-crowd`) allocate **zero** heap memory on hot paths once constructed. All `'static` owned runtimes, compiled assets, snapshots, and batch outputs are `Send + Sync + 'static` for direct storage in multi-threaded ECS resources.
 
 ### `KernelConfig` and ADR-0004 `MandatoryLimits`
 
@@ -189,7 +189,7 @@ cfg.tile_pool_pages = cfg.min_tile_pool_pages()? * (rollback_ring_slots + 1);
 
 ### `#![no_std]` Borrowed Mode vs. `alloc` Owned Mode
 
-- **With `features = ["alloc"]`**: Use `Kernel::new_owned` / `Kernel::new_shared(Arc<CompiledBrain<'static>>, ...)` (for `'static` ECS `Resource` ownership without `Box::leak`), `kernel.alloc_snapshot()`, `kernel.alloc_batch_output(...)`, `ChunkedGridField::new_owned`, `grid.alloc_snapshot()`, `HtnPlanner::new_owned` / `HtnPlanner::new_shared(Arc<CompiledDomain<'static>>, ...)`, and `HtnSnapshot::new_owned`.
+- **With `features = ["alloc"]`**: Use `Kernel::new_owned` / `Kernel::new_shared(Arc<CompiledBrain<'static>>, ...)` (for `'static` ECS `Resource` ownership without `Box::leak`), `kernel.alloc_snapshot()`, `kernel.alloc_batch_output(...)`, `ChunkedGridField::new_owned`, `FlowField::new_owned`, `grid.alloc_snapshot()`, `HtnPlanner::new_owned` / `HtnPlanner::new_shared(Arc<CompiledDomain<'static>>, ...)`, `HtnSnapshot::new_owned`, and `CrowdWorld::new_owned` / `CrowdWorld::new_shared(Arc<CompiledCrowdConfig<'static>>, ...)`.
 - **Caller-owned buffers** work with empty default features. Size the slices with `KernelRequirements::compute(&brain, kernel_cfg)?`, `grid_cfg.requirements()?` and `krisix_htn::planner::PlannerRequirements::compute(&domain, limits)?`. Bind them with `Kernel::from_buffers`, `ChunkedGridField::from_buffers` and `HtnPlanner::from_buffers`.
 
 ---
@@ -413,7 +413,11 @@ let cp_bytes = writer.finish()?;
 
 The example stores Core and grid only. Add every section that affects future decisions with `SectionFlags::REQUIRED`, in ascending `SectionKind` order. See the [ECS example](../sandbox/src/bin/ecs_integration.rs) for a four-party round trip including a live query.
 
-On load, call `EnvelopeView::parse_with_support` with supported schema versions, check `cp_view.header().magic == KRISIXCP_MAGIC` and reject missing required payloads. With preallocated storage, `decode_snapshot_payload_into`, `decode_eqs_checkpoint_into` and `decode_htn_checkpoint_into` fill snapshots without allocating. Use `prepare_grid_wire_restore` for the grid. Prepare all restores before publishing any, then compare canonical digests, including `eqs.canonical_digest()`.
+On load, call `EnvelopeView::parse_with_support` with supported schema versions, check `cp_view.header().magic == KRISIXCP_MAGIC` and reject missing required payloads. With preallocated storage, `decode_snapshot_payload_into`, `decode_eqs_checkpoint_into` and `decode_htn_checkpoint_into` fill snapshots without allocating. Use `prepare_grid_wire_restore`, `prepare_flow_wire_restore`, and `prepare_crowd_wire_restore` when joining multiple participants in one restore barrier; for single-runtime recovery you can use the one-step wrappers `restore_grid_wire`, `restore_grid_delta`, `restore_flow_wire`, and `restore_crowd_wire`. Compare canonical digests after publishing, including `eqs.canonical_digest()`.
+
+### One-Line Owned Wire Encoding (`alloc`) for Save/Net Callbacks
+
+When an engine's save-game or resource-checkpoint hook gives you `&R` (immutable borrow) and expects an owned `Vec<u8>`, use the `encode_*_owned` convenience wrappers instead of sizing and truncating manually: `encode_brain_payload_owned`, `encode_snapshot_payload_owned`, `encode_core_delta_owned`, `encode_core_delta_envelope_owned` (`krisix::wire_codec`), `encode_grid_config_owned`, `encode_grid_checkpoint_owned`, `encode_grid_delta_owned`, `encode_graph_checkpoint_owned`, `encode_eqs_checkpoint_owned`, `encode_flow_checkpoint_owned` (`krisix_spatial::wire_section`), `encode_domain_payload_owned`, `encode_htn_checkpoint_owned`, `encode_htn_planner_set_owned` (`krisix_htn::wire_section`), and `encode_crowd_config_owned`, `encode_crowd_state_owned` (`krisix_crowd::prelude`). For high-frequency local rollback rings (especially 50k-unit `CrowdWorld` or `256×256` `FlowField`), prefer an internal preallocated CoW snapshot ring (`capture` / `prepare_restore` / `try_recycle`) over byte serialization.
 
 ### Multiple HTN planners in one checkpoint
 

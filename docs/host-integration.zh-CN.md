@@ -142,7 +142,7 @@ let cooked = cook_bundle(
 
 // 运行时单次解码：
 let decoded = decode_bundle(
-    &cooked.0,
+    cooked.as_bytes(),
     &WireLimits::default(),
     DecodeOptions::new().with_spatial(FieldLayoutSkew(0), tile_pool_pages),
 )?;
@@ -151,7 +151,7 @@ let decoded = decode_bundle(
 ### 资产实践要点
 
 - **跨资产 HTN 校验**：`cook_bundle` 和 `decode_bundle` 都会校验每个 HTN 原子任务的 `ActionId` 必须存在于 `BuiltBrain` 中，且 `targeted` 动作必须提供合法的 `TargetKey` 或 `FactKind::Target` 事实槽位。若配额池按目标槽位分配，动态目标事实的默认值和所有 `Set` 写入只能是 `TargetKey::Slot(_)` 或未设置标记 `TargetKey::None`。宿主应在规划前填入槽位，目标仍为空时 `propose_current_step` 会拒绝提案。
-- **资产解码**需要为 `krisix::wire_codec::decode_brain_*_owned` 和 `krisix_cook::decode_bundle(bytes, limits, options)` 启用 `alloc`。仅加载 Core 资产时可直接调用 `decode_brain_envelope_owned`，无需依赖烘焙器。上例需为 `krisix-cook` 启用 `alloc`、`spatial` 和 `htn`。`DecodeOptions` 指定本地布局偏移和页池容量，两者均不进入摘要。
+- **资产解码**需要为 `krisix::wire_codec::decode_brain_*_owned` 和 `krisix_cook::decode_bundle(bytes, limits, options)` 启用 `alloc`。仅加载 Core 资产时可直接调用 `decode_brain_envelope_owned`，无需依赖烘焙器。上例需为 `krisix-cook` 启用 `alloc`、`spatial` 和 `htn`。`DecodeOptions` 指定本地布局偏移和页池容量，两者均不进入摘要。`CompiledBrain`、`CompiledDomain`、`CompiledCrowdConfig` 与 `DecodedBundle` 均以 `Arc<[T]>` 持有不可变表，支持 `O(1)` 零拷贝 `Clone`；进程内构建完成后可直接经由 `BuiltHtnDomain::into_domain()` / `BuiltCrowdConfig::into_config()` 移交所有权给 `Arc::new(...)` 与 `new_shared`。
 - **检查点零分配加载**可在 `#![no_std]` 下使用调用方提供的缓冲区。`EnvelopeView::parse_with_limits` 支持必需的 Core schema 1。若还有必需的扩展段，用 `EnvelopeView::parse_with_support` 明确声明宿主支持的段类型和版本。各段解码见第 8 节。
 - **调试符号水合（Hydration）**：开发与测试构建保留 `DEBUG_SYMBOLS`，配合 `DebugSymbolTable::{hydrate_trace, hydrate_intent_slot, hydrate_intent_event}` 可将纯数值 ID 还原为可读的动作/状态/输入名，便于日志排障与不同步对比。
 
@@ -159,7 +159,7 @@ let decoded = decode_bundle(
 
 ## 4. 容量估算与零分配初始化（`#![no_std]` 与 `alloc`）
 
-三个运行时 crate（`krisix`、`krisix-spatial`、`krisix-htn`）在初始化预留完成后，**所有热路径（tick、查询、快照捕获与恢复）均保证 0 次堆分配**。
+四个运行时 crate（`krisix`、`krisix-spatial`、`krisix-htn`、`krisix-crowd`）在初始化预留完成后，**所有热路径（tick、查询、快照捕获与恢复）均保证 0 次堆分配**。全部 `'static` 所有权运行时、编译资产、快照与批处理输出均实现 `Send + Sync + 'static`，可直接存入多线程 ECS `Resource`。
 
 ### `KernelConfig` 与 ADR-0004 `MandatoryLimits` 公式
 
@@ -189,7 +189,7 @@ cfg.tile_pool_pages = cfg.min_tile_pool_pages()? * (rollback_ring_slots + 1);
 
 ### `#![no_std]` 外部切片模式 vs. `alloc` 托管模式
 
-- **启用 `features = ["alloc"]`**：直接使用 `Kernel::new_owned` / `Kernel::new_shared(Arc<CompiledBrain<'static>>, ...)`（支持 `'static` ECS `Resource` 零 `Box::leak` 所有权）、`kernel.alloc_snapshot()`、`kernel.alloc_batch_output(...)`、`ChunkedGridField::new_owned`、`grid.alloc_snapshot()`、`HtnPlanner::new_owned` / `HtnPlanner::new_shared(Arc<CompiledDomain<'static>>, ...)` 与 `HtnSnapshot::new_owned`。
+- **启用 `features = ["alloc"]`**：直接使用 `Kernel::new_owned` / `Kernel::new_shared(Arc<CompiledBrain<'static>>, ...)`（支持 `'static` ECS `Resource` 零 `Box::leak` 所有权）、`kernel.alloc_snapshot()`、`kernel.alloc_batch_output(...)`、`ChunkedGridField::new_owned`、`FlowField::new_owned`、`grid.alloc_snapshot()`、`HtnPlanner::new_owned` / `HtnPlanner::new_shared(Arc<CompiledDomain<'static>>, ...)`、`HtnSnapshot::new_owned`，以及 `CrowdWorld::new_owned` / `CrowdWorld::new_shared(Arc<CompiledCrowdConfig<'static>>, ...)`。
 - **调用方提供缓冲区**时可使用空默认特性。用 `KernelRequirements::compute(&brain, kernel_cfg)?`、`grid_cfg.requirements()?` 和 `krisix_htn::planner::PlannerRequirements::compute(&domain, limits)?` 计算切片容量，再用 `Kernel::from_buffers`、`ChunkedGridField::from_buffers` 和 `HtnPlanner::from_buffers` 绑定。
 
 ---
@@ -408,7 +408,11 @@ let cp_bytes = writer.finish()?;
 
 上例只保存 Core 和网格。凡是影响后续决策的段都应标为 `SectionFlags::REQUIRED`，按 `SectionKind` 升序写入。[ECS 示例](../sandbox/src/bin/ecs_integration.rs) 演示了包含活动查询的四方往返校验。
 
-加载时用 `EnvelopeView::parse_with_support` 声明支持的版本，核对 `cp_view.header().magic == KRISIXCP_MAGIC`，缺少所需段时拒绝恢复。`decode_snapshot_payload_into`、`decode_eqs_checkpoint_into` 和 `decode_htn_checkpoint_into` 可零分配写入预分配的快照。网格使用 `prepare_grid_wire_restore`。所有参与者准备成功后再联合发布，随后比对规范摘要，包括 `eqs.canonical_digest()`。
+加载时用 `EnvelopeView::parse_with_support` 声明支持的版本，核对 `cp_view.header().magic == KRISIXCP_MAGIC`，缺少所需段时拒绝恢复。`decode_snapshot_payload_into`、`decode_eqs_checkpoint_into` 和 `decode_htn_checkpoint_into` 可零分配写入预分配的快照。多参与者联合恢复屏障中使用 `prepare_grid_wire_restore`、`prepare_flow_wire_restore` 与 `prepare_crowd_wire_restore`；单运行时恢复则可直接调用 `restore_grid_wire`、`restore_grid_delta`、`restore_flow_wire` 与 `restore_crowd_wire`。全部发布后比对规范摘要，包括 `eqs.canonical_digest()`。
+
+### 面向存档/网络 `&self` 回调的一行 Owned 编码（`alloc`）
+
+若引擎存档或网络检查点钩子仅传入 `&R` 不可变引用并期望返回 `Vec<u8>`，可直接调用对应的 `encode_*_owned` 便捷封装，免去手动算长与截断：`encode_brain_payload_owned`、`encode_snapshot_payload_owned`、`encode_core_delta_owned`、`encode_core_delta_envelope_owned`（`krisix::wire_codec`）、`encode_grid_config_owned`、`encode_grid_checkpoint_owned`、`encode_grid_delta_owned`、`encode_graph_checkpoint_owned`、`encode_eqs_checkpoint_owned`、`encode_flow_checkpoint_owned`（`krisix_spatial::wire_section`）、`encode_domain_payload_owned`、`encode_htn_checkpoint_owned`、`encode_htn_planner_set_owned`（`krisix_htn::wire_section`），以及 `encode_crowd_config_owned`、`encode_crowd_state_owned`（`krisix_crowd::prelude`）。高频本机回滚环（尤其是 5 万单位 `CrowdWorld` 或 `256×256` `FlowField`）仍建议在引擎内维护预分配 CoW 快照环（`capture` / `prepare_restore` / `try_recycle`），避免每帧字节序列化开销。
 
 ### 在一个检查点中保存多个 HTN 规划器
 

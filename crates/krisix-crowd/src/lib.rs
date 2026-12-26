@@ -113,7 +113,9 @@ pub mod prelude {
         CrowdError, CrowdGroup, CrowdUnitId,
     };
     #[cfg(feature = "alloc")]
-    pub use crate::world::wire_section::decode_crowd_config_owned;
+    pub use crate::world::wire_section::{
+        decode_crowd_config_owned, encode_crowd_config_owned, encode_crowd_state_owned,
+    };
     pub use crate::world::{
         CrowdBatchOutput, CrowdCommitReport, CrowdDecision, CrowdGroupOrder, CrowdPage, CrowdPlan,
         CrowdUnitState, CrowdWorld, CrowdWorldBuffers, CrowdWorldConfig, CrowdWorldView,
@@ -123,6 +125,7 @@ pub mod prelude {
             CrowdConfigBuffers, PreparedCrowdWireRestore, crowd_config_payload_len,
             crowd_state_payload_len, decode_crowd_config_payload, encode_crowd_config_payload,
             encode_crowd_state_payload, prepare_crowd_wire_restore, publish_crowd_wire_restore,
+            restore_crowd_wire,
         },
     };
 }

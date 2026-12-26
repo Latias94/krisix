@@ -23,7 +23,7 @@ const UNREACHABLE: u8 = 10;
 
 /// Clockwise grid headings, with positive Y pointing south.
 #[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum FlowDir {
     /// North.
     N,
@@ -70,7 +70,7 @@ impl FlowDir {
 }
 
 /// Next action along a shortest path.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum FlowNext {
     /// No path to a passable goal.
     Unreachable,
@@ -83,7 +83,7 @@ pub enum FlowNext {
 }
 
 /// Directed link with a fixed, strictly positive traversal cost.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FlowPortal {
     /// Source cell.
     pub from: CellKey,
@@ -95,7 +95,7 @@ pub struct FlowPortal {
 
 /// State of the integration pass.
 #[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FlowStatus {
     /// The published field reflects the current topology.
     Clean = 0,
@@ -760,6 +760,27 @@ impl<'s> FlowField<'s> {
         Some(self.state.terrain_cost[self.config.index(cell).ok()? as usize])
     }
 
+    /// Whether `cell` is in bounds and passable (`traversal_cost > 0`).
+    pub fn is_open(&self, cell: CellKey) -> bool {
+        self.traversal_cost(cell).is_some_and(|w| w > 0)
+    }
+
+    /// Current logical goals in ascending row-major cell order.
+    pub fn goals(&self) -> impl ExactSizeIterator<Item = CellKey> + '_ {
+        let cfg = self.config;
+        self.state.goals().iter().map(move |&idx| cfg.key(idx))
+    }
+
+    /// Current directed portals in deterministic reverse-search order.
+    pub fn portals(&self) -> impl ExactSizeIterator<Item = FlowPortal> + '_ {
+        let cfg = self.config;
+        self.state.portals().iter().map(move |link| FlowPortal {
+            from: cfg.key(link.from),
+            to: cfg.key(link.to),
+            cost: NonZeroU16::new(link.cost).expect("validated portal cost is non-zero"),
+        })
+    }
+
     fn changed(&mut self) {
         self.pool_epoch = self.pool_epoch.wrapping_add(1);
     }
@@ -1150,6 +1171,25 @@ impl<'s> FlowField<'s> {
             self.changed();
         }
         prepared.will_publish
+    }
+
+    /// Single-runtime F+1 commit convenience (`prepare_commit` then `publish_commit`).
+    ///
+    /// For multi-subsystem atomic commits, call [Self::prepare_commit] on every participant before
+    /// publishing any of them.
+    pub fn commit(&mut self, tick: Tick) -> Result<bool, SpatialError> {
+        let prepared = self.prepare_commit(tick)?;
+        Ok(self.publish_commit(prepared))
+    }
+
+    /// Single-runtime snapshot restore convenience (`prepare_restore` then `publish_restore`).
+    ///
+    /// For multi-subsystem atomic rollback, call [Self::prepare_restore] on every participant
+    /// before publishing any of them.
+    pub fn restore(&mut self, slot: &FlowFieldSnapshot<'_>) -> Result<(), SpatialError> {
+        let prepared = self.prepare_restore(slot)?;
+        self.publish_restore(prepared);
+        Ok(())
     }
 
     fn assert_current(&self, id: u64, epoch: u64) {
