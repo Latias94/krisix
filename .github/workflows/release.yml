@@ -62,7 +62,9 @@ jobs:
           cargo check --locked --target wasm32-unknown-unknown -p krisix --no-default-features
           cargo check --locked --target wasm32-unknown-unknown -p krisix-spatial --no-default-features
           cargo check --locked --target wasm32-unknown-unknown -p krisix-htn --no-default-features
+          cargo check --locked --target wasm32-unknown-unknown -p krisix-crowd --no-default-features
           RUSTFLAGS="-C target-feature=+simd128" cargo check --locked --target wasm32-unknown-unknown -p krisix --no-default-features
+          RUSTFLAGS="-C target-feature=+simd128" cargo check --locked --target wasm32-unknown-unknown -p krisix-crowd --no-default-features
           RUSTFLAGS="-C target-feature=+simd128" cargo test --locked --target wasm32-wasip1 -p krisix-oracle --test parity --no-run
           WASM_BIN=$(find target/wasm32-wasip1/debug -name 'parity-*.wasm' -print0 | xargs -0 ls -t | head -n 1)
           test -n "$WASM_BIN"
@@ -73,18 +75,21 @@ jobs:
           cargo clippy --locked -p krisix --no-default-features -- -D warnings
           cargo clippy --locked -p krisix-spatial --no-default-features -- -D warnings
           cargo clippy --locked -p krisix-htn --no-default-features -- -D warnings
+          cargo clippy --locked -p krisix-crowd --no-default-features -- -D warnings
           cargo clippy --locked -p krisix-cook --no-default-features -- -D warnings
           cargo test --locked -p krisix --no-default-features --lib
           cargo test --locked -p krisix-spatial --no-default-features --lib
           cargo test --locked -p krisix-htn --no-default-features --lib
+          cargo test --locked -p krisix-crowd --no-default-features --lib
           cargo test --locked -p krisix-cook --lib
           cargo test --locked -p krisix-cook --lib --features spatial
           cargo test --locked -p krisix-cook --lib --features htn
+          cargo test --locked -p krisix-cook --lib --features crowd
           cargo test --locked -p krisix-cook --lib --features serde
 
-      - name: Verify package manifests and bundled licenses for all four crates
+      - name: Verify package manifests and bundled licenses for all five crates
         run: |
-          for pkg in krisix krisix-spatial krisix-htn krisix-cook; do
+          for pkg in krisix krisix-spatial krisix-htn krisix-crowd krisix-cook; do
             FILES=$(cargo package --locked -p "$pkg" --list)
             echo "=== $pkg ==="
             echo "$FILES"
@@ -183,6 +188,7 @@ jobs:
           sleep 30
           cargo publish --locked -p krisix-spatial
           cargo publish --locked -p krisix-htn
+          cargo publish --locked -p krisix-crowd
           sleep 30
           cargo publish --locked -p krisix-cook
 
@@ -219,7 +225,7 @@ jobs:
                   out.append(line)
           notes = "\n".join(out).strip()
           if not notes:
-              notes = f"Release v{version} of Krisix (`krisix`, `krisix-spatial`, `krisix-htn`, `krisix-cook`)."
+              notes = f"Release v{version} of Krisix (`krisix`, `krisix-spatial`, `krisix-htn`, `krisix-crowd`, `krisix-cook`)."
           print(notes)
           PY
           gh release create "$GITHUB_REF_NAME" --title "Krisix $GITHUB_REF_NAME" --notes-file release-notes.md

@@ -1362,5 +1362,193 @@ fn restore_rejects_out_of_scope_future_tick_expired_lease_and_mismatched_committ
     k.publish_restore(prep);
 }
 
+#[test]
+fn despawn_agents_matches_sequential_despawn_and_preserves_plan_on_error_or_empty() {
+    let _guard = DeterministicFpGuard::enter();
+    let pools = [QuotaPoolDef {
+        id: POOL,
+        capacity: 16,
+        keyed_by_target_slot: false,
+    }];
+    let actions = [ActionDef {
+        max_duration_ticks: Some(TickDelta(5)),
+        ..action(0, 0, 10, 0, Some(POOL))
+    }];
+    let scopes = [ScopeDef {
+        actions: IndexRange::new(0, 1),
+        ..ROOT[0]
+    }];
+    let brain = CompiledBrain::bind(BrainSpec {
+        actions: &actions,
+        quota_pools: &pools,
+        scope_actions: &IDS[..1],
+        ..spec(&scopes, &[])
+    })
+    .unwrap();
+    let cfg = KernelConfig::for_brain(&brain, 12, 12);
+    let mut seq = Kernel::new_owned(&brain, cfg).unwrap();
+    let mut batch_k = Kernel::new_owned(&brain, cfg).unwrap();
+
+    for id in 1..=10 {
+        seq.spawn_agent(AgentId(id), PhaseSlot((id % 3) as u32))
+            .unwrap();
+        batch_k
+            .spawn_agent(AgentId(id), PhaseSlot((id % 3) as u32))
+            .unwrap();
+    }
+    seq.set_agent_sleep(AgentId(9), true).unwrap();
+    batch_k.set_agent_sleep(AgentId(9), true).unwrap();
+    tick(&mut seq, 0, 10, &EMPTY);
+    tick(&mut batch_k, 0, 10, &EMPTY);
+
+    // Verify empty slice and error inputs keep an active TickPlan & committed state untouched.
+    let mut trace = NoopTrace;
+    let plan = batch_k
+        .plan_tick(&EMPTY, Tick(1), 4, &mut trace, None)
+        .unwrap();
+    let digest_before = batch_k.canonical_digest();
+    assert_eq!(batch_k.despawn_agents(&[]), Ok(0));
+    assert_eq!(
+        batch_k.despawn_agents(&[AgentId(2), AgentId(999)]),
+        Err(KrisixError::InvalidInput)
+    );
+    assert_eq!(
+        batch_k.despawn_agents(&[AgentId(3), AgentId(3)]),
+        Err(KrisixError::InvalidInput)
+    );
+    assert_eq!(batch_k.canonical_digest(), digest_before);
+    // Plan created before failed/empty despawn_agents is STILL valid and committable!
+    let mut out = batch_k.alloc_batch_output(false);
+    batch_k
+        .run_batch(
+            &plan,
+            0..plan.work_count,
+            &EMPTY,
+            SimdMode::Scalar4,
+            ScoringMode::Pruned,
+            &mut out,
+        )
+        .unwrap();
+    let prep = batch_k
+        .prepare_commit(&plan, core::slice::from_ref(&out))
+        .unwrap();
+    let rep = batch_k.publish_commit(prep, core::slice::from_ref(&out), &mut trace, None);
+    // Renewal-only tick hit the Stage 6 `expected_events == 0` fast path!
+    assert_eq!(rep.event_count, 0);
+    tick(&mut seq, 1, 4, &EMPTY);
+    assert_eq!(batch_k.canonical_digest(), seq.canonical_digest());
+
+    // Queue events, invalidations, feedback, and external proposals before batch despawn.
+    for id in [2u64, 5, 8, 10] {
+        let ev = AgentEvent {
+            agent: AgentId(id),
+            event_code: 42,
+        };
+        seq.push_event(ev).unwrap();
+        batch_k.push_event(ev).unwrap();
+    }
+    let fb_removed = ActionFeedback {
+        key: seq.committed_slots()[1].key,
+        status: TaskStatus::Success,
+    };
+    seq.push_feedback(fb_removed).unwrap();
+    batch_k.push_feedback(fb_removed).unwrap();
+
+    // Unsorted scatter across low & tail slots (including sleeping Agent 9 surviving into low slot).
+    let victims = [AgentId(10), AgentId(2), AgentId(8), AgentId(1), AgentId(5)];
+    for &v in &victims {
+        seq.despawn_agent(v).unwrap();
+    }
+    assert_eq!(batch_k.despawn_agents(&victims), Ok(victims.len()));
+    assert_eq!(batch_k.canonical_digest(), seq.canonical_digest());
+    assert_eq!(batch_k.live_agents(), seq.live_agents());
+    assert_eq!(batch_k.live_leases(), seq.live_leases());
+    assert_eq!(batch_k.committed_slots(), seq.committed_slots());
+
+    // Subsequent ticks stay bit-exact across deadline expiry, sleep bitset, and stale feedback.
+    for t in 2..=7 {
+        tick(&mut seq, t, 5, &EMPTY);
+        tick(&mut batch_k, t, 5, &EMPTY);
+        assert_eq!(batch_k.canonical_digest(), seq.canonical_digest());
+    }
+}
+
+#[test]
+fn cross_action_agent_input_cache_reads_once_per_agent_and_stays_lazy() {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    let _guard = DeterministicFpGuard::enter();
+
+    struct SharedAxisWorld {
+        reads: AtomicUsize,
+    }
+    impl WorldView for SharedAxisWorld {
+        fn read_input(
+            &self,
+            _agent: AgentId,
+            target: TargetKey,
+            input: InputKey,
+        ) -> Result<NormalizedScore, KrisixError> {
+            assert_eq!(target, TargetKey::None);
+            if input == InputKey(0) {
+                self.reads.fetch_add(1, Ordering::Relaxed);
+                return NormalizedScore::try_new(0.75);
+            }
+            Err(KrisixError::InvalidInput)
+        }
+    }
+
+    let considerations = [crate::brain::ConsiderationDef {
+        source: InputSource::Agent(InputKey(0)),
+        domain_min: NormalizedScore::ZERO,
+        domain_max: NormalizedScore::ONE,
+        curve: ResponseCurve::identity(),
+    }];
+    let actions = [
+        ActionDef {
+            considerations: IndexRange::new(0, 1),
+            ..action(0, 0, 10, 0, None)
+        },
+        ActionDef {
+            considerations: IndexRange::new(0, 1),
+            ..action(1, 0, 10, 0, None)
+        },
+        ActionDef {
+            considerations: IndexRange::new(0, 1),
+            ..action(2, 1, 10, 0, None)
+        },
+    ];
+    let scopes = [ScopeDef {
+        actions: IndexRange::new(0, 3),
+        ..ROOT[0]
+    }];
+    let brain = CompiledBrain::bind(BrainSpec {
+        num_channels: 2,
+        actions: &actions,
+        considerations: &considerations,
+        scope_actions: &IDS[..3],
+        ..spec(&scopes, &[])
+    })
+    .unwrap();
+    let mut k = kernel(&brain, 0);
+    let world = SharedAxisWorld {
+        reads: AtomicUsize::new(0),
+    };
+    let mut out = k.alloc_batch_output(false);
+    let mut trace = NoopTrace;
+    k.tick_all(
+        &world,
+        Tick(0),
+        1,
+        SimdMode::Scalar4,
+        ScoringMode::Exhaustive,
+        &mut out,
+        &mut trace,
+        None,
+    )
+    .unwrap();
+    // Three actions across two channels all shared `InputSource::Agent(InputKey(0))`: read ONCE!
+    assert_eq!(world.reads.load(Ordering::Relaxed), 1);
+}
+
 mod delta;
 mod quota_scale;

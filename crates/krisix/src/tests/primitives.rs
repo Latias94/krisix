@@ -1433,3 +1433,107 @@ fn rational_sigmoid_zero_k_matches_linear_and_guardrails_hold() {
         Err(KrisixError::InvalidBrain)
     );
 }
+
+#[test]
+fn public_stateless_simd_math_primitives_flush_subnormals_and_match_scalar() {
+    use crate::{
+        brain::{Aggregation, ResponseCurve},
+        iaus::{
+            accumulate_axis_simd, apply_weight_and_hysteresis_raw, eval_consideration_scalar,
+            eval_consideration_simd, finalize_aggregate_simd, validate_and_canonicalize_batch_simd,
+        },
+        score::{NormalizedScore, UtilityValue},
+    };
+    use verim::simd::{MAX_SIMD_LANES, Scalar4Token, Simd};
+
+    let s = Scalar4Token;
+    let raw = [
+        -0.0_f32,
+        f32::MIN_POSITIVE,
+        0.5_f32,
+        f32::from_bits(0x8000_0001), // negative subnormal -> invalid
+    ];
+    let (mask, canon) = validate_and_canonicalize_batch_simd(s, s.load_f32s(&raw));
+    assert_eq!(s.bitmask(mask) & 0b1111, 0b0111);
+    let mut cbuf = [0.0_f32; MAX_SIMD_LANES];
+    s.store_f32s(canon, &mut cbuf);
+    assert_eq!(cbuf[0].to_bits(), 0);
+    assert_eq!(cbuf[1].to_bits(), f32::MIN_POSITIVE.to_bits());
+    assert_eq!(cbuf[2], 0.5);
+    assert_eq!(cbuf[3].to_bits(), 0);
+
+    // `accumulate_axis_simd` MUST flush binary32 subnormals on every Product multiply (`MIN_POSITIVE * 0.75 -> +0.0`).
+    let acc = s.splat_f32(f32::MIN_POSITIVE);
+    let y = s.splat_f32(0.75);
+    let prod = accumulate_axis_simd(s, acc, y, Aggregation::Product);
+    let mut pbuf = [0.0_f32; MAX_SIMD_LANES];
+    s.store_f32s(prod, &mut pbuf);
+    assert_eq!(pbuf[0].to_bits(), 0);
+
+    // `eval_consideration_simd` validates domain/curve and matches `eval_consideration_scalar`.
+    let curve = ResponseCurve::Polynomial {
+        exponent: 2,
+        y0: NormalizedScore::ZERO,
+        y1: NormalizedScore::ONE,
+    };
+    assert_eq!(
+        eval_consideration_simd(
+            s,
+            s.splat_f32(0.5),
+            NormalizedScore::ONE,
+            NormalizedScore::ZERO,
+            curve,
+            &[]
+        )
+        .unwrap_err(),
+        KrisixError::InvalidBrain
+    );
+    let simd_y = eval_consideration_simd(
+        s,
+        s.splat_f32(0.5),
+        NormalizedScore::ZERO,
+        NormalizedScore::ONE,
+        curve,
+        &[],
+    )
+    .unwrap();
+    let finalized = finalize_aggregate_simd(s, simd_y, Aggregation::CompensatedProduct, 2);
+    let mut fbuf = [0.0_f32; MAX_SIMD_LANES];
+    s.store_f32s(finalized, &mut fbuf);
+    let scalar_y = eval_consideration_scalar(
+        NormalizedScore::try_new(0.5).unwrap(),
+        &ConsiderationDef {
+            source: crate::brain::InputSource::Agent(InputKey(0)),
+            domain_min: NormalizedScore::ZERO,
+            domain_max: NormalizedScore::ONE,
+            curve,
+        },
+        &[],
+    )
+    .unwrap();
+    assert_eq!(scalar_y.get(), 0.25);
+    // CompensatedProduct(n=2, acc=0.25) = 0.25 + (1 - 0.25) * 0.5 * 0.25 = 0.34375.
+    assert_eq!(fbuf[0], 0.34375);
+
+    // Zero veto remains zero even for incumbents.
+    assert_eq!(
+        apply_weight_and_hysteresis_raw(
+            NormalizedScore::ZERO,
+            UtilityValue::try_new(10.0).unwrap(),
+            UtilityValue::try_new(2.0).unwrap(),
+            UtilityValue::try_new(5.0).unwrap(),
+            true,
+        ),
+        UtilityValue::ZERO
+    );
+    assert_eq!(
+        apply_weight_and_hysteresis_raw(
+            NormalizedScore::try_new(0.5).unwrap(),
+            UtilityValue::try_new(2.0).unwrap(),
+            UtilityValue::try_new(1.5).unwrap(),
+            UtilityValue::try_new(0.25).unwrap(),
+            true,
+        ),
+        UtilityValue::try_new(1.75).unwrap()
+    );
+}

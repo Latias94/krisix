@@ -501,6 +501,7 @@ impl<'b, 's> Kernel<'b, 's> {
             fn call<S: Simd>(self, s: S) -> Self::Output {
                 let mut target_scratch = [TargetKey::None; 64];
                 let mut agent_y_cache = [0.0_f32; AGENT_CACHE_LEN];
+                let mut agent_input_cache = AgentInputCache::new();
                 let kernel = self.kernel;
                 let brain = kernel.brain();
                 let plan = self.plan;
@@ -570,6 +571,7 @@ impl<'b, 's> Kernel<'b, 's> {
                 let mut cached_scope_actions: &[ActionId] = &[];
 
                 for wi in self.work {
+                    agent_input_cache.reset();
                     let dense = wi.agent_idx.0 as usize;
                     let ov = &kernel.staged_overrides[dense];
                     let eff_scope = if ov.stamp == plan.plan_gen && ov.scope_changed {
@@ -648,6 +650,7 @@ impl<'b, 's> Kernel<'b, 's> {
                             self.world,
                             &mut target_scratch,
                             &mut agent_y_cache,
+                            &mut agent_input_cache,
                         )?;
 
                         if let Some(cand) = winner {

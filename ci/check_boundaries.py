@@ -10,10 +10,10 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
-CORE, SPATIAL, HTN, COOK, ORACLE = (
-    "krisix", "krisix-spatial", "krisix-htn", "krisix-cook", "krisix-oracle"
+CORE, SPATIAL, HTN, CROWD, COOK, ORACLE = (
+    "krisix", "krisix-spatial", "krisix-htn", "krisix-crowd", "krisix-cook", "krisix-oracle"
 )
-RUNTIME = {CORE, SPATIAL, HTN}
+RUNTIME = {CORE, SPATIAL, HTN, CROWD}
 PUBLISHED = RUNTIME | {COOK}
 MEMBERS = PUBLISHED | {ORACLE}
 BANNED = {
@@ -26,21 +26,30 @@ DIRECT = {
     CORE: {"verim", "blake3"},
     SPATIAL: {CORE, "verim"},
     HTN: {CORE, "verim"},
-    COOK: {CORE, SPATIAL, HTN, "serde"},
+    CROWD: {CORE, "verim"},
+    COOK: {CORE, SPATIAL, HTN, CROWD, "serde"},
 }
-COOK_OPTIONAL = {SPATIAL, HTN, "serde"}
+COOK_OPTIONAL = {SPATIAL, HTN, CROWD, "serde"}
 COOK_FEATURES = {
     "default": {"std"},
-    "std": {"alloc", "krisix/std", "krisix-spatial?/std", "krisix-htn?/std", "serde?/std"},
-    "alloc": {"krisix/alloc", "krisix-spatial?/alloc", "krisix-htn?/alloc"},
+    "std": {
+        "alloc", "krisix/std", "krisix-spatial?/std", "krisix-htn?/std",
+        "krisix-crowd?/std", "serde?/std",
+    },
+    "alloc": {"krisix/alloc", "krisix-spatial?/alloc", "krisix-htn?/alloc", "krisix-crowd?/alloc"},
     "serde": {"alloc", "dep:serde"},
     "spatial": {"dep:krisix-spatial"},
     "htn": {"dep:krisix-htn"},
+    "crowd": {"dep:krisix-crowd"},
 }
-ORACLE_REF_MODULES = ("reference.rs", "m1_ref.rs", "m2_ref.rs", "m3_ref.rs")
+ORACLE_REF_MODULES = (
+    "reference.rs", "m1_ref.rs", "m2_ref.rs", "m3_ref.rs", "flow_ref.rs", "crowd_ref.rs",
+)
 ORACLE_REF_FORBIDDEN = re.compile(
-    r"\b(?:use|extern\s+crate)\s+(?:krisix(?:_spatial|_htn|_cook)?|verim)\b|"
-    r"\b(?:krisix(?:_spatial|_htn|_cook)?|verim)\s*::"
+    r"\b(?:use|extern\s+crate)\s+(?:::\s*)?(?:krisix(?:_spatial|_htn|_crowd|_cook)?|verim)\b|"
+    r"\buse\s+\{[^}]*\b(?:krisix(?:_spatial|_htn|_crowd|_cook)?|verim)\b|"
+    r"\b(?:krisix(?:_spatial|_htn|_crowd|_cook)?|verim)\s*::|"
+    r"\bcrate\s*::\s*adapter\b"
 )
 
 
@@ -510,9 +519,13 @@ def self_test() -> None:
     )
     assert check_tree(HTN, "no defaults", tree)
     assert check_tree(HTN, "default", tree.replace("krisix v0.1|", "krisix v0.1|std"))
+    assert ORACLE_REF_FORBIDDEN.search("use krisix_crowd::CrowdWorld;")
+    assert ORACLE_REF_FORBIDDEN.search("use {krisix::tick::Tick};")
+    assert ORACLE_REF_FORBIDDEN.search("use crate::adapter::to_ref_brain;")
+    assert not ORACLE_REF_FORBIDDEN.search("use std::collections::BTreeMap;")
     for leak in ["verim v0.3|std", "blake3 v1.8|pure,std", "krisix v0.1|alloc,std",
                  "krisix-htn v0.1|default,std", "hecs v1|", "krisix-simd-dispatch v1|",
-                 "serde v1|", "bevy_ecs v1|", "krisix-spatial v0.1|"]:
+                 "serde v1|", "bevy_ecs v1|", "krisix-spatial v0.1|", "krisix-crowd v0.1|"]:
         assert check_tree(HTN, "default", tree + "\n" + leak), leak
     packages = metadata("--no-deps")["packages"]
     assert not check_dag(packages)

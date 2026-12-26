@@ -153,7 +153,7 @@ pub fn wire_with_support(
             return Err(OutOfBounds);
         }
         match (kind, schema_version, flags) {
-            (1..=7, _, 0) => return Err(InvalidFlags),
+            (1..=10, _, 0) => return Err(InvalidFlags),
             (_, _, 0) | (1, 1, 1) => (),
             (1, _, 1) => return Err(UnknownRequired(kind)),
             (k, v, 1) if supports(k, v) => (),

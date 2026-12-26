@@ -204,6 +204,217 @@ impl<'b, 's> Kernel<'b, 's> {
         Ok(())
     }
 
+    /// Atomically despawn a batch of live agents in `O(N + L + S + Q log(K+1))` time with zero
+    /// allocations and bit-exact equivalence to sequential [Kernel::despawn_agent] calls.
+    ///
+    /// Fail-closed: if any ID in `ids` is unknown or duplicated, returns
+    /// [KrisixError::InvalidInput] without mutating live state, pending queues, or any active
+    /// uncommitted [TickPlan] / [PreparedCommit]. An empty `ids` slice is a no-op returning
+    /// `Ok(0)` without invalidating `planned_tick`.
+    pub fn despawn_agents(&mut self, ids: &[AgentId]) -> Result<usize, KrisixError> {
+        let k = ids.len();
+        if k == 0 {
+            return Ok(0);
+        }
+        if k > self.live_agents {
+            return Err(KrisixError::InvalidInput);
+        }
+
+        // Validate every ID into idle `optional_candidates` scratch before any state mutation
+        // (zero `plan_gen` or `staged_overrides` interference!).
+        for (i, &id) in ids.iter().enumerate() {
+            let Some(idx) = id_map_find(&self.id_map[..self.live_agents], id) else {
+                return Err(KrisixError::InvalidInput);
+            };
+            self.optional_candidates[i] = (0, id, idx);
+        }
+        self.optional_candidates[..k].sort_unstable_by_key(|entry| entry.1);
+        for i in 1..k {
+            if self.optional_candidates[i].1 == self.optional_candidates[i - 1].1 {
+                return Err(KrisixError::InvalidInput);
+            }
+        }
+
+        // All IDs verified unique and live — commit atomic batch removal.
+        let old_live = self.live_agents;
+        let new_live = old_live - k;
+        let ch = usize::from(self.brain.num_channels());
+
+        // 1. Release all executions, deadlines, and matching leases of doomed agents.
+        let mut leases_released = false;
+        for i in 0..k {
+            let dense = self.optional_candidates[i].2.0 as usize;
+            for c in 0..ch {
+                let flat = dense * ch + c;
+                if let Some(exec) = self.channels[flat].take() {
+                    self.exec_heap.remove(
+                        &mut self.exec_heap_nodes,
+                        &mut self.exec_heap_pos,
+                        flat as u32,
+                    );
+                    if exec.lease_slot != NO_LEASE_SLOT {
+                        let lslot = exec.lease_slot as usize;
+                        if lslot < self.leases.len()
+                            && self.leases[lslot].active
+                            && self.leases[lslot].lease_id == exec.lease_id
+                        {
+                            self.leases[lslot].active = false;
+                            self.lease_heap.remove(
+                                &mut self.lease_heap_nodes,
+                                &mut self.lease_heap_pos,
+                                exec.lease_slot,
+                            );
+                            leases_released = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Single linear compaction pass over `active_lease_slots` (preserving `lease_id ASC`).
+        if leases_released {
+            let mut kept_leases = 0usize;
+            for i in 0..self.live_leases {
+                let slot = self.active_lease_slots[i];
+                if self.leases[slot as usize].active {
+                    self.active_lease_slots[kept_leases] = slot;
+                    kept_leases += 1;
+                }
+            }
+            self.live_leases = kept_leases;
+        }
+
+        // 3. Relocate surviving tail agents (`new_live..old_live`) directly into vacated low dense
+        //    slots (`0..new_live`) in a single 1-to-1 pass (zero double moves).
+        let tr = self.brain.transient_slots().len();
+        let pe = self.brain.persistent_slots().len();
+        let ac = self.brain.actions().len();
+        let qp = self.brain.quota_pools().len();
+
+        let mut tail_cursor = new_live;
+        for i in 0..k {
+            let dst = self.optional_candidates[i].2.0 as usize;
+            if dst >= new_live {
+                bitset_set(&mut self.sleep_bits, dst, false);
+                continue;
+            }
+            while tail_cursor < old_live
+                && self.optional_candidates[..k]
+                    .binary_search_by_key(&self.agents[tail_cursor].id, |e| e.1)
+                    .is_ok()
+            {
+                bitset_set(&mut self.sleep_bits, tail_cursor, false);
+                tail_cursor += 1;
+            }
+            let src = tail_cursor;
+            tail_cursor += 1;
+            let moved_id = self.agents[src].id;
+            self.agents[dst] = self.agents[src];
+            let moved_sleeping = bitset_get(&self.sleep_bits, src);
+            bitset_set(&mut self.sleep_bits, dst, moved_sleeping);
+            bitset_set(&mut self.sleep_bits, src, false);
+
+            for c in 0..ch {
+                let src_flat = src * ch + c;
+                let dst_flat = dst * ch + c;
+                let moved_exec = self.channels[src_flat].take();
+                self.exec_heap.remove(
+                    &mut self.exec_heap_nodes,
+                    &mut self.exec_heap_pos,
+                    src_flat as u32,
+                );
+                self.channels[dst_flat] = moved_exec;
+                if let Some(exec) = moved_exec
+                    && let Some(dl) = exec.deadline
+                {
+                    let _ = self.exec_heap.upsert(
+                        &mut self.exec_heap_nodes,
+                        &mut self.exec_heap_pos,
+                        DeadlineEntry {
+                            deadline: dl,
+                            handle: dst_flat as u32,
+                            generation: exec.execution_id.0,
+                        },
+                    );
+                }
+            }
+            if tr > 0 {
+                self.transient_slots
+                    .copy_within(src * tr..(src + 1) * tr, dst * tr);
+            }
+            if pe > 0 {
+                self.persistent_slots
+                    .copy_within(src * pe..(src + 1) * pe, dst * pe);
+            }
+            if ac > 0 {
+                self.cooldowns
+                    .copy_within(src * ac..(src + 1) * ac, dst * ac);
+            }
+            if qp > 0 {
+                self.waiting_ages
+                    .copy_within(src * qp..(src + 1) * qp, dst * qp);
+            }
+            if let Ok(pos) = self.id_map[..old_live].binary_search_by_key(&moved_id, |e| e.id) {
+                self.id_map[pos].idx = AgentIdx(dst as u32);
+            }
+        }
+        while tail_cursor < old_live {
+            bitset_set(&mut self.sleep_bits, tail_cursor, false);
+            tail_cursor += 1;
+        }
+
+        // 4. Compact `id_map` in one linear two-pointer merge against sorted `optional_candidates[..k]`.
+        let mut dst_map = 0usize;
+        let mut del_cursor = 0usize;
+        for src_map in 0..old_live {
+            let entry = self.id_map[src_map];
+            while del_cursor < k && self.optional_candidates[del_cursor].1 < entry.id {
+                del_cursor += 1;
+            }
+            if del_cursor < k && self.optional_candidates[del_cursor].1 == entry.id {
+                del_cursor += 1;
+                continue;
+            }
+            self.id_map[dst_map] = entry;
+            dst_map += 1;
+        }
+        debug_assert_eq!(dst_map, new_live);
+        self.live_agents = new_live;
+
+        // 5. Compact `committed_slots` and non-feedback pending queues in one linear pass each
+        //    (preserving `pending_feedback` so late feedback remains observable as stale).
+        let deleted = &self.optional_candidates[..k];
+        let keep_agent = |agent: AgentId| deleted.binary_search_by_key(&agent, |e| e.1).is_err();
+        retain_prefix(
+            &mut self.committed_slots,
+            &mut self.committed_slots_len,
+            |s| keep_agent(s.key.agent),
+        );
+        retain_prefix(
+            &mut self.pending_events,
+            &mut self.pending_events_len,
+            |item| keep_agent(item.agent),
+        );
+        retain_prefix(
+            &mut self.pending_invalidations,
+            &mut self.pending_invalidations_len,
+            |item| keep_agent(item.agent),
+        );
+        retain_prefix(
+            &mut self.pending_ext_mandatory,
+            &mut self.pending_ext_mandatory_len,
+            |item| keep_agent(item.agent),
+        );
+        retain_prefix(
+            &mut self.pending_external_proposals,
+            &mut self.pending_external_proposals_len,
+            |item| keep_agent(item.agent),
+        );
+
+        self.planned_tick = None;
+        Ok(k)
+    }
+
     /// Put `agent` to sleep or wake it explicitly outside a tick.
     ///
     /// Invalidates any uncommitted [TickPlan] or [PreparedCommit], matching `spawn_agent` and

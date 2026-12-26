@@ -368,88 +368,113 @@ impl<'b, 's> Kernel<'b, 's> {
 
         // 5. Stage 6: Incrementally maintain pure-data active IntentSlots in canonical
         //    `(AgentId ASC, ChannelId ASC)` in `O(active_slots + W_accepted)` steady state.
-        let mut kept_len = 0usize;
-        let mut id_cursor = 0usize;
-        for i in 0..self.committed_slots_len {
-            let prev = self.committed_slots[i];
-            if let Some(idx) = id_map_find_monotonic(
-                &self.id_map[..self.live_agents],
-                &mut id_cursor,
-                prev.key.agent,
-            ) {
-                let flat = self.channel_flat_index(idx.0 as usize, prev.key.channel);
-                if let Some(exec) = self.channels[flat] {
-                    self.committed_slots[kept_len] =
-                        exec.intent_slot(prev.key.agent, prev.key.channel);
-                    kept_len += 1;
-                }
-            }
-        }
-        let mut total_slots = kept_len;
-        let mut kept_cursor = 0usize;
-        for i in 0..self.staged_local_winners_len {
-            let w = self.local_winners[i];
-            if !w.accepted() || w.is_same_pair_renewal {
-                continue;
-            }
-            let prop = self.merged_proposals[w.proposal_index as usize];
-            let key = (prop.agent, prop.channel);
-            let mut found = false;
-            if kept_cursor < kept_len {
-                let ck = (
-                    self.committed_slots[kept_cursor].key.agent,
-                    self.committed_slots[kept_cursor].key.channel,
-                );
-                if ck == key {
-                    found = true;
-                    kept_cursor += 1;
-                } else if ck < key {
-                    let next = kept_cursor + 1;
-                    if next < kept_len {
-                        let nk = (
-                            self.committed_slots[next].key.agent,
-                            self.committed_slots[next].key.channel,
-                        );
-                        if nk == key {
-                            found = true;
-                            kept_cursor = next + 1;
-                        } else if nk < key {
-                            match self.committed_slots[next + 1..kept_len]
-                                .binary_search_by_key(&key, |s| (s.key.agent, s.key.channel))
-                            {
-                                Ok(rel) => {
-                                    found = true;
-                                    kept_cursor = next + 1 + rel + 1;
-                                }
-                                Err(rel) => {
-                                    kept_cursor = next + 1 + rel;
-                                }
-                            }
-                        } else {
-                            kept_cursor = next;
-                        }
-                    } else {
-                        kept_cursor = kept_len;
+        //    Fast path: when zero Enter/Exit events were prepared (renewals only / idle tick),
+        //    no IntentSlot was added, removed, or replaced so skip the scan in `O(1)`.
+        if prepared.expected_events != 0 {
+            let mut kept_len = 0usize;
+            let mut id_cursor = 0usize;
+            for i in 0..self.committed_slots_len {
+                let prev = self.committed_slots[i];
+                if let Some(idx) = id_map_find_monotonic(
+                    &self.id_map[..self.live_agents],
+                    &mut id_cursor,
+                    prev.key.agent,
+                ) {
+                    let flat = self.channel_flat_index(idx.0 as usize, prev.key.channel);
+                    if let Some(exec) = self.channels[flat] {
+                        self.committed_slots[kept_len] =
+                            exec.intent_slot(prev.key.agent, prev.key.channel);
+                        kept_len += 1;
                     }
                 }
             }
-            if !found {
-                let dense = w.agent_idx.0 as usize;
-                let flat = self.channel_flat_index(dense, prop.channel);
-                if let Some(exec) = self.channels[flat] {
-                    self.committed_slots[total_slots] = exec.intent_slot(prop.agent, prop.channel);
-                    total_slots += 1;
+            let mut total_slots = kept_len;
+            let mut kept_cursor = 0usize;
+            for i in 0..self.staged_local_winners_len {
+                let w = self.local_winners[i];
+                if !w.accepted() || w.is_same_pair_renewal {
+                    continue;
+                }
+                let prop = self.merged_proposals[w.proposal_index as usize];
+                let key = (prop.agent, prop.channel);
+                let mut found = false;
+                if kept_cursor < kept_len {
+                    let ck = (
+                        self.committed_slots[kept_cursor].key.agent,
+                        self.committed_slots[kept_cursor].key.channel,
+                    );
+                    if ck == key {
+                        found = true;
+                        kept_cursor += 1;
+                    } else if ck < key {
+                        let next = kept_cursor + 1;
+                        if next < kept_len {
+                            let nk = (
+                                self.committed_slots[next].key.agent,
+                                self.committed_slots[next].key.channel,
+                            );
+                            if nk == key {
+                                found = true;
+                                kept_cursor = next + 1;
+                            } else if nk < key {
+                                match self.committed_slots[next + 1..kept_len]
+                                    .binary_search_by_key(&key, |s| (s.key.agent, s.key.channel))
+                                {
+                                    Ok(rel) => {
+                                        found = true;
+                                        kept_cursor = next + 1 + rel + 1;
+                                    }
+                                    Err(rel) => {
+                                        kept_cursor = next + 1 + rel;
+                                    }
+                                }
+                            } else {
+                                kept_cursor = next;
+                            }
+                        } else {
+                            kept_cursor = kept_len;
+                        }
+                    }
+                }
+                if !found {
+                    let dense = w.agent_idx.0 as usize;
+                    let flat = self.channel_flat_index(dense, prop.channel);
+                    if let Some(exec) = self.channels[flat] {
+                        self.committed_slots[total_slots] =
+                            exec.intent_slot(prop.agent, prop.channel);
+                        total_slots += 1;
+                    }
                 }
             }
+            if total_slots > kept_len
+                && !self.committed_slots[..total_slots]
+                    .is_sorted_by_key(|s| (s.key.agent, s.key.channel))
+            {
+                self.committed_slots[..total_slots]
+                    .sort_unstable_by_key(|s| (s.key.agent, s.key.channel));
+            }
+            self.committed_slots_len = total_slots;
         }
-        if total_slots > kept_len
-            && !self.committed_slots[..total_slots]
-                .is_sorted_by_key(|s| (s.key.agent, s.key.channel))
+        #[cfg(debug_assertions)]
         {
-            self.committed_slots[..total_slots]
-                .sort_unstable_by_key(|s| (s.key.agent, s.key.channel));
+            let num_ch = self.brain.num_channels();
+            let mut idx = 0usize;
+            for map_i in 0..self.live_agents {
+                let entry = self.id_map[map_i];
+                let dense = entry.idx.0 as usize;
+                for c in 0..num_ch {
+                    if let Some(exec) = self.channels[self.channel_flat_index(dense, ChannelId(c))]
+                    {
+                        debug_assert_eq!(
+                            self.committed_slots[idx],
+                            exec.intent_slot(entry.id, ChannelId(c))
+                        );
+                        idx += 1;
+                    }
+                }
+            }
+            debug_assert_eq!(idx, self.committed_slots_len);
         }
-        self.committed_slots_len = total_slots;
 
         // 6. Flush observational worker traces in canonical order ONLY when enabled (`TraceOff == On`).
         if trace.is_enabled() {

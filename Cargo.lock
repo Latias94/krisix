@@ -74,9 +74,18 @@ name = "krisix-cook"
 version = "0.1.0"
 dependencies = [
  "krisix",
+ "krisix-crowd",
  "krisix-htn",
  "krisix-spatial",
  "serde",
+]
+
+[[package]]
+name = "krisix-crowd"
+version = "0.1.0"
+dependencies = [
+ "krisix",
+ "verim",
 ]
 
 [[package]]
@@ -94,6 +103,7 @@ dependencies = [
  "blake3",
  "krisix",
  "krisix-cook",
+ "krisix-crowd",
  "krisix-htn",
  "krisix-spatial",
  "verim",

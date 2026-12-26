@@ -40,6 +40,12 @@ impl SectionKind {
     pub const HTN_PLANNER: Self = Self(6);
     /// Multi-agent HTN planner container section (`KRISIXCP` / `KRISIXDL`, sorted by `AgentId ASC`). Required when present.
     pub const HTN_PLANNER_SET: Self = Self(7);
+    /// Deterministic 2.5D sliced flow-field state (`KRISIXCP`). Required when present.
+    pub const SPATIAL_FLOW_FIELD: Self = Self(8);
+    /// Compiled mass-crowd archetype/behavior config (`KRISIXBN`). Required when present.
+    pub const CROWD_CONFIG: Self = Self(9);
+    /// Authoritative mass-crowd state (`KRISIXCP` / `KRISIXDL`, sorted by `CrowdUnitId ASC`). Required when present.
+    pub const CROWD_STATE: Self = Self(10);
     /// Optional human-readable debug symbol table (`KRISIXBN`). May be skipped by runtime readers.
     pub const DEBUG_SYMBOLS: Self = Self(100);
 }
@@ -64,6 +70,9 @@ impl SectionFlags {
                 | SectionKind::HTN_DOMAIN
                 | SectionKind::HTN_PLANNER
                 | SectionKind::HTN_PLANNER_SET
+                | SectionKind::SPATIAL_FLOW_FIELD
+                | SectionKind::CROWD_CONFIG
+                | SectionKind::CROWD_STATE
         );
         match self {
             Self::REQUIRED => Ok(()),

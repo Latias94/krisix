@@ -1,0 +1,28 @@
+[package]
+name = "krisix-crowd"
+description = "Deterministic high-scale mass-crowd AI extension for Krisix"
+readme = "README.md"
+documentation = "https://docs.rs/krisix-crowd"
+keywords = ["game-ai", "crowd", "rts", "deterministic", "no-std"]
+categories = ["game-development", "game-engines", "simulation", "no-std"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+alloc = ["krisix/alloc"]
+std = ["alloc", "verim/std", "krisix/std"]
+
+[dependencies]
+krisix.workspace = true
+verim.workspace = true
+
+[lints]
+workspace = true
+
+[package.metadata.docs.rs]
+all-features = true

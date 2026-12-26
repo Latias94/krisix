@@ -4,6 +4,7 @@ members = [
     "crates/krisix",
     "crates/krisix-spatial",
     "crates/krisix-htn",
+    "crates/krisix-crowd",
     "crates/krisix-cook",
     "crates/krisix-oracle",
 ]
@@ -21,6 +22,7 @@ repository = "https://github.com/Latias94/krisix"
 krisix = { version = "0.1.0", path = "crates/krisix", default-features = false }
 krisix-spatial = { version = "0.1.0", path = "crates/krisix-spatial", default-features = false }
 krisix-htn = { version = "0.1.0", path = "crates/krisix-htn", default-features = false }
+krisix-crowd = { version = "0.1.0", path = "crates/krisix-crowd", default-features = false }
 krisix-cook = { version = "0.1.0", path = "crates/krisix-cook", default-features = false }
 verim = { version = "0.3", default-features = false }
 blake3 = { version = "1.8", default-features = false, features = ["pure"] }
@@ -62,4 +64,7 @@ opt-level = 3
 opt-level = 3
 
 [profile.wasm-release.package.krisix-htn]
+opt-level = 3
+
+[profile.wasm-release.package.krisix-crowd]
 opt-level = 3

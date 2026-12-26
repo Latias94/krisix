@@ -14,22 +14,30 @@ repository.workspace = true
 
 [features]
 default = ["std"]
-alloc = ["krisix/alloc", "krisix-spatial?/alloc", "krisix-htn?/alloc"]
+alloc = [
+    "krisix/alloc",
+    "krisix-spatial?/alloc",
+    "krisix-htn?/alloc",
+    "krisix-crowd?/alloc",
+]
 std = [
     "alloc",
     "krisix/std",
     "krisix-spatial?/std",
     "krisix-htn?/std",
+    "krisix-crowd?/std",
     "serde?/std",
 ]
 spatial = ["dep:krisix-spatial"]
 htn = ["dep:krisix-htn"]
+crowd = ["dep:krisix-crowd"]
 serde = ["alloc", "dep:serde"]
 
 [dependencies]
 krisix.workspace = true
 krisix-spatial = { workspace = true, optional = true }
 krisix-htn = { workspace = true, optional = true }
+krisix-crowd = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 
 [lints]

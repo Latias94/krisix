@@ -13,7 +13,8 @@ publish = false
 krisix = { workspace = true, features = ["alloc"] }
 krisix-spatial = { workspace = true, features = ["alloc"] }
 krisix-htn = { workspace = true, features = ["alloc"] }
-krisix-cook = { workspace = true, features = ["std", "spatial", "htn"] }
+krisix-crowd = { workspace = true, features = ["alloc"] }
+krisix-cook = { workspace = true, features = ["std", "spatial", "htn", "crowd"] }
 verim.workspace = true
 blake3.workspace = true
 

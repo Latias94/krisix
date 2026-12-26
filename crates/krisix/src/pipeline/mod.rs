@@ -20,7 +20,8 @@ use crate::{
     buf::MutBuf,
     error::KrisixError,
     iaus::{
-        AGENT_CACHE_LEN, ChannelIncumbent, CommitLock, ScoringMode, score_channel_actions_with_simd,
+        AGENT_CACHE_LEN, AgentInputCache, ChannelIncumbent, CommitLock, ScoringMode,
+        score_channel_actions_with_simd,
     },
     identity::{
         ActionId, ActivationId, AgentId, AgentIdx, ChannelId, ExecutionId, PhaseSlot, ScopeId,

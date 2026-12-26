@@ -108,12 +108,13 @@ jobs:
 
       - name: Standalone crate feature checks under MSRV
         run: |
-          for pkg in krisix krisix-spatial krisix-htn krisix-cook; do
+          for pkg in krisix krisix-spatial krisix-htn krisix-crowd krisix-cook; do
             cargo check --locked -p "$pkg" --no-default-features
           done
           cargo check --locked -p krisix-cook --no-default-features --features alloc,htn
           cargo check --locked -p krisix-cook --features htn
           cargo check --locked -p krisix-cook --features spatial
+          cargo check --locked -p krisix-cook --features crowd
           cargo check --locked -p krisix-cook --all-features
 
       - name: Run standalone no_std library tests
@@ -121,12 +122,14 @@ jobs:
           cargo test --locked -p krisix --no-default-features --lib
           cargo test --locked -p krisix-spatial --no-default-features --lib
           cargo test --locked -p krisix-htn --no-default-features --lib
+          cargo test --locked -p krisix-crowd --no-default-features --lib
 
       - name: Test isolated cooker features
         run: |
           cargo test --locked -p krisix-cook
           cargo test --locked -p krisix-cook --features spatial
           cargo test --locked -p krisix-cook --features htn
+          cargo test --locked -p krisix-cook --features crowd
           cargo test --locked -p krisix-cook --features serde
 
   test:
@@ -169,7 +172,7 @@ jobs:
       - name: Clippy standalone crates (no default features)
         shell: bash
         run: |
-          for pkg in krisix krisix-spatial krisix-htn krisix-cook; do
+          for pkg in krisix krisix-spatial krisix-htn krisix-crowd krisix-cook; do
             cargo clippy --locked -p "$pkg" --no-default-features -- -D warnings
           done
 
@@ -213,7 +216,9 @@ jobs:
           cargo check --locked --target wasm32-unknown-unknown -p krisix --no-default-features
           cargo check --locked --target wasm32-unknown-unknown -p krisix-spatial --no-default-features
           cargo check --locked --target wasm32-unknown-unknown -p krisix-htn --no-default-features
+          cargo check --locked --target wasm32-unknown-unknown -p krisix-crowd --no-default-features
           RUSTFLAGS="-C target-feature=+simd128" cargo check --locked --target wasm32-unknown-unknown -p krisix --no-default-features
+          RUSTFLAGS="-C target-feature=+simd128" cargo check --locked --target wasm32-unknown-unknown -p krisix-crowd --no-default-features
 
       - name: Build browser sandbox crate for wasm32 +simd128 with remapped paths
         run: |
@@ -227,7 +232,7 @@ jobs:
         run: |
           RUSTFLAGS="-C target-feature=+simd128" CARGO_TARGET_WASM32_WASIP1_RUNNER="wasmtime -W simd=y" \
             cargo test --locked --target wasm32-wasip1 --lib \
-            -p krisix -p krisix-spatial -p krisix-htn -p krisix-cook --all-features
+            -p krisix -p krisix-spatial -p krisix-htn -p krisix-crowd -p krisix-cook --all-features
           RUSTFLAGS="-C target-feature=+simd128" cargo test --locked --target wasm32-wasip1 -p krisix-oracle --no-run \
             --test core_and_contracts --test extensions_and_wire --test parity --test torture_suite
           for suite in core_and_contracts extensions_and_wire parity torture_suite; do

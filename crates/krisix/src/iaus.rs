@@ -13,7 +13,7 @@ use crate::{
         UnavailableProbePolicy,
     },
     error::KrisixError,
-    identity::{ActionId, AgentId, ChannelId, TargetKey},
+    identity::{ActionId, AgentId, ChannelId, InputKey, TargetKey},
     score::{NormalizedScore, UtilityValue, canonicalize_nonnegative_f32},
     world::{ProbeResult, SpatialProbe, WorldView},
 };
@@ -86,10 +86,7 @@ fn flush_subnormal_exact_simd<S: Simd>(s: S, x: S::F32s) -> S::F32s {
 /// observes NaN/Inf/out-of-range floats while callers defer a single `s.bitmask` check until
 /// the end of the chunk (zero per-axis SIMD-to-GPR stalls).
 #[inline(always)]
-pub(crate) fn validate_and_canonicalize_batch_lane<S: Simd>(
-    s: S,
-    x: S::F32s,
-) -> (S::Mask, S::F32s) {
+pub fn validate_and_canonicalize_batch_simd<S: Simd>(s: S, x: S::F32s) -> (S::Mask, S::F32s) {
     let bits = s.f32_to_bits(x);
     let sign_mask = s.splat_u32(0x8000_0000);
     let zero_u32 = s.splat_u32(0);
@@ -105,6 +102,14 @@ pub(crate) fn validate_and_canonicalize_batch_lane<S: Simd>(
     let zero_or_sub = s.cmp_eq_u32(exp_bits, zero_u32);
     let keep_x = s.mask_andnot(zero_or_sub, valid);
     (valid, s.select(keep_x, x, s.splat_f32(0.0)))
+}
+
+#[inline(always)]
+pub(crate) fn validate_and_canonicalize_batch_lane<S: Simd>(
+    s: S,
+    x: S::F32s,
+) -> (S::Mask, S::F32s) {
+    validate_and_canonicalize_batch_simd(s, x)
 }
 
 /// Clamp finite lane values to `[0.0, 1.0]` with exact subnormal and zero canonicalization.
@@ -296,9 +301,52 @@ pub fn eval_consideration_scalar(
     Ok(NormalizedScore::clamp_finite(out[0]))
 }
 
+/// Validate a consideration's domain/curve parameters and evaluate `S::LANES` canonical `[0, 1]`
+/// inputs with bit-exact 5-backend SIMD parity.
+///
+/// Reuses [ConsiderationDef::validate] as the single validation source of truth.
+#[inline(always)]
+pub fn eval_consideration_simd<S: Simd>(
+    s: S,
+    x: S::F32s,
+    domain_min: NormalizedScore,
+    domain_max: NormalizedScore,
+    curve: ResponseCurve,
+    lut_table: &[NormalizedScore],
+) -> Result<S::F32s, KrisixError> {
+    let def = ConsiderationDef {
+        source: InputSource::Agent(InputKey(0)),
+        domain_min,
+        domain_max,
+        curve,
+    };
+    def.validate(lut_table.len())?;
+    let t = normalize_domain_simd(s, x, domain_min, domain_max);
+    eval_curve_simd(s, t, curve, lut_table)
+}
+
+/// Accumulate one evaluated consideration axis `y` into `acc` using exact Core semantics.
+///
+/// Flushes binary32 subnormals to `+0.0` on every `Product` / `CompensatedProduct`
+/// multiplication so cross-ISA veto behavior stays bit-exact.
+#[inline(always)]
+pub fn accumulate_axis_simd<S: Simd>(
+    s: S,
+    acc: S::F32s,
+    y: S::F32s,
+    aggregation: Aggregation,
+) -> S::F32s {
+    match aggregation {
+        Aggregation::Product | Aggregation::CompensatedProduct => {
+            flush_subnormal_exact_simd(s, s.mul(acc, y))
+        }
+        Aggregation::Minimum => s.min(acc, y),
+    }
+}
+
 /// Apply aggregation compensation (for `CompensatedProduct`) in exact SIMD arithmetic.
 #[inline(always)]
-fn finalize_aggregate_simd<S: Simd>(
+pub fn finalize_aggregate_simd<S: Simd>(
     s: S,
     acc: S::F32s,
     aggregation: Aggregation,
@@ -468,21 +516,24 @@ fn apply_probe_result(
     }
 }
 
-/// Apply action weight and optional incumbent hysteresis in fixed non-FMA order.
+/// Apply action weight and optional incumbent hysteresis in fixed non-FMA order using typed
+/// score primitives.
 ///
 /// A zero base utility (consideration veto) remains zero even for an incumbent.
 #[inline(always)]
-pub(crate) fn apply_weight_and_hysteresis(
-    aggregated_score: f32,
-    action: &ActionDef,
+pub fn apply_weight_and_hysteresis_raw(
+    aggregated_score: NormalizedScore,
+    weight: UtilityValue,
+    hysteresis_multiplier: UtilityValue,
+    hysteresis_additive: UtilityValue,
     is_incumbent: bool,
 ) -> UtilityValue {
-    let base = UtilityValue::saturate_nonnegative(aggregated_score * action.weight.get());
+    let base = UtilityValue::saturate_nonnegative(aggregated_score.get() * weight.get());
     if base == UtilityValue::ZERO || !is_incumbent {
         return base;
     }
-    let mul = action.hysteresis_multiplier.get();
-    let add = action.hysteresis_additive.get();
+    let mul = hysteresis_multiplier.get();
+    let add = hysteresis_additive.get();
     let scaled = if mul == 1.0 {
         base.get()
     } else {
@@ -495,7 +546,71 @@ pub(crate) fn apply_weight_and_hysteresis(
     }
 }
 
+/// Apply action weight and optional incumbent hysteresis in fixed non-FMA order.
+///
+/// A zero base utility (consideration veto) remains zero even for an incumbent.
+#[inline(always)]
+pub(crate) fn apply_weight_and_hysteresis(
+    aggregated_score: f32,
+    action: &ActionDef,
+    is_incumbent: bool,
+) -> UtilityValue {
+    apply_weight_and_hysteresis_raw(
+        NormalizedScore::clamp_finite(aggregated_score),
+        action.weight,
+        action.hysteresis_multiplier,
+        action.hysteresis_additive,
+        is_incumbent,
+    )
+}
+
 pub(crate) const AGENT_CACHE_LEN: usize = 16;
+
+/// Stack-allocated per-agent lazy raw-input cache shared across actions within one `WorkItem`.
+///
+/// Only caches successful `InputSource::Agent(key)` reads (never speculatively pre-reads, never
+/// shares with `TargetPaired`, and uses an explicit length instead of a sentinel `InputKey`).
+#[derive(Clone, Copy)]
+pub(crate) struct AgentInputCache {
+    entries: [(InputKey, NormalizedScore); AGENT_CACHE_LEN],
+    len: u8,
+}
+
+impl AgentInputCache {
+    #[inline(always)]
+    pub(crate) const fn new() -> Self {
+        Self {
+            entries: [(InputKey(0), NormalizedScore::ZERO); AGENT_CACHE_LEN],
+            len: 0,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn reset(&mut self) {
+        self.len = 0;
+    }
+
+    #[inline(always)]
+    pub(crate) fn get_or_read<W: WorldView + ?Sized>(
+        &mut self,
+        world: &W,
+        agent: AgentId,
+        key: InputKey,
+    ) -> Result<NormalizedScore, KrisixError> {
+        let len = usize::from(self.len);
+        for &(k, v) in &self.entries[..len] {
+            if k == key {
+                return Ok(v);
+            }
+        }
+        let val = world.read_input(agent, TargetKey::None, key)?;
+        if len < AGENT_CACHE_LEN {
+            self.entries[len] = (key, val);
+            self.len = (len + 1) as u8;
+        }
+        Ok(val)
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
@@ -509,6 +624,7 @@ fn score_action_targets_simd<const PRUNED: bool, S: Simd, W: WorldView + ?Sized>
     world: &W,
     mut best: Option<ScoredCandidate>,
     agent_y_cache: &mut [f32; AGENT_CACHE_LEN],
+    agent_input_cache: &mut AgentInputCache,
 ) -> Result<Option<ScoredCandidate>, KrisixError> {
     let considerations = action
         .considerations
@@ -645,7 +761,7 @@ fn score_action_targets_simd<const PRUNED: bool, S: Simd, W: WorldView + ?Sized>
                             break 'eval_y s.splat_f32(agent_y_cache[c_idx]);
                         }
                         is_agent_miss = multi_chunk && c_idx < AGENT_CACHE_LEN;
-                        s.splat_f32(world.read_input(agent, TargetKey::None, key)?.get())
+                        s.splat_f32(agent_input_cache.get_or_read(world, agent, key)?.get())
                     }
                     InputSource::TargetPaired(key) => {
                         let mut raw_inputs = [0.0_f32; MAX_SIMD_LANES];
@@ -764,12 +880,7 @@ fn score_action_targets_simd<const PRUNED: bool, S: Simd, W: WorldView + ?Sized>
             acc = if c_idx == 0 {
                 y
             } else {
-                match action.aggregation {
-                    Aggregation::Product | Aggregation::CompensatedProduct => {
-                        flush_subnormal_exact_simd(s, s.mul(acc, y))
-                    }
-                    Aggregation::Minimum => s.min(acc, y),
-                }
+                accumulate_axis_simd(s, acc, y, action.aggregation)
             };
 
             // Whole-chunk early exit on intermediate axes when a positive threshold eliminates
@@ -860,6 +971,7 @@ impl<W: WorldView + ?Sized> SimdDispatch for ActionBatchScorer<'_, '_, W> {
     #[inline(always)]
     fn call<S: Simd>(self, s: S) -> Self::Output {
         let mut agent_y_cache = [0.0_f32; AGENT_CACHE_LEN];
+        let mut agent_input_cache = AgentInputCache::new();
         match self.scoring_mode {
             ScoringMode::Pruned => score_action_targets_simd::<true, _, _>(
                 s,
@@ -871,6 +983,7 @@ impl<W: WorldView + ?Sized> SimdDispatch for ActionBatchScorer<'_, '_, W> {
                 self.world,
                 self.best,
                 &mut agent_y_cache,
+                &mut agent_input_cache,
             ),
             ScoringMode::Exhaustive => score_action_targets_simd::<false, _, _>(
                 s,
@@ -882,6 +995,7 @@ impl<W: WorldView + ?Sized> SimdDispatch for ActionBatchScorer<'_, '_, W> {
                 self.world,
                 self.best,
                 &mut agent_y_cache,
+                &mut agent_input_cache,
             ),
         }
     }
@@ -957,6 +1071,7 @@ pub(crate) fn score_channel_actions_with_simd<
     world: &W,
     target_scratch: &mut [TargetKey],
     agent_y_cache: &mut [f32; AGENT_CACHE_LEN],
+    agent_input_cache: &mut AgentInputCache,
 ) -> Result<Option<ScoredCandidate>, KrisixError> {
     let mut best: Option<ScoredCandidate> = None;
     if channel.0 >= brain.num_channels() {
@@ -1002,6 +1117,7 @@ pub(crate) fn score_channel_actions_with_simd<
                 world,
                 best,
                 agent_y_cache,
+                agent_input_cache,
             )?;
         } else {
             let batch = world.gather_candidates(agent, aid);
@@ -1077,6 +1193,7 @@ pub(crate) fn score_channel_actions_with_simd<
                     world,
                     best,
                     agent_y_cache,
+                    agent_input_cache,
                 )?;
             }
         }
@@ -1121,6 +1238,7 @@ pub fn score_channel_actions<W: WorldView + ?Sized>(
         #[inline(always)]
         fn call<S: Simd>(self, s: S) -> Self::Output {
             let mut agent_y_cache = [0.0_f32; AGENT_CACHE_LEN];
+            let mut agent_input_cache = AgentInputCache::new();
             match self.scoring_mode {
                 ScoringMode::Pruned => score_channel_actions_with_simd::<true, _, _>(
                     s,
@@ -1134,6 +1252,7 @@ pub fn score_channel_actions<W: WorldView + ?Sized>(
                     self.world,
                     self.target_scratch,
                     &mut agent_y_cache,
+                    &mut agent_input_cache,
                 ),
                 ScoringMode::Exhaustive => score_channel_actions_with_simd::<false, _, _>(
                     s,
@@ -1147,6 +1266,7 @@ pub fn score_channel_actions<W: WorldView + ?Sized>(
                     self.world,
                     self.target_scratch,
                     &mut agent_y_cache,
+                    &mut agent_input_cache,
                 ),
             }
         }

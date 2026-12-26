@@ -1,12 +1,12 @@
 # Architecture decision records
 
-These ten decisions define the `v0.1.0` contracts. All ten are **Accepted**
+These eleven decisions define the `v0.1.0` contracts. All eleven are **Accepted**
 and implemented across `M0`–`M5`, with `KRISIXBN v1`, `KRISIXCP v1`, and
 `KRISIXDL v1` frozen since `M4`.
 
 | ADR | Decision | `v0.1.0` Status & Implementation Notes | Consult when changing |
 | --- | --- | --- | --- |
-| [0001](0001-crate-boundaries-and-verim-determinism.md) | Crate boundaries and `verim` determinism | Implemented (`verim 0.3`, 5/5 backends verified) | Runtime dependencies, SIMD or host floating-point setup |
+| [0001](0001-crate-boundaries-and-verim-determinism.md) | Crate boundaries and `verim` determinism | Implemented (`verim 0.3`, 5/5 backends verified; crate list expanded by [0011](0011-flow-field-and-crowd-extension.md)) | Runtime dependencies, SIMD or host floating-point setup |
 | [0002](0002-identity-lifecycle-and-statescope.md) | Identity, lifecycle and `StateScope` | Implemented (stable handles, generation-stamped slots) | Re-entry, execution identity or channel completion |
 | [0003](0003-single-commit-pipeline-and-target-paired-iaus.md) | Single commit and target-paired IAUS | Implemented (7-stage pipeline, pruned SIMD IAUS) | Scoring, pruning, proposal order or intents |
 | [0004](0004-scheduler-cadence-sleep-and-deadlines.md) | Scheduler cadence, sleep and deadlines | Implemented (sleep bitset + deterministic `IndexedDeadlineHeap` min-heap for O(due) deadlines/leases) | Mandatory capacity, wake timing or worker partitioning |
@@ -15,7 +15,8 @@ and implemented across `M0`–`M5`, with `KRISIXBN v1`, `KRISIXCP v1`, and
 | [0007](0007-extension-transaction-and-restore.md) | Extension transactions and atomic restore | Implemented (`Kernel::prepared_verdict`, joint prepare-then-publish) | Result visibility, rejection or joint publication |
 | [0008](0008-authoritative-state-and-wire-evolution.md) | Authoritative state and wire evolution | Frozen Wire v1 (`KRISIXBN v1` / `KRISIXCP v1` / `KRISIXDL v1` + `HTN_PLANNER_SET`) | Digest coverage, snapshots, sections or compatibility |
 | [0009](0009-bounded-work-and-progress-guarantees.md) | Bounded work and progress guarantees | Implemented (chunk-direct SIMD grids, F+1 EQS, flat undo HTN) | Field updates, query restarts or planner limits |
-| [0010](0010-independent-oracles-and-qualification.md) | Independent oracles and release qualification | Implemented (`krisix-oracle`, B1–B12, D1–D11, L5 playtester, `soak20k`) | Regression evidence, behavioral checks or release blockers |
+| [0010](0010-independent-oracles-and-qualification.md) | Independent oracles and release qualification | Implemented (`krisix-oracle`, B1–B14, D1–D11, L5 playtester, `soak20k`) | Regression evidence, behavioral checks or release blockers |
+| [0011](0011-flow-field-and-crowd-extension.md) | Flow field and high-scale crowd extension | Accepted (`FlowField`, `krisix-crowd` depth-1 crate, `SectionKind(8..=10)`) | 5-crate DAG, flow fields, mass-crowd SIMD or regiment projection |
 
 See the [qualification contract](../../bench/README.md) for workload and
 measurement details, and the [Host Integration Guide](../host-integration.md)
