@@ -2,8 +2,10 @@
 #![forbid(unsafe_code)]
 
 pub mod adapter;
+pub mod crowd_ref;
 pub mod ddmin;
 pub mod failure;
+pub mod flow_ref;
 pub mod m1_ref;
 pub mod m2_ref;
 pub mod m3_ref;
