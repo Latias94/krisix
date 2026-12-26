@@ -1789,7 +1789,7 @@ mod flow_tests {
             let r = g.step_slice(Tick(7), budget).unwrap();
             assert_eq!(r.status, FlowStatus::Searching);
             assert_eq!(r, reference.step_slice(Tick(7), budget).unwrap());
-            g.capture(&mut slot).unwrap();
+            g.capture_with_digest(&mut slot).unwrap();
             assert_eq!(slot.canonical_digest(), Some(reference.canonical_digest()));
             g.set_traversal_cost(key(2, 2, 0), 1).unwrap();
             finish(&mut g, 17);

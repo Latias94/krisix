@@ -23,7 +23,7 @@ pub struct CrowdSnapshot<'s> {
     unit_pages: MutBuf<'s, u32>,
     group_orders: MutBuf<'s, (AgentId, CrowdGroupOrder)>,
     config_hash: [u8; 32],
-    digest: [u8; 32],
+    digest: Option<[u8; 32]>,
     pool_id: u64,
     valid: bool,
     min_next_tick: Tick,
@@ -59,7 +59,7 @@ impl<'s> CrowdSnapshot<'s> {
             unit_pages,
             group_orders,
             config_hash: [0; 32],
-            digest: [0; 32],
+            digest: None,
             pool_id: 0,
             valid: false,
             min_next_tick: Tick(0),
@@ -74,8 +74,8 @@ impl<'s> CrowdSnapshot<'s> {
         self.valid
     }
 
-    /// Captured identity. Returns zero bytes for an empty slot.
-    pub fn canonical_digest(&self) -> [u8; 32] {
+    /// Captured canonical BLAKE3 digest when captured via [CrowdWorld::capture_with_digest].
+    pub const fn canonical_digest(&self) -> Option<[u8; 32]> {
         self.digest
     }
 }
@@ -118,7 +118,8 @@ impl CrowdWorld<'_> {
         })
     }
 
-    /// Retain the live versions. Replacing a slot from the same world releases its previous handles.
+    /// Retain the live versions for fast `O(pages + bitmaps)` local rollback without
+    /// computing a full-world BLAKE3 digest. Use [Self::capture_with_digest] for audited snapshots.
     pub fn capture(&mut self, snap: &mut CrowdSnapshot<'_>) -> Result<(), CrowdError> {
         if snap.unit_pages.len() != self.page_count()
             || snap.alive_bits.len() != self.alive_bits.len()
@@ -133,8 +134,6 @@ impl CrowdWorld<'_> {
         if snap.valid {
             self.try_recycle(snap)?;
         }
-        let digest = self.canonical_digest();
-        self.digest = Some(digest);
         self.indices.retain(self.current_index_handle);
         for &h in &*self.unit_pages {
             self.pages.retain(h);
@@ -149,10 +148,19 @@ impl CrowdWorld<'_> {
         snap.min_next_tick = self.min_next_tick;
         snap.live_count = self.live_count;
         snap.index_handle = self.current_index_handle;
-        snap.digest = digest;
+        snap.digest = None;
         snap.pool_id = self.instance_id;
         snap.valid = true;
         self.bump_epoch();
+        Ok(())
+    }
+
+    /// Retain the live versions AND eagerly compute the canonical BLAKE3 digest.
+    pub fn capture_with_digest(&mut self, snap: &mut CrowdSnapshot<'_>) -> Result<(), CrowdError> {
+        self.capture(snap)?;
+        let digest = self.canonical_digest();
+        self.digest = Some(digest);
+        snap.digest = Some(digest);
         Ok(())
     }
 
@@ -169,12 +177,13 @@ impl CrowdWorld<'_> {
         }
         self.indices.release(snap.index_handle);
         snap.valid = false;
-        snap.digest = [0; 32];
+        snap.digest = None;
         self.bump_epoch();
         Ok(())
     }
 
-    /// Verify ownership, references, complete live membership and the full logical digest.
+    /// Verify ownership, references, bitmap/order invariants, and (when captured via
+    /// [Self::capture_with_digest]) the full logical BLAKE3 digest.
     pub fn prepare_restore<'a, 's>(
         &self,
         snap: &'a CrowdSnapshot<'s>,
@@ -213,36 +222,40 @@ impl CrowdWorld<'_> {
         if count != snap.live_count {
             return Err(RestoreFailed);
         }
-        let mut h = state_hasher(
-            snap.config_hash,
-            snap.min_next_tick,
-            snap.live_count,
-            snap.order_count,
-        );
         let mut prev = None;
         for &(id, order) in &snap.group_orders[..snap.order_count] {
             if prev.is_some_and(|p| p >= id) || !self.valid_order(order) {
                 return Err(RestoreFailed);
             }
             prev = Some(id);
-            h.update(&order_record((id, order)));
         }
-        let mut last = None;
-        for &slot in self.slots(snap.index_handle, snap.live_count) {
-            let s = slot as usize;
-            if s >= self.cfg.max_units || !bit(&snap.alive_bits, s) {
+        if let Some(expected) = snap.digest {
+            let mut h = state_hasher(
+                snap.config_hash,
+                snap.min_next_tick,
+                snap.live_count,
+                snap.order_count,
+            );
+            for &order in &snap.group_orders[..snap.order_count] {
+                h.update(&order_record(order));
+            }
+            let mut last = None;
+            for &slot in self.slots(snap.index_handle, snap.live_count) {
+                let s = slot as usize;
+                if s >= self.cfg.max_units || !bit(&snap.alive_bits, s) {
+                    return Err(RestoreFailed);
+                }
+                let unit = self.page_pool[snap.unit_pages[s / PAGE] as usize]
+                    .get(s % PAGE, bit(&snap.sleep_bits, s));
+                if last.is_some_and(|id| id >= unit.id) || !self.valid_unit(unit) {
+                    return Err(RestoreFailed);
+                }
+                last = Some(unit.id);
+                h.update(&unit_record(unit));
+            }
+            if expected != h.finalize() {
                 return Err(RestoreFailed);
             }
-            let unit = self.page_pool[snap.unit_pages[s / PAGE] as usize]
-                .get(s % PAGE, bit(&snap.sleep_bits, s));
-            if last.is_some_and(|id| id >= unit.id) || !self.valid_unit(unit) {
-                return Err(RestoreFailed);
-            }
-            last = Some(unit.id);
-            h.update(&unit_record(unit));
-        }
-        if snap.digest != h.finalize() {
-            return Err(RestoreFailed);
         }
         Ok(PreparedCrowdRestore {
             snap,
@@ -271,6 +284,6 @@ impl CrowdWorld<'_> {
         self.live_count = snap.live_count;
         self.min_next_tick = snap.min_next_tick;
         self.invalidate();
-        self.digest = Some(snap.digest);
+        self.digest = snap.digest;
     }
 }

@@ -495,7 +495,6 @@ impl CrowdWorld<'_> {
         }
         self.min_next_tick = Tick(tick.0 + 1);
         self.invalidate();
-        self.digest = Some(self.canonical_digest());
         prepared.report
     }
 

@@ -105,7 +105,7 @@ fn borrowed_tick_snapshot_and_both_wire_sections() -> Result<(), CrowdError> {
     ])?;
     world.set_group_order(AgentId(0), order)?;
     world.set_unit_sleep(CrowdUnitId(99), true)?;
-    world.capture(&mut snap)?;
+    world.capture_with_digest(&mut snap)?;
     let view: &dyn CrowdWorldView = &Full;
     let report = world.tick_all(view, Tick(2), SimdMode::Scalar4, &mut out)?;
     assert_eq!((report.changed_units, report.evaluated_units), (1, 1));
@@ -122,7 +122,7 @@ fn borrowed_tick_snapshot_and_both_wire_sections() -> Result<(), CrowdError> {
     world.publish_restore(prepared);
     assert_eq!(world.unit_state(id).unwrap().active_action, None);
     assert_eq!(world.group_order(AgentId(0)), Some(order));
-    assert_eq!(world.canonical_digest(), snap.canonical_digest());
+    assert_eq!(Some(world.canonical_digest()), snap.canonical_digest());
     let prepared = prepare_crowd_wire_restore(&world, &bytes[..n])?;
     publish_crowd_wire_restore(&mut world, prepared);
     assert_eq!(world.canonical_digest(), digest);

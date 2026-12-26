@@ -371,7 +371,7 @@ fn retained_versions_rollback_eight_frames_and_replay() {
     };
     for t in 0..8 {
         let mut snap = w.alloc_snapshot().unwrap();
-        w.capture(&mut snap).unwrap();
+        w.capture_with_digest(&mut snap).unwrap();
         ring.push(snap);
         advance(&mut w, t, &mut out);
     }
@@ -380,7 +380,7 @@ fn retained_versions_rollback_eight_frames_and_replay() {
     for slot in ring.iter().rev() {
         let token = w.prepare_restore(slot).unwrap();
         w.publish_restore(token);
-        assert_eq!(w.canonical_digest(), slot.canonical_digest());
+        assert_eq!(Some(w.canonical_digest()), slot.canonical_digest());
     }
     assert_eq!(
         w.run_batch(&stale, 0..3, &Full, SimdMode::Scalar4, &mut out),
@@ -837,7 +837,7 @@ fn stable_index_across_commits_and_wire_headroom_preflight() {
             .unwrap();
         let bytes = encode_state(&w);
         let mut snap = w.alloc_snapshot().unwrap();
-        w.capture(&mut snap).unwrap();
+        w.capture_with_digest(&mut snap).unwrap();
         let index = w.current_index_handle;
         for tick in 1..9 {
             w.tick_all(&Full, Tick(tick), SimdMode::Scalar4, &mut out)

@@ -1203,7 +1203,9 @@ impl<'s> FlowField<'s> {
         Ok(())
     }
 
-    /// Retain both page tables and copy logical topology and continuation into a slot.
+    /// Retain both page tables and copy logical topology and continuation into a slot
+    /// without computing a full-field BLAKE3 digest (use [Self::capture_with_digest] for
+    /// audited snapshots).
     pub fn capture(&mut self, slot: &mut FlowFieldSnapshot<'_>) -> Result<(), SpatialError> {
         if slot.config_hash != self.config_hash || slot.owner.is_some_and(|id| id != self.pool_id) {
             return Err(InvalidField);
@@ -1215,9 +1217,19 @@ impl<'s> FlowField<'s> {
         }
         slot.state.copy_from(&self.state);
         slot.owner = Some(self.pool_id);
-        slot.digest = Some(self.canonical_digest());
+        slot.digest = None;
         self.needs_back_check = true;
         self.changed();
+        Ok(())
+    }
+
+    /// Retain both page tables AND eagerly compute the canonical BLAKE3 digest.
+    pub fn capture_with_digest(
+        &mut self,
+        slot: &mut FlowFieldSnapshot<'_>,
+    ) -> Result<(), SpatialError> {
+        self.capture(slot)?;
+        slot.digest = Some(self.canonical_digest());
         Ok(())
     }
 
@@ -1244,6 +1256,10 @@ impl<'s> FlowField<'s> {
     }
 
     /// Validate a live snapshot and bind publication to the current pool epoch.
+    ///
+    /// Local snapshots created via [Self::capture] are verified in `O(tiles)` via pool ownership,
+    /// config hash, refcount bounds, and metadata invariants. Snapshots captured via
+    /// [Self::capture_with_digest] additionally run full edge-graph and BLAKE3 verification.
     pub fn prepare_restore<'a, 'snap>(
         &self,
         slot: &'a FlowFieldSnapshot<'snap>,
@@ -1252,13 +1268,23 @@ impl<'s> FlowField<'s> {
             return Err(InvalidField);
         }
         self.check_pages(&slot.state)?;
-        let view = LiveView {
-            field: self,
-            state: &slot.state,
-        };
-        validate(self.config, &view)?;
-        if slot.digest != Some(digest(&self.config_hash, &view)) {
+        let m = slot.state.meta;
+        if m.goals > self.config.max_goals
+            || m.portals > self.config.max_portals
+            || m.revision > m.published
+            || m.published > m.topology
+        {
             return Err(InvalidField);
+        }
+        if let Some(expected) = slot.digest {
+            let view = LiveView {
+                field: self,
+                state: &slot.state,
+            };
+            validate(self.config, &view)?;
+            if digest(&self.config_hash, &view) != expected {
+                return Err(InvalidField);
+            }
         }
         Ok(PreparedFlowRestore {
             pool_id: self.pool_id,
