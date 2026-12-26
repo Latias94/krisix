@@ -28,6 +28,7 @@ use krisix::{
     world::{Candidate, CandidateBatch, TraceEvent, TraceSink, WorldView},
 };
 use krisix_cook::builder::{ActionDraft, BrainBuilder};
+use krisix_crowd::prelude::*;
 use krisix_htn::{
     EffectType, FactKey, FactKind, FactValue, PlannerLimits,
     domain::{
@@ -42,15 +43,18 @@ use krisix_htn::{
 use krisix_spatial::{
     FieldLayoutSkew, UpdatePolicy,
     eqs::{EqsPool, EqsRequest, EqsRestartPolicy},
+    flow::{FlowConfig, FlowField, FlowPortal},
     graph::{GraphConfig, TacticalGraphField},
     grid::{ChunkedGridField, GridConfig},
     reservation::propose_reservation_from_eqs,
     wire_section::{
         SPATIAL_SCHEMA_VERSION, decode_eqs_checkpoint_into, decode_graph_checkpoint_into,
-        decode_grid_config, encode_eqs_checkpoint, encode_graph_checkpoint, encode_grid_checkpoint,
-        encode_grid_config, encode_grid_delta, eqs_checkpoint_len, graph_checkpoint_len,
-        grid_checkpoint_len, grid_config_payload_len, grid_delta_len, prepare_grid_delta_restore,
-        prepare_grid_wire_restore, publish_grid_delta_restore, publish_grid_wire_restore,
+        decode_grid_config, encode_eqs_checkpoint, encode_flow_checkpoint, encode_graph_checkpoint,
+        encode_grid_checkpoint, encode_grid_config, encode_grid_delta, eqs_checkpoint_len,
+        flow_checkpoint_len, graph_checkpoint_len, grid_checkpoint_len, grid_config_payload_len,
+        grid_delta_len, prepare_flow_wire_restore, prepare_grid_delta_restore,
+        prepare_grid_wire_restore, publish_flow_wire_restore, publish_grid_delta_restore,
+        publish_grid_wire_restore,
     },
 };
 use std::alloc::System;
@@ -444,6 +448,165 @@ fn steady_state_ticks_snapshots_and_error_paths_allocate_nothing() {
         max_sections: 16,
         max_section_bytes: 512 * 1024,
     };
+
+    // FlowField & CrowdWorld cold setup (preallocated ONCE before measured zero-alloc region).
+    let flow_cfg = FlowConfig {
+        chunk_size: 4,
+        chunks_x: 2,
+        chunks_y: 2,
+        floors: 2,
+        origin_chunk_x: 0,
+        origin_chunk_y: 0,
+        max_goals: 4,
+        max_portals: 4,
+        layout_skew: FieldLayoutSkew(64),
+        tile_pool_pages: 48,
+    };
+    let mut flow = FlowField::new_owned(flow_cfg).unwrap();
+    let mut flow_snap = flow.alloc_snapshot().unwrap();
+    let mut flow_wire_buf = vec![0u8; 64 * 1024];
+    let flow_query_cells = [
+        flow.local_to_cell(0, 0, 0).unwrap(),
+        flow.local_to_cell(0, 3, 4).unwrap(),
+        flow.local_to_cell(1, 2, 2).unwrap(),
+        flow.local_to_cell(1, 7, 7).unwrap(),
+    ];
+    let mut flow_query_out = [None; 4];
+    let grid_batch_cells = [
+        big_grid.local_to_cell(0, 0, 0).unwrap(),
+        big_grid.local_to_cell(0, 5, 5).unwrap(),
+        big_grid.local_to_cell(0, 12, 12).unwrap(),
+        big_grid.local_to_cell(0, 20, 20).unwrap(),
+    ];
+    let mut grid_batch_out = [None; 4];
+    let grid_batch_stamps = [
+        (
+            big_grid.local_to_cell(0, 4, 4).unwrap(),
+            1u16,
+            UtilityValue::try_new(1.5).unwrap(),
+        ),
+        (
+            big_grid.local_to_cell(0, 18, 18).unwrap(),
+            1u16,
+            UtilityValue::try_new(2.0).unwrap(),
+        ),
+    ];
+
+    let crowd_compiled = CompiledCrowdConfig::bind_owned(OwnedCrowdConfigSpec {
+        archetypes: vec![
+            CrowdArchetypeDef {
+                id: CrowdArchetypeId(0),
+                actions: krisix::brain::IndexRange::new(0, 2),
+            },
+            CrowdArchetypeDef {
+                id: CrowdArchetypeId(1),
+                actions: krisix::brain::IndexRange::new(1, 2),
+            },
+        ],
+        archetype_actions: vec![CrowdActionId(0), CrowdActionId(1), CrowdActionId(2)],
+        actions: vec![
+            CrowdActionDef {
+                id: CrowdActionId(0),
+                priority: 10,
+                aggregation: krisix::brain::Aggregation::Product,
+                weight: UtilityValue::ONE,
+                hysteresis_multiplier: UtilityValue::try_new(1.1).unwrap(),
+                hysteresis_additive: UtilityValue::ZERO,
+                considerations: krisix::brain::IndexRange::new(0, 1),
+                min_commit_ticks: TickDelta(2),
+                cooldown_ticks: TickDelta(1),
+            },
+            CrowdActionDef {
+                id: CrowdActionId(1),
+                priority: 20,
+                aggregation: krisix::brain::Aggregation::CompensatedProduct,
+                weight: UtilityValue::try_new(1.2).unwrap(),
+                hysteresis_multiplier: UtilityValue::ONE,
+                hysteresis_additive: UtilityValue::ZERO,
+                considerations: krisix::brain::IndexRange::new(1, 2),
+                min_commit_ticks: TickDelta(1),
+                cooldown_ticks: TickDelta(1),
+            },
+            CrowdActionDef {
+                id: CrowdActionId(2),
+                priority: 30,
+                aggregation: krisix::brain::Aggregation::Minimum,
+                weight: UtilityValue::try_new(1.3).unwrap(),
+                hysteresis_multiplier: UtilityValue::ONE,
+                hysteresis_additive: UtilityValue::ZERO,
+                considerations: krisix::brain::IndexRange::new(0, 2),
+                min_commit_ticks: TickDelta(0),
+                cooldown_ticks: TickDelta(0),
+            },
+        ],
+        considerations: vec![
+            CrowdConsideration {
+                input: InputKey(0),
+                domain_min: NormalizedScore::ZERO,
+                domain_max: NormalizedScore::ONE,
+                curve: ResponseCurve::Linear {
+                    y0: NormalizedScore::ZERO,
+                    y1: NormalizedScore::ONE,
+                },
+            },
+            CrowdConsideration {
+                input: InputKey(1),
+                domain_min: NormalizedScore::ZERO,
+                domain_max: NormalizedScore::ONE,
+                curve: ResponseCurve::Smoothstep {
+                    y0: NormalizedScore::ZERO,
+                    y1: NormalizedScore::ONE,
+                },
+            },
+            CrowdConsideration {
+                input: InputKey(2),
+                domain_min: NormalizedScore::ZERO,
+                domain_max: NormalizedScore::ONE,
+                curve: ResponseCurve::Polynomial {
+                    exponent: 2,
+                    y0: NormalizedScore::ZERO,
+                    y1: NormalizedScore::ONE,
+                },
+            },
+        ],
+        lut_table: Vec::new(),
+    })
+    .unwrap();
+    let crowd_cfg = CrowdWorldConfig::new(512, 8, 4);
+    let mut crowd = CrowdWorld::new_owned(&crowd_compiled, crowd_cfg).unwrap();
+    for i in 0..512u64 {
+        let group = if i % 4 == 0 {
+            CrowdGroup::Independent
+        } else {
+            CrowdGroup::Regiment(AgentId(i % 4))
+        };
+        let arch = CrowdArchetypeId((i % 2) as u16);
+        crowd.spawn_unit(CrowdUnitId(i + 1), group, arch).unwrap();
+    }
+    let mut crowd_snap = crowd.alloc_snapshot().unwrap();
+    let mut crowd_batches = [crowd.alloc_batch_output(1), crowd.alloc_batch_output(1)];
+    let mut crowd_wire_buf = vec![0u8; 64 * 1024];
+    struct ZeroAllocCrowdView {
+        tick: u64,
+    }
+    impl CrowdWorldView for ZeroAllocCrowdView {
+        fn read_unit_input(
+            &self,
+            unit: CrowdUnitId,
+            _group: CrowdGroup,
+            input: InputKey,
+        ) -> Result<NormalizedScore, CrowdError> {
+            let mix = unit
+                .0
+                .wrapping_mul(37)
+                .wrapping_add(u64::from(input.0) * 19)
+                .wrapping_add(self.tick * 11);
+            let raw = ((mix % 900) + 100) as f32 / 1000.0;
+            NormalizedScore::try_new(raw).map_err(|_| CrowdError::InvalidInput)
+        }
+    }
+    let despawn_agent_ids = [AgentId(401), AgentId(410), AgentId(420), AgentId(430)];
+    let despawn_crowd_ids = [CrowdUnitId(10), CrowdUnitId(200), CrowdUnitId(450)];
 
     // ===== MEASURED HOT REGION: ZERO HEAP ALLOCATIONS PERMITTED =====
     let before = CALLS.load(Ordering::SeqCst);
@@ -919,6 +1082,85 @@ fn steady_state_ticks_snapshots_and_error_paths_allocate_nothing() {
         let ph = p.prepare_restore(dst).unwrap();
         p.publish_restore(ph);
     }
+
+    // Grid batch/gradient helpers + Core batch despawn_agents zero-alloc checks.
+    assert!(big_grid.sample_gradient(0, grid_batch_cells[1]).is_some());
+    big_grid
+        .sample_batch(0, &grid_batch_cells, &mut grid_batch_out)
+        .unwrap();
+    big_grid.splat_stamps_batch(0, &grid_batch_stamps).unwrap();
+    assert_eq!(big_kernel.despawn_agents(&despawn_agent_ids), Ok(4));
+
+    // FlowField sliced solve, F+1 publish, Tile-CoW snapshot/restore, and Wire v1 zero-alloc.
+    let f_goal = flow.local_to_cell(1, 7, 7).unwrap();
+    let f_wall = flow.local_to_cell(0, 3, 3).unwrap();
+    flow.set_traversal_cost(f_wall, 0).unwrap();
+    flow.set_goal(f_goal).unwrap();
+    flow.add_portal(FlowPortal {
+        from: flow.local_to_cell(0, 4, 4).unwrap(),
+        to: flow.local_to_cell(1, 4, 4).unwrap(),
+        cost: core::num::NonZeroU16::new(12).unwrap(),
+    })
+    .unwrap();
+    let _ = flow.step_slice(Tick(0), 16).unwrap();
+    flow.capture(&mut flow_snap).unwrap();
+    let _ = flow.step_slice(Tick(0), u32::MAX).unwrap();
+    let fp0 = flow.prepare_commit(Tick(0)).unwrap();
+    assert!(!flow.publish_commit(fp0));
+    let fp1 = flow.prepare_commit(Tick(1)).unwrap();
+    assert!(flow.publish_commit(fp1));
+    assert!(flow.sample_flow(flow_query_cells[0]).is_some());
+    flow.sample_flow_batch(&flow_query_cells, &mut flow_query_out)
+        .unwrap();
+    let flow_expected = flow.canonical_digest();
+    let flow_wire_len = flow_checkpoint_len(&flow).unwrap();
+    let flow_written = encode_flow_checkpoint(&flow, &mut flow_wire_buf[..flow_wire_len]).unwrap();
+    assert_eq!(flow_written, flow_wire_len);
+    let fr = flow.prepare_restore(&flow_snap).unwrap();
+    flow.publish_restore(fr);
+    let fwr = prepare_flow_wire_restore(&flow, &flow_wire_buf[..flow_written]).unwrap();
+    publish_flow_wire_restore(&mut flow, fwr);
+    assert_eq!(flow.canonical_digest(), flow_expected);
+    flow.try_recycle(&mut flow_snap).unwrap();
+
+    // CrowdWorld 2-worker SIMD tick, group order, zero-CoW casualties, snapshot & Wire v1 zero-alloc.
+    crowd
+        .set_group_order(
+            AgentId(1),
+            CrowdGroupOrder {
+                action: CrowdActionId(2),
+                priority: 40,
+                utility: UtilityValue::try_new(1.5).unwrap(),
+            },
+        )
+        .unwrap();
+    for t in 0..3u64 {
+        let cv = ZeroAllocCrowdView { tick: t };
+        let cplan = crowd.plan_tick(Tick(t)).unwrap();
+        for (w, out) in crowd_batches.iter_mut().enumerate() {
+            crowd
+                .run_batch(&cplan, cplan.worker_range(w, 2), &cv, SimdMode::Auto, out)
+                .unwrap();
+        }
+        let cp = crowd.prepare_commit(&cplan, &crowd_batches).unwrap();
+        let _ = crowd.publish_commit(cp, &crowd_batches);
+    }
+    crowd.capture(&mut crowd_snap).unwrap();
+    let free_before_casualties = crowd.free_pages();
+    assert_eq!(crowd.despawn_units(&despawn_crowd_ids), Ok(3));
+    assert_eq!(crowd.free_pages(), free_before_casualties);
+    crowd.set_unit_sleep(CrowdUnitId(1), true).unwrap();
+    let crowd_after_casualties = crowd.canonical_digest();
+    let crowd_wire_len = crowd_state_payload_len(&crowd).unwrap();
+    let crowd_written =
+        encode_crowd_state_payload(&crowd, &mut crowd_wire_buf[..crowd_wire_len]).unwrap();
+    assert_eq!(crowd_written, crowd_wire_len);
+    let cr = crowd.prepare_restore(&crowd_snap).unwrap();
+    crowd.publish_restore(cr);
+    let cwr = prepare_crowd_wire_restore(&crowd, &crowd_wire_buf[..crowd_written]).unwrap();
+    publish_crowd_wire_restore(&mut crowd, cwr);
+    assert_eq!(crowd.canonical_digest(), crowd_after_casualties);
+    crowd.try_recycle(&mut crowd_snap).unwrap();
 
     let after = CALLS.load(Ordering::SeqCst);
     assert_eq!(

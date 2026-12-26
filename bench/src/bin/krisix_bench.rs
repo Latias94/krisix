@@ -1,4 +1,4 @@
-//! B1-B12 Behavior & Throughput Qualification Runner (`bench/README.md`, ADR-0010 L6).
+//! B1-B14 Behavior & Throughput Qualification Runner (`bench/README.md`, ADR-0010 L6, ADR-0011).
 //!
 //! Verifies authoritative outcomes before printing timing percentiles (p50/p95/p99/max).
 //! Pass `--quick` for fast CI smoke runs or omit it for full 10k/50k/256x256x4 qualification scale.
@@ -27,6 +27,7 @@ use krisix_cook::{
     builder::{ActionDraft, BrainBuilder, BuiltBrain},
     htn_builder::{HtnDomainBuilder, PrimitiveDraft},
 };
+use krisix_crowd::prelude::*;
 use krisix_htn::{
     EffectType, FactValue, PlanOutcome, PlannerLimits,
     domain::{FactCondition, FactEffect, FactEffectOp},
@@ -35,6 +36,7 @@ use krisix_htn::{
 use krisix_spatial::{
     EqsStatus, FieldLayoutSkew, UpdatePolicy,
     eqs::{EqsPool, EqsRequest, EqsRestartPolicy},
+    flow::{FlowConfig, FlowField, FlowNext, FlowPortal, FlowStatus},
     graph::{GraphConfig, TacticalGraphField},
     grid::{ChunkedGridField, FloorPortal, GridConfig},
 };
@@ -1470,12 +1472,433 @@ impl Colony<'_> {
     }
 }
 
+fn bench_b13_flow_field(quick: bool) {
+    let chunks_side = if quick { 4u16 } else { 16u16 }; // 64x64 quick vs 256x256 full
+    let floors = 2u8;
+    let total_tiles = usize::from(chunks_side) * usize::from(chunks_side) * usize::from(floors);
+    let cfg = FlowConfig {
+        chunk_size: 16,
+        chunks_x: chunks_side,
+        chunks_y: chunks_side,
+        floors,
+        origin_chunk_x: 0,
+        origin_chunk_y: 0,
+        max_goals: 8,
+        max_portals: 16,
+        layout_skew: FieldLayoutSkew(0),
+        tile_pool_pages: total_tiles * 6,
+    };
+    let mut flow = FlowField::new_owned(cfg).unwrap();
+    let side = cfg.width();
+
+    // Build siege rampart wall across floor 0 with a breachable gate and two ramp portals to floor 1.
+    let wall_y = side / 2;
+    for x in 0..side {
+        if x != side / 2 && x != side / 2 + 1 {
+            let cell = flow.local_to_cell(0, wall_y, x).unwrap();
+            flow.set_traversal_cost(cell, 0).unwrap();
+        }
+    }
+    for x in (side / 4)..(3 * side / 4) {
+        let mud = flow.local_to_cell(0, wall_y - 2, x).unwrap();
+        flow.set_traversal_cost(mud, 4).unwrap();
+    }
+    let goal0 = flow.local_to_cell(1, side - 2, side / 2).unwrap();
+    flow.set_goal(goal0).unwrap();
+    for p_x in [side / 4, 3 * side / 4] {
+        let from = flow.local_to_cell(0, wall_y + 1, p_x).unwrap();
+        let to = flow.local_to_cell(1, wall_y + 1, p_x).unwrap();
+        flow.add_portal(FlowPortal {
+            from,
+            to,
+            cost: core::num::NonZeroU16::new(18).unwrap(),
+        })
+        .unwrap();
+    }
+
+    // Measure full reverse-Dijkstra pass + F+1 publish across repeated siege gate toggles.
+    let reps = if quick { 3 } else { 6 };
+    let mut solve_nanos = Vec::with_capacity(reps);
+    let mut batch_nanos = Vec::with_capacity(reps);
+    let gate_cell = flow.local_to_cell(0, wall_y, side / 2).unwrap();
+    let sample_cells: Vec<CellKey> = (0..1024usize)
+        .map(|i| {
+            flow.local_to_cell(i % 2, (i * 17) % side, (i * 31) % side)
+                .unwrap()
+        })
+        .collect();
+    let mut sample_out = vec![None; sample_cells.len()];
+
+    for r in 0..reps {
+        let cost = if r % 2 == 0 { 1 } else { 3 };
+        flow.set_traversal_cost(gate_cell, cost).unwrap();
+        let t_solve = Tick((r as u64) * 2);
+        let t0 = Instant::now();
+        let step = flow.step_slice(t_solve, u32::MAX).unwrap();
+        solve_nanos.push(t0.elapsed().as_nanos() as u64);
+        assert_eq!(step.status, FlowStatus::StagedForNextTick);
+        let p_same = flow.prepare_commit(t_solve).unwrap();
+        assert!(!flow.publish_commit(p_same));
+        let p_next = flow.prepare_commit(Tick(t_solve.0 + 1)).unwrap();
+        assert!(flow.publish_commit(p_next));
+
+        let tb0 = Instant::now();
+        flow.sample_flow_batch(&sample_cells, &mut sample_out)
+            .unwrap();
+        batch_nanos.push(tb0.elapsed().as_nanos() as u64);
+        assert_eq!(flow.sample_flow(goal0).unwrap().next, FlowNext::Goal);
+    }
+
+    // Verify mid-slice snapshot + breach + rollback + resume bit-exactness.
+    flow.set_traversal_cost(gate_cell, 2).unwrap();
+    let mut snap = flow.alloc_snapshot().unwrap();
+    let slice_budget = ((side * side) / 4) as u32;
+    let first = flow.step_slice(Tick(100), slice_budget).unwrap();
+    assert_eq!(first.status, FlowStatus::Searching);
+    flow.capture(&mut snap).unwrap();
+    let _ = flow.step_slice(Tick(100), u32::MAX).unwrap();
+    let expected_digest = flow.canonical_digest();
+    flow.set_traversal_cost(gate_cell, 0).unwrap();
+    let r0 = Instant::now();
+    let prep = flow.prepare_restore(&snap).unwrap();
+    flow.publish_restore(prep);
+    let restore_us = r0.elapsed().as_nanos() as f64 / 1000.0;
+    let _ = flow.step_slice(Tick(100), u32::MAX).unwrap();
+    assert_eq!(flow.canonical_digest(), expected_digest);
+    flow.try_recycle(&mut snap).unwrap();
+
+    println!(
+        "[B13] FlowField {}x{}x{} ({} cells) full_solve={} | 1024-sample_batch={} | mid_slice_restore={restore_us:.1}us bit-exact=OK",
+        side,
+        side,
+        floors,
+        side * side * usize::from(floors),
+        SampleStats::from_nanos(&solve_nanos).fmt_us(),
+        SampleStats::from_nanos(&batch_nanos).fmt_us(),
+    );
+}
+
+fn build_b14_crowd_config() -> CompiledCrowdConfig<'static> {
+    let mut actions = Vec::with_capacity(4);
+    let mut considerations = Vec::with_capacity(12);
+    for a in 0..4u16 {
+        let start = considerations.len() as u32;
+        for ax in 0..3u16 {
+            considerations.push(CrowdConsideration {
+                input: InputKey(ax),
+                domain_min: NormalizedScore::ZERO,
+                domain_max: NormalizedScore::ONE,
+                curve: match (a + ax) % 3 {
+                    0 => ResponseCurve::Linear {
+                        y0: NormalizedScore::ZERO,
+                        y1: NormalizedScore::ONE,
+                    },
+                    1 => ResponseCurve::Smoothstep {
+                        y0: NormalizedScore::ZERO,
+                        y1: NormalizedScore::ONE,
+                    },
+                    _ => ResponseCurve::Polynomial {
+                        exponent: 2,
+                        y0: NormalizedScore::ZERO,
+                        y1: NormalizedScore::ONE,
+                    },
+                },
+            });
+        }
+        actions.push(CrowdActionDef {
+            id: CrowdActionId(a),
+            priority: 10 + a * 5,
+            aggregation: if a % 2 == 0 {
+                Aggregation::CompensatedProduct
+            } else {
+                Aggregation::Product
+            },
+            weight: UtilityValue::try_new(0.85 + f32::from(a) * 0.1).unwrap(),
+            hysteresis_multiplier: UtilityValue::try_new(1.1).unwrap(),
+            hysteresis_additive: UtilityValue::ZERO,
+            considerations: krisix::brain::IndexRange::new(start, 3),
+            min_commit_ticks: TickDelta(2),
+            cooldown_ticks: TickDelta(1),
+        });
+    }
+    CompiledCrowdConfig::bind_owned(OwnedCrowdConfigSpec {
+        archetypes: vec![
+            CrowdArchetypeDef {
+                id: CrowdArchetypeId(0),
+                actions: krisix::brain::IndexRange::new(0, 4),
+            },
+            CrowdArchetypeDef {
+                id: CrowdArchetypeId(1),
+                actions: krisix::brain::IndexRange::new(0, 3),
+            },
+        ],
+        archetype_actions: vec![
+            CrowdActionId(0),
+            CrowdActionId(1),
+            CrowdActionId(2),
+            CrowdActionId(3),
+        ],
+        actions,
+        considerations,
+        lut_table: Vec::new(),
+    })
+    .unwrap()
+}
+
+struct BattlefieldCrowdView {
+    tick: u64,
+}
+
+impl CrowdWorldView for BattlefieldCrowdView {
+    #[inline]
+    fn read_unit_input(
+        &self,
+        unit: CrowdUnitId,
+        group: CrowdGroup,
+        input: InputKey,
+    ) -> Result<NormalizedScore, CrowdError> {
+        let reg = match group {
+            CrowdGroup::Independent => 0u64,
+            CrowdGroup::Regiment(id) => id.0,
+        };
+        let mix = unit.0.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ reg.wrapping_mul(0xBF58_476D_1CE4_E5B9)
+            ^ u64::from(input.0).wrapping_mul(0x94D0_49BB_1331_11EB)
+            ^ self.tick.wrapping_mul(0x517C_C1B7_2722_0A95);
+        NormalizedScore::try_new(((mix >> 48) as f32) / 65535.0)
+            .map_err(|_| CrowdError::InvalidInput)
+    }
+
+    #[inline]
+    fn read_unit_input_batch(
+        &self,
+        units: &[CrowdUnitId],
+        group: CrowdGroup,
+        input: InputKey,
+        out: &mut [f32],
+    ) -> Result<(), CrowdError> {
+        if out.len() < units.len() {
+            return Err(CrowdError::CapacityExceeded);
+        }
+        let reg = match group {
+            CrowdGroup::Independent => 0u64,
+            CrowdGroup::Regiment(id) => id.0,
+        };
+        let base = reg.wrapping_mul(0xBF58_476D_1CE4_E5B9)
+            ^ u64::from(input.0).wrapping_mul(0x94D0_49BB_1331_11EB)
+            ^ self.tick.wrapping_mul(0x517C_C1B7_2722_0A95);
+        for (dst, &u) in out[..units.len()].iter_mut().zip(units) {
+            let mix = base ^ u.0.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            *dst = ((mix >> 48) as f32) / 65535.0;
+        }
+        Ok(())
+    }
+}
+
+fn bench_b14_total_war_crowd(quick: bool) {
+    let soldiers = if quick { 5_000usize } else { 50_000usize };
+    let regiments = if quick { 40usize } else { 200usize };
+    let chunks_side = if quick { 4u16 } else { 16u16 };
+    let ticks = if quick { 6u64 } else { 12u64 };
+
+    let reg_brain = build_b1_brain(true);
+    let crowd_cfg = build_b14_crowd_config();
+
+    let mut reg_kernel =
+        Kernel::new_owned(&reg_brain.brain, KernelConfig::uniform(regiments, 64)).unwrap();
+    for r in 1..=(regiments as u64) {
+        reg_kernel
+            .spawn_agent(AgentId(r), PhaseSlot(r as u32))
+            .unwrap();
+    }
+    let mut reg_batch = reg_kernel.alloc_batch_output(false);
+
+    let grid_tiles = usize::from(chunks_side) * usize::from(chunks_side) * 4;
+    let mut grid = ChunkedGridField::new_owned(GridConfig {
+        chunk_size: 16,
+        chunks_x: chunks_side,
+        chunks_y: chunks_side,
+        floors: 1,
+        layers: 4,
+        origin_chunk_x: 0,
+        origin_chunk_y: 0,
+        update_policy: UpdatePolicy::DirtyEvent,
+        diffusion: 0.25,
+        decay: 0.05,
+        layout_skew: FieldLayoutSkew(0),
+        max_portals: 0,
+        tile_pool_pages: grid_tiles * 3 + 64,
+    })
+    .unwrap();
+    let flow_tiles = usize::from(chunks_side) * usize::from(chunks_side);
+    let mut flow = FlowField::new_owned(FlowConfig {
+        chunk_size: 16,
+        chunks_x: chunks_side,
+        chunks_y: chunks_side,
+        floors: 1,
+        origin_chunk_x: 0,
+        origin_chunk_y: 0,
+        max_goals: 4,
+        max_portals: 4,
+        layout_skew: FieldLayoutSkew(0),
+        tile_pool_pages: flow_tiles * 3 + 32,
+    })
+    .unwrap();
+    let goal = flow
+        .local_to_cell(0, flow.config().height() - 1, flow.config().width() / 2)
+        .unwrap();
+    flow.set_goal(goal).unwrap();
+    let _ = flow.step_slice(Tick(0), u32::MAX).unwrap();
+    let fp = flow.prepare_commit(Tick(1)).unwrap();
+    flow.publish_commit(fp);
+
+    let wcfg = CrowdWorldConfig::new(soldiers, regiments, 10);
+    let mut crowd_1t = CrowdWorld::new_owned(&crowd_cfg, wcfg).unwrap();
+    let mut crowd_4t = CrowdWorld::new_owned(&crowd_cfg, wcfg).unwrap();
+    let spawn_list: Vec<(CrowdUnitId, CrowdGroup, CrowdArchetypeId)> = (0..soldiers)
+        .map(|i| {
+            let reg_idx = (i * regiments) / soldiers;
+            let reg_id = AgentId(reg_idx as u64 + 1);
+            let arch = CrowdArchetypeId((reg_idx % 2) as u16);
+            (
+                CrowdUnitId(i as u64 + 1),
+                CrowdGroup::Regiment(reg_id),
+                arch,
+            )
+        })
+        .collect();
+    crowd_1t.spawn_units(&spawn_list).unwrap();
+    crowd_4t.spawn_units(&spawn_list).unwrap();
+
+    let mut out_1t = crowd_1t.alloc_batch_output(crowd_1t.page_count());
+    let mut outs_4t: Vec<CrowdBatchOutput<'static>> = (0..4)
+        .map(|w| {
+            let pages = crowd_4t.page_count().div_ceil(4);
+            let _ = w;
+            crowd_4t.alloc_batch_output(pages)
+        })
+        .collect();
+
+    let mut t1_nanos = Vec::with_capacity(ticks as usize);
+    let mut t4_nanos = Vec::with_capacity(ticks as usize);
+    let mut snap_ring: Vec<CrowdSnapshot<'static>> = (0..10)
+        .map(|_| crowd_4t.alloc_snapshot().unwrap())
+        .collect();
+    let mut snap_capture_nanos = Vec::new();
+    let mut digest_ring = [[0u8; 32]; 10];
+
+    for t in 0..ticks {
+        let now = Tick(t);
+        // 1. 200 Regiments run in Core Kernel -> F+1 project orders into CrowdWorld.
+        reg_kernel
+            .tick_all(
+                &BenchWorld { tick: t },
+                now,
+                regiments as u32,
+                SimdMode::Auto,
+                ScoringMode::Pruned,
+                &mut reg_batch,
+                &mut NoopTrace,
+                None,
+            )
+            .unwrap();
+        let reg_order_action = CrowdActionId((t % 4) as u16);
+        let order = CrowdGroupOrder {
+            action: reg_order_action,
+            priority: 25,
+            utility: UtilityValue::try_new(1.15).unwrap(),
+        };
+        let proj_reg = AgentId((t as usize % regiments) as u64 + 1);
+        crowd_1t.set_group_order(proj_reg, order).unwrap();
+        crowd_4t.set_group_order(proj_reg, order).unwrap();
+
+        let view = BattlefieldCrowdView { tick: t };
+        // Single-threaded baseline.
+        let s0 = Instant::now();
+        let rep1 = crowd_1t
+            .tick_all(&view, now, SimdMode::Auto, &mut out_1t)
+            .unwrap();
+        t1_nanos.push(s0.elapsed().as_nanos() as u64);
+
+        // 4-thread parallel workers with DeterministicFpGuard per worker.
+        let p0 = Instant::now();
+        let plan = crowd_4t.plan_tick(now).unwrap();
+        std::thread::scope(|scope| {
+            let crowd_ref = &crowd_4t;
+            let view_ref = &view;
+            for (w, out) in outs_4t.iter_mut().enumerate() {
+                let range = plan.worker_range(w, 4);
+                scope.spawn(move || {
+                    let _fp = DeterministicFpGuard::enter();
+                    crowd_ref
+                        .run_batch(&plan, range, view_ref, SimdMode::Auto, out)
+                        .unwrap();
+                });
+            }
+        });
+        let prep = crowd_4t.prepare_commit(&plan, &outs_4t).unwrap();
+        let rep4 = crowd_4t.publish_commit(prep, &outs_4t);
+        t4_nanos.push(p0.elapsed().as_nanos() as u64);
+
+        assert_eq!(rep1, rep4);
+        assert_eq!(
+            crowd_1t.canonical_digest(),
+            crowd_4t.canonical_digest(),
+            "B14 1T vs 4T diverged at tick {t}"
+        );
+
+        // Capture rollback ring on 4T world.
+        let ring_idx = t as usize;
+        if ring_idx < snap_ring.len() {
+            let c0 = Instant::now();
+            crowd_4t.capture(&mut snap_ring[ring_idx]).unwrap();
+            snap_capture_nanos.push(c0.elapsed().as_nanos() as u64);
+            digest_ring[ring_idx] = crowd_4t.canonical_digest();
+        }
+    }
+
+    // 500-casualty catapult volley: scattered across all pages while snapshots are retained!
+    let casualties = if quick { 200usize } else { 500usize };
+    let stride = soldiers / casualties;
+    let casualty_ids: Vec<CrowdUnitId> = (0..casualties)
+        .map(|i| CrowdUnitId((i * stride) as u64 + 1))
+        .collect();
+    let free_before = crowd_4t.free_pages();
+    let cas0 = Instant::now();
+    assert_eq!(crowd_4t.despawn_units(&casualty_ids), Ok(casualties));
+    let cas_us = cas0.elapsed().as_nanos() as f64 / 1000.0;
+    assert_eq!(
+        crowd_4t.free_pages(),
+        free_before,
+        "B14 scattered casualties must perform ZERO CrowdPage CoW copies"
+    );
+
+    // Roll back to tick 0 snapshot and verify exact digest restoration (and Grid + Flow presence).
+    let g_cell = grid.local_to_cell(0, 1, 1).unwrap();
+    grid.splat_stamp(0, g_cell, 1, UtilityValue::ONE).unwrap();
+    let r0 = Instant::now();
+    let pr = crowd_4t.prepare_restore(&snap_ring[0]).unwrap();
+    crowd_4t.publish_restore(pr);
+    let restore_us = r0.elapsed().as_nanos() as f64 / 1000.0;
+    assert_eq!(crowd_4t.canonical_digest(), digest_ring[0]);
+    for slot in &mut snap_ring {
+        crowd_4t.try_recycle(slot).unwrap();
+    }
+
+    println!(
+        "[B14] Total War crowd soldiers={soldiers} regiments={regiments} 1T={} | 4T={} | {casualties}-casualty_despawn={cas_us:.1}us (0 page CoW) | snap_cap={} | restore={restore_us:.1}us bit-exact=OK",
+        SampleStats::from_nanos(&t1_nanos).fmt_us(),
+        SampleStats::from_nanos(&t4_nanos).fmt_us(),
+        SampleStats::from_nanos(&snap_capture_nanos).fmt_us(),
+    );
+}
+
 fn main() {
     let _guard = DeterministicFpGuard::enter();
     let quick = std::env::args().any(|a| a == "--quick");
     print_run_header(
-        if quick { "B1_B12_quick" } else { "B1_B12_full" },
-        0xB112_0001,
+        if quick { "B1_B14_quick" } else { "B1_B14_full" },
+        0xB114_0001,
         1,
     );
     bench_b1_b2(quick);
@@ -1484,11 +1907,13 @@ fn main() {
     bench_b6_b7(quick);
     bench_b8_b9(quick);
     bench_b11_b12(quick);
+    bench_b13_flow_field(quick);
+    bench_b14_total_war_crowd(quick);
     if quick {
         println!(
-            "B1-B12 QUICK SMOKE PASSED (reduced scale — run without --quick for full qualification gate)"
+            "B1-B14 QUICK SMOKE PASSED (reduced scale — run without --quick for full qualification gate)"
         );
     } else {
-        println!("ALL B1-B12 QUALIFICATION GATES PASSED");
+        println!("ALL B1-B14 QUALIFICATION GATES PASSED");
     }
 }
