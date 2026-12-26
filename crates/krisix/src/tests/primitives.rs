@@ -1151,3 +1151,285 @@ fn local_winner_layout_and_primitive_ergonomics() {
         Err(KrisixError::CapacityExceeded)
     );
 }
+
+#[test]
+fn pruned_reject_candidate_probe_does_not_read_later_target_paired_across_chunk_widths() {
+    use crate::{
+        brain::{
+            ActionDef, ActionDeliveryPolicy, Aggregation, BrainSpec, CompiledBrain, IndexRange,
+            InputSource, ResponseCurve, UnavailableProbePolicy,
+        },
+        iaus::{ScoredCandidate, ScoringMode, score_action_targets},
+        identity::{ChannelId, ProbeKind, SlotId},
+        intent::ResourceMask,
+        score::{NormalizedScore, UtilityValue},
+        tick::TickDelta,
+        world::{ProbeResult, SpatialProbe, WorldView},
+    };
+
+    struct SelectiveProbeWorld;
+    impl WorldView for SelectiveProbeWorld {
+        fn read_input(
+            &self,
+            _agent: AgentId,
+            target: TargetKey,
+            input: InputKey,
+        ) -> Result<NormalizedScore, KrisixError> {
+            let TargetKey::Slot(SlotId(id)) = target else {
+                return Err(KrisixError::InvalidInput);
+            };
+            match input {
+                InputKey(0) => {
+                    if id < 4 {
+                        NormalizedScore::try_new(0.25)
+                    } else {
+                        Ok(NormalizedScore::ONE)
+                    }
+                }
+                InputKey(1) => {
+                    if id < 4 {
+                        Err(KrisixError::InvalidInput)
+                    } else {
+                        Ok(NormalizedScore::ONE)
+                    }
+                }
+                _ => Err(KrisixError::InvalidInput),
+            }
+        }
+
+        fn spatial_probe(&self, probe: SpatialProbe) -> ProbeResult {
+            match probe.target {
+                TargetKey::Slot(SlotId(id)) if id < 4 => ProbeResult::Unavailable,
+                TargetKey::Slot(_) => ProbeResult::Sample(NormalizedScore::ONE),
+                _ => ProbeResult::Unavailable,
+            }
+        }
+    }
+
+    let considerations = [
+        ConsiderationDef {
+            source: InputSource::TargetPaired(InputKey(0)),
+            domain_min: NormalizedScore::ZERO,
+            domain_max: NormalizedScore::ONE,
+            curve: ResponseCurve::identity(),
+        },
+        ConsiderationDef {
+            source: InputSource::SpatialProbe {
+                kind: ProbeKind(1),
+                on_unavailable: UnavailableProbePolicy::RejectCandidate,
+            },
+            domain_min: NormalizedScore::ZERO,
+            domain_max: NormalizedScore::ONE,
+            curve: ResponseCurve::identity(),
+        },
+        ConsiderationDef {
+            source: InputSource::TargetPaired(InputKey(1)),
+            domain_min: NormalizedScore::ZERO,
+            domain_max: NormalizedScore::ONE,
+            curve: ResponseCurve::identity(),
+        },
+    ];
+    let actions = [ActionDef {
+        id: ActionId(0),
+        channel: ChannelId(0),
+        priority: 10,
+        resources: ResourceMask::NONE,
+        targeted: true,
+        aggregation: Aggregation::Product,
+        weight: UtilityValue::ONE,
+        hysteresis_multiplier: UtilityValue::ONE,
+        hysteresis_additive: UtilityValue::ZERO,
+        considerations: IndexRange::new(0, 3),
+        min_commit_ticks: TickDelta(0),
+        cooldown_ticks: TickDelta(0),
+        max_duration_ticks: None,
+        quota_pool: None,
+        quota_lease_ticks: TickDelta(0),
+        delivery: ActionDeliveryPolicy::Continuous,
+    }];
+    let scopes = [ScopeDef {
+        actions: IndexRange::new(0, 1),
+        ..scope(0, 0, 0)
+    }];
+    let brain = CompiledBrain::bind(BrainSpec {
+        num_channels: 1,
+        root_scope: ScopeId(0),
+        default_cadence_period: 1,
+        scopes: &scopes,
+        scope_actions: &[ActionId(0)],
+        actions: &actions,
+        considerations: &considerations,
+        lut_table: &[],
+        transitions: &[],
+        slot_writes: &[],
+        transient_slots: &[],
+        persistent_slots: &[],
+        quota_pools: &[],
+    })
+    .unwrap();
+
+    let best_in = Some(ScoredCandidate {
+        action: ActionId(1),
+        target: TargetKey::Slot(SlotId(99)),
+        priority: 10,
+        utility: UtilityValue::try_new(0.5).unwrap(),
+        is_incumbent: false,
+    });
+    let all_targets = [
+        TargetKey::Slot(SlotId(0)),
+        TargetKey::Slot(SlotId(1)),
+        TargetKey::Slot(SlotId(2)),
+        TargetKey::Slot(SlotId(3)),
+        TargetKey::Slot(SlotId(4)),
+        TargetKey::Slot(SlotId(5)),
+        TargetKey::Slot(SlotId(6)),
+        TargetKey::Slot(SlotId(7)),
+        TargetKey::Slot(SlotId(8)),
+    ];
+    for count in [5usize, 8, 9] {
+        let targets = &all_targets[..count];
+        for simd in [SimdMode::Scalar4, SimdMode::Auto] {
+            let pruned = score_action_targets(
+                &brain,
+                &actions[0],
+                AgentId(1),
+                targets,
+                None,
+                &SelectiveProbeWorld,
+                simd,
+                ScoringMode::Pruned,
+                best_in,
+            )
+            .expect(
+                "pruned scoring must not read TargetPaired after partial RejectCandidate probe",
+            );
+            let exhaustive = score_action_targets(
+                &brain,
+                &actions[0],
+                AgentId(1),
+                targets,
+                None,
+                &SelectiveProbeWorld,
+                simd,
+                ScoringMode::Exhaustive,
+                best_in,
+            )
+            .expect("exhaustive scoring must succeed");
+            assert_eq!(pruned, exhaustive);
+            assert_eq!(pruned.unwrap().target, TargetKey::Slot(SlotId(4)));
+        }
+    }
+}
+
+#[test]
+fn rational_sigmoid_zero_k_matches_linear_and_guardrails_hold() {
+    use crate::{
+        brain::{
+            ActionDef, ActionDeliveryPolicy, Aggregation, BrainSpec, CompiledBrain, IndexRange,
+            InputSource, ResponseCurve,
+        },
+        iaus::{ScoringMode, eval_consideration_scalar, score_action_targets},
+        identity::ChannelId,
+        intent::ResourceMask,
+        score::{NormalizedScore, UtilityValue},
+        tick::TickDelta,
+        world::WorldView,
+    };
+
+    // Exact 2^-26 (normal IEEE-754 binary32: exp = 127 - 26 = 101 = 0x65 -> 0x3280_0000).
+    let tiny = NormalizedScore::try_new(f32::from_bits(0x3280_0000)).unwrap();
+    let lin = ConsiderationDef {
+        source: InputSource::Agent(InputKey(0)),
+        domain_min: NormalizedScore::ZERO,
+        domain_max: NormalizedScore::ONE,
+        curve: ResponseCurve::Linear {
+            y0: NormalizedScore::ZERO,
+            y1: NormalizedScore::ONE,
+        },
+    };
+    let sig0 = ConsiderationDef {
+        curve: ResponseCurve::RationalSigmoid {
+            k: 0.0,
+            y0: NormalizedScore::ZERO,
+            y1: NormalizedScore::ONE,
+        },
+        ..lin
+    };
+    let y_lin = eval_consideration_scalar(tiny, &lin, &[]).unwrap();
+    let y_sig = eval_consideration_scalar(tiny, &sig0, &[]).unwrap();
+    assert_eq!(y_sig.to_bits(), y_lin.to_bits());
+    assert!(y_sig.get() > 0.0);
+
+    // Negative subnormal must be rejected at bit level.
+    assert_eq!(
+        NormalizedScore::try_new(f32::from_bits(0x8000_0001)),
+        Err(KrisixError::InvalidInput)
+    );
+    assert_eq!(
+        UtilityValue::try_new(f32::from_bits(0x8000_0001)),
+        Err(KrisixError::InvalidInput)
+    );
+    assert_eq!(NormalizedScore::try_new(-0.0).unwrap().to_bits(), 0);
+
+    // Standalone `score_action_targets` rejects `hysteresis_multiplier < 1.0`.
+    let root_scopes = [scope(0, 0, 0)];
+    let brain = CompiledBrain::bind(BrainSpec {
+        num_channels: 1,
+        root_scope: ScopeId(0),
+        default_cadence_period: 1,
+        scopes: &root_scopes,
+        scope_actions: &[],
+        actions: &[],
+        considerations: &[],
+        lut_table: &[],
+        transitions: &[],
+        slot_writes: &[],
+        transient_slots: &[],
+        persistent_slots: &[],
+        quota_pools: &[],
+    })
+    .unwrap();
+    let bad_action = ActionDef {
+        id: ActionId(0),
+        channel: ChannelId(0),
+        priority: 1,
+        resources: ResourceMask::NONE,
+        targeted: false,
+        aggregation: Aggregation::Product,
+        weight: UtilityValue::ONE,
+        hysteresis_multiplier: UtilityValue::try_new(0.25).unwrap(),
+        hysteresis_additive: UtilityValue::ZERO,
+        considerations: IndexRange::new(0, 0),
+        min_commit_ticks: TickDelta(0),
+        cooldown_ticks: TickDelta(0),
+        max_duration_ticks: None,
+        quota_pool: None,
+        quota_lease_ticks: TickDelta(0),
+        delivery: ActionDeliveryPolicy::Continuous,
+    };
+    struct Stub;
+    impl WorldView for Stub {
+        fn read_input(
+            &self,
+            _: AgentId,
+            _: TargetKey,
+            _: InputKey,
+        ) -> Result<NormalizedScore, KrisixError> {
+            Ok(NormalizedScore::ONE)
+        }
+    }
+    assert_eq!(
+        score_action_targets(
+            &brain,
+            &bad_action,
+            AgentId(1),
+            &[TargetKey::None],
+            None,
+            &Stub,
+            SimdMode::Scalar4,
+            ScoringMode::Pruned,
+            None,
+        ),
+        Err(KrisixError::InvalidBrain)
+    );
+}

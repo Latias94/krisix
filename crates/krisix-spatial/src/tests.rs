@@ -1313,3 +1313,132 @@ fn grid_rejects_impossible_portal_progress_even_with_matching_digests() {
     }
     field.recycle(&mut base);
 }
+
+#[test]
+fn eqs_multi_source_and_odd_budget_fairness_avoid_starvation() {
+    struct TaggedSource {
+        id: u64,
+        targets: [TargetKey; 12],
+    }
+    impl CandidateSource for TaggedSource {
+        fn candidates(&self) -> (SourceStamp, &[TargetKey]) {
+            (
+                SourceStamp {
+                    source_id: FieldSourceId(self.id),
+                    revision: FieldRevision(1),
+                },
+                &self.targets,
+            )
+        }
+    }
+    use krisix::identity::SlotId;
+    let targets = core::array::from_fn(|i| TargetKey::Slot(SlotId(i as u32 + 1)));
+    let src_a = TaggedSource { id: 10, targets };
+    let src_b = TaggedSource { id: 20, targets };
+
+    // Case 1: Two sources sharing one pool with budget=1 per source per tick must NOT starve Q2.
+    let mut pool = EqsPool::new_owned(4, 2).unwrap();
+    let req = |agent| EqsRequest {
+        agent: AgentId(agent),
+        top_k: 2,
+        restart_policy: EqsRestartPolicy::FailOnChange,
+        timeout: TickDelta(20),
+    };
+    let q1 = pool.submit(req(1), src_a.candidates().0, Tick(0)).unwrap();
+    let q2 = pool.submit(req(2), src_a.candidates().0, Tick(0)).unwrap();
+    let q3 = pool.submit(req(3), src_b.candidates().0, Tick(0)).unwrap();
+    for t in 0..6 {
+        pool.step_queries(Tick(t), 1, &src_a, |_, _| Some(UtilityValue::ONE), &mut [])
+            .unwrap();
+        pool.step_queries(Tick(t), 1, &src_b, |_, _| Some(UtilityValue::ONE), &mut [])
+            .unwrap();
+    }
+    assert_eq!(pool.query_state(q1).unwrap().cursor, 3);
+    assert_eq!(pool.query_state(q2).unwrap().cursor, 3);
+    assert_eq!(pool.query_state(q3).unwrap().cursor, 6);
+
+    // Case 2: Odd budget=3 across 2 long-running queries stays 1:1 balanced across ticks.
+    let mut odd_pool = EqsPool::new_owned(2, 2).unwrap();
+    let qa = odd_pool
+        .submit(req(10), src_a.candidates().0, Tick(0))
+        .unwrap();
+    let qb = odd_pool
+        .submit(req(11), src_a.candidates().0, Tick(0))
+        .unwrap();
+    for t in 0..4 {
+        odd_pool
+            .step_queries(Tick(t), 3, &src_a, |_, _| Some(UtilityValue::ONE), &mut [])
+            .unwrap();
+    }
+    assert_eq!(odd_pool.query_state(qa).unwrap().cursor, 6);
+    assert_eq!(odd_pool.query_state(qb).unwrap().cursor, 6);
+}
+
+#[test]
+fn eqs_and_graph_restore_reject_inconsistent_counts_and_partial_accumulators() {
+    use krisix::identity::SlotId;
+    // 1. EQS rejects `top_k_len > cursor`.
+    let mut pool = EqsPool::new_owned(2, 2).unwrap();
+    let _ = submit(&mut pool, 1);
+    let mut esnap = pool.alloc_snapshot();
+    pool.capture(&mut esnap).unwrap();
+    esnap.slots[0].cursor = 0;
+    esnap.slots[0].top_k_len = 1;
+    esnap.results[0] = EqsResult {
+        target: TargetKey::Slot(SlotId(1)),
+        score: UtilityValue::ONE,
+    };
+    assert_eq!(
+        pool.prepare_restore(&esnap).unwrap_err(),
+        SpatialError::InvalidField
+    );
+
+    // 2. Graph rejects oversized snapshot buffer AND tampered partial CSR accumulators.
+    let cfg = GraphConfig {
+        layers: 1,
+        update_policy: UpdatePolicy::EveryTick,
+        diffusion: 0.5,
+        decay: 0.1,
+    };
+    let nodes = [
+        TargetKey::Slot(SlotId(1)),
+        TargetKey::Slot(SlotId(2)),
+        TargetKey::Slot(SlotId(3)),
+    ];
+    let row_offsets = [0u32, 2, 3, 4];
+    let col_indices = [1u32, 2, 0, 0];
+    let weights = [NormalizedScore::ONE; 4];
+    let mut graph =
+        TacticalGraphField::new_owned(cfg, &nodes, &row_offsets, &col_indices, &weights).unwrap();
+    graph
+        .set_node_value(0, 1, UtilityValue::try_new(4.0).unwrap())
+        .unwrap();
+    assert_eq!(graph.step_slice(Tick(0), 1).unwrap(), 1);
+    let mut gsnap = graph.alloc_snapshot();
+    graph.capture(&mut gsnap).unwrap();
+    // Tamper partial accumulator (`slice_w_sum = 0.0` while `slice_val_sum = 4.0`).
+    gsnap.slice_w_sum = 0.0;
+    assert_eq!(
+        graph.prepare_restore(&gsnap).unwrap_err(),
+        SpatialError::InvalidField
+    );
+
+    // Oversized snapshot slot must be rejected even with matching topology hash.
+    let big_nodes = [
+        TargetKey::Slot(SlotId(1)),
+        TargetKey::Slot(SlotId(2)),
+        TargetKey::Slot(SlotId(3)),
+        TargetKey::Slot(SlotId(4)),
+    ];
+    let big_ro = [0u32, 1, 2, 3, 4];
+    let big_ci = [1u32, 0, 3, 2];
+    let big_graph =
+        TacticalGraphField::new_owned(cfg, &big_nodes, &big_ro, &big_ci, &weights).unwrap();
+    let mut big_snap = big_graph.alloc_snapshot();
+    big_graph.capture(&mut big_snap).unwrap();
+    big_snap.topology_hash = gsnap.topology_hash;
+    assert_eq!(
+        graph.prepare_restore(&big_snap).unwrap_err(),
+        SpatialError::InvalidField
+    );
+}

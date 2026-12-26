@@ -935,6 +935,7 @@ impl<'b, 's> Kernel<'b, 's> {
             }
             self.stage_scope_entry(dense, stamp, tr.to, Some(tr_idx))?;
             if !matches!(tr.trigger, TransitionTrigger::Always) {
+                always_hops = 0;
                 event_code = None;
                 filter = TransitionFilter::AlwaysOnly;
             }

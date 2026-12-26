@@ -825,9 +825,9 @@ impl<'s> TacticalGraphField<'s> {
         let total_nodes = usize::from(self.config.layers) * self.node_count;
         if !slot.valid
             || slot.topology_hash != self.topology_hash
-            || slot.front_values.len() < self.front_values.len()
-            || slot.back_values.len() < self.back_values.len()
-            || slot.open_nodes.len() < self.node_count
+            || slot.front_values.len() != self.front_values.len()
+            || slot.back_values.len() != self.back_values.len()
+            || slot.open_nodes.len() != self.node_count
             || (slot.slice_in_progress && slot.has_staged_commit)
             || (!slot.has_staged_commit && slot.staged_completed_tick != u64::MAX)
         {
@@ -848,12 +848,41 @@ impl<'s> TacticalGraphField<'s> {
             if slot.slice_cursor >= total_nodes {
                 return Err(SpatialError::InvalidField);
             }
+            let layer = slot.slice_cursor / self.node_count;
             let u = slot.slice_cursor % self.node_count;
+            let start = self.row_offsets[u] as usize;
             let deg = (self.row_offsets[u + 1] - self.row_offsets[u]) as usize;
-            if slot.slice_edge_cursor != 0
-                && (slot.open_nodes[u] == 0 || slot.slice_edge_cursor >= deg)
-            {
-                return Err(SpatialError::InvalidField);
+            if slot.slice_edge_cursor != 0 {
+                if slot.open_nodes[u] == 0 || slot.slice_edge_cursor >= deg {
+                    return Err(SpatialError::InvalidField);
+                }
+                // Recompute the exact partial CSR-edge accumulators over `0..slice_edge_cursor`
+                // so a tampered mid-row checkpoint with matching digest cannot poison diffusion.
+                let base = layer * self.node_count;
+                let c = slot.front_values[base + u];
+                let mut exp_w = 0.0_f64;
+                let mut exp_val = 0.0_f64;
+                let mut exp_diff = false;
+                for k in 0..slot.slice_edge_cursor {
+                    let e = start + k;
+                    let nb = self.col_indices[e] as usize;
+                    let w = f64::from(self.edge_weights[e].get());
+                    let eff_nb = if slot.open_nodes[nb] != 0 {
+                        let nb_val = slot.front_values[base + nb];
+                        exp_diff |= nb_val.to_bits() != c.to_bits();
+                        nb_val
+                    } else {
+                        c
+                    };
+                    exp_w += w;
+                    exp_val += f64::from(eff_nb) * w;
+                }
+                if slot.slice_w_sum.to_bits() != exp_w.to_bits()
+                    || slot.slice_val_sum.to_bits() != exp_val.to_bits()
+                    || slot.slice_any_diff != exp_diff
+                {
+                    return Err(SpatialError::InvalidField);
+                }
             }
         } else if slot.slice_cursor != 0 || slot.slice_edge_cursor != 0 {
             return Err(SpatialError::InvalidField);

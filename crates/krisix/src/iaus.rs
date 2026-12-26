@@ -251,6 +251,9 @@ fn eval_curve_simd<S: Simd>(
             lerp_endpoints_simd(s, y0, y1, acc)
         }
         ResponseCurve::RationalSigmoid { k, y0, y1 } => {
+            if k == 0.0 {
+                return Ok(lerp_endpoints_simd(s, y0, y1, t));
+            }
             let zero = s.splat_f32(0.0);
             let one = s.splat_f32(1.0);
             let two = s.splat_f32(2.0);
@@ -525,7 +528,12 @@ fn score_action_targets_simd<const PRUNED: bool, S: Simd, W: WorldView + ?Sized>
     };
     let ub_inc_max = if PRUNED {
         if action_inc_target.is_some() {
-            apply_weight_and_hysteresis(1.0, action, true)
+            let inc_ub = apply_weight_and_hysteresis(1.0, action, true);
+            if inc_ub > ub_non_inc_max {
+                inc_ub
+            } else {
+                ub_non_inc_max
+            }
         } else {
             ub_non_inc_max
         }
@@ -707,6 +715,12 @@ fn score_action_targets_simd<const PRUNED: bool, S: Simd, W: WorldView + ?Sized>
                                 );
                             }
                         } else {
+                            // Unprobed pruned lanes were never verified against a RejectCandidate
+                            // probe; drop them from `probe_alive_mask` so subsequent TargetPaired
+                            // reads stay identical across 4-lane and 8-lane SIMD widths.
+                            if matches!(on_unavailable, UnavailableProbePolicy::RejectCandidate) {
+                                probe_alive_mask &= viable_mask;
+                            }
                             let mut m = viable_mask;
                             while m != 0 {
                                 let lane = m.trailing_zeros() as usize;
@@ -888,6 +902,9 @@ pub fn score_action_targets<W: WorldView + ?Sized>(
     scoring_mode: ScoringMode,
     best: Option<ScoredCandidate>,
 ) -> Result<Option<ScoredCandidate>, KrisixError> {
+    if action.hysteresis_multiplier.get() < 1.0 {
+        return Err(KrisixError::InvalidBrain);
+    }
     if targets.is_empty() {
         return Ok(best);
     }

@@ -43,6 +43,12 @@ fn grid_matches_independent_scalar_reference_and_digest_across_slicing() {
             to: cell(0, 2, 1, 1, 1),
             weight: NormalizedScore::try_new(0.8).unwrap(),
         },
+        // Shared destination with opposing/mixed flux from two distinct sources.
+        FloorPortal {
+            from: cell(-1, 2, 0, 2, 2),
+            to: cell(0, 2, 1, 1, 1),
+            weight: NormalizedScore::try_new(0.6).unwrap(),
+        },
         FloorPortal {
             from: cell(1, 3, 1, 2, 2),
             to: cell(-1, 2, 0, 0, 0),

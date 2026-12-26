@@ -424,10 +424,8 @@ pub fn ref_eval_consideration(x: f32, cons: &RefConsideration) -> f32 {
             }
         }
         RefCurve::RationalSigmoid { k, y0, y1 } => {
-            let s = if t == 0.0 {
-                0.0
-            } else if t == 1.0 {
-                1.0
+            let s = if *k == 0.0 || t == 0.0 || t == 1.0 {
+                t
             } else {
                 let u = (2.0 * t) - 1.0;
                 let g = ((1.0 + *k) * u) / (1.0 + (*k * u.abs()));
@@ -1222,21 +1220,28 @@ impl RefKernel {
             mandatory_agents.insert(aid);
             let mut ev_code = Some(code);
             let mut conditional_taken = false;
-            for _ in 0..next.brain.scopes.len().min(16) {
+            let mut always_hops = 0usize;
+            loop {
                 let a_snap = next.agents[&aid].clone();
                 let Some(tr) = next.select_transition(&a_snap, None, ev_code, world, 1)? else {
                     break;
                 };
                 let is_always = matches!(tr.trigger, RefTrigger::Always);
-                if !is_always && conditional_taken {
-                    break;
+                if is_always {
+                    if always_hops >= 16 {
+                        return Err("CapacityExceeded");
+                    }
+                    always_hops += 1;
+                } else {
+                    if conditional_taken {
+                        break;
+                    }
+                    always_hops = 0;
+                    ev_code = None;
+                    conditional_taken = true;
                 }
                 enter_scope(&mut next, &mut exited_channels, aid, tr.to);
                 apply_writes(&mut next, aid, &tr.writes);
-                ev_code = None;
-                if !is_always {
-                    conditional_taken = true;
-                }
             }
         }
 
@@ -1788,11 +1793,14 @@ impl RefKernel {
                     }
                 }
             }
-            // Update waiting ages per pool: accepted resets to 0, denied increments once per pool.
+            // Update waiting ages per pool: non-renewal grants reset to 0, denials increment
+            // once per pool, and mixed grant+denial preserves the previous waiting age.
             let mut granted_pools: BTreeSet<u16> = BTreeSet::new();
             let mut denied_pools: BTreeSet<u16> = BTreeSet::new();
             for w in &winners[wi..end] {
-                if let Some(pid) = w.prop.quota_pool {
+                if let Some(pid) = w.prop.quota_pool
+                    && !w.is_renewal
+                {
                     if w.accepted {
                         granted_pools.insert(pid);
                     } else {
@@ -1809,7 +1817,9 @@ impl RefKernel {
                     }
                 }
                 for pid in &granted_pools {
-                    a.waiting_ages[usize::from(*pid)] = 0;
+                    if !denied_pools.contains(pid) {
+                        a.waiting_ages[usize::from(*pid)] = 0;
+                    }
                 }
             }
             for w in &winners[wi..end] {

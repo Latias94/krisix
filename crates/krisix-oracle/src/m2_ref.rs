@@ -325,6 +325,8 @@ impl RefGrid {
                     }
                 }
             }
+            let mut portal_flux: std::collections::BTreeMap<usize, f64> =
+                std::collections::BTreeMap::new();
             for p in &self.portals {
                 let (Some((ff, fy, fx)), Some((tf, ty, tx))) =
                     (self.cell_to_local(p.from), self.cell_to_local(p.to))
@@ -338,7 +340,10 @@ impl RefGrid {
                 let dst_v = self.values[self.val_idx(l, tf, ty, tx)];
                 let delta = ((src_v - dst_v) * (p.weight * diff)) * 0.25_f32;
                 let dst_i = self.val_idx(l, tf, ty, tx);
-                next[dst_i] = ref_canon_nonneg(next[dst_i] + (delta * retain));
+                *portal_flux.entry(dst_i).or_insert(0.0_f64) += f64::from(delta * retain);
+            }
+            for (dst_i, net) in portal_flux {
+                next[dst_i] = ref_canon_nonneg((f64::from(next[dst_i]) + net) as f32);
             }
         }
         self.values = next;

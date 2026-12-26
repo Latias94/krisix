@@ -164,7 +164,12 @@ impl<'a, 'sym> Walk<'a, '_, 'sym> {
         self.field("resources", Reader::u32)?;
         self.field("utility", float)?;
         self.field("is_incumbent", Reader::bool)?;
-        self.field("quota_pool", |r| optional(r, Reader::u16))?;
+        let symbols = self.symbols;
+        let pools = self.read(|r| optional(r, |r| Ok(PoolId(r.u16()?))))?;
+        self.compare("quota_pool", pools, |out, side, v| match v {
+            None => out.write_str("None"),
+            Some(p) => named(out, p, symbols[side].and_then(|s| s.pool_name(p))),
+        });
         self.field("quota_lease_ticks", Reader::u32)?;
         Ok(())
     }

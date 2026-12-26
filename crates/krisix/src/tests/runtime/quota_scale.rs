@@ -277,12 +277,15 @@ fn saturated_retries_match_naive_rounds_through_a_fallback_release() {
         assert_eq!(fast.quotas_renewed, reference.quotas_renewed);
         assert!(fast.prepare_gen - reference.prepare_gen <= 2);
         let report = k.publish_commit(fast, &[], &mut NoopTrace, None);
-        let granted = u32::from(release_after < 8);
-        assert_eq!(report.quotas_granted, granted);
-        assert_eq!(
-            report.quotas_denied,
-            512 + release_after - granted * (8 - release_after)
-        );
+        // Even at `release_after == 8`, agents 1..=64 keep their last Provisional request
+        // because they have no blocked fallback left, so Agent 1 still wins the freed Pool 0.
+        assert_eq!(report.quotas_granted, 1);
+        let expected_denied = if release_after < 8 {
+            512 + release_after - (8 - release_after)
+        } else {
+            512 + 8 + 63
+        };
+        assert_eq!(report.quotas_denied, expected_denied);
         assert_eq!(
             k.active_execution(AgentId(65), ChannelId(0))
                 .unwrap()
@@ -293,9 +296,117 @@ fn saturated_retries_match_naive_rounds_through_a_fallback_release() {
             k.active_leases()
                 .find(|l| l.key.pool == POOL)
                 .map(|l| l.owner.agent),
-            (granted == 1).then_some(AGENT)
+            Some(AGENT)
         );
         assert_eq!(k.agent_waiting_age(AgentId(2), POOL), Some(1));
+    }
+}
+
+#[test]
+fn single_request_agent_beats_duplicate_lower_priority_after_cross_pool_release() {
+    let _guard = DeterministicFpGuard::enter();
+    let pools = [
+        QuotaPoolDef {
+            id: PoolId(0),
+            capacity: 1,
+            keyed_by_target_slot: false,
+        },
+        QuotaPoolDef {
+            id: PoolId(1),
+            capacity: 1,
+            keyed_by_target_slot: false,
+        },
+    ];
+    let actions = [
+        // 0: high-prio Pool 0
+        action(0, 0, 20, 0, Some(PoolId(0))),
+        // 1: low-prio Pool 0
+        action(1, 0, 10, 0, Some(PoolId(0))),
+        // 2: high-prio Pool 1
+        action(2, 0, 20, 0, Some(PoolId(1))),
+        // 3: low-prio non-quota fallback
+        action(3, 0, 5, 0, None),
+    ];
+    let scopes = [ScopeDef {
+        actions: IndexRange::new(0, 4),
+        ..ROOT[0]
+    }];
+    let brain = CompiledBrain::bind(BrainSpec {
+        actions: &actions,
+        quota_pools: &pools,
+        scope_actions: &IDS[..4],
+        ..spec(&scopes, &[])
+    })
+    .unwrap();
+
+    for include_d in [true, false] {
+        let config = KernelConfig {
+            max_external_proposals: 16,
+            ..KernelConfig::for_brain(&brain, 4, 2)
+        };
+        let mut k = Kernel::new_owned(&brain, config).unwrap();
+        for id in 1..=4 {
+            k.spawn_agent(AgentId(id), PhaseSlot(0)).unwrap();
+        }
+        // Tick 0: Agent 1 holds Pool 0, Agent 2 holds Pool 1.
+        k.push_external_proposal(ActionProposal {
+            agent: AgentId(1),
+            ..proposal(actions[0])
+        })
+        .unwrap();
+        k.push_external_proposal(ActionProposal {
+            agent: AgentId(2),
+            ..proposal(actions[2])
+        })
+        .unwrap();
+        tick(&mut k, 0, 0, &EMPTY);
+
+        // Tick 1: Agent 1 requests Pool 1 + fallback (releasing Pool 0);
+        // Agent 3 submits ONE high-prio Pool 0 request;
+        // Agent 4 optionally submits TWO low-prio Pool 0 requests.
+        k.push_external_proposal(ActionProposal {
+            agent: AgentId(1),
+            ..proposal(actions[2])
+        })
+        .unwrap();
+        k.push_external_proposal(ActionProposal {
+            agent: AgentId(1),
+            ..proposal(actions[3])
+        })
+        .unwrap();
+        k.push_external_proposal(ActionProposal {
+            agent: AgentId(3),
+            ..proposal(actions[0])
+        })
+        .unwrap();
+        if include_d {
+            for u in [2.0_f32, 1.0_f32] {
+                k.push_external_proposal(ActionProposal {
+                    agent: AgentId(4),
+                    utility: UtilityValue::try_new(u).unwrap(),
+                    ..proposal(actions[1])
+                })
+                .unwrap();
+            }
+        }
+        let mut digests = StageDigestBuffer::new(&mut []);
+        let plan = k
+            .plan_tick(&EMPTY, Tick(1), 0, &mut NoopTrace, Some(&mut digests))
+            .unwrap();
+        let naive = k.prepare_commit_naive(&plan, &[]).unwrap();
+        let fast = k.prepare_commit(&plan, &[]).unwrap();
+        assert_eq!(fast.stage4_digest, naive.stage4_digest);
+        assert_eq!(fast.quotas_granted, naive.quotas_granted);
+        assert_eq!(fast.quotas_denied, naive.quotas_denied);
+        let report = k.publish_commit(fast, &[], &mut NoopTrace, None);
+        assert_eq!(report.quotas_granted, 1);
+        assert_eq!(
+            k.active_leases()
+                .find(|l| l.key.pool == PoolId(0))
+                .map(|l| l.owner.agent),
+            Some(AgentId(3)),
+            "high-prio single-request Agent 3 must win released Pool 0 (include_d={include_d})"
+        );
     }
 }
 

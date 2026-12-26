@@ -801,10 +801,13 @@ fn validate_spec(spec: &BrainSpec<'_>) -> Result<(), KrisixError> {
                 if channel.0 >= spec.num_channels {
                     return Err(KrisixError::InvalidBrain);
                 }
-                if let Some(a) = action
-                    && usize::from(a.0) >= spec.actions.len()
-                {
-                    return Err(KrisixError::InvalidBrain);
+                if let Some(a) = action {
+                    let Some(act_def) = spec.actions.get(usize::from(a.0)) else {
+                        return Err(KrisixError::InvalidBrain);
+                    };
+                    if act_def.channel != channel {
+                        return Err(KrisixError::InvalidBrain);
+                    }
                 }
             }
             TransitionTrigger::OnSlotEquals {
@@ -830,21 +833,19 @@ fn validate_spec(spec: &BrainSpec<'_>) -> Result<(), KrisixError> {
         }
     }
 
+    // Validate shared scope_actions table once in `O(A)` before per-scope range checks.
+    for &aid in spec.scope_actions {
+        if usize::from(aid.0) >= spec.actions.len() {
+            return Err(KrisixError::InvalidBrain);
+        }
+    }
+
     // Validate scopes, parent hierarchy acyclicity, and depth consistency.
     for (idx, scope) in spec.scopes.iter().enumerate() {
         if usize::from(scope.id.0) != idx {
             return Err(KrisixError::InvalidBrain);
         }
         scope.actions.check_bounds(spec.scope_actions.len())?;
-        let action_ids = scope
-            .actions
-            .slice(spec.scope_actions)
-            .ok_or(KrisixError::InvalidBrain)?;
-        for &aid in action_ids {
-            if usize::from(aid.0) >= spec.actions.len() {
-                return Err(KrisixError::InvalidBrain);
-            }
-        }
         scope.transitions.check_bounds(spec.transitions.len())?;
         let trs = scope
             .transitions

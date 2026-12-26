@@ -996,3 +996,106 @@ fn shared_arc_planner_is_static_and_bit_exact_with_borrowed() {
     shared.capture(&mut snap).unwrap();
     assert_eq!(snap.canonical_digest(), owned.canonical_digest());
 }
+
+#[test]
+fn restore_rejects_mismatched_undo_key_and_oob_active_or_staged_mtr() {
+    let d = CompiledDomain::bind(DomainSpec {
+        facts: &[
+            FactDef {
+                kind: FactKind::Bool,
+                default: FactValue::Bool(false),
+            },
+            FactDef {
+                kind: FactKind::Bool,
+                default: FactValue::Bool(false),
+            },
+        ],
+        tasks: &[
+            TaskDef::Compound {
+                method_start: 0,
+                method_len: 1,
+            },
+            TaskDef::Primitive {
+                action: ActionId(0),
+                default_target: TargetKey::None,
+                target_fact: None,
+                precond_start: 0,
+                precond_len: 0,
+                exec_cond_start: 0,
+                exec_cond_len: 0,
+                effect_start: 0,
+                effect_len: 1,
+            },
+            TaskDef::Primitive {
+                action: ActionId(1),
+                default_target: TargetKey::None,
+                target_fact: None,
+                precond_start: 0,
+                precond_len: 0,
+                exec_cond_start: 0,
+                exec_cond_len: 0,
+                effect_start: 0,
+                effect_len: 0,
+            },
+        ],
+        methods: &[MethodDef {
+            method_index: 0,
+            precond_start: 0,
+            precond_len: 0,
+            subtask_start: 0,
+            subtask_len: 2,
+        }],
+        subtasks: &[TaskId(1), TaskId(2)],
+        conditions: &[],
+        effects: &[FactEffect {
+            key: FactKey(0),
+            op: FactEffectOp::Set(FactValue::Bool(true)),
+            effect_type: EffectType::PlanAndExecute,
+        }],
+    })
+    .unwrap();
+
+    // 1. Mid-search snapshot with tampered `undo_stack[0].key` (FactKey(1) instead of FactKey(0)).
+    let mut p = HtnPlanner::new_owned(
+        &d,
+        PlannerLimits {
+            max_facts: 2,
+            ..LIMITS
+        },
+        AgentId(1),
+    )
+    .unwrap();
+    p.begin_plan(TaskId(0), Tick(0), TickDelta(10), false)
+        .unwrap();
+    // Step 1 expands Compound(0); Step 2 executes Primitive(1) logging UndoEntry for FactKey(0).
+    assert_eq!(p.step_plan(Tick(0), 2).0, PlanOutcome::BudgetExhausted);
+    let mut mid_snap = p.alloc_snapshot();
+    p.capture(&mut mid_snap).unwrap();
+    assert_eq!(mid_snap.undo_len, 1);
+    mid_snap.undo_stack[0].key = FactKey(1);
+    assert_eq!(
+        p.prepare_restore(&mid_snap).unwrap_err(),
+        HtnError::InvalidFact
+    );
+
+    // 2. Staged/active snapshot with out-of-range MTR method index (`u16::MAX`).
+    assert_eq!(p.step_plan(Tick(0), 4).0, PlanOutcome::Ready);
+    let mut staged_snap = p.alloc_snapshot();
+    p.capture(&mut staged_snap).unwrap();
+    assert!(staged_snap.staged_mtr_len > 0);
+    staged_snap.staged_mtr[0] = u16::MAX;
+    assert_eq!(
+        p.prepare_restore(&staged_snap).unwrap_err(),
+        HtnError::InvalidDomain
+    );
+
+    p.commit(Tick(1), StepCommitOutcome::None).unwrap();
+    let mut active_snap = p.alloc_snapshot();
+    p.capture(&mut active_snap).unwrap();
+    assert!(active_snap.active_mtr_len > 0);
+    active_snap.active_mtr[0] = u16::MAX;
+    assert_eq!(
+        p.prepare_restore(&active_snap).unwrap_err(),
+        HtnError::InvalidDomain
+    );
+}

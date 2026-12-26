@@ -65,16 +65,20 @@ fn build_meta_brain() -> BuiltBrain {
 }
 
 #[test]
-fn canonical_hash_is_independent_of_field_split_boundaries() {
+fn canonical_hash_distinguishes_field_split_boundaries() {
     use krisix::snapshot::CanonicalHasher;
     let mut left = CanonicalHasher::new(b"meta");
     left.update(b"alpha");
     left.update(b"beta");
 
-    let mut right = CanonicalHasher::new(b"meta");
-    right.update(b"alpha");
-    right.update(b"beta");
-    assert_eq!(left.finalize(), right.finalize());
+    let mut shifted = CanonicalHasher::new(b"meta");
+    shifted.update(b"al");
+    shifted.update(b"phabeta");
+    assert_ne!(left.finalize(), shifted.finalize());
+
+    let mut joined = CanonicalHasher::new(b"meta");
+    joined.update(b"alphabeta");
+    assert_ne!(left.finalize(), joined.finalize());
 
     let mut swapped = CanonicalHasher::new(b"meta");
     swapped.update(b"beta");

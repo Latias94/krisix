@@ -211,6 +211,7 @@ impl EqsQuerySlot {
             || self.top_k_cap == 0
             || usize::from(self.top_k_cap) > max_top_k
             || self.top_k_len > self.top_k_cap
+            || usize::from(self.top_k_len) > self.cursor
         {
             return Err(SpatialError::InvalidField);
         }
@@ -722,7 +723,6 @@ impl<'s> EqsPool<'s> {
         // Rotate only optional scoring. Deadline wakes remain ordered by ID.
         let initial_budget = candidate_budget;
         if eligible_count > 0 && candidate_budget > 0 {
-            let fair_share = (candidate_budget / eligible_count).max(1);
             let mut remaining = eligible_count;
             for round in 0..2 {
                 if candidate_budget == 0 || remaining == 0 {
@@ -731,8 +731,47 @@ impl<'s> EqsPool<'s> {
                 let start = self.active_order[..self.active_len].partition_point(|&idx| {
                     self.slots[idx as usize].id.0 <= self.round_robin_after_id
                 });
-                // The first round makes progress even when the budget cannot cover
-                // every query. Redistribute unused shares among surviving queries.
+                if candidate_budget < remaining {
+                    // Scarce budget (or odd remainder in round 1): grant 1 candidate at a time
+                    // to the least-progressed eligible query on this source (breaking ties by
+                    // rotating ID after `round_robin_after_id`). This prevents starvation when
+                    // multiple candidate sources share one pool and balances odd budgets 1:1.
+                    while candidate_budget > 0 && remaining > 0 {
+                        let rr_start =
+                            self.active_order[..self.active_len].partition_point(|&idx| {
+                                self.slots[idx as usize].id.0 <= self.round_robin_after_id
+                            });
+                        let mut best: Option<(usize, usize)> = None;
+                        for pos in (rr_start..self.active_len).chain(0..rr_start) {
+                            let idx = self.active_order[pos] as usize;
+                            let s = &self.slots[idx];
+                            if s.source_id != source_stamp.source_id
+                                || s.status != EqsStatus::InProgress
+                            {
+                                continue;
+                            }
+                            if best.is_none_or(|(_, best_cur)| s.cursor < best_cur) {
+                                best = Some((idx, s.cursor));
+                            }
+                        }
+                        let Some((idx, _)) = best else {
+                            break;
+                        };
+                        self.round_robin_after_id = self.slots[idx].id.0;
+                        let scored =
+                            self.advance_slot(idx, now, 1, candidates, &mut score_candidate);
+                        candidate_budget -= scored;
+                        if self.slots[idx].status != EqsStatus::InProgress {
+                            remaining -= 1;
+                        }
+                        if scored == 0 {
+                            break;
+                        }
+                    }
+                    break;
+                }
+                let share = (candidate_budget / remaining).max(1);
+                // Every surviving query on this source receives a fair share in rotating order.
                 for pos in (start..self.active_len).chain(0..start) {
                     if candidate_budget == 0 {
                         break;
@@ -743,15 +782,13 @@ impl<'s> EqsPool<'s> {
                     {
                         continue;
                     }
-                    let share = if round == 0 {
-                        self.round_robin_after_id = self.slots[idx].id.0;
-                        fair_share
-                    } else {
-                        (candidate_budget / remaining).max(1)
-                    };
                     let grant = candidate_budget.min(share);
-                    candidate_budget -=
+                    let scored =
                         self.advance_slot(idx, now, grant, candidates, &mut score_candidate);
+                    if scored > 0 || round == 0 {
+                        self.round_robin_after_id = self.slots[idx].id.0;
+                    }
+                    candidate_budget -= scored;
                     if round == 1 || self.slots[idx].status != EqsStatus::InProgress {
                         remaining -= 1;
                     }

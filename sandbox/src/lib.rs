@@ -742,6 +742,7 @@ impl SquadSession {
     fn capture_ring_slot(&mut self) -> SessionResult<()> {
         let slot = &mut self.ring[self.tick as usize % ROLLBACK_RING_SLOTS];
         if slot.tick.is_some() {
+            slot.tick = None;
             self.grid.try_recycle(&mut slot.grid)?;
         }
         self.kernel.capture(&mut slot.core)?;

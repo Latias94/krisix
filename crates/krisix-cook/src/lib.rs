@@ -12,7 +12,7 @@
 //! - `htn_builder` (under `alloc` + `htn`): Fluent `HtnDomainBuilder` and `PrimitiveDraft`.
 //! - [`cook_brain`], [`cook_bundle`], [`decode_bundle`]: Cross-asset validation and single-pass
 //!   `KRISIXBN v1` bundle encoding/decoding.
-//! - [`diff`] (under `alloc`): Structural `KRISIXCP v1` / `KRISIXDL v1` checkpoint diffing
+//! - [`diff`] (under `alloc`): Structural `KRISIXCP v1` checkpoint diffing
 //!   (`diff_checkpoints`, `CheckpointDiff`, `SectionDiff`, `FieldDiff`).
 //! - [`symbols`]: Optional `DEBUG_SYMBOLS` section extraction and trace/intent hydration.
 //! - `serde` feature: Enables `serde::Serialize` / `serde::Deserialize` on `CookedBrain` and
@@ -632,13 +632,12 @@ pub fn decode_bundle(
     };
 
     let symbols = match view.section_entry(SectionKind::DEBUG_SYMBOLS) {
-        Some((e, payload)) => {
-            if e.schema_version != symbols::DEBUG_SYMBOLS_SCHEMA_VERSION {
-                return Err(CookError::Wire(WireError::UnsupportedVersion));
-            }
+        Some((e, payload)) if e.schema_version == symbols::DEBUG_SYMBOLS_SCHEMA_VERSION => {
             Some(symbols::DebugSymbolTable::decode_payload(payload)?)
         }
-        None => None,
+        // `DEBUG_SYMBOLS` is OPTIONAL metadata: skip unknown future schema versions during
+        // bundle decoding (explicit `extract_debug_symbols` remains strict).
+        Some(_) | None => None,
     };
 
     Ok(DecodedBundle {
@@ -804,5 +803,36 @@ mod target_fact_tests {
             let bundle = cook_bundle(&built, BundleExtras::new().with_htn_domain(&domain)).unwrap();
             decode_bundle(&bundle.0, &WireLimits::default(), DecodeOptions::new()).unwrap();
         }
+    }
+
+    #[test]
+    fn decode_bundle_skips_unknown_optional_debug_symbols_version() {
+        let _fp = DeterministicFpGuard::enter();
+        let (built, _) = assets(TargetKey::None, None);
+        let core_len = brain_payload_len(&built.brain).unwrap();
+        let dummy_sym = [0u8; 4];
+        let mut buf =
+            vec![0u8; SectionWriter::envelope_len(2, core_len + dummy_sym.len()).unwrap()];
+        let mut w = SectionWriter::new(&mut buf, KRISIXBN_MAGIC, 2).unwrap();
+        w.push_with(SectionKind::CORE, 1, SectionFlags::REQUIRED, |out| {
+            encode_brain_payload(&built.brain, out)
+        })
+        .unwrap();
+        w.push(
+            SectionKind::DEBUG_SYMBOLS,
+            2,
+            SectionFlags::OPTIONAL,
+            &dummy_sym,
+        )
+        .unwrap();
+        let bytes = w.finish().unwrap();
+
+        let decoded = decode_bundle(bytes, &WireLimits::default(), DecodeOptions::new()).unwrap();
+        assert!(decoded.symbols.is_none());
+        assert_eq!(decoded.brain.hash(), built.brain.hash());
+        assert_eq!(
+            extract_debug_symbols(bytes, &WireLimits::default()).unwrap_err(),
+            CookError::Wire(WireError::UnsupportedVersion)
+        );
     }
 }

@@ -181,7 +181,7 @@ impl SnapshotRequirements {
         let pe = brain.persistent_slots().len();
         let ac = brain.actions().len();
         let qp = brain.quota_pools().len();
-        Ok(Self {
+        let req = Self {
             max_agents,
             channel_slots: max_agents
                 .checked_mul(ch)
@@ -204,7 +204,29 @@ impl SnapshotRequirements {
             max_extension_mandatory: mandatory.max_extension_mandatory as usize,
             max_external_proposals,
             max_committed_events,
-        })
+        };
+        req.check_layouts()?;
+        Ok(req)
+    }
+
+    fn check_layouts(&self) -> Result<(), KrisixError> {
+        fn array<T>(len: usize) -> Result<(), KrisixError> {
+            core::alloc::Layout::array::<T>(len)
+                .map(|_| ())
+                .map_err(|_| KrisixError::CapacityExceeded)
+        }
+        array::<AgentHeader>(self.max_agents)?;
+        array::<Option<ActiveExecution>>(self.channel_slots)?;
+        array::<SlotValue>(self.transient_slots.max(self.persistent_slots))?;
+        array::<Tick>(self.cooldown_slots)?;
+        array::<u32>(self.waiting_age_slots)?;
+        array::<LeaseRecord>(self.max_leases)?;
+        array::<ActionFeedback>(self.max_feedback)?;
+        array::<AgentEvent>(self.max_events_and_invalidations)?;
+        array::<AgentInvalidation>(self.max_events_and_invalidations)?;
+        array::<ExtensionMandatoryItem>(self.max_extension_mandatory)?;
+        array::<ActionProposal>(self.max_external_proposals)?;
+        array::<IntentEvent>(self.max_committed_events)
     }
 }
 
@@ -380,6 +402,11 @@ impl<'s> KrisixSnapshot<'s> {
     /// Mark this snapshot slot empty and ready for reuse.
     pub fn mark_recycled(&mut self) {
         self.valid = false;
+        self.num_channels = 0;
+        self.transient_stride = 0;
+        self.persistent_stride = 0;
+        self.cooldown_stride = 0;
+        self.waiting_age_stride = 0;
         self.agent_count = 0;
         self.lease_count = 0;
         self.pending_feedback_len = 0;

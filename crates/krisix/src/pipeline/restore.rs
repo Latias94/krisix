@@ -2,7 +2,8 @@ use super::digest::{hash_agent, hash_execution, hash_lease, hash_queues, state_d
 use super::*;
 
 // Reversible mixing spreads consecutive IDs and separates prefix bits from probe bits.
-fn mix_key(mut key: u64) -> u64 {
+fn mix_key(mut key: u64, salt: u64) -> u64 {
+    key ^= salt;
     key = (key ^ (key >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     key = (key ^ (key >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     key ^ (key >> 31)
@@ -10,7 +11,10 @@ fn mix_key(mut key: u64) -> u64 {
 
 // Split only overflowing hash prefixes. After 56 prefix bits a bucket can contain
 // at most 256 distinct keys. Keep pending siblings on a fixed stack.
-fn validate_counts(entries: impl Iterator<Item = (u64, u32)> + Clone) -> Result<(), KrisixError> {
+fn validate_counts(
+    salt: u64,
+    entries: impl Iterator<Item = (u64, u32)> + Clone,
+) -> Result<(), KrisixError> {
     const CAP: usize = 512;
     const LIMIT: usize = CAP * 3 / 4;
     let mut pending = [(0u64, 0u64); 64];
@@ -22,7 +26,7 @@ fn validate_counts(entries: impl Iterator<Item = (u64, u32)> + Clone) -> Result<
         let mut counts = [0u32; CAP];
         let mut distinct = 0;
         for (key, limit) in entries.clone() {
-            let hash = mix_key(key);
+            let hash = mix_key(key, salt);
             if hash & mask != prefix {
                 continue;
             }
@@ -214,18 +218,13 @@ impl<'b, 's> Kernel<'b, 's> {
             let Some(pool_def) = self.brain.quota_pools().get(usize::from(l.key.pool.0)) else {
                 return Err(KrisixError::RestoreFailed);
             };
-            if l.key.slot.is_some() != pool_def.keyed_by_target_slot || pool_def.capacity == 0 {
+            if l.key.slot.is_some() != pool_def.keyed_by_target_slot
+                || pool_def.capacity == 0
+                || l.expires_at < slot.min_next_tick
+            {
                 return Err(KrisixError::RestoreFailed);
             }
         }
-        validate_counts(slot.leases[..slot.lease_count].iter().map(|lease| {
-            let key = lease.key;
-            let packed = (u64::from(key.pool.0) << 33) | key.slot.map_or(0, |s| u64::from(s.0) + 1);
-            (
-                packed + 1,
-                self.brain.quota_pools()[usize::from(key.pool.0)].capacity,
-            )
-        }))?;
 
         let num_ch = usize::from(self.brain.num_channels());
         let tr_defs = self.brain.transient_slots();
@@ -256,9 +255,15 @@ impl<'b, 's> Kernel<'b, 's> {
                 || usize::from(a.active_scope.0) >= self.brain.scopes().len()
                 || a.activation_id.0 == 0
                 || a.activation_id.0 >= slot.next_activation_id
+                || (a.last_optional_tick != u64::MAX
+                    && a.last_optional_tick >= slot.min_next_tick.0)
             {
                 return Err(KrisixError::RestoreFailed);
             }
+            let scope_actions = self.brain.scopes()[usize::from(a.active_scope.0)]
+                .actions
+                .slice(self.brain.scope_actions())
+                .ok_or(KrisixError::RestoreFailed)?;
             hash_agent(&mut h, a);
 
             for (k, def) in tr_defs.iter().enumerate() {
@@ -285,12 +290,14 @@ impl<'b, 's> Kernel<'b, 's> {
                             return Err(KrisixError::RestoreFailed);
                         };
                         if usize::from(def.channel.0) != c
+                            || !scope_actions.contains(&exec.action)
                             || exec.resources != def.resources
                             || exec.priority != def.priority
                             || (used_resources & exec.resources.0) != 0
                             || exec.activation_id != a.activation_id
                             || exec.execution_id.0 == 0
                             || exec.execution_id.0 >= slot.next_execution_id
+                            || exec.started_tick >= slot.min_next_tick
                             || def.targeted != (exec.target != TargetKey::None)
                         {
                             return Err(KrisixError::RestoreFailed);
@@ -298,11 +305,16 @@ impl<'b, 's> Kernel<'b, 's> {
                         used_resources |= exec.resources.0;
 
                         let deadline = match def.max_duration_ticks {
-                            Some(d) => Some(
-                                exec.started_tick
+                            Some(d) => {
+                                let dl = exec
+                                    .started_tick
                                     .checked_add(d)
-                                    .ok_or(KrisixError::RestoreFailed)?,
-                            ),
+                                    .ok_or(KrisixError::RestoreFailed)?;
+                                if dl < slot.min_next_tick {
+                                    return Err(KrisixError::RestoreFailed);
+                                }
+                                Some(dl)
+                            }
                             None => None,
                         };
                         if exec.started_tick.checked_add(def.min_commit_ticks)
@@ -330,8 +342,12 @@ impl<'b, 's> Kernel<'b, 's> {
                                 return Err(KrisixError::RestoreFailed);
                             };
                             let lease = slot.leases[lpos];
+                            let max_lease_expires = Tick(slot.min_next_tick.0.saturating_sub(1))
+                                .checked_add(def.quota_lease_ticks)
+                                .unwrap_or(Tick(u64::MAX));
                             if lease.key != expected_key
                                 || lease.owner != exec.feedback_key(a.id, ChannelId(c as u8))
+                                || lease.expires_at > max_lease_expires
                             {
                                 return Err(KrisixError::RestoreFailed);
                             }
@@ -351,12 +367,6 @@ impl<'b, 's> Kernel<'b, 's> {
                 h.update(&age.to_le_bytes());
             }
         }
-        validate_counts(
-            slot.channels[..slot.agent_count * num_ch]
-                .iter()
-                .flatten()
-                .map(|exec| (exec.execution_id.0, 1)),
-        )?;
         if matched_leases != slot.lease_count {
             return Err(KrisixError::RestoreFailed);
         }
@@ -374,6 +384,48 @@ impl<'b, 's> Kernel<'b, 's> {
             self.validate_proposal_static(prop)
                 .map_err(|_| KrisixError::RestoreFailed)?;
         }
+        for ev in &slot.committed_events[..slot.committed_events_len] {
+            match *ev {
+                IntentEvent::Enter(eslot, delivery) => {
+                    let Some(def) = self.brain.actions().get(usize::from(eslot.action.0)) else {
+                        return Err(KrisixError::RestoreFailed);
+                    };
+                    let delivery_matches = matches!(
+                        (def.delivery, delivery),
+                        (ActionDeliveryPolicy::Continuous, EffectDelivery::Continuous)
+                            | (
+                                ActionDeliveryPolicy::DeduplicatedEdge,
+                                EffectDelivery::DeduplicatedEdge { .. }
+                            )
+                            | (
+                                ActionDeliveryPolicy::DeferredUntilSettlement,
+                                EffectDelivery::DeferredUntilSettlement
+                            )
+                    );
+                    if eslot.key.channel != def.channel
+                        || eslot.resources != def.resources
+                        || def.targeted != (eslot.target != TargetKey::None)
+                        || !delivery_matches
+                        || eslot.key.activation.0 == 0
+                        || eslot.key.activation.0 >= slot.next_activation_id
+                        || eslot.key.execution.0 == 0
+                        || eslot.key.execution.0 >= slot.next_execution_id
+                    {
+                        return Err(KrisixError::RestoreFailed);
+                    }
+                }
+                IntentEvent::Exit(key, _) => {
+                    if key.channel.0 >= self.brain.num_channels()
+                        || key.activation.0 == 0
+                        || key.activation.0 >= slot.next_activation_id
+                        || key.execution.0 == 0
+                        || key.execution.0 >= slot.next_execution_id
+                    {
+                        return Err(KrisixError::RestoreFailed);
+                    }
+                }
+            }
+        }
         hash_queues(
             &mut h,
             &slot.pending_feedback[..slot.pending_feedback_len],
@@ -386,6 +438,35 @@ impl<'b, 's> Kernel<'b, 's> {
         if h.finalize() != slot.canonical_digest {
             return Err(KrisixError::RestoreFailed);
         }
+        let salt = u64::from_le_bytes([
+            slot.canonical_digest[0],
+            slot.canonical_digest[1],
+            slot.canonical_digest[2],
+            slot.canonical_digest[3],
+            slot.canonical_digest[4],
+            slot.canonical_digest[5],
+            slot.canonical_digest[6],
+            slot.canonical_digest[7],
+        ]);
+        validate_counts(
+            salt,
+            slot.leases[..slot.lease_count].iter().map(|lease| {
+                let key = lease.key;
+                let packed =
+                    (u64::from(key.pool.0) << 33) | key.slot.map_or(0, |s| u64::from(s.0) + 1);
+                (
+                    packed + 1,
+                    self.brain.quota_pools()[usize::from(key.pool.0)].capacity,
+                )
+            }),
+        )?;
+        validate_counts(
+            salt ^ 0x9e37_79b9_7f4a_7c15,
+            slot.channels[..slot.agent_count * num_ch]
+                .iter()
+                .flatten()
+                .map(|exec| (exec.execution_id.0, 1)),
+        )?;
 
         Ok(PreparedRestore {
             slot,

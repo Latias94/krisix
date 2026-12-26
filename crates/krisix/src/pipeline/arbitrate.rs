@@ -459,17 +459,22 @@ impl<'b, 's> Kernel<'b, 's> {
             let group = &mut self.local_winners[start..end];
             let mut denied = None;
             let mut blocked = false;
-            for w in group {
+            for w in group.iter() {
                 match w.decision {
-                    Decision::Provisional => {
-                        w.decision = Decision::Denied;
-                        denied = Some(w.agent_idx);
-                    }
+                    Decision::Provisional => denied = Some(w.agent_idx),
                     Decision::Blocked => blocked = true,
                     _ => {}
                 }
             }
+            // Only permanently exclude an agent's provisional denial when it actually has
+            // blocked fallback candidates to advance into; single-request agents stay
+            // Provisional so they remain eligible if another agent frees capacity.
             if blocked && let Some(idx) = denied {
+                for w in group {
+                    if w.decision == Decision::Provisional {
+                        w.decision = Decision::Denied;
+                    }
+                }
                 self.select_local(start..end, idx, tick, stamp);
                 retry = true;
             }
@@ -504,12 +509,18 @@ impl<'b, 's> Kernel<'b, 's> {
             pending += 1;
         }
 
+        if pending == 0 {
+            return 0;
+        }
         let mut skipped = 0;
-        while pending != 0 {
-            let mut next = 0;
+        loop {
+            let mut any_advanced = false;
+            // Pass A: validate the whole skipped round before mutating any prior Provisional
+            // decision. Any non-equivalent fallback aborts the entire wave cleanly.
             for i in 0..pending {
-                let mut req = self.quota_requests[i];
+                let req = self.quota_requests[i];
                 let previous = req.proposal_index as usize;
+                let prev_preempted = self.local_winners[previous].preempted_mask;
                 for index in previous + 1..len {
                     let p = self.merged_proposals[index];
                     if p.agent != req.agent_id {
@@ -526,7 +537,7 @@ impl<'b, 's> Kernel<'b, 's> {
                     let pool = req.key.pool;
                     if p.quota_pool != Some(pool)
                         || candidate.is_same_pair_renewal
-                        || candidate.preempted_mask != self.local_winners[previous].preempted_mask
+                        || candidate.preempted_mask != prev_preempted
                         || lease_key_for_proposal(
                             pool,
                             self.brain.quota_pools()[usize::from(pool.0)].keyed_by_target_slot,
@@ -535,18 +546,36 @@ impl<'b, 's> Kernel<'b, 's> {
                     {
                         return skipped;
                     }
-                    req.proposal_index = index as u32;
-                    self.quota_requests[next] = req;
-                    next += 1;
+                    any_advanced = true;
                     break;
                 }
             }
-            // Keep every denial in the Stage 4 digest and waiting-age calculation.
-            for req in &self.quota_requests[..next] {
-                self.local_winners[req.proposal_index as usize].decision = Decision::Denied;
+            if !any_advanced {
+                break;
             }
-            skipped += next as u32;
-            pending = next;
+            // Pass B: commit the validated wave atomically. Advancing agents mark their
+            // previous Provisional proposal Denied and promote the next equivalent proposal
+            // to Provisional; non-advancing agents remain Provisional and are counted in the
+            // skipped round's denial total just like the unoptimized multi-round loop.
+            for i in 0..pending {
+                let mut req = self.quota_requests[i];
+                let previous = req.proposal_index as usize;
+                for index in previous + 1..len {
+                    let p = self.merged_proposals[index];
+                    if p.agent != req.agent_id {
+                        break;
+                    }
+                    self.select_local(index..index + 1, req.agent_idx, tick, stamp);
+                    if self.local_winners[index].decision == Decision::Blocked {
+                        continue;
+                    }
+                    self.local_winners[previous].decision = Decision::Denied;
+                    req.proposal_index = index as u32;
+                    self.quota_requests[i] = req;
+                    break;
+                }
+            }
+            skipped += pending as u32;
         }
         skipped
     }

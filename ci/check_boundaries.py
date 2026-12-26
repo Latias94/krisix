@@ -229,53 +229,110 @@ def mask_literals(source: str) -> str:
     return "".join(chunks) + source[pos:]
 
 
+ITEM_STARTERS = frozenset({
+    "fn", "async", "unsafe", "const", "static", "struct", "enum", "union",
+    "trait", "impl", "mod", "use", "type", "extern", "macro_rules", "let",
+    "return", "for", "while", "loop", "if", "match",
+})
+
+
+def _starts_item_or_stmt(code: str, start: int) -> bool:
+    """Return True if the token sequence after #[cfg(test)] starts a Rust item/statement."""
+    i = start
+    n = len(code)
+    # Skip whitespace and any chained `#[...]` attributes.
+    while i < n:
+        while i < n and code[i].isspace():
+            i += 1
+        if i + 1 < n and code[i] == "#" and code[i + 1] == "[":
+            d = 0
+            i += 1
+            while i < n:
+                if code[i] == "[":
+                    d += 1
+                elif code[i] == "]":
+                    d -= 1
+                    if d == 0:
+                        i += 1
+                        break
+                i += 1
+            continue
+        break
+    m = re.match(r"([A-Za-z_][A-Za-z0-9_]*)", code[i:])
+    if not m:
+        return False
+    tok = m.group(1)
+    if tok == "pub":
+        i += len(tok)
+        while i < n and code[i].isspace():
+            i += 1
+        # Skip optional visibility qualifier like `pub(crate)` / `pub(in ...)`.
+        if i < n and code[i] == "(":
+            d = 0
+            while i < n:
+                if code[i] == "(":
+                    d += 1
+                elif code[i] == ")":
+                    d -= 1
+                    if d == 0:
+                        i += 1
+                        break
+                i += 1
+        while i < n and code[i].isspace():
+            i += 1
+        m2 = re.match(r"([A-Za-z_][A-Za-z0-9_]*)", code[i:])
+        return bool(m2 and m2.group(1) in ITEM_STARTERS)
+    return tok in ITEM_STARTERS
+
+
 def code_only(source: str) -> str:
     code = mask_literals(source)
-    # Skip item-level #[cfg(test)] items while never letting parameter-level
-    # attributes inside `(...)` swallow the enclosing production function body.
+    # Skip #[cfg(test)] items, statements, fields, variants, match arms, or list elements
+    # without ever crossing an enclosing delimiter or swallowing production code.
     pos = 0
     while match := CFG.search(code, pos):
         if not requires_test(match[1]):
             pos = match.end()
             continue
-        paren_depth = 0
+        enclosing: list[str] = []
         for ch in code[:match.start()]:
-            if ch == "(":
-                paren_depth += 1
-            elif ch == ")":
-                paren_depth = max(0, paren_depth - 1)
-        if paren_depth > 0:
-            # Attribute is inside a parameter/argument list: skip only up to the comma or `)`.
-            end_i = match.end()
-            sub = 0
-            for i in range(match.end(), len(code)):
-                ch = code[i]
-                if ch in "[{(":
-                    sub += 1
-                elif ch in "]})":
-                    if sub == 0 and ch == ")":
-                        end_i = i
-                        break
-                    sub = max(0, sub - 1)
-                elif sub == 0 and ch == ",":
-                    end_i = i + 1
-                    break
-            code = code[:match.start()] + blank(code[match.start():end_i]) + code[end_i:]
-            pos = end_i
-            continue
+            if ch in "[{(":
+                enclosing.append(ch)
+            elif ch in "]})" and enclosing:
+                enclosing.pop()
+        in_list = bool(enclosing and enclosing[-1] in "([")
+        comma_delimited = in_list or (
+            bool(enclosing and enclosing[-1] == "{")
+            and not _starts_item_or_stmt(code, match.end())
+        )
         depth = 0
+        seen_brace = False
+        end_i = len(code)
         for i in range(match.end(), len(code)):
             char = code[i]
             if char in "[{(":
                 depth += 1
-            if char in "]})":
+                if char == "{":
+                    seen_brace = True
+            elif char in "]})":
+                if depth == 0:
+                    # Hit the enclosing closing delimiter (e.g. last field/arg without comma);
+                    # stop before it so the enclosing scope remains intact.
+                    end_i = i
+                    break
                 depth -= 1
-            if depth == 0 and char in "};":
-                break
-        else:
-            break
-        pos = i + 1
-        code = code[:match.start()] + blank(code[match.start():pos]) + code[pos:]
+                if depth == 0 and char == "}" and (not in_list) and seen_brace:
+                    end_i = i + 1
+                    break
+            elif depth == 0:
+                if comma_delimited and char == ",":
+                    end_i = i + 1
+                    break
+                if (not comma_delimited) and char == ";":
+                    end_i = i + 1
+                    break
+        code = code[:match.start()] + blank(code[match.start():end_i]) + code[end_i:]
+        pos = end_i
     return code
 
 
@@ -419,6 +476,14 @@ def self_test() -> None:
     assert scan("cook", "unsafe fn x() {}", False)
     assert scan("cook", "use std::collections::HashMap;", False)
     assert scan("cook", "use std::collections::HashSet;", False)
+    assert scan("field", "pub struct S { #[cfg(test)] dbg: u32, pub bad: HashMap<u32, u32>, } pub fn prod() { unsafe { core::mem::forget(1); } }", True)
+    assert scan("pub_field", "pub struct S { #[cfg(test)] pub dbg: u32, pub bad: HashMap<u32, u32>, }", True)
+    assert scan("last_field", "pub struct S { #[cfg(test)] dbg: u32 } pub fn prod() { unsafe {} }", True)
+    assert scan("variant", "pub enum E { #[cfg(test)] TestOnly, Real(HashMap<u32, u32>), } pub fn prod() { let _ = 1.0_f32.sin(); }", True)
+    assert scan("match_arm", "pub fn f(x: u32) -> u32 { match x { #[cfg(test)] 0 => 1, _ => { unsafe { 0 } } } }", True)
+    assert scan("array_el", "const A: &[u32] = &[#[cfg(test)] 1, 2]; pub fn prod() { unsafe {} }", True)
+    assert not scan("generic_test_fn", "#[cfg(test)] pub fn helper<A, B>(x: A, y: B) { unsafe {} }", True)
+    assert "pub mod prod_mod;" in code_only("pub struct S { #[cfg(test)] dbg: u32, ok: u32, } pub mod prod_mod; pub fn h() { let _ = 1; }")
     assert len(scan("attrs", "// #![no_std]", True, True)) == 2
     assert scan("nested", "mod inner { #![no_std] #![forbid(unsafe_code)] }", True, True)
     assert PRIVATE.search("ssh" + " example")

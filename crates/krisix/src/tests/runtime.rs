@@ -1032,5 +1032,335 @@ fn prepared_exit_reports_stage1_cross_channel_preemption_and_renewal() {
     );
 }
 
+#[test]
+fn pre_and_post_trigger_always_chains_reset_hop_budget_and_reserve_capacity() {
+    let _guard = DeterministicFpGuard::enter();
+    // Case A: 9 Always edges S0->...->S9 + OnEvent(7) S9->S0 -> runs 9 + 1 + 9 = 19 staged transitions.
+    let mut scopes = alloc::vec::Vec::new();
+    let mut edges = alloc::vec::Vec::new();
+    for i in 0u16..10 {
+        scopes.push(ScopeDef {
+            transitions: IndexRange::new(i as u32, 1),
+            ..scope(i, 0, 0)
+        });
+        if i < 9 {
+            edges.push(edge(i, i + 1));
+        } else {
+            edges.push(TransitionDef {
+                trigger: TransitionTrigger::OnEvent(7),
+                ..edge(9, 0)
+            });
+        }
+    }
+    let brain = CompiledBrain::bind(spec(&scopes, &edges)).unwrap();
+    let mut k = kernel(&brain, 0);
+    k.push_event(AgentEvent {
+        agent: AGENT,
+        event_code: 7,
+    })
+    .unwrap();
+    tick(&mut k, 0, 0, &EMPTY);
+    assert_eq!(k.agent_scope(AGENT), Some((ScopeId(9), ActivationId(20))));
+
+    // Case B: 16 Always edges S0->...->S16 + OnInputThreshold S16->S0 + queued AgentEvent (has_event == false).
+    let mut scopes_b = alloc::vec::Vec::new();
+    let mut edges_b = alloc::vec::Vec::new();
+    for i in 0u16..17 {
+        scopes_b.push(ScopeDef {
+            transitions: IndexRange::new(i as u32, 1),
+            ..scope(i, 0, 0)
+        });
+        if i < 16 {
+            edges_b.push(edge(i, i + 1));
+        } else {
+            edges_b.push(TransitionDef {
+                trigger: TransitionTrigger::OnInputThreshold {
+                    input: InputKey(0),
+                    op: CompareOp::Ge,
+                    threshold: NormalizedScore::ZERO,
+                },
+                ..edge(16, 0)
+            });
+        }
+    }
+    let brain_b = CompiledBrain::bind(spec(&scopes_b, &edges_b)).unwrap();
+    let mut kb = kernel(&brain_b, 0);
+    kb.push_event(AgentEvent {
+        agent: AGENT,
+        event_code: 99,
+    })
+    .unwrap();
+    tick(&mut kb, 0, 0, &EMPTY);
+    // Stage 1D runs 16 Always hops S0->S16; Stage 1G runs OnInputThreshold S16->S0 + 16 Always hops -> S16.
+    assert_eq!(kb.agent_scope(AGENT), Some((ScopeId(16), ActivationId(34))));
+}
+
+#[test]
+fn on_completion_rejects_mismatched_action_channel() {
+    let _guard = DeterministicFpGuard::enter();
+    let actions = [action(0, 1, 1, 0, None)];
+    let scopes = [
+        ScopeDef {
+            actions: IndexRange::new(0, 1),
+            transitions: IndexRange::new(0, 1),
+            ..scope(0, 0, 0)
+        },
+        scope(1, 0, 0),
+    ];
+    let edges = [TransitionDef {
+        trigger: TransitionTrigger::OnCompletion {
+            channel: ChannelId(0),
+            action: Some(ActionId(0)),
+            status: CompletionMatch::Success,
+        },
+        ..edge(0, 1)
+    }];
+    let err = CompiledBrain::bind(BrainSpec {
+        num_channels: 2,
+        actions: &actions,
+        scope_actions: &IDS[..1],
+        ..spec(&scopes, &edges)
+    })
+    .unwrap_err();
+    assert_eq!(err, KrisixError::InvalidBrain);
+}
+
+#[test]
+fn recycled_snapshot_accepts_different_brain_with_matching_capacity() {
+    let _guard = DeterministicFpGuard::enter();
+    let acts_a = [action(0, 0, 1, 0, None)];
+    let scopes_a = [ScopeDef {
+        actions: IndexRange::new(0, 1),
+        ..ROOT[0]
+    }];
+    let brain_a = CompiledBrain::bind(BrainSpec {
+        num_channels: 1,
+        actions: &acts_a,
+        scope_actions: &IDS[..1],
+        ..spec(&scopes_a, &[])
+    })
+    .unwrap();
+    let acts_b = [action(0, 0, 1, 0, None)];
+    let scopes_b = [ScopeDef {
+        actions: IndexRange::new(0, 1),
+        ..ROOT[0]
+    }];
+    let brain_b = CompiledBrain::bind(BrainSpec {
+        num_channels: 2,
+        actions: &acts_b,
+        scope_actions: &IDS[..1],
+        ..spec(&scopes_b, &[])
+    })
+    .unwrap();
+
+    let mut kb = Kernel::new_owned(&brain_b, KernelConfig::for_brain(&brain_b, 4, 2)).unwrap();
+    kb.spawn_agent(AGENT, PhaseSlot(0)).unwrap();
+    tick(&mut kb, 0, 1, &EMPTY);
+    let mut snap_b = kb.alloc_snapshot().unwrap();
+    kb.capture_snapshot(&mut snap_b).unwrap();
+    let mut wire = alloc::vec![0u8; 4096];
+    let encoded_b = crate::wire_codec::encode_core_checkpoint(&snap_b, &mut wire)
+        .unwrap()
+        .to_vec();
+
+    let mut ka = Kernel::new_owned(&brain_a, KernelConfig::for_brain(&brain_a, 4, 2)).unwrap();
+    ka.spawn_agent(AGENT, PhaseSlot(0)).unwrap();
+    // Allocate a slot sized for brain B, capture brain A into it, recycle it, then decode brain B into it.
+    let mut shared_slot = kb.alloc_snapshot().unwrap();
+    ka.capture_snapshot(&mut shared_slot).unwrap();
+    shared_slot.mark_recycled();
+    let view = crate::wire::EnvelopeView::parse_with_limits(
+        &encoded_b,
+        &crate::wire::WireLimits::default(),
+    )
+    .unwrap();
+    let (_, payload) = view.section_entry(crate::wire::SectionKind::CORE).unwrap();
+    crate::wire_codec::decode_snapshot_payload_into(payload, &mut shared_slot).unwrap();
+    assert_eq!(shared_slot.canonical_digest(), snap_b.canonical_digest());
+}
+
+#[test]
+fn snapshot_requirements_rejects_unrepresentable_layout() {
+    let _guard = DeterministicFpGuard::enter();
+    let scopes = [scope(0, 0, 0)];
+    let brain = CompiledBrain::bind(spec(&scopes, &[])).unwrap();
+    let err = crate::snapshot::SnapshotRequirements::compute(
+        &brain,
+        0,
+        usize::MAX,
+        MandatoryLimits::default(),
+        0,
+        0,
+    )
+    .unwrap_err();
+    assert_eq!(err, KrisixError::CapacityExceeded);
+}
+
+#[test]
+fn restore_rejects_out_of_scope_future_tick_expired_lease_and_mismatched_committed_event() {
+    let _guard = DeterministicFpGuard::enter();
+    let pools = [QuotaPoolDef {
+        id: POOL,
+        capacity: 1,
+        keyed_by_target_slot: false,
+    }];
+    let actions = [ActionDef {
+        delivery: ActionDeliveryPolicy::DeferredUntilSettlement,
+        max_duration_ticks: Some(TickDelta(2)),
+        ..action(0, 0, 1, 0, Some(POOL))
+    }];
+    let scopes = [
+        ScopeDef {
+            actions: IndexRange::new(0, 1),
+            ..scope(0, 0, 0)
+        },
+        scope(1, 0, 0),
+    ];
+    let brain = CompiledBrain::bind(BrainSpec {
+        actions: &actions,
+        quota_pools: &pools,
+        scope_actions: &IDS[..1],
+        ..spec(&scopes, &[])
+    })
+    .unwrap();
+    let mut k = kernel(&brain, 2);
+    tick(&mut k, 0, 1, &EMPTY);
+    let mut base = k.alloc_snapshot().unwrap();
+    k.capture_snapshot(&mut base).unwrap();
+
+    // Helper: recompute canonical_digest on a tampered snapshot so only semantic checks can reject it.
+    let recompute = |k: &Kernel<'_, '_>, s: &mut crate::snapshot::KrisixSnapshot<'_>| {
+        let mut h = crate::snapshot::CanonicalHasher::new(b"kernel.state.v1");
+        let mut cfg_h = crate::snapshot::CanonicalHasher::new(b"kernel.config.v1");
+        cfg_h.update(&s.max_leases.to_le_bytes());
+        cfg_h.update(&s.mandatory.max_feedback.to_le_bytes());
+        cfg_h.update(&s.mandatory.max_events_and_invalidations.to_le_bytes());
+        cfg_h.update(&s.mandatory.max_due_deadlines.to_le_bytes());
+        cfg_h.update(&s.mandatory.max_expiring_leases.to_le_bytes());
+        cfg_h.update(&s.mandatory.max_extension_mandatory.to_le_bytes());
+        h.update(&s.brain_hash);
+        h.update(&cfg_h.finalize());
+        h.update(&s.min_next_tick.0.to_le_bytes());
+        h.update(&s.next_activation_id.to_le_bytes());
+        h.update(&s.next_execution_id.to_le_bytes());
+        h.update(&s.next_lease_id.to_le_bytes());
+        h.update(&(s.agent_count as u64).to_le_bytes());
+        let a = s.agents[0];
+        h.update(&a.id.0.to_le_bytes());
+        h.update(&a.phase_slot.0.to_le_bytes());
+        h.update(&a.cadence_period.to_le_bytes());
+        h.update(&a.active_scope.0.to_le_bytes());
+        h.update(&a.activation_id.0.to_le_bytes());
+        h.update(&a.last_optional_tick.to_le_bytes());
+        h.update(&[u8::from(a.sleeping)]);
+        let exec = s.channels[0].unwrap();
+        h.update(&[1]);
+        h.update(&exec.execution_id.0.to_le_bytes());
+        h.update(&exec.activation_id.0.to_le_bytes());
+        h.update(&exec.action.0.to_le_bytes());
+        h.update_target_key(exec.target);
+        h.update(&exec.resources.0.to_le_bytes());
+        h.update(&exec.priority.to_le_bytes());
+        h.update(&exec.started_tick.0.to_le_bytes());
+        h.update(&exec.commit_until.0.to_le_bytes());
+        match exec.deadline {
+            None => h.update(&[0]),
+            Some(d) => {
+                h.update(&[1]);
+                h.update(&d.0.to_le_bytes());
+            }
+        }
+        h.update(&exec.lease_id.to_le_bytes());
+        h.update(&s.cooldowns[0].0.to_le_bytes());
+        h.update(&s.waiting_ages[0].to_le_bytes());
+        h.update(&(s.lease_count as u64).to_le_bytes());
+        let lease = s.leases[0];
+        h.update(&lease.lease_id.to_le_bytes());
+        h.update(&lease.key.pool.0.to_le_bytes());
+        h.update(&[0]);
+        h.update(&lease.owner.agent.0.to_le_bytes());
+        h.update(&lease.owner.activation.0.to_le_bytes());
+        h.update(&[lease.owner.channel.0]);
+        h.update(&lease.owner.execution.0.to_le_bytes());
+        h.update(&lease.expires_at.0.to_le_bytes());
+        for _ in 0..5 {
+            h.update(&0u64.to_le_bytes());
+        }
+        h.update(&(s.committed_events_len as u64).to_le_bytes());
+        for ev in &s.committed_events[..s.committed_events_len] {
+            if let IntentEvent::Enter(slot, delivery) = *ev {
+                h.update(&[0]);
+                h.update(&slot.key.agent.0.to_le_bytes());
+                h.update(&slot.key.activation.0.to_le_bytes());
+                h.update(&[slot.key.channel.0]);
+                h.update(&slot.key.execution.0.to_le_bytes());
+                h.update(&slot.action.0.to_le_bytes());
+                h.update_target_key(slot.target);
+                h.update(&slot.resources.0.to_le_bytes());
+                match delivery {
+                    EffectDelivery::Continuous => h.update(&[0]),
+                    EffectDelivery::DeduplicatedEdge { effect_id } => {
+                        h.update(&[1]);
+                        h.update(&effect_id.0.to_le_bytes());
+                    }
+                    EffectDelivery::DeferredUntilSettlement => h.update(&[2]),
+                }
+            }
+        }
+        s.canonical_digest = h.finalize();
+        let _ = k;
+    };
+
+    // 1. Out-of-scope active execution (active_scope = ScopeId(1) has no actions).
+    let mut bad_scope = k.alloc_snapshot().unwrap();
+    k.capture_snapshot(&mut bad_scope).unwrap();
+    bad_scope.agents[0].active_scope = ScopeId(1);
+    recompute(&k, &mut bad_scope);
+    assert_eq!(
+        k.prepare_restore(&bad_scope).unwrap_err(),
+        KrisixError::RestoreFailed
+    );
+
+    // 2. Future started_tick >= min_next_tick.
+    let mut bad_future = k.alloc_snapshot().unwrap();
+    k.capture_snapshot(&mut bad_future).unwrap();
+    if let Some(ref mut e) = bad_future.channels[0] {
+        e.started_tick = Tick(100);
+        e.commit_until = Tick(100);
+        e.deadline = Some(Tick(102));
+    }
+    recompute(&k, &mut bad_future);
+    assert_eq!(
+        k.prepare_restore(&bad_future).unwrap_err(),
+        KrisixError::RestoreFailed
+    );
+
+    // 3. Lease expires_at beyond legal upper bound (`(min_next_tick - 1) + quota_lease_ticks`).
+    let mut bad_lease = k.alloc_snapshot().unwrap();
+    k.capture_snapshot(&mut bad_lease).unwrap();
+    bad_lease.leases[0].expires_at = Tick(999);
+    recompute(&k, &mut bad_lease);
+    assert_eq!(
+        k.prepare_restore(&bad_lease).unwrap_err(),
+        KrisixError::RestoreFailed
+    );
+
+    // 4. Mismatched committed_events delivery policy.
+    let mut bad_event = k.alloc_snapshot().unwrap();
+    k.capture_snapshot(&mut bad_event).unwrap();
+    if let IntentEvent::Enter(slot, _) = bad_event.committed_events[0] {
+        bad_event.committed_events[0] = IntentEvent::Enter(slot, EffectDelivery::Continuous);
+    }
+    recompute(&k, &mut bad_event);
+    assert_eq!(
+        k.prepare_restore(&bad_event).unwrap_err(),
+        KrisixError::RestoreFailed
+    );
+
+    // Original untampered snapshot still restores cleanly.
+    let prep = k.prepare_restore(&base).unwrap();
+    k.publish_restore(prep);
+}
+
 mod delta;
 mod quota_scale;

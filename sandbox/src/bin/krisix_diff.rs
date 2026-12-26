@@ -46,6 +46,7 @@ fn run() -> Result<bool, Box<dyn Error>> {
     let mut options = DiffOptions::new();
     if let Some(n) = max_diffs {
         options.max_entries_per_section = n;
+        options.max_total_entries = options.max_total_entries.max(n);
     }
     let symbols = if let Some(path) = bundle {
         let bytes = read(path.as_ref(), &limits)?;

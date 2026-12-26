@@ -18,7 +18,10 @@ pub(crate) fn canonicalize_nonnegative_f32(value: f32) -> f32 {
 
 #[inline]
 fn validate(value: f32, upper: f32) -> Result<f32, KrisixError> {
-    if !(0.0..=upper).contains(&value) {
+    let bits = value.to_bits();
+    // Reject negative subnormals at the bit level even if a caller omitted `DeterministicFpGuard`
+    // on a DAZ=1 thread, while preserving `-0.0` canonicalization to `+0.0`.
+    if ((bits & 0x8000_0000) != 0 && bits != 0x8000_0000) || !(0.0..=upper).contains(&value) {
         return Err(KrisixError::InvalidInput);
     }
     Ok(canonicalize_nonnegative_f32(value))

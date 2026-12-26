@@ -248,12 +248,22 @@ impl KernelRequirements {
                     | TransitionTrigger::OnSlotEquals { .. } => has_cond = true,
                 }
             }
-            let per_trigger = 1usize
-                + if has_always {
-                    MAX_STAGED_TRANSITIONS_PER_TICK
-                } else {
-                    0
-                };
+            let always_chain = if has_always {
+                MAX_STAGED_TRANSITIONS_PER_TICK
+            } else {
+                0
+            };
+            let completion_per_trigger = 1usize + always_chain;
+            let event_per_trigger = if has_event {
+                1usize + always_chain.saturating_mul(2)
+            } else {
+                always_chain
+            };
+            let cond_per_trigger = if has_cond {
+                1usize + always_chain.saturating_mul(2)
+            } else {
+                always_chain
+            };
             let completion_triggers = if has_completion || has_always {
                 (config.mandatory.max_feedback as usize)
                     .checked_add(max_due_deadlines)
@@ -261,7 +271,7 @@ impl KernelRequirements {
             } else {
                 0
             };
-            let event_triggers = if has_event {
+            let event_triggers = if has_event || has_always {
                 config.mandatory.max_events_and_invalidations as usize
             } else {
                 0
@@ -271,12 +281,18 @@ impl KernelRequirements {
             } else {
                 0
             };
-            let total_triggers = completion_triggers
-                .checked_add(event_triggers)
-                .and_then(|v| v.checked_add(cond_triggers))
+            let completion_cap = completion_triggers
+                .checked_mul(completion_per_trigger)
                 .ok_or(KrisixError::CapacityExceeded)?;
-            let cap = total_triggers
-                .checked_mul(per_trigger)
+            let event_cap = event_triggers
+                .checked_mul(event_per_trigger)
+                .ok_or(KrisixError::CapacityExceeded)?;
+            let cond_cap = cond_triggers
+                .checked_mul(cond_per_trigger)
+                .ok_or(KrisixError::CapacityExceeded)?;
+            let cap = completion_cap
+                .checked_add(event_cap)
+                .and_then(|v| v.checked_add(cond_cap))
                 .ok_or(KrisixError::CapacityExceeded)?
                 .max(1);
             if cap >= u32::MAX as usize {

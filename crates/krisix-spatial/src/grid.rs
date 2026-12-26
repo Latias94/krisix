@@ -631,6 +631,7 @@ pub struct PreparedGridCommit {
 #[derive(Debug)]
 pub struct PreparedGridRestore<'a, 'snap> {
     pool_id: u64,
+    pool_epoch: u64,
     slot: &'a GridSnapshot<'snap>,
 }
 
@@ -1813,15 +1814,20 @@ impl<'s> ChunkedGridField<'s> {
         }
         Ok(PreparedGridRestore {
             pool_id: self.pool_id,
+            pool_epoch: self.pool_epoch,
             slot,
         })
     }
 
-    /// Publish the validated snapshot. Panics if prepared for another instance.
+    /// Publish the validated snapshot. Panics if prepared for another instance or stale epoch.
     pub fn publish_restore(&mut self, prepared: PreparedGridRestore<'_, '_>) {
         assert_eq!(
             prepared.pool_id, self.pool_id,
             "foreign PreparedGridRestore"
+        );
+        assert_eq!(
+            prepared.pool_epoch, self.pool_epoch,
+            "stale PreparedGridRestore"
         );
         let slot = prepared.slot;
         for t in 0..self.total_tiles {

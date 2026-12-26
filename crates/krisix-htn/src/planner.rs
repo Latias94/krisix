@@ -1842,14 +1842,79 @@ impl<'d, 's> HtnPlanner<'d, 's> {
             }
         }
 
-        // Validate undo entries (key bounds and schema types).
-        for u in &slot.undo_stack[..slot.undo_len] {
-            let Some(fdef) = self.domain.facts().get(usize::from(u.key.0)) else {
-                return Err(HtnError::InvalidFact);
-            };
-            if u.prev.kind() != fdef.kind {
-                return Err(HtnError::InvalidFact);
+        // Validate active and staged MTR method indices against bound domain method ranges.
+        let max_method_len = self
+            .domain
+            .tasks()
+            .iter()
+            .filter_map(|t| match *t {
+                TaskDef::Compound { method_len, .. } => Some(method_len),
+                TaskDef::Primitive { .. } | TaskDef::PausePlan => None,
+            })
+            .max()
+            .unwrap_or(0);
+        let validate_mtr = |mtr: &[u16], root: TaskId| -> Result<(), HtnError> {
+            if mtr.is_empty() {
+                return Ok(());
             }
+            if let Some(TaskDef::Compound { method_len, .. }) =
+                self.domain.tasks().get(usize::from(root.0)).copied()
+                && mtr[0] >= method_len
+            {
+                return Err(HtnError::InvalidDomain);
+            }
+            for &m in mtr {
+                if m >= max_method_len {
+                    return Err(HtnError::InvalidDomain);
+                }
+            }
+            Ok(())
+        };
+        if slot.has_active_plan {
+            validate_mtr(&slot.active_mtr[..slot.active_mtr_len], slot.active_root)?;
+        }
+        if slot.has_staged_plan {
+            let staged_mtr_root = if slot.staged_preserves_active_mtr {
+                slot.active_root
+            } else {
+                slot.staged_root
+            };
+            validate_mtr(&slot.staged_mtr[..slot.staged_mtr_len], staged_mtr_root)?;
+        }
+
+        // Validate undo entries against the exact primitive effect keys along `working_plan`
+        // (supporting mid-backtrack snapshots where `undo_len` is a valid prefix).
+        let mut undo_cursor = 0usize;
+        for step in &slot.working_plan[..slot.working_plan_len] {
+            let Some(TaskDef::Primitive {
+                effect_start,
+                effect_len,
+                ..
+            }) = self.domain.tasks().get(usize::from(step.task.0)).copied()
+            else {
+                return Err(HtnError::InvalidDomain);
+            };
+            let es = effect_start as usize;
+            let el = usize::from(effect_len);
+            for eff in &self.domain.effects()[es..es + el] {
+                if undo_cursor >= slot.undo_len {
+                    break;
+                }
+                let u = slot.undo_stack[undo_cursor];
+                let Some(fdef) = self.domain.facts().get(usize::from(u.key.0)) else {
+                    return Err(HtnError::InvalidFact);
+                };
+                if u.key != eff.key || u.prev.kind() != fdef.kind {
+                    return Err(HtnError::InvalidFact);
+                }
+                undo_cursor += 1;
+            }
+            if undo_cursor >= slot.undo_len {
+                break;
+            }
+        }
+        if undo_cursor != slot.undo_len {
+            return Err(HtnError::InvalidDomain);
         }
 
         slot.validate_digest()?;

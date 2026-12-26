@@ -415,3 +415,159 @@ fn reference_matches_global_lease_limit_missing_axes_and_tick_boundaries() {
         KrisixError::InvalidInput
     );
 }
+
+#[test]
+fn reference_matches_cross_pool_release_and_always_before_event() {
+    let _guard = DeterministicFpGuard::enter();
+    let mut b = BrainBuilder::new(1, 1);
+    let s0 = b.add_scope("s0", None, UnhandledCompletionPolicy::Stay);
+    let s1 = b.add_scope("s1", None, UnhandledCompletionPolicy::Stay);
+    let s2 = b.add_scope("s2", None, UnhandledCompletionPolicy::Stay);
+    b.add_transition(s0, s1, 0, 1, TransitionTrigger::Always, &[]);
+    b.add_transition(s1, s2, 0, 1, TransitionTrigger::OnEvent(7), &[]);
+    let p0 = b.add_quota_pool("p0", 1, false);
+    let p1 = b.add_quota_pool("p1", 1, false);
+    let a_p0_hi = b.add_action(
+        "p0_hi",
+        ActionDraft::new(ChannelId(0))
+            .priority(20)
+            .quota(p0, TickDelta(10)),
+    );
+    let a_p0_lo = b.add_action(
+        "p0_lo",
+        ActionDraft::new(ChannelId(0))
+            .priority(10)
+            .quota(p0, TickDelta(10)),
+    );
+    let a_p1_hi = b.add_action(
+        "p1_hi",
+        ActionDraft::new(ChannelId(0))
+            .priority(20)
+            .quota(p1, TickDelta(10)),
+    );
+    let a_fb = b.add_action("fb", ActionDraft::new(ChannelId(0)).priority(5));
+    for a in [a_p0_hi, a_p0_lo, a_p1_hi, a_fb] {
+        b.scope_action(s2, a);
+    }
+    let built = b.build().unwrap();
+    let cfg = KernelConfig {
+        max_external_proposals: 16,
+        ..KernelConfig::for_brain(&built.brain, 4, 2)
+    };
+    let mut prod = Kernel::new_owned(&built.brain, cfg).unwrap();
+    let mut reference = RefKernel::new(to_ref_brain(&built.brain), cfg.max_leases);
+    let ids = [AgentId(1), AgentId(2), AgentId(3), AgentId(4)];
+    for id in ids {
+        prod.spawn_agent(id, PhaseSlot(0)).unwrap();
+        reference.spawn(id.0, 0, 1);
+        prod.push_event(krisix::scheduler::AgentEvent {
+            agent: id,
+            event_code: 7,
+        })
+        .unwrap();
+        reference.pending_events.push((id.0, 7));
+    }
+    let world = MapWorld::default();
+    let mut batch = prod.alloc_batch_output(false);
+    // Tick 0: Always S0->S1 MUST preserve OnEvent(7) -> S2 in both Kernel and RefKernel.
+    prod.tick_all(
+        &world,
+        Tick(0),
+        0,
+        SimdMode::Scalar4,
+        ScoringMode::Pruned,
+        &mut batch,
+        &mut NoopTrace,
+        None,
+    )
+    .unwrap();
+    let st0 = reference.step_tick(&world.to_ref_world(), 0, 0).unwrap();
+    assert_matches_reference(&prod, &ids, 0, &st0, "Always->OnEvent parity");
+    for id in ids {
+        assert_eq!(prod.agent_scope(id).unwrap().0, s2.0);
+    }
+
+    let push = |prod: &mut Kernel<'_, '_>,
+                reference: &mut RefKernel,
+                agent: AgentId,
+                act: ActionId,
+                util: f32| {
+        let def = *prod.brain().action(act).unwrap();
+        prod.push_external_proposal(krisix::quota::ActionProposal {
+            agent,
+            channel: def.channel,
+            action: act,
+            target: TargetKey::None,
+            priority: def.priority,
+            resources: def.resources,
+            utility: UtilityValue::try_new(util).unwrap(),
+            is_incumbent: false,
+            quota_pool: def.quota_pool,
+            quota_lease_ticks: def.quota_lease_ticks,
+        })
+        .unwrap();
+        reference
+            .push_external_proposal(krisix_oracle::m1_ref::RefExternalProposal {
+                agent: agent.0,
+                channel: def.channel.0,
+                action: act.0,
+                target: krisix_oracle::m1_ref::RefTarget::None,
+                priority: def.priority,
+                resources: def.resources.0,
+                utility: util,
+                quota_pool: def.quota_pool.map(|p| p.0),
+                quota_lease_ticks: def.quota_lease_ticks.0,
+            })
+            .unwrap();
+    };
+
+    // Tick 1: Agent 1 holds p0, Agent 2 holds p1.
+    push(&mut prod, &mut reference, AgentId(1), a_p0_hi.0, 1.0);
+    push(&mut prod, &mut reference, AgentId(2), a_p1_hi.0, 1.0);
+    prod.tick_all(
+        &world,
+        Tick(1),
+        0,
+        SimdMode::Scalar4,
+        ScoringMode::Pruned,
+        &mut batch,
+        &mut NoopTrace,
+        None,
+    )
+    .unwrap();
+    let st1 = reference.step_tick(&world.to_ref_world(), 1, 0).unwrap();
+    assert_matches_reference(&prod, &ids, 0, &st1, "seed p0/p1 owners");
+
+    // Tick 2: Agent 1 requests p1 + fallback (releasing p0); Agent 3 submits 1 high-prio p0;
+    // Agent 4 submits 2 low-prio p0 requests. Both prod and RefKernel must grant p0 to Agent 3.
+    push(&mut prod, &mut reference, AgentId(1), a_p1_hi.0, 1.0);
+    push(&mut prod, &mut reference, AgentId(1), a_fb.0, 1.0);
+    push(&mut prod, &mut reference, AgentId(3), a_p0_hi.0, 1.0);
+    push(&mut prod, &mut reference, AgentId(4), a_p0_lo.0, 2.0);
+    push(&mut prod, &mut reference, AgentId(4), a_p0_lo.0, 1.0);
+    prod.tick_all(
+        &world,
+        Tick(2),
+        0,
+        SimdMode::Scalar4,
+        ScoringMode::Pruned,
+        &mut batch,
+        &mut NoopTrace,
+        None,
+    )
+    .unwrap();
+    let st2 = reference.step_tick(&world.to_ref_world(), 2, 0).unwrap();
+    assert_matches_reference(
+        &prod,
+        &ids,
+        0,
+        &st2,
+        "cross-pool release single-request wins",
+    );
+    assert_eq!(
+        prod.active_execution(AgentId(3), ChannelId(0))
+            .unwrap()
+            .action,
+        a_p0_hi.0
+    );
+}
