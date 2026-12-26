@@ -3,7 +3,7 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logo-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="docs/assets/logo-light.svg">
-  <img alt="Krisix" src="docs/assets/logo-dark.svg" width="76">
+  <img alt="Krisix" src="docs/assets/logo-dark.svg" width="88">
 </picture>
 
 # Krisix
