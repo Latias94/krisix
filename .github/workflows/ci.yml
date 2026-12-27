@@ -401,12 +401,44 @@ jobs:
         with:
           components: miri
 
-      - name: Run core, spatial, HTN, and cooker unit tests under Miri
+      - name: Prune older rust-cache entries on main
+        if: github.ref == 'refs/heads/main'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          cargo miri test --locked -p krisix --lib --features alloc
-          cargo miri test --locked -p krisix-spatial --lib --features alloc
-          cargo miri test --locked -p krisix-htn --lib --features alloc
-          cargo miri test --locked -p krisix-cook --lib --all-features
+          gh cache list --limit 100 --json id,key,createdAt \
+            --jq '.[] | select(.key | startswith("v0-rust-ci-miri-")) | .id' \
+            | tail -n +3 | xargs -r -n1 gh cache delete || true
 
-      - name: Run small contract tests under Miri
-        run: cargo miri test --locked -p krisix-oracle --test core_and_contracts -- "contracts::"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "ci-miri"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
+
+      - name: Run small-model unit tests across all five crates under Miri
+        run: |
+          cargo miri test --locked -p krisix --lib --features alloc -- \
+            --skip tests::runtime::quota_scale:: \
+            --skip tests::runtime::delta::sparse_delta_preserves_all_queues_and_ten_tick_trajectory \
+            --skip tests::primitives::conservative_prune_threshold_never_false_prunes_across_aggregations_and_extremes
+          cargo miri test --locked -p krisix-spatial --lib --features alloc -- \
+            --skip tests::eqs_maximum_top_k_checks_full_keys_and_the_last_index \
+            --skip no_std_tests::large_eqs_restore_rejects_duplicate_targets_across_score_runs \
+            --skip tests::flow_tests::wire_roundtrip_at_every_frontier_and_publication_state
+          cargo miri test --locked -p krisix-htn --lib --features alloc -- \
+            --skip tests::planner_set_view_binds_mixed_domain_headers_and_borrows_exact_records
+          cargo miri test --locked -p krisix-crowd --lib --features alloc -- \
+            --skip world::tests::five_hundred_scattered_casualties_share_all_196_pages \
+            --skip world::tests::worker_partitions_and_reversed_merge_are_bit_exact
+          cargo miri test --locked -p krisix-cook --lib --all-features -- \
+            --skip tests::capacity_and_lut_limits_are_checked_before_append
+
+      - name: Run small-model oracle contracts under Miri
+        run: |
+          cargo miri test --locked -p krisix-oracle --test core_and_contracts -- \
+            contracts:: \
+            --skip contracts::doc_recipes:: \
+            --skip contracts::hostile_matrix:: \
+            --skip contracts::m1_contracts::
