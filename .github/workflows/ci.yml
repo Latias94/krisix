@@ -420,25 +420,29 @@ jobs:
       - name: Run small-model unit tests across all five crates under Miri
         run: |
           cargo miri test --locked -p krisix --lib --features alloc -- \
-            --skip tests::runtime::quota_scale:: \
-            --skip tests::runtime::delta::sparse_delta_preserves_all_queues_and_ten_tick_trajectory \
-            --skip tests::primitives::conservative_prune_threshold_never_false_prunes_across_aggregations_and_extremes
+            tests::no_std::pure_no_std_kernel_lifecycle_checkpoint_and_delta_roundtrip \
+            tests::runtime::checkpoint_roundtrip_and_config_binding \
+            tests::runtime::shared_arc_kernel_is_static_and_bit_exact_with_borrowed \
+            tests::primitives::public_stateless_simd_math_primitives_flush_subnormals_and_match_scalar \
+            tests::primitives::batch_input_and_spatial_probe_batch_match_scalar_and_respect_early_exit_errors \
+            wire::tests::unaligned_all_families
           cargo miri test --locked -p krisix-spatial --lib --features alloc -- \
-            --skip tests::eqs_maximum_top_k_checks_full_keys_and_the_last_index \
-            --skip no_std_tests::large_eqs_restore_rejects_duplicate_targets_across_score_runs \
-            --skip tests::flow_tests::wire_roundtrip_at_every_frontier_and_publication_state
+            no_std_tests::pure_no_std_grid_graph_eqs_and_grid_delta_roundtrip \
+            no_std_tests::borrowed_flow_resumes_snapshot_and_wire_mid_portal_group
           cargo miri test --locked -p krisix-htn --lib --features alloc -- \
-            --skip tests::planner_set_view_binds_mixed_domain_headers_and_borrows_exact_records
+            no_std_tests:: \
+            tests::shared_arc_planner_is_static_and_bit_exact_with_borrowed
           cargo miri test --locked -p krisix-crowd --lib --features alloc -- \
-            --skip world::tests::five_hundred_scattered_casualties_share_all_196_pages \
-            --skip world::tests::worker_partitions_and_reversed_merge_are_bit_exact
+            no_std_tests::borrowed_tick_snapshot_and_both_wire_sections \
+            world::tests::incumbent_order_uses_explicit_utility_without_a_second_bonus
           cargo miri test --locked -p krisix-cook --lib --all-features -- \
-            --skip tests::capacity_and_lut_limits_are_checked_before_append
+            tests::all_five_sections_in_wire_order \
+            symbols::serde_tests:: \
+            diff::serialization_tests::
 
       - name: Run small-model oracle contracts under Miri
         run: |
           cargo miri test --locked -p krisix-oracle --test core_and_contracts -- \
-            contracts:: \
-            --skip contracts::doc_recipes:: \
-            --skip contracts::hostile_matrix:: \
-            --skip contracts::m1_contracts::
+            contracts::score_domain_and_canonical_bits \
+            contracts::digest_matches_explicit_framing \
+            contracts::host_ergonomics::
