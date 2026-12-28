@@ -1552,5 +1552,199 @@ fn cross_action_agent_input_cache_reads_once_per_agent_and_stays_lazy() {
     assert_eq!(world.reads.load(Ordering::Relaxed), 1);
 }
 
+#[test]
+fn intent_digest_matches_snapshot_wire_and_stays_domain_separated() {
+    use crate::{
+        pipeline::StageDigestBuffer,
+        snapshot::{StageDigestEntry, StageId},
+    };
+
+    let _guard = DeterministicFpGuard::enter();
+    let actions = [
+        ActionDef {
+            delivery: ActionDeliveryPolicy::Continuous,
+            ..action(0, 0, 10, 0b01, None)
+        },
+        ActionDef {
+            delivery: ActionDeliveryPolicy::DeduplicatedEdge,
+            ..action(1, 1, 10, 0b10, None)
+        },
+        ActionDef {
+            delivery: ActionDeliveryPolicy::DeferredUntilSettlement,
+            ..action(2, 2, 10, 0b100, None)
+        },
+    ];
+    let scopes = [ScopeDef {
+        actions: IndexRange::new(0, 3),
+        ..ROOT[0]
+    }];
+    let brain = CompiledBrain::bind(BrainSpec {
+        num_channels: 3,
+        actions: &actions,
+        scope_actions: &IDS[..3],
+        ..spec(&scopes, &[])
+    })
+    .unwrap();
+    let cfg = KernelConfig::for_brain(&brain, 4, 0);
+
+    // 1. Empty kernel and uncaptured / recycled snapshot contracts.
+    let mut k_a = Kernel::new_owned(&brain, cfg).unwrap();
+    let mut snap = k_a.alloc_snapshot().unwrap();
+    assert_eq!(snap.intent_digest(), None);
+    let empty_intent = k_a.intent_digest();
+    assert_ne!(empty_intent, k_a.canonical_digest());
+    k_a.capture_snapshot(&mut snap).unwrap();
+    assert_eq!(snap.intent_digest(), Some(empty_intent));
+    snap.mark_recycled();
+    assert_eq!(snap.intent_digest(), None);
+
+    // 2. Two kernels with identical logical state but reversed dense `AgentIdx` physical layouts
+    //    (swap_remove puts AgentId(20) at dense 0 and AgentId(10) at dense 1 in `k_a`, while
+    //    `restore_snapshot` into `k_b` lays them out in canonical dense order) and TraceOff vs
+    //    TraceOn produce bit-identical intent digests.
+    k_a.spawn_agent(AgentId(99), PhaseSlot(0)).unwrap();
+    k_a.spawn_agent(AgentId(10), PhaseSlot(0)).unwrap();
+    k_a.spawn_agent(AgentId(20), PhaseSlot(0)).unwrap();
+    k_a.despawn_agent(AgentId(99)).unwrap();
+
+    let mut pre_tick_snap = k_a.alloc_snapshot().unwrap();
+    k_a.capture_snapshot(&mut pre_tick_snap).unwrap();
+    let mut k_b = Kernel::new_owned(&brain, cfg).unwrap();
+    k_b.restore_snapshot(&pre_tick_snap).unwrap();
+
+    struct CountingTrace(usize);
+    impl TraceSink for CountingTrace {
+        fn is_enabled(&self) -> bool {
+            true
+        }
+        fn record(&mut self, _: TraceEvent) {
+            self.0 += 1;
+        }
+    }
+
+    let mut stage_entries = [StageDigestEntry {
+        step_index: 0,
+        stage_id: StageId::FreezeValidate,
+        digest: [0; 32],
+    }; StageDigestBuffer::STAGES_PER_TICK];
+    let mut digests = StageDigestBuffer::new(&mut stage_entries);
+    let mut batch_a = k_a.alloc_batch_output(false);
+    k_a.tick_all(
+        &EMPTY,
+        Tick(0),
+        4,
+        SimdMode::Scalar4,
+        ScoringMode::Pruned,
+        &mut batch_a,
+        &mut NoopTrace,
+        Some(&mut digests),
+    )
+    .unwrap();
+    assert!(!digests.is_truncated());
+
+    let mut trace_b = CountingTrace(0);
+    let mut batch_b = k_b.alloc_batch_output(true);
+    k_b.tick_all(
+        &EMPTY,
+        Tick(0),
+        4,
+        SimdMode::Scalar4,
+        ScoringMode::Pruned,
+        &mut batch_b,
+        &mut trace_b,
+        None,
+    )
+    .unwrap();
+    assert!(trace_b.0 > 0);
+
+    let intent_t0 = k_a.intent_digest();
+    assert_eq!(intent_t0, k_b.intent_digest());
+    assert_ne!(intent_t0, empty_intent);
+    assert_ne!(intent_t0, k_a.canonical_digest());
+    let stage6 = digests
+        .as_slice()
+        .iter()
+        .find(|e| e.stage_id == StageId::IntentPublication)
+        .unwrap();
+    assert_ne!(intent_t0, stage6.digest);
+
+    // 3. Queuing host inputs before the next commit changes `canonical_digest()` but leaves
+    //    the already-committed `intent_digest()` untouched.
+    let full_before_queue = k_a.canonical_digest();
+    k_a.push_event(AgentEvent {
+        agent: AgentId(10),
+        event_code: 7,
+    })
+    .unwrap();
+    assert_ne!(k_a.canonical_digest(), full_before_queue);
+    assert_eq!(k_a.intent_digest(), intent_t0);
+
+    // 4. Snapshot capture, Wire v1 checkpoint round-trip, and restore preserve `intent_digest()`.
+    k_a.capture_snapshot(&mut snap).unwrap();
+    assert_eq!(snap.intent_digest(), Some(intent_t0));
+    let wire_bytes = encode_core_checkpoint_owned(&snap).unwrap();
+    let mut decoded_snap = k_a.alloc_snapshot().unwrap();
+    decode_core_checkpoint_into(&wire_bytes, &WireLimits::default(), &mut decoded_snap).unwrap();
+    assert_eq!(decoded_snap.intent_digest(), Some(intent_t0));
+
+    let mut peer = Kernel::new_owned(&brain, cfg).unwrap();
+    peer.restore_snapshot(&decoded_snap).unwrap();
+    assert_eq!(peer.intent_digest(), intent_t0);
+
+    // 5. Commit an Exit event (invalidation) and verify both slots + events contribute.
+    k_a.push_invalidation(AgentInvalidation {
+        agent: AgentId(10),
+        channel: Some(ChannelId(1)),
+    })
+    .unwrap();
+    tick(&mut k_a, 1, 0, &EMPTY);
+    assert!(
+        k_a.committed_events()
+            .iter()
+            .any(|e| matches!(e, IntentEvent::Exit(_, ExitReason::Invalidated)))
+    );
+    let intent_t1 = k_a.intent_digest();
+    assert_ne!(intent_t1, intent_t0);
+    k_a.capture_snapshot(&mut snap).unwrap();
+    assert_eq!(snap.intent_digest(), Some(intent_t1));
+
+    // Despawning updates committed_slots while keeping kernel & snapshot bit-identical.
+    k_a.despawn_agent(AgentId(20)).unwrap();
+    let intent_after_despawn = k_a.intent_digest();
+    assert_ne!(intent_after_despawn, intent_t1);
+    k_a.capture_snapshot(&mut snap).unwrap();
+    assert_eq!(snap.intent_digest(), Some(intent_after_despawn));
+
+    // 6. Snapshot tamper detection: mutating an event changes the digest, and unsorted AgentIds
+    //    fail closed with `None`.
+    let mut mutated_ev = k_a.alloc_snapshot().unwrap();
+    k_b.capture_snapshot(&mut mutated_ev).unwrap();
+    let base_b_digest = mutated_ev.intent_digest().unwrap();
+    assert_eq!(base_b_digest, intent_t0);
+    let edge_idx = mutated_ev.committed_events[..mutated_ev.committed_events_len]
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                IntentEvent::Enter(_, EffectDelivery::DeduplicatedEdge { .. })
+            )
+        })
+        .unwrap();
+    if let IntentEvent::Enter(slot, EffectDelivery::DeduplicatedEdge { effect_id }) =
+        mutated_ev.committed_events[edge_idx]
+    {
+        mutated_ev.committed_events[edge_idx] = IntentEvent::Enter(
+            slot,
+            EffectDelivery::DeduplicatedEdge {
+                effect_id: EffectId(effect_id.0.wrapping_add(1)),
+            },
+        );
+    }
+    assert_ne!(mutated_ev.intent_digest().unwrap(), base_b_digest);
+
+    mutated_ev.agents.swap(0, 1);
+    assert_eq!(mutated_ev.intent_digest(), None);
+}
+
 mod delta;
 mod quota_scale;

@@ -391,6 +391,9 @@ fn pure_no_std_kernel_lifecycle_checkpoint_and_delta_roundtrip() {
         .unwrap();
     kernel.capture(&mut target).unwrap();
     let d1 = kernel.canonical_digest();
+    let i1 = kernel.intent_digest();
+    assert_eq!(target.intent_digest(), Some(i1));
+    assert_ne!(i1, d1);
     assert_eq!(
         kernel.agent_persistent_slot(AgentId(1), 0),
         Some(SlotValue::Int(1))
@@ -423,6 +426,8 @@ fn pure_no_std_kernel_lifecycle_checkpoint_and_delta_roundtrip() {
     let p_target = kernel.prepare_restore(&restored).unwrap();
     kernel.publish_restore(p_target);
     assert_eq!(kernel.canonical_digest(), d1);
+    assert_eq!(kernel.intent_digest(), i1);
+    assert_eq!(restored.intent_digest(), Some(i1));
     assert_eq!(
         kernel.agent_persistent_slot(AgentId(1), 0),
         Some(SlotValue::Int(1))

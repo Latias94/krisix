@@ -311,6 +311,8 @@ Match `IntentEvent::Enter(slot, delivery)`. The `IntentSlot` carries `slot.key`,
 | `DeduplicatedEdge` | Maintain a bounded host `EffectId` ledger (`effect_id -> executed_tick`). Fire the side effect only if `effect_id` is absent from the ledger; prune entries older than the rollback window once settled. | Weapon muzzle flash, hit-confirm audio, one-shot projectile VFX, cooldown popups. |
 | `DeferredUntilSettlement` | Queue the side effect keyed by `(tick, slot.key)` and execute it only once `tick <= settled_tick` (cannot be rolled back anymore). | Authoritative economy writes, achievements, analytics, external RPCs. |
 
+> **Keep delivery ledgers strictly outside deterministic simulation admission**: A `DeduplicatedEdge` ledger and its confirmation watermark (`settled_tick`) are **host-local presentation state**. Never let a host ledger capacity limit reject `Kernel::publish_commit` or latch a simulation fault—peers experiencing higher network confirmation latency would retain larger unpruned windows and diverge even when simulation state is identical. Bound per-tick edge budgets or apply host-local presentation backpressure/eviction instead, and use `kernel.intent_digest()` / `snap.intent_digest()` to compare canonical pre-filter committed intents independently of delivery filtering.
+
 ---
 
 ## 7. Single-Component ECS / Bevy Integration Blueprint
@@ -507,7 +509,7 @@ You can also run the standalone diff CLI from the `sandbox/` workspace:
 cargo run --manifest-path sandbox/Cargo.toml --bin krisix_diff -- left.krisixcp right.krisixcp --bundle bundle.krisixbn
 ```
 
-1. Compare `kernel.canonical_digest()` (and `grid.canonical_digest()`, `planner.canonical_digest()`) at the end of each tick.
+1. Compare `kernel.canonical_digest()` (and `grid.canonical_digest()`, `planner.canonical_digest()`) at the end of each tick. When you want to verify committed pre-filter intent output (`committed_slots` + `committed_events`) independently of queued host inputs or delivery ledgers without allocating a `StageDigestBuffer`, call `kernel.intent_digest()` (or `snap.intent_digest()` on any captured/decoded `KrisixSnapshot`).
 2. When a divergence occurs, re-run the failing tick window with a `StageDigestBuffer` (allocate `StageDigestBuffer::STAGES_PER_TICK` entries per tick; verify `!buf.is_truncated()`):
    - Compare the 7 per-stage digests (`StageId::FreezeValidate` .. `StageId::IntentPublication`) to identify the **exact first divergent stage**.
    - Enable a `TraceSink`. Stage events identify the tick, agent and stage. Use `symbols.hydrate_trace(event, None, None)` if scope and action were not recorded at that stage. Hydrate committed intent edges separately with `hydrate_intent_event`.
@@ -528,6 +530,6 @@ cargo run --manifest-path sandbox/Cargo.toml --bin krisix_diff -- left.krisixcp 
 - [ ] Publish F+1 spatial results before front edits. Check `kernel.prepared_verdict` for submitted HTN steps and `kernel.prepared_exit` for active in-flight steps before joint Core/HTN publication. Revalidate EQS results against the live source stamp.
 - [ ] Any overridden `WorldView::read_input_batch` / `spatial_probe_batch` is tested for bit-exact parity against scalar `read_input` / `spatial_probe` across both 4-lane and 8-lane chunk lengths and fails closed on undersized `out` buffers.
 - [ ] Rollback recovery calls `prepare_restore` on **all** participants before `publish_restore`, bumps `host_branch_epoch`, and retires abandoned registrations before replay.
-- [ ] `DeduplicatedEdge` effects are deduplicated by `EffectId`, and `DeferredUntilSettlement` effects wait for `tick <= settled_tick`.
+- [ ] `DeduplicatedEdge` effects are deduplicated by `EffectId` in a host-local ledger decoupled from deterministic simulation admission and fault latches, and `DeferredUntilSettlement` effects wait for `tick <= settled_tick`.
 - [ ] Shipping assets strip `DEBUG_SYMBOLS` (`with_symbols(false)`), while dev/CI retains them for trace hydration.
 - [ ] Your CI runs `cargo nextest` + cross-ISA digest checks for every target platform you ship.

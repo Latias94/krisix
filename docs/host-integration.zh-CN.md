@@ -310,6 +310,8 @@ planner.publish_restore(ph);
 | `DeduplicatedEdge` | 维护有界 `EffectId` 账本（`effect_id -> executed_tick`）：仅当账本中不存在该 `EffectId` 时触发一次副作用，待帧号低于结算线后裁剪旧条目。 | 枪口火光、受击音效、一次性抛射物特效、提示弹窗。 |
 | `DeferredUntilSettlement` | 按 `(tick, slot.key)` 暂存队列，仅当该帧确认不再回滚（`tick <= settled_tick`）后才真正执行。 | 权威经济结算、成就写入、埋点统计、外部 RPC 调用。 |
 
+> **严禁将投递去重账本容量耦合进确定性仿真准入**：`DeduplicatedEdge` 账本与确认水位（`settled_tick`）属于**宿主本地表现层状态**。切勿因宿主账本满载而阻止 `Kernel::publish_commit` 或触发确定性故障锁死——否则确认延迟更高的对端会因未裁剪窗口更大而率先触发上限，即使仿真状态完全一致也会发生联机分叉。应通过有界单帧边沿预算或宿主本地表现层降级/淘汰处理账本压力，并可使用 `kernel.intent_digest()` / `snap.intent_digest()` 在不依赖投递过滤的前提下直接比对规范前过滤意图摘要。
+
 ---
 
 ## 7. ECS / Bevy 单组件接入参考蓝图
@@ -502,7 +504,7 @@ print!("{report}");
 cargo run --manifest-path sandbox/Cargo.toml --bin krisix_diff -- left.krisixcp right.krisixcp --bundle bundle.krisixbn
 ```
 
-1. 每帧结束比对 `kernel.canonical_digest()`（以及 `grid.canonical_digest()`、`planner.canonical_digest()`）。
+1. 每帧结束比对 `kernel.canonical_digest()`（以及 `grid.canonical_digest()`、`planner.canonical_digest()`）。若只需在不分配 `StageDigestBuffer` 的前提下单独校验已提交的前过滤意图流（`committed_slots` + `committed_events`，剥离待处理宿主队列与投递账本），可直接调用 `kernel.intent_digest()`（或对任意已捕获/解码的 `KrisixSnapshot` 调用 `snap.intent_digest()`）。
 2. 一旦发现某帧分叉，在问题窗口内传入 `StageDigestBuffer`（每帧容量 `StageDigestBuffer::STAGES_PER_TICK`，通过 `!buf.is_truncated()` 确认无截断）重放：
    - 对比 7 个阶段的逐阶段哈希（`StageId::FreezeValidate` .. `StageId::IntentPublication`），秒级锁定**首个分叉阶段**。
    - 启用 `TraceSink`。阶段事件记录帧号、Agent 与阶段。若当时没有记录作用域和动作，调用 `symbols.hydrate_trace(event, None, None)`，已提交的意图边沿另用 `hydrate_intent_event` 解析。
@@ -523,6 +525,6 @@ cargo run --manifest-path sandbox/Cargo.toml --bin krisix_diff -- left.krisixcp 
 - [ ] 前台写入前发布 F+1 空间结果。Core 和 HTN 联合发布前通过 `kernel.prepared_verdict` 校验新提交的 HTN 提案，并通过 `kernel.prepared_exit` 检查在途步骤的完成、超时或跨通道抢占。按数据源 ID 和修订号复核 EQS 结果。
 - [ ] 若覆写了 `WorldView::read_input_batch` / `spatial_probe_batch`，须在 4-lane 与 8-lane chunk 长度下验证与标量 `read_input` / `spatial_probe` 逐比特一致，并在 `out` 缓冲区不足时返回 `CapacityExceeded`。
 - [ ] 回滚恢复遵循全员 `prepare_restore -> publish_restore`，递增 `host_branch_epoch` 并在重演前作废废弃分支的注册。
-- [ ] `DeduplicatedEdge` 经 `EffectId` 账本去重，`DeferredUntilSettlement` 等到 `tick <= settled_tick` 后执行。
+- [ ] `DeduplicatedEdge` 经宿主本地 `EffectId` 账本去重且不阻塞确定性仿真准入或触发故障锁死，`DeferredUntilSettlement` 等到 `tick <= settled_tick` 后执行。
 - [ ] 发布版资产剥离了 `DEBUG_SYMBOLS`（`with_symbols(false)`），开发与 CI 保留符号用于追踪水合。
 - [ ] CI 对每个目标平台实际运行了单元测试与跨指令集摘要校验。

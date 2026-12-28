@@ -4,6 +4,16 @@ All notable user-visible changes to Krisix are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and Krisix adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Pre-filter intent digest helpers (`krisix`)**: Added zero-allocation `#![no_std]` `Kernel::intent_digest(&self) -> [u8; 32]` and `KrisixSnapshot::intent_digest(&self) -> Option<[u8; 32]>` hashing canonical committed intents (`committed_slots` in `(AgentId ASC, ChannelId ASC)` order plus `committed_events`) under domain `kernel.intent.v1`, sharing the canonical field encoder with `StageId::IntentPublication` without requiring a `StageDigestBuffer` or modifying Wire v1.
+
+### Documentation
+
+- Clarified in the bilingual Host Integration Guides (`docs/host-integration.md`, `docs/host-integration.zh-CN.md`) that host `DeduplicatedEdge` delivery ledgers and confirmation watermarks are presentation-layer state and must stay decoupled from deterministic simulation admission and fault latches.
+
 ## [0.1.0] - 2026-12-26
 
 ### Highlights

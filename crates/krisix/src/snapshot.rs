@@ -399,6 +399,58 @@ impl<'s> KrisixSnapshot<'s> {
         self.canonical_digest
     }
 
+    /// Compute the canonical pre-filter BLAKE3 digest of committed intents recorded in this
+    /// snapshot (live channel intent slots in `(AgentId ASC, ChannelId ASC)` order plus
+    /// `committed_events`) with zero allocations.
+    ///
+    /// Returns `None` if this slot is uncaptured/recycled (`!self.is_valid()`) or fails internal
+    /// bounds or canonical `AgentId ASC` ordering checks. For any valid snapshot captured from a
+    /// [`crate::pipeline::Kernel`] or decoded from a valid `KRISIXCP v1` / `KRISIXDL v1` payload,
+    /// the returned digest is bit-identical to [`crate::pipeline::Kernel::intent_digest`] and
+    /// excludes host-local delivery ledgers, confirmation watermarks, and physical layouts.
+    pub fn intent_digest(&self) -> Option<[u8; 32]> {
+        if !self.valid {
+            return None;
+        }
+        let num_ch = usize::from(self.num_channels);
+        let channel_len = self.agent_count.checked_mul(num_ch)?;
+        if self.agent_count > self.agents.len()
+            || channel_len > self.channels.len()
+            || self.committed_events_len > self.committed_events.len()
+        {
+            return None;
+        }
+        let mut slot_count = 0usize;
+        for i in 0..self.agent_count {
+            let agent = self.agents[i];
+            if i > 0 && agent.id <= self.agents[i - 1].id {
+                return None;
+            }
+            let base = i * num_ch;
+            for c in 0..num_ch {
+                if self.channels[base + c].is_some() {
+                    slot_count += 1;
+                }
+            }
+        }
+        let mut h = CanonicalHasher::new(crate::pipeline::digest::INTENT_DIGEST_DOMAIN);
+        let slots = (0..self.agent_count).flat_map(|i| {
+            let agent_id = self.agents[i].id;
+            let base = i * num_ch;
+            (0..num_ch).filter_map(move |c| {
+                self.channels[base + c]
+                    .map(|exec| exec.intent_slot(agent_id, crate::identity::ChannelId(c as u8)))
+            })
+        });
+        crate::pipeline::digest::hash_intent_stream(
+            slot_count,
+            slots,
+            &self.committed_events[..self.committed_events_len],
+            &mut h,
+        );
+        Some(h.finalize())
+    }
+
     /// Mark this snapshot slot empty and ready for reuse.
     pub fn mark_recycled(&mut self) {
         self.valid = false;

@@ -177,24 +177,40 @@ impl<'b, 's> Kernel<'b, 's> {
         h.finalize()
     }
 
+    /// Compute the canonical pre-filter BLAKE3 digest of currently committed intents
+    /// ([`Kernel::committed_slots`] and [`Kernel::committed_events`]) in
+    /// `O(committed_slots + committed_events)` time with zero allocations.
+    ///
+    /// Unlike [`Kernel::canonical_digest`], this digest hashes only the canonical post-commit
+    /// intent stream (prior to any host-side `EffectDelivery` filtering, delivery ledger, or
+    /// confirmation watermark) without requiring a [`StageDigestBuffer`]. It is domain-separated
+    /// from both full state digests and `StageId::IntentPublication`, independent of dense
+    /// [`AgentIdx`] layout and tracing, and bit-identical to [`KrisixSnapshot::intent_digest`]
+    /// for a snapshot captured at the same point.
+    pub fn intent_digest(&self) -> [u8; 32] {
+        let mut h = CanonicalHasher::new(INTENT_DIGEST_DOMAIN);
+        hash_intent_stream(
+            self.committed_slots_len,
+            self.committed_slots[..self.committed_slots_len]
+                .iter()
+                .copied(),
+            &self.committed_events[..self.committed_events_len],
+            &mut h,
+        );
+        h.finalize()
+    }
+
     pub(super) fn stage6_digest(&self, tick: Tick) -> [u8; 32] {
         let mut h = CanonicalHasher::new(b"stage.6.intents.v1");
         h.update(&tick.0.to_le_bytes());
-        h.update(&(self.committed_slots_len as u64).to_le_bytes());
-        for i in 0..self.committed_slots_len {
-            let s = self.committed_slots[i];
-            h.update(&s.key.agent.0.to_le_bytes());
-            h.update(&s.key.activation.0.to_le_bytes());
-            h.update(&[s.key.channel.0]);
-            h.update(&s.key.execution.0.to_le_bytes());
-            h.update(&s.action.0.to_le_bytes());
-            h.update_target_key(s.target);
-            h.update(&s.resources.0.to_le_bytes());
-        }
-        h.update(&(self.committed_events_len as u64).to_le_bytes());
-        for i in 0..self.committed_events_len {
-            hash_intent_event(&self.committed_events[i], &mut h);
-        }
+        hash_intent_stream(
+            self.committed_slots_len,
+            self.committed_slots[..self.committed_slots_len]
+                .iter()
+                .copied(),
+            &self.committed_events[..self.committed_events_len],
+            &mut h,
+        );
         h.finalize()
     }
 }
@@ -217,17 +233,23 @@ fn hash_proposal(p: &ActionProposal, h: &mut CanonicalHasher) {
     h.update(&p.quota_lease_ticks.0.to_le_bytes());
 }
 
-fn hash_intent_event(ev: &IntentEvent, h: &mut CanonicalHasher) {
+pub(crate) const INTENT_DIGEST_DOMAIN: &[u8] = b"kernel.intent.v1";
+
+pub(crate) fn hash_intent_slot(slot: IntentSlot, h: &mut CanonicalHasher) {
+    h.update(&slot.key.agent.0.to_le_bytes());
+    h.update(&slot.key.activation.0.to_le_bytes());
+    h.update(&[slot.key.channel.0]);
+    h.update(&slot.key.execution.0.to_le_bytes());
+    h.update(&slot.action.0.to_le_bytes());
+    h.update_target_key(slot.target);
+    h.update(&slot.resources.0.to_le_bytes());
+}
+
+pub(crate) fn hash_intent_event(ev: &IntentEvent, h: &mut CanonicalHasher) {
     match *ev {
         IntentEvent::Enter(slot, delivery) => {
             h.update(&[0]);
-            h.update(&slot.key.agent.0.to_le_bytes());
-            h.update(&slot.key.activation.0.to_le_bytes());
-            h.update(&[slot.key.channel.0]);
-            h.update(&slot.key.execution.0.to_le_bytes());
-            h.update(&slot.action.0.to_le_bytes());
-            h.update_target_key(slot.target);
-            h.update(&slot.resources.0.to_le_bytes());
+            hash_intent_slot(slot, h);
             match delivery {
                 EffectDelivery::Continuous => h.update(&[0]),
                 EffectDelivery::DeduplicatedEdge { effect_id } => {
@@ -244,6 +266,25 @@ fn hash_intent_event(ev: &IntentEvent, h: &mut CanonicalHasher) {
             h.update(&[key.channel.0, reason as u8]);
             h.update(&key.execution.0.to_le_bytes());
         }
+    }
+}
+
+pub(crate) fn hash_intent_stream(
+    slot_count: usize,
+    slots: impl Iterator<Item = IntentSlot>,
+    events: &[IntentEvent],
+    h: &mut CanonicalHasher,
+) {
+    h.update(&(slot_count as u64).to_le_bytes());
+    let mut hashed = 0usize;
+    for slot in slots {
+        hash_intent_slot(slot, h);
+        hashed += 1;
+    }
+    debug_assert_eq!(hashed, slot_count);
+    h.update(&(events.len() as u64).to_le_bytes());
+    for ev in events {
+        hash_intent_event(ev, h);
     }
 }
 

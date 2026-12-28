@@ -641,6 +641,7 @@ fn steady_state_ticks_snapshots_and_error_paths_allocate_nothing() {
         }
         kernel.capture(slot).unwrap();
         assert_eq!(slot.canonical_digest(), kernel.canonical_digest());
+        assert_eq!(slot.intent_digest(), Some(kernel.intent_digest()));
         if t == 3 {
             kernel.capture(&mut snap).unwrap();
         }
@@ -648,6 +649,7 @@ fn steady_state_ticks_snapshots_and_error_paths_allocate_nothing() {
 
     kernel.restore(&ring[0]).unwrap();
     assert_eq!(kernel.canonical_digest(), ring[0].canonical_digest());
+    assert_eq!(ring[0].intent_digest(), Some(kernel.intent_digest()));
     // 3. Snapshot capture, restore, and recycle allocate nothing.
     kernel.recycle(&mut bad_snap);
     assert_eq!(kernel.restore(&bad_snap), Err(KrisixError::RestoreFailed));

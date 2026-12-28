@@ -2,7 +2,7 @@
 
 mod arbitrate;
 mod commit;
-mod digest;
+pub(crate) mod digest;
 mod lifecycle;
 mod plan;
 mod restore;
