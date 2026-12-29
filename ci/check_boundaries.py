@@ -81,7 +81,7 @@ def check_dag(packages: list[dict]) -> list[str]:
         for dep in deps:
             key = dep["name"]
             optional = name == COOK and key in COOK_OPTIONAL
-            expected = {"blake3": {"pure"}, "serde": {"alloc"}}.get(key, set())
+            expected = {"blake3": {"pure"}, "serde": {"alloc", "derive"}}.get(key, set())
             if (dep["kind"] is not None or dep["target"] is not None
                     or dep["optional"] != optional or dep["uses_default_features"]
                     or set(dep["features"]) != expected):

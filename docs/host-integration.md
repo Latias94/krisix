@@ -24,7 +24,7 @@ Krisix is a **decision microkernel**, not an engine or ECS framework:
 
 ### Stable vs. Transient Identifiers
 
-- **Keep across ticks and snapshots**: `AgentId`, `PhaseSlot`, `ActionId`, `ChannelId`, `ScopeId`, `PoolId`, `TargetKey`, `ActivationId`, `ExecutionId`, `lease_id: u64`, `EffectId`, `EqsQueryId`.
+- **Keep across ticks and snapshots**: `AgentId`, `GroupId`, `PhaseSlot`, `ActionId`, `ChannelId`, `ScopeId`, `PoolId`, `SlotKey`, `TargetKey`, `ActivationId`, `ExecutionId`, `lease_id: u64`, `EffectId`, `EqsQueryId`.
 - **Discard after every batch**: `AgentIdx` and `TickPlan` work indices are physical indices for one tick only. Never store `AgentIdx` in ECS components, callbacks, or checkpoints.
 - **Always pair `(ActionId, TargetKey)`**: Krisix treats an action and its concrete target as one logical unit for hysteresis, preemption, and execution identity.
 
@@ -35,7 +35,7 @@ Krisix is a **decision microkernel**, not an engine or ECS framework:
 Cross-ISA bit-exact parity (`Scalar4`, `Sse2`, `Avx2`, `Neon`, `Wasm128`) depends on two rules:
 
 1. **Scope `DeterministicFpGuard` on every participating thread.**
-   Every thread that invokes `Kernel::{plan_tick, run_batch, prepare_commit, publish_commit, tick_all, capture_snapshot, restore_snapshot}`, `ChunkedGridField::{step_slice, commit, capture, restore}`, or `TacticalGraphField::step_slice` must hold an active `verim::fp_guard::DeterministicFpGuard`:
+   Every thread that invokes `Kernel::{plan_tick, run_batch, prepare_commit, publish_commit, tick_all, capture, capture_with_digest, restore}`, `krisix::explain::explain_agent_scoring_into`, `ChunkedGridField::{step_slice, commit, capture, restore}`, or `TacticalGraphField::step_slice` must hold an active `verim::fp_guard::DeterministicFpGuard`:
 
    ```rust
    use verim::fp_guard::DeterministicFpGuard;
@@ -53,7 +53,7 @@ Cross-ISA bit-exact parity (`Scalar4`, `Sse2`, `Avx2`, `Neon`, `Wasm128`) depend
    // let mut batches: Vec<BatchOutput> = (0..num_workers)
    //     .map(|_| kernel.alloc_batch_output(trace_enabled))
    //     .collect();
-   let plan = kernel.plan_tick(&world, tick, optional_budget, &mut trace, digests.as_mut())?;
+   let plan = kernel.plan_tick(&world, tick, optional_budget, digests.is_some())?;
    let num_workers = batches.len();
 
    // Inside your parallel_for_each / rayon::scope:
@@ -82,6 +82,8 @@ For high agent counts (e.g. RTS or MMO crowds), two optional, zero-breaking opti
    - `spatial_probe_batch(&self, kind, agent, targets, out: &mut [ProbeResult]) -> Result<(), KrisixError>` is invoked automatically when all lanes in a chunk are viable; once earlier axes prune lanes, Krisix falls back to per-lane `spatial_probe` so pruned targets never pay for expensive raycasts or EQS probes.
 2. **Call `BrainBuilder::optimize_scope_action_order()` before `build()`.**
    - Takes `&mut self` (invoke as a statement before consuming `builder.build()?`) and sorts each scope's action list by `(channel ASC, weight DESC, incumbent_ceiling DESC, priority DESC, ActionId ASC)`. High-ceiling actions establish strong lower bounds first so zero-axis pruning skips dominated actions before `gather_candidates`, and contiguous per-channel grouping eliminates cross-channel rescanning inside `run_batch`. Because `scope_actions` order is part of `brain_hash`, this pass is opt-in and preserves exact authored hashes when omitted.
+3. **Override `WorldView::gather_candidates_into` for streaming or procedural candidates.**
+   - When candidate sets are built on the fly (spatial queries, filtered ECS iterators, or large candidate pools without a prebuilt slice), implement `gather_candidates_into(&self, agent, action, cursor, out: &mut [Candidate]) -> Result<CandidatePage, KrisixError>` instead of staging temporary vectors. Return `CandidatePage { count, next_cursor: Some(next) }` for multi-page streaming (`next_cursor: None` terminates). `run_batch` and `krisix::explain` consume pages in identical deterministic order.
 
 ```rust
 impl WorldView for FastWorld {
@@ -120,9 +122,9 @@ let built = builder.build()?;
 
 ---
 
-## 3. Asset Pipeline (`KRISIXBN v1`), Cross-Validation & Symbol Stripping
+## 3. Asset Pipeline (Wire v2 `KRISIXBN`), Declarative Authoring & Hot-Reload
 
-Author brains and HTN domains offline (or during asset load) with `krisix-cook`, cross-validate them into one `KRISIXBN v1` bundle, and decode in a single pass:
+Author brains, HTN domains, and crowd configs offline (or during asset load) with `krisix-cook`—either imperatively via builders or declaratively via optional `serde` `authoring::BundleDocument::compile()`—cross-validate them into one Wire v2 `KRISIXBN` bundle (envelope version 1, section `schema_version = 2`), and decode in a single pass:
 
 ```rust
 use krisix::prelude::*;
@@ -140,20 +142,22 @@ let cooked = cook_bundle(
         .with_symbols(cfg!(debug_assertions)),
 )?;
 
-// Runtime single-pass loading:
+// Runtime single-pass loading (use `WireLimits::DEFAULT` or a host budget such as 16 MiB):
 let decoded = decode_bundle(
     cooked.as_bytes(),
-    &WireLimits::default(),
+    &WireLimits::DEFAULT,
     DecodeOptions::new().with_spatial(FieldLayoutSkew(0), tile_pool_pages),
 )?;
 ```
 
 ### Key Asset Practices
 
-- **Cross-asset HTN validation**: `cook_bundle` and `decode_bundle` verify that every HTN primitive `ActionId` exists in `BuiltBrain`, that targeted actions supply a valid `TargetKey` or `FactKind::Target` slot, and that untargeted actions do not pass stray targets. For a slot-keyed quota pool, the dynamic target fact must default to `TargetKey::Slot(_)` or the unset sentinel `TargetKey::None`. The same rule applies to all `Set` effects on that fact. Supply a slot before planning because `propose_current_step` rejects an unset target.
+- **Declarative `serde` authoring (`krisix-cook` `serde` feature)**: Deserialize `authoring::BundleDocument` from JSON/RON/TOML and call `doc.compile()` to run the exact same builders, `diagnose_bundle`, and `cook_bundle` pipeline. References resolve by name (including forward scope/subtask links), keeping numeric IDs purely compiler-assigned while runtime crates remain `serde`-free.
+- **Cross-asset HTN validation**: `cook_bundle` and `decode_bundle` verify that every HTN primitive `ActionId` exists in `BuiltBrain`, that targeted actions supply a valid `TargetKey` or `FactKind::Target` slot, and that untargeted actions do not pass stray targets. For slot-keyed quota pools (`QuotaKeying::ByTargetSlot` / `ByGroupAndSlot`), the dynamic target fact must default to `TargetKey::Slot(_)` or `TargetKey::None` (and all `Set` effects obey the same rule). Supply a slot before planning because `propose_current_step` rejects an unset target.
+- **Live parameter hot-reload**: Call `classify_brain_compatibility` (or `classify_bundle_compatibility` for bundles) to distinguish `Unchanged`, `SymbolsOnly`, `ParametersOnly`, and `RebuildRequired`. For `ParametersOnly` changes (curves, weights, hysteresis, cooldowns, priorities, quota capacities), call `kernel.try_hot_reload_brain(Arc::new(new_brain))?` between ticks; live slot values survive and invalid live executions or over-capacity leases fail closed without mutating state.
 - **Asset decoding** requires `alloc` for `krisix::wire_codec::decode_brain_*_owned` and `krisix_cook::decode_bundle(bytes, limits, options)`. For Core-only assets use `decode_brain_envelope_owned` without the cooker. For the example above enable `alloc`, `spatial` and `htn` on `krisix-cook`. `DecodeOptions` supplies local layout and pool capacity, both excluded from digests. `CompiledBrain`, `CompiledDomain`, `CompiledCrowdConfig`, and `DecodedBundle` back owned tables with `Arc<[T]>` for `O(1)` `Clone`; when building in-process, move tables directly into `Arc::new(...)` via `BuiltHtnDomain::into_domain()` / `BuiltCrowdConfig::into_config()` for `new_shared` runtimes.
-- **Allocation-free checkpoint loading** works in `#![no_std]` with caller-provided storage. `EnvelopeView::parse_with_limits` supports required Core schema 1. Use `EnvelopeView::parse_with_support` to admit the exact extension kinds and versions your host can decode. See section 8 for payload decoders.
-- **Debug symbol hydration**: Keep `DEBUG_SYMBOLS` in dev/staging builds and hydrate `TraceEvent`, `IntentSlot`, and `IntentEvent` records with `DebugSymbolTable::{hydrate_trace, hydrate_intent_slot, hydrate_intent_event}` for readable logs, overlays, and desync diffs.
+- **Allocation-free checkpoint loading** works in `#![no_std]` with caller-provided storage. `EnvelopeView::parse_with_limits` supports required Core schema 2 (`CORE_SCHEMA_VERSION`). Use `EnvelopeView::parse_with_support` to admit the exact extension kinds and Wire v2 schemas your host can decode. See section 8 for payload decoders.
+- **Debug symbol hydration (14 tables in v2)**: Keep `DEBUG_SYMBOLS` in dev/staging builds and hydrate structured `TraceEvent`, `IntentSlot`, and `IntentEvent` records with `DebugSymbolTable::{hydrate_trace, hydrate_intent_slot, hydrate_intent_event}` for readable logs, overlays, and desync diffs.
 
 ---
 
@@ -178,6 +182,8 @@ MandatoryCapacity >=
 - Check each queue push and `plan_tick` for `KrisixError::MandatoryOverload`. Keep rejected inputs in host storage. Failed admission preserves previously queued inputs.
 - Use `Kernel::pending_feedback_len()`, `pending_events_len()`, `pending_invalidations_len()`, `pending_extension_mandatory_len()`, and `pending_external_proposals_len()` to monitor all five queue watermarks before calling `plan_tick`.
 - For dynamic AI LOD / significance scaling without despawning agents, combine `Kernel::set_agent_sleep(id, sleeping)` with `Kernel::set_agent_cadence(id, period)` (and `agent_cadence_period(id)`) to dial optional update frequency (`1 -> 4 -> 16`) while keeping executions, cooldowns, slots, and leases intact.
+- For squad-level or per-target quotas (e.g., max 2 attackers per enemy entity, max 1 flanker per squad, or per-cover slot claims), assign agents via `SpawnOptions` (`spawn_agent_with_options` / `set_agent_group`) and configure each pool's 6-mode `QuotaKeying` (`Global`, `ByTargetSlot`, `ByTarget`, `ByGroup`, `ByGroupAndTarget`, `ByGroupAndSlot`).
+- Use `InputSource::Slot(SlotKey)` and `TransitionTrigger::OnSlotCompare` to drive considerations and scope transitions directly from committed agent blackboard slots (`Kernel::set_agent_slots` / `read_slot`) without round-tripping through `WorldView`.
 
 ### `GridConfig::tile_pool_pages` Sizing
 
@@ -209,8 +215,8 @@ cfg.tile_pool_pages = cfg.min_tile_pool_pages()? * (rollback_ring_slots + 1);
    }
    ```
 
-2. **Apply ordered mutations and freeze observations.** Apply the tick's user actions before autonomous stamps. Sample `grid.sample(layer, cell)`, `graph.sample_node(layer, index)` or `graph.sample_target(layer, target)` into the read-only world and update planner facts via `planner.set_fact`. Queue feedback, events and invalidations.
-3. **Advance EQS and HTN.** Run `eqs.step_queries(tick, candidate_budget, &graph, score_candidate, &mut wakes)?` and `planner.step_plan(tick, expansion_budget)`. Forward the returned wake prefix and optional planner wake to `kernel.push_extension_mandatory` before planning. EQS enforces F+1 through its read APIs. Check `eqs.status_at_stamp(query_id, tick, graph.source_stamp())` for `Some(EqsStatus::Ready)`. Pass the same live stamp (source ID and revision) to `propose_reservation_from_eqs` and enqueue eligible proposals via `kernel.push_external_proposal`.
+2. **Apply ordered mutations and freeze observations.** Apply the tick's user actions before autonomous stamps (using `set_walls_batch`, `set_cells_batch`, or `splat_stamps_ex_batch` for atomic batched edits). Sample `grid.sample(layer, cell)`, `grid.top_k_into(region, ...)`, `graph.sample_node(layer, index)` or `graph.sample_target(layer, target)` into the read-only world and update planner facts atomically via `planner.set_facts(&updates)?` (inspecting `FactChangeReport` for executing monitor invalidations or `facts_dirty_since_plan()`). Queue feedback, events and invalidations.
+3. **Advance EQS and HTN.** Run `eqs.step_queries_on_grid(...)` / `eqs.step_queries_on_graph(...)` (or `step_queries_budgeted` with dual candidate and probe budgets) and `planner.step_plan(tick, expansion_budget)` (or `step_plan_traced` with a bounded `HtnTraceSink`). Forward the returned wake prefix and optional planner wake to `kernel.push_extension_mandatory` before planning. EQS enforces F+1 through its read APIs. Check `eqs.status_at_stamp(query_id, tick, graph.source_stamp())` for `Some(EqsStatus::Ready)`. To enable single-tick ranked reservation fallback (e.g., cover slot #1 taken -> agent wins #2 in the same commit), fill a ranked batch with `reservation_proposals_into` and submit it via `kernel.push_external_proposals`.
 4. **Track the exact HTN step submitted this tick.** Record it only after Core accepts the proposal into its queue.
 
    ```rust
@@ -225,33 +231,13 @@ cfg.tile_pool_pages = cfg.min_tile_pool_pages()? * (rollback_ring_slots + 1);
    }
    ```
 
-5. **Evaluate Core and prepare the joint decision.** Call `kernel.plan_tick` once, then run `kernel.run_batch` for each worker range. Before publishing, inspect `kernel.prepared_verdict` for any submitted step (comparing both `action` and `target`) and `kernel.prepared_exit` for any in-flight `planner.active_step_key()`. `prepared_exit` covers **all** exits before publication—Stage 0/1 feedback completion, `max_duration_ticks` timeout, `quota_lease_ticks` expiry, host invalidation, scope transition, and Stage 3/4 same-channel or cross-channel `ResourceMask` preemption—closing the ADR-0007 cancellation barrier with zero 1-tick lag.
+5. **Evaluate Core and prepare the joint decision.** Call `kernel.plan_tick` once, then run `kernel.run_batch` for each worker range. Before publishing, resolve the HTN step outcome in one call with `planner.resolve_step_commit_outcome(&kernel, &prepared_k, proposed_step)?`—it checks `kernel.prepared_verdict` (`verdict.is_accepted()` + exact `(action, target)` match) for newly submitted steps and `kernel.prepared_exit` (covering feedback completion, `max_duration_ticks`, `quota_lease_ticks`, host invalidation, scope transition, and same-/cross-channel `ResourceMask` preemption) for in-flight steps, closing the ADR-0007 cancellation barrier with zero 1-tick lag. Prepare every participant before calling `publish_commit` on any of them (`prepare_commit` merges worker traces so `publish_commit` no longer borrows `&batches`).
 
    ```rust
    let prepared_k = kernel.prepare_commit(&plan, &batches)?;
-   let outcome = if let Some(step) = proposed_step {
-       let action = brain.action(step.action).ok_or("unknown action")?;
-       match kernel.prepared_verdict(&prepared_k, planner.agent(), action.channel)? {
-           Some(verdict) if verdict.accepted
-               && verdict.action == step.action && verdict.target == step.target => {
-               let key = verdict.feedback_key.ok_or("accepted winner missing key")?;
-               StepCommitOutcome::AcceptedInFlight(key)
-           }
-           _ => StepCommitOutcome::Rejected,
-       }
-   } else if let Some(active_key) = planner.active_step_key() {
-       match kernel.prepared_exit(&prepared_k, active_key)? {
-           Some(ExitReason::Success) => StepCommitOutcome::StepCompleted(active_key),
-           Some(ExitReason::Failure | ExitReason::Invalidated | ExitReason::Preempted) => {
-               StepCommitOutcome::Cancelled(active_key)
-           }
-           None => StepCommitOutcome::None,
-       }
-   } else {
-       StepCommitOutcome::None
-   };
+   let outcome = planner.resolve_step_commit_outcome(&kernel, &prepared_k, proposed_step)?;
    let prepared_h = planner.prepare_commit(tick, outcome)?;
-   let report = kernel.publish_commit(prepared_k, &batches, &mut trace, digests.as_mut());
+   let report = kernel.publish_commit(prepared_k, &mut trace, digests.as_mut());
    planner.publish_commit(prepared_h);
    ```
 
@@ -263,17 +249,17 @@ On failure discard unused prepared tokens. Core retains queued inputs on failed 
 
 ## 6. Rollback Rings (`reelback-core`), Branch Epochs & `EffectDelivery`
 
-### Preallocated History Ring & Lazy-Digest CoW Recycling
+### Preallocated History Ring & Uniform 7-Runtime CoW Recycling
 
-Allocate a fixed-size ring of `R` snapshot bundles at startup (`kernel.alloc_snapshot()?`, `grid.alloc_snapshot()?`, `flow.alloc_snapshot()?`, `graph.alloc_snapshot()`, `eqs.alloc_snapshot()`, `planner.alloc_snapshot()`, `crowd.alloc_snapshot()?`).
+Allocate a fixed-size ring of `R` snapshot bundles at startup—all seven runtimes share infallible `alloc_snapshot()` (`kernel.alloc_snapshot()`, `grid.alloc_snapshot()`, `flow.alloc_snapshot()`, `graph.alloc_snapshot()`, `eqs.alloc_snapshot()`, `planner.alloc_snapshot()`, `crowd.alloc_snapshot()`), `capture`, `prepare_restore`, `publish_restore`, and single-participant `restore`:
 
-> **Fast local rollback vs. audited snapshots**: `ChunkedGridField`, `FlowField`, and `CrowdWorld` expose two capture modes. Use `capture(&mut slot)?` on the hot rollback ring to share cold tiles/pages without hashing (`canonical_digest()` is `None`; restores run in microseconds). Use `capture_with_digest(&mut slot)?` only when you need a BLAKE3-verified snapshot (for `KRISIXDL v1` delta bases, cross-ISA audits, or debug assertions).
+> **Fast local rollback vs. audited snapshots**: `Kernel`, `ChunkedGridField`, `FlowField`, and `CrowdWorld` expose two capture modes. Use `capture(&mut slot)?` on the hot rollback ring to skip hashing (`canonical_digest()` is `None`; CoW restores run in microseconds). Use `capture_with_digest(&mut slot)?` only when you need a BLAKE3-verified snapshot (for Wire v2 `KRISIXDL` delta bases, cross-ISA audits, or debug assertions).
 >
-> Call `grid.try_recycle(&mut ring[slot].grid)?` (and `flow.try_recycle` / `crowd.try_recycle`) before dropping a retired snapshot. Capturing into a valid slot from the same pool also recycles its old page references. Retaining unused snapshots can exhaust the pool and return `CapacityExceeded`. Keep host kinematics, ordered inputs, and unsettled effects aligned with the same ring anchors.
+> Call fail-closed `grid.recycle(&mut ring[slot].grid)?` (and `flow.recycle` / `crowd.recycle`) before dropping a retired CoW snapshot. Capturing into a valid slot from the same pool also recycles its old page references. Retaining unused snapshots can exhaust the pool and return `CapacityExceeded`. Keep host kinematics, ordered inputs, and unsettled effects aligned with the same ring anchors.
 
-### Joint Restore Barrier
+### Joint Restore Barrier & Opt-In `krisix::reconcile`
 
-When rewinding to tick `T`:
+When rewinding to `restore_tick` (the first tick that will be replayed), prepare every participant first, then advance the host callback table (`CallbackEpochTable::on_restore`) and discard speculative deferred effects (`EffectDeliveryReconciler::on_rollback`) inside the publish barrier. Both helpers live in `#![no_std]` `krisix::reconcile` and stay strictly outside simulation snapshots and BLAKE3 digests:
 
 ```rust
 // 1. Validate & prepare EVERY participant before mutating any state:
@@ -283,35 +269,36 @@ let graph_restore = graph.prepare_restore(&slot.graph)?;
 let pe = eqs.prepare_restore(&slot.eqs)?;
 let ph = planner.prepare_restore(&slot.htn)?;
 
-// 2. Exclude callback delivery until the joint restore is complete.
-// Advancing the host-only epoch invalidates abandoned registrations immediately.
-host_branch_epoch = host_branch_epoch.checked_add(1).ok_or("epoch exhausted")?;
+// 2. Publish atomically, rebind surviving pre-restore callbacks, and discard
+//    speculative deferred effects (delivered DeduplicatedEdge IDs stay in ledger):
 kernel.publish_restore(pk);
 grid.publish_restore(pg);
 graph.publish_restore(graph_restore);
 eqs.publish_restore(pe);
 planner.publish_restore(ph);
+callbacks.on_restore(restore_tick, |key| kernel.validate_feedback(key).is_ok())?;
+reconciler.on_rollback(restore_tick);
 ```
 
 ### Retiring callbacks at rollback
 
 **D9 counter reuse.** Rewinding from tick 15 to tick 10 restores the activation and execution counters. A task launched at tick 12 on the abandoned branch and a new execution during replay can share the same `(activation_id, execution_id)` and even the entire `FeedbackKey`. Rebinding a late callback by key alone would let the old task settle the new execution.
 
-1. Register each async task in a host table under a monotonic `registration_id`. Store `(host_branch_epoch, FeedbackKey)` and give the callback its original handle. Keep the ID counter and epoch outside snapshots and simulation digests.
-2. Once all preparations succeed, advance the epoch inside the joint restore barrier. This immediately retires every in-flight registration on the abandoned branch. Keep bindings unchanged on failure. Only registration history at the restore point can establish which tasks survived. Update those bindings inside the barrier and issue fresh handles for new work during replay. See [ADR-0006](adr/0006-rollback-feedback-and-effect-delivery.md).
-3. At delivery, require an unretired handle registered in the current epoch. Read its stored `key` and require a live `kernel.active_execution(key.agent, key.channel)` with `execution.feedback_key(key.agent, key.channel) == key`. Drop the callback if either check fails. Only then call `kernel.push_feedback` and close the registration once terminal feedback is queued.
+1. Register each async task via `callbacks.register(origin_tick, key)?` and pass only its monotonic `RegistrationId` to the async task. Keep `CallbackEpochTable` outside snapshots and simulation digests.
+2. Inside the joint restore barrier (only after all `prepare_restore` calls succeed), call `callbacks.on_restore(restore_tick, |key| kernel.validate_feedback(key).is_ok())?`. This bumps `HostBranchEpoch`, keeps only surviving `origin_tick < restore_tick` executions, and retires every abandoned-branch handle immediately. See [ADR-0006](adr/0006-rollback-feedback-and-effect-delivery.md).
+3. When a callback arrives, call `callbacks.admit_into(registration_id, status, &mut kernel)?`. It verifies both the current branch epoch and live execution identity, queues `ActionFeedback`, and closes terminal registrations automatically (keeping them retryable on `MandatoryOverload`).
 
 ### Handling All Three `EffectDelivery` Policies
 
-Match `IntentEvent::Enter(slot, delivery)`. The `IntentSlot` carries `slot.key`, `slot.action` and `slot.target`. Only `EffectDelivery::DeduplicatedEdge { effect_id }` carries an effect ID. `EffectDelivery::DeferredUntilSettlement` is a unit variant. Discard pending entries from an abandoned branch before replay.
+Use `EffectDeliveryReconciler` (or match `IntentEvent::Enter(slot, delivery)` directly). Feed each tick's committed events to `reconciler.ingest_tick(tick, kernel.committed_events(), |slot, effect_id| { ... })` and release confirmed side effects with `reconciler.advance_settlement(settled_tick, |tick, slot| { ... })?`:
 
 | `EffectDelivery` | Recommended Host Strategy | Examples |
 | --- | --- | --- |
-| `Continuous` | Each tick, iterate `kernel.committed_slots()` and select `brain.action(slot.action).is_some_and(|a| a.delivery == ActionDeliveryPolicy::Continuous)`. Apply once per slot, including the entry tick. | Steering target, aim pose, looping locomotion state, shield-up flag. |
-| `DeduplicatedEdge` | Maintain a bounded host `EffectId` ledger (`effect_id -> executed_tick`). Fire the side effect only if `effect_id` is absent from the ledger; prune entries older than the rollback window once settled. | Weapon muzzle flash, hit-confirm audio, one-shot projectile VFX, cooldown popups. |
-| `DeferredUntilSettlement` | Queue the side effect keyed by `(tick, slot.key)` and execute it only once `tick <= settled_tick` (cannot be rolled back anymore). | Authoritative economy writes, achievements, analytics, external RPCs. |
+| `Continuous` | Each tick, iterate `kernel.committed_continuous_slots()` (or filter `committed_slots()`). Apply once per slot, including the entry tick. | Steering target, aim pose, looping locomotion state, shield-up flag. |
+| `DeduplicatedEdge` | Handled by `EffectDeliveryReconciler::ingest_tick` with a bounded ledger and explicit `EdgeOverflowPolicy::{EvictOldest, SuppressNew}`—never returns an admission error; `advance_settlement` prunes settled IDs. | Weapon muzzle flash, hit-confirm audio, one-shot projectile VFX, cooldown popups. |
+| `DeferredUntilSettlement` | Queued by `EffectDeliveryReconciler::ingest_tick`, trimmed by `on_rollback(restore_tick)`, and flushed in `(tick, publication)` order by `advance_settlement(settled_tick, ...)`. | Authoritative economy writes, achievements, analytics, external RPCs. |
 
-> **Keep delivery ledgers strictly outside deterministic simulation admission**: A `DeduplicatedEdge` ledger and its confirmation watermark (`settled_tick`) are **host-local presentation state**. Never let a host ledger capacity limit reject `Kernel::publish_commit` or latch a simulation fault—peers experiencing higher network confirmation latency would retain larger unpruned windows and diverge even when simulation state is identical. Bound per-tick edge budgets or apply host-local presentation backpressure/eviction instead, and use `kernel.intent_digest()` / `snap.intent_digest()` to compare canonical pre-filter committed intents independently of delivery filtering.
+> **Keep delivery ledgers strictly outside deterministic simulation admission**: A `DeduplicatedEdge` ledger and its confirmation watermark (`settled_tick`) are **host-local presentation state**. `EffectDeliveryReconciler::ingest_tick` is intentionally non-blocking (`ReconcileTickReport` reports evictions/suppressions without ever failing `Kernel::publish_commit`) so peers with slower confirmation latency never diverge. Use `kernel.intent_digest()` / `snap.intent_digest()` (identical to `StageId::IntentPublication`) to verify canonical pre-filter committed intents independently of delivery filtering.
 
 ---
 
@@ -362,28 +349,28 @@ When despawning an agent, call `kernel.despawn_agent(id)?` and `eqs.cancel_agent
 
 ### Large-Scale / Total War Battles (`Kernel` + `FlowField` + `CrowdWorld`, 10,000–50,000+ Units)
 
-Do **not** register 50,000 raw individual soldiers as separate `Kernel` agents—each `Kernel` agent carries full multi-channel state, cooldowns, slots, quota arbitration, and full-copy rollback snapshots (`~55–150 MB` at 50k agents), and untargeted soldier actions leave horizontal target-SIMD lanes idle. Instead, mirror the hierarchical command model used in *Total War* and *Supreme Commander* across Krisix's `v0.1.0` crates:
+Do **not** register 50,000 raw individual soldiers as separate `Kernel` agents—each `Kernel` agent carries full multi-channel state, cooldowns, slots, quota arbitration, and full-copy rollback snapshots (`~55–150 MB` at 50k agents), and untargeted soldier actions leave horizontal target-SIMD lanes idle. Instead, mirror the hierarchical command model used in *Total War* and *Supreme Commander* across Krisix's `v0.2.0` crates:
 
-| Battlefield Tier | Cardinality | Krisix `v0.1.0` Mapping |
+| Battlefield Tier | Cardinality | Krisix `v0.2.0` Mapping |
 | --- | --- | --- |
-| **Army / Theater Commander** | 2–8 armies | `HtnPlanner` + `TacticalGraphField` + `EqsPool` (0.2–2 Hz strategic orders) |
-| **Regiments & Heroes** | 40–400 regiments (`200 × 250 = 50,000` soldiers) | `Kernel` agents with Target-Paired IAUS, `ResourceMask` formation locks, `QuotaPool` siege/flank slots, and dynamic `set_agent_cadence` LOD (`< 0.25 ms` total AI, `< 2 MB` snapshots) |
-| **Influence & Siege Navigation** | `256 × 256 × 4` influence + `256 × 256 × 2` siege flow | `ChunkedGridField` (`sample_gradient`, `sample_batch`, `splat_stamps_batch`, `~300 µs/sweep`) + sliced reverse-Dijkstra `FlowField` (`sample_flow_batch`, `105.5 µs` mid-slice Tile-CoW restore) |
-| **Mass Individual Soldiers** | 10,000–50,000+ soldiers | `krisix-crowd::CrowdWorld` evaluating contiguous `(archetype, group)` runs with full-width cross-unit SIMD (`2.87 ms` at 4T for 50k soldiers, `3.4 µs` CoW restore) |
+| **Army / Theater Commander** | 2–8 armies | `HtnPlanner` + dynamic-weight `TacticalGraphField` + `EqsPool` (0.2–2 Hz strategic orders) |
+| **Regiments & Heroes** | 40–400 regiments (`200 × 250 = 50,000` soldiers) | `Kernel` agents with Target-Paired IAUS, `ResourceMask` formation locks, `QuotaKeying` squad/siege slots, dynamic `set_agent_cadence` LOD, and next-frame crowd histograms (`action_counts_into` / `group_summaries_into`) |
+| **Influence & Siege Navigation** | `256 × 256 × 4` influence + `256 × 256 × 2` siege flow | `ChunkedGridField` (per-layer `with_layer_diffusion`, `visit_region`/`top_k_into`, `splat_stamp_ex`) + weighted multi-goal `FlowField` (`set_weighted_goal`, `shift_origin`, `sample_direction_smooth`, `105.5 µs` mid-slice Tile-CoW restore) |
+| **Mass Individual Soldiers** | 10,000–50,000+ soldiers | `krisix-crowd::CrowdWorld` evaluating contiguous `(archetype, group)` runs with full-width cross-unit SIMD, per-group `CrowdGroupCadence`, and stable `out.transitions()` streams (`2.87 ms` at 4T for 50k soldiers, `3.4 µs` CoW restore) |
 
 Recommended frame pipeline for tiered mass battles:
 
-1. **Commanders & Navigation (`krisix::Kernel` + `krisix-spatial::FlowField`)**: Run 50–200 regiments in `Kernel` sampling `ChunkedGridField::{sample_gradient, sample_batch}` and `FlowField::sample_flow_batch`. Slice `FlowField::step_slice(tick, budget)` across frames and publish at `F+1` via `prepare_commit` / `publish_commit`.
-2. **F+1 Order Projection**: After `Kernel::publish_commit`, project each regiment's committed tactical intent into `CrowdWorld::set_group_order(regiment_id, CrowdGroupOrder { action, priority, utility })` for tick `F+1`.
-3. **Mass Soldiers (`krisix-crowd::CrowdWorld`)**: Spawn soldiers of each regiment contiguously so 256-unit `CrowdPage`s form full-width homogeneous `(archetype, group)` SIMD runs. Fan out `plan.worker_range(w, num_workers)` across `1..=16` threads (entering `DeterministicFpGuard` on every worker). Use `CrowdWorld::despawn_units` for casualty volleys (mutates only top-level `alive_bits` with **zero** `CrowdPage` CoW copies) and `capture()` / `prepare_restore` for microsecond local rollback. See [`crates/krisix-crowd/examples/crowd_50k_regiments.rs`](../crates/krisix-crowd/examples/crowd_50k_regiments.rs).
+1. **Commanders & Navigation (`krisix::Kernel` + `krisix-spatial::FlowField`)**: Run 50–200 regiments in `Kernel` sampling `ChunkedGridField::{sample_gradient, sample_batch}`, `FlowField::{sample_flow_batch, sample_direction_smooth}`, and previous-frame `CrowdWorld::{action_counts_into, group_summaries_into}` strength/morale summaries. Slice `FlowField::step_slice(tick, budget)` across frames and publish at `F+1` via `prepare_commit` / `publish_commit`.
+2. **F+1 Order Projection**: After `Kernel::publish_commit`, project each regiment's committed tactical intent atomically via `CrowdWorld::set_group_orders` (and tune distant-regiment LOD via `CrowdWorld::set_group_cadence`) for tick `F+1`.
+3. **Mass Soldiers (`krisix-crowd::CrowdWorld`)**: Spawn soldiers of each regiment contiguously so 256-unit `CrowdPage`s form full-width homogeneous `(archetype, group)` SIMD runs. Fan out `plan.worker_range(w, num_workers)` across `1..=16` threads (entering `DeterministicFpGuard` on every worker), iterate `out.transitions()` for stable `(unit, group, previous, current)` animation/combat triggers, use `CrowdWorld::despawn_units` / `set_group_sleep` for casualties and LOD (**zero** `CrowdPage` CoW copies), and use `capture()` / `prepare_restore` / `recycle` for microsecond local rollback. See [`crates/krisix-crowd/examples/crowd_50k_regiments.rs`](../crates/krisix-crowd/examples/crowd_50k_regiments.rs).
 
 ---
 
-## 8. Portable Checkpoints (`KRISIXCP v1`) & Desync Debugging
+## 8. Portable Checkpoints (Wire v2 `KRISIXCP`) & Desync Debugging
 
 ### Zero-Copy Checkpoint Encoding with `SectionWriter::push_with`
 
-Use `SectionWriter::push_with` to write `CORE` and extension sections directly into one preallocated `KRISIXCP v1` byte slice without intermediate `Vec` allocations:
+Use `SectionWriter::push_with` to write `CORE` and extension sections (section `schema_version = 2` inside the v1 envelope) directly into one preallocated `KRISIXCP` byte slice without intermediate `Vec` allocations:
 
 ```rust
 use krisix::wire::{KRISIXCP_MAGIC, SectionFlags, SectionKind, SectionWriter};
@@ -419,7 +406,7 @@ On load, call `EnvelopeView::parse_with_support` with supported schema versions,
 
 ### One-Line Owned Wire Encoding (`alloc`) for Save/Net Callbacks
 
-When an engine's save-game or resource-checkpoint hook gives you `&R` (immutable borrow) and expects an owned `Vec<u8>`, use the `encode_*_owned` convenience wrappers instead of sizing and truncating manually: `encode_brain_payload_owned`, `encode_snapshot_payload_owned`, `encode_core_delta_owned`, `encode_core_delta_envelope_owned` (`krisix::wire_codec`), `encode_grid_config_owned`, `encode_grid_checkpoint_owned`, `encode_grid_delta_owned`, `encode_graph_checkpoint_owned`, `encode_eqs_checkpoint_owned`, `encode_flow_checkpoint_owned` (`krisix_spatial::wire_section`), `encode_domain_payload_owned`, `encode_htn_checkpoint_owned`, `encode_htn_planner_set_owned` (`krisix_htn::wire_section`), and `encode_crowd_config_owned`, `encode_crowd_state_owned` (`krisix_crowd::prelude`). For high-frequency local rollback rings (especially 50k-unit `CrowdWorld` or `256×256` `FlowField`), prefer an internal preallocated CoW snapshot ring (`capture` / `prepare_restore` / `try_recycle`) over byte serialization.
+When an engine's save-game or resource-checkpoint hook gives you `&R` (immutable borrow) and expects an owned `Vec<u8>`, use the `encode_*_owned` convenience wrappers instead of sizing and truncating manually: `encode_brain_payload_owned`, `encode_snapshot_payload_owned`, `encode_core_delta_owned`, `encode_core_delta_envelope_owned` (`krisix::wire_codec`), `encode_grid_config_owned`, `encode_grid_checkpoint_owned`, `encode_grid_delta_owned`, `encode_graph_checkpoint_owned`, `encode_eqs_checkpoint_owned`, `encode_flow_checkpoint_owned` (`krisix_spatial::wire_section`), `encode_domain_payload_owned`, `encode_htn_checkpoint_owned`, `encode_htn_planner_set_owned` (`krisix_htn::wire_section`), and `encode_crowd_config_owned`, `encode_crowd_state_owned` (`krisix_crowd::prelude`). For high-frequency local rollback rings (especially 50k-unit `CrowdWorld` or `256×256` `FlowField`), prefer an internal preallocated CoW snapshot ring (`capture` / `prepare_restore` / `recycle`) over byte serialization.
 
 ### Multiple HTN planners in one checkpoint
 
@@ -446,9 +433,9 @@ if count != planners.len() {
 
 Use `decode_htn_planner_set_count` only for sizing. Check the decoded count against the expected roster, then call `prepare_restore` for each corresponding planner. Publish only after every participant succeeds.
 
-### Incremental Core and Grid checkpoints (`KRISIXDL v1`)
+### Incremental Core and Grid checkpoints (Wire v2 `KRISIXDL`)
 
-Keep the base Core snapshot and call `grid.capture_with_digest(&mut base_grid)?` before advancing. Keep that grid snapshot pinned in the same pool through encoding, then call `grid.try_recycle(&mut base_grid)?` when history releases it. With preallocated buffers the `#![no_std]` codecs need no heap allocation.
+Keep the base Core snapshot (`kernel.capture_with_digest(&mut base_core)?`) and call `grid.capture_with_digest(&mut base_grid)?` before advancing. Keep that grid snapshot pinned in the same pool through encoding, then call `grid.recycle(&mut base_grid)?` when history releases it. With preallocated buffers the `#![no_std]` codecs need no heap allocation.
 
 ```rust
 use krisix::wire::KRISIXDL_MAGIC;
@@ -493,7 +480,7 @@ The producer uses `FieldLayoutSkew(0)`. The receiver checks the three file hashe
 
 Before shipping or cooking an asset bundle in CI, run `BrainBuilder::diagnose()`, `HtnDomainBuilder::diagnose()`, `CrowdConfigBuilder::diagnose()`, and `krisix_cook::validate::diagnose_bundle(&built, &extras)` to collect all independent structural errors and static lint warnings (`UnreachableScope`, `UnusedAction`, `UnusedQuotaPool`, `CrowdUnusedAction`) in a single pass.
 
-Compare two full `KRISIXCP v1` snapshots at the same tick (materializing any deltas first). `DecodedBundle::diff_options()` automatically binds symbol provenance (`symbols_brain_hash`) and `spatial_grid` geometry; call `.with_flow_config(&flow_cfg)?` for 2.5D flow-field coordinate paths. Enable `spatial`, `htn`, and `crowd` on `krisix-cook` for structural diffs across all sections:
+Compare two full Wire v2 `KRISIXCP` snapshots at the same tick (materializing any deltas first). `DecodedBundle::diff_options()` automatically binds symbol provenance (`symbols_brain_hash`) and `spatial_grid` geometry; call `.with_flow_config(&flow_cfg)?` for 2.5D flow-field coordinate paths. Enable `spatial`, `htn`, and `crowd` on `krisix-cook` for structural diffs across all sections:
 
 ```rust
 use krisix_cook::diff::diff_checkpoints;
@@ -510,26 +497,28 @@ cargo run --manifest-path sandbox/Cargo.toml --bin krisix_diff -- left.krisixcp 
 ```
 
 1. Compare `kernel.canonical_digest()` (and `grid.canonical_digest()`, `planner.canonical_digest()`) at the end of each tick. When you want to verify committed pre-filter intent output (`committed_slots` + `committed_events`) independently of queued host inputs or delivery ledgers without allocating a `StageDigestBuffer`, call `kernel.intent_digest()` (or `snap.intent_digest()` on any captured/decoded `KrisixSnapshot`).
-2. When a divergence occurs, re-run the failing tick window with a `StageDigestBuffer` (allocate `StageDigestBuffer::STAGES_PER_TICK` entries per tick; verify `!buf.is_truncated()`):
+2. To inspect *"why did agent X pick action A instead of B?"* on demand without slowing down the hot scoring loop, call `krisix::explain::explain_agent_scoring_into` (or `explain_agent_scoring` with `alloc`) against the same frozen `WorldView` and `Tick` to obtain per-candidate `DecisionDisposition` and per-axis `ConsiderationBreakdown`, or run `planner.step_plan_traced` with a bounded `HtnTraceSink` for HTN backtracking events.
+3. When a divergence occurs, re-run the failing tick window with a `StageDigestBuffer` (pass `record_stage_digests = true` to `plan_tick`, allocate `StageDigestBuffer::STAGES_PER_TICK` entries per tick, and verify `!buf.is_truncated()`):
    - Compare the 7 per-stage digests (`StageId::FreezeValidate` .. `StageId::IntentPublication`) to identify the **exact first divergent stage**.
-   - Enable a `TraceSink`. Stage events identify the tick, agent and stage. Use `symbols.hydrate_trace(event, None, None)` if scope and action were not recorded at that stage. Hydrate committed intent edges separately with `hydrate_intent_event`.
-   - Check that both peers entered `DeterministicFpGuard`, used the same `CompiledBrain` hash, and sorted `WorldView::gather_candidates` identically.
+   - Enable a `TraceSink`. Structured `TraceEvent { detail: TraceDetail, .. }` records Stages 0–5 directly and hydrates in one call via `symbols.hydrate_trace(event)`. Hydrate committed intent edges separately with `hydrate_intent_event`.
+   - Check that both peers entered `DeterministicFpGuard`, used the same `CompiledBrain` hash, and sorted `WorldView::gather_candidates` / `gather_candidates_into` identically.
 
-### v0.1.0 Wire v1 Scope Notes
+### v0.2.0 Wire v2 Scope Notes
 
-- **Matching peer `KernelConfig`**: Peers restoring a `KRISIXCP v1` checkpoint must bind the same `CompiledBrain` hash and matching `KernelConfig` capacity/mandatory bounds so post-restore capacity and overload semantics match identically.
+- **Wire v2 cutover**: Wire v2 retains envelope framing `version = 1` and advances all section payloads to `schema_version = 2`. Re-cook `v0.1.0` assets and checkpoints rather than mixing v1 and v2 payloads.
+- **Matching peer `KernelConfig`**: Peers restoring a `KRISIXCP` checkpoint must bind the same `CompiledBrain` hash and matching `KernelConfig` capacity/mandatory bounds so post-restore capacity and overload semantics match identically.
 
 ---
 
 ## 9. Production Pre-Flight Checklist
 
-- [ ] `DeterministicFpGuard::enter()` is scoped on the main simulation thread **and** every worker thread calling `run_batch` or `step_slice`.
-- [ ] All ECS/network inputs (`spawn_agent`, `push_event`, `push_feedback`, `gather_candidates`) are fed in canonical deterministic order (sorted by `AgentId` / `TargetKey`).
+- [ ] `DeterministicFpGuard::enter()` is scoped on the main simulation thread **and** every worker thread calling `run_batch`, `step_slice`, or `explain_agent_scoring_into`.
+- [ ] All ECS/network inputs (`spawn_agent`, `push_event`, `push_feedback`, `gather_candidates` / `gather_candidates_into`) are fed in canonical deterministic order (sorted by `AgentId` / `TargetKey`).
 - [ ] `MandatoryLimits` satisfies the ADR-0004 five-class simultaneous bound including sleepers.
-- [ ] `GridConfig::tile_pool_pages` includes headroom above `min_tile_pool_pages()`, and the rollback ring calls `grid.try_recycle` before overwriting old slots.
-- [ ] Publish F+1 spatial results before front edits. Check `kernel.prepared_verdict` for submitted HTN steps and `kernel.prepared_exit` for active in-flight steps before joint Core/HTN publication. Revalidate EQS results against the live source stamp.
+- [ ] `GridConfig::tile_pool_pages` includes headroom above `min_tile_pool_pages()`, and the rollback ring calls `grid.recycle` (plus `flow.recycle` / `crowd.recycle`) before dropping retired CoW snapshots.
+- [ ] Publish F+1 spatial results before front edits. Use `planner.resolve_step_commit_outcome(&kernel, &prepared_k, proposed_step)?` before joint Core/HTN publication. Revalidate EQS results against the live source stamp.
 - [ ] Any overridden `WorldView::read_input_batch` / `spatial_probe_batch` is tested for bit-exact parity against scalar `read_input` / `spatial_probe` across both 4-lane and 8-lane chunk lengths and fails closed on undersized `out` buffers.
-- [ ] Rollback recovery calls `prepare_restore` on **all** participants before `publish_restore`, bumps `host_branch_epoch`, and retires abandoned registrations before replay.
-- [ ] `DeduplicatedEdge` effects are deduplicated by `EffectId` in a host-local ledger decoupled from deterministic simulation admission and fault latches, and `DeferredUntilSettlement` effects wait for `tick <= settled_tick`.
+- [ ] Rollback recovery calls `prepare_restore` on **all** participants before `publish_restore`, calls `CallbackEpochTable::on_restore` to retire abandoned registrations, and calls `EffectDeliveryReconciler::on_rollback` before replay.
+- [ ] `DeduplicatedEdge` effects are deduplicated in a host-local non-blocking ledger (`EffectDeliveryReconciler` or equivalent) decoupled from deterministic simulation admission and fault latches, and `DeferredUntilSettlement` effects wait for `tick <= settled_tick`.
 - [ ] Shipping assets strip `DEBUG_SYMBOLS` (`with_symbols(false)`), while dev/CI retains them for trace hydration.
 - [ ] Your CI runs `cargo nextest` + cross-ISA digest checks for every target platform you ship.

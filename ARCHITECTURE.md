@@ -3,7 +3,7 @@
 Krisix is a pure-Rust game AI microkernel. The host owns the world, time,
 workers, rollback history and effect delivery. The kernel decides which
 executions may advance together across the core decision kernel, spatial
-fields/EQS, bounded HTN planner, and offline Wire v1 cooker.
+fields/EQS/FlowField, bounded HTN planner, mass-crowd AI, and offline Wire v2 cooker.
 
 ## Package ownership
 
@@ -11,11 +11,11 @@ Depth counts edges along the longest path inside the published DAG (≤ 2).
 
 | Depth | Package | Internal dependencies | Owns |
 | --- | --- | --- | --- |
-| 0 | `krisix` | None | Identity, scores, stateless SIMD IAUS primitives, intents, host interfaces, snapshots, framing and the decision pipeline |
-| 1 | `krisix-spatial` | Core | Masked 2.5D grids, sliced 2.5D reverse-Dijkstra `FlowField`, CSR tactical graphs, sliced EQS and reservation proposals |
-| 1 | `krisix-htn` | Core | Fact projection contracts, bounded decomposition and plan continuations |
-| 1 | `krisix-crowd` | Core | 10k–50k full-width cross-unit SIMD crowd AI with split alive/sleep bitmaps, 256-unit CoW pages, versioned ID index and F+1 regiment orders |
-| 2 | `krisix-cook` | Core plus optional spatial, HTN and crowd | Authoring builders, multi-diagnostic compiler validation/lints, lowering, `CookedBundle` Wire v1 emission, debug symbols and structural checkpoint diffing |
+| 0 | `krisix` | None | Identity (`GroupId`, `SlotKey`), scores, stateless SIMD IAUS primitives, intents, host interfaces (`gather_candidates_into`), 6-mode `QuotaKeying`, explainability (`explain`), opt-in host rollback reconciliation (`reconcile`), hot-reload, snapshots, Wire v2 framing and the decision pipeline |
+| 1 | `krisix-spatial` | Core | Masked 2.5D grids (per-layer diffusion/decay, region queries, typed stamps), sliced 2.5D reverse-Dijkstra `FlowField` (weighted multi-goal, `shift_origin`, smooth gradients), dynamic-weight CSR tactical graphs, sliced EQS (context, local generators, dual budgets) and ranked reservation proposals |
+| 1 | `krisix-htn` | Core | Fact projection contracts (`set_facts`, `CompareFacts`/`CopyFact`/`AddScore`), bounded decomposition with method executing monitors, `resolve_step_commit_outcome`, `HtnTraceSink`, and plan continuations |
+| 1 | `krisix-crowd` | Core | 10k–50k full-width cross-unit SIMD crowd AI with split alive/sleep bitmaps, 256-unit CoW pages, versioned ID index, per-group cadence, stable transition streams, commander histograms and F+1 regiment orders |
+| 2 | `krisix-cook` | Core plus optional spatial, HTN and crowd | Imperative builders and optional `serde` declarative `BundleDocument` authoring, multi-diagnostic compiler validation/lints, lowering, `CookedBundle` Wire v2 emission, 14-table debug symbols, hot-reload compatibility classification, and structural checkpoint diffing |
 
 The four runtimes share `verim` as an external numerical dependency.
 The host projects committed spatial results into HTN facts and committed Core
@@ -42,10 +42,12 @@ See the [benchmark contract](bench/README.md) for qualification gates.
    Each worker writes its assigned proposals. Slices of heavy spatial or
    planning work from frame F can contribute results starting at F+1.
 3. **`prepare_commit` / `publish_commit`** (or single-participant `commit_tick`) resolves
-   channel and resource masks per agent, then global quotas in stable order. Multi-subsystem
-   hosts inspect `Kernel::prepared_verdict` and `Kernel::prepared_exit` after `prepare_commit`,
-   validate and prepare every participating extension, and publish once. The host receives
-   committed intent slots and events. Observational tracing leaves that trajectory unchanged.
+   channel and resource masks per agent, then global/entity/squad quotas in stable order.
+   Multi-subsystem hosts inspect `Kernel::prepared_verdict` and `Kernel::prepared_exit`
+   (or `HtnPlanner::resolve_step_commit_outcome`) after `prepare_commit`, validate and prepare
+   every participating extension, and publish once. The host receives committed intent slots
+   and events. Observational tracing (`TraceDetail`) and on-demand Stage 2 explainability
+   (`krisix::explain`) leave that trajectory unchanged.
 
 An unsuccessful transaction preserves the prior world and queued feedback.
 A rejected action cannot advance a planner cursor or acquire a lease.
@@ -53,38 +55,38 @@ See [ADRs 0002–0007](docs/adr/README.md) for identity and timing semantics.
 
 ## History and portable state
 
-The host or `reelback-core` owns one history ring. Hot `KrisixSnapshot`
-slots use preallocated storage, while `ChunkedGridField`, `FlowField`, and
-`CrowdWorld` use reference-counted copy-on-write snapshots (`capture()` for
-microsecond local rollback, `capture_with_digest()` for audited snapshots).
-Restore follows the same joint publication barrier as commit. Rebind surviving
-executions and retire abandoned host callbacks. Canonical BLAKE3 digests cover
-logical state independently of physical storage and callback registration epochs.
+The host or `reelback-core` owns one history ring. All seven runtimes expose
+uniform snapshot lifecycles (infallible `alloc_snapshot`, `capture`,
+`prepare_restore`, `publish_restore`, `restore`; lazy vs. `capture_with_digest`
+on Core, Grid, FlowField, and Crowd; fail-closed `recycle` on CoW runtimes).
+Restore follows the same joint publication barrier as commit. Opt-in
+`krisix::reconcile` (`CallbackEpochTable` and non-blocking `EffectDeliveryReconciler`)
+rebinds surviving executions, retires abandoned callbacks, and reconciles
+`DeduplicatedEdge` / `DeferredUntilSettlement` effects strictly outside
+simulation snapshots and BLAKE3 digests.
 
-`KRISIXBN v1` carries cooked `CookedBundle` assets (`CORE`, `SPATIAL_GRID`,
-`HTN_DOMAIN`, `CROWD_CONFIG`, and optional `DEBUG_SYMBOLS`). `KRISIXCP v1`
+Wire v2 keeps envelope framing `version = 1` (`KRISIXBN`, `KRISIXCP`, `KRISIXDL`)
+and advances per-section `schema_version = 2` across all payload sections.
+`KRISIXBN` carries cooked `CookedBundle` assets (`CORE`, `SPATIAL_GRID`,
+`HTN_DOMAIN`, `CROWD_CONFIG`, and optional 14-table `DEBUG_SYMBOLS`). `KRISIXCP`
 carries portable full checkpoints (`CORE`, `SPATIAL_GRID`, `SPATIAL_GRAPH`,
 `SPATIAL_EQS`, `HTN_PLANNER`, `HTN_PLANNER_SET`, `SPATIAL_FLOW_FIELD`, and
-`CROWD_STATE`), and `KRISIXDL v1` carries sparse incremental Core and Tile-CoW
+`CROWD_STATE`), and `KRISIXDL` carries sparse incremental Core and Tile-CoW
 Grid deltas. A fixed header precedes a sorted section directory. Core checks
 framing and core sections. Extensions own their payload validation, binding,
 encoding and restore. Reject unknown required sections and bounds-check
 optional sections before skipping them. Offline `krisix_cook::diff::diff_checkpoints`
 reports structured field and bit-level differences across all checkpoint
-sections. The [authoritative state inventory and Wire v1 format](docs/adr/0008-authoritative-state-and-wire-evolution.md)
-and [FlowField and Crowd extension design](docs/adr/0011-flow-field-and-crowd-extension.md)
-are frozen with checked-in compatibility fixtures for `v0.1.0`.
+sections. See [ADR-0008](docs/adr/0008-authoritative-state-and-wire-evolution.md)
+and [ADR-0011](docs/adr/0011-flow-field-and-crowd-extension.md) for authoritative
+state inventories and wire evolution rules.
 
-## Path to v0.1.0
+## Release milestones
 
-| Internal milestone | Exit evidence |
+| Milestone | Exit evidence |
 | --- | --- |
-| M0 contracts | Five workspace members, ten decisions, boundary checks, framing and independent reference tests |
-| M1 core | 10k-agent reference agreement, mandatory admission, zero hot allocation, 1–8 frame replay, branch identity and 1–16 worker parity |
-| M2 spatial | Scalar field agreement, wall and origin invariants, slice equivalence and joint rollback |
-| M3 HTN | Exhaustive small-domain agreement, bounded resumption, rejection isolation and four headless arenas |
-| M4 wire and cook | Builder and asset equivalence, compatibility fixtures, cross-ISA restore and malformed-input coverage |
-| M5 qualification | B1–B14, D1–D11, soak and cache reports, handwritten shootout baselines, browser WASM and host ECS demos, independent consumption of each package |
+| M0–M5 (`v0.1.0`) | Five published crates (depth ≤ 2), independent scalar reference oracles, 5/5 cross-ISA parity, B1–B14 qualification, L5 playtester, 20k-tick soak, fuzzing, and WASM32 sandbox |
+| `v0.2.0` (Wire v2) | Section `schema_version = 2` across all sections, 6-mode `QuotaKeying`, `InputSource::Slot` & `OnSlotCompare`, `explain` & `TraceDetail`, `reconcile`, hot-reload, per-layer spatial diffusion & dynamic graph weights, weighted multi-goal `FlowField` + `shift_origin`, local EQS generators & ranked reservations, HTN monitors & `HtnTraceSink`, Crowd stable transitions/cadence/summaries, declarative `serde` authoring, and 7-runtime snapshot symmetry |
 
 Release all five crates together after the [four release blockers](docs/adr/0010-independent-oracles-and-qualification.md)
 are clear. Report unexecuted instruction sets as `Uncovered`.

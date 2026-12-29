@@ -6,13 +6,53 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-29
+
+### Highlights
+
+- **Wire v2 across all five coordinated crates**: Preserves envelope framing `version = 1` (`KRISIXBN`, `KRISIXCP`, `KRISIXDL`) while advancing every section payload (`CORE`, `SPATIAL_*`, `HTN_*`, `CROWD_*`, `DEBUG_SYMBOLS`) to `schema_version = 2` with uniform 7-runtime snapshot lifecycles and full cross-ISA determinism over `verim 0.4`.
+- **Expressive squad/entity AI & explainability (`krisix`)**: Adds 6-mode `QuotaKeying` (global, target, group, and slot partitions), blackboard-driven `InputSource::Slot` & `OnSlotCompare`, streaming `WorldView::gather_candidates_into`, ranked reservation fallback, structured `TraceDetail` + on-demand `krisix::explain`, live `try_hot_reload_brain`, and opt-in `#![no_std]` host rollback bookkeeping (`krisix::reconcile`).
+- **Richer tactical spatial, HTN & mass-crowd runtimes**: Adds per-layer `(diffusion, decay)`, region queries & typed stamps on `ChunkedGridField`, dynamic `TacticalGraphField` edge weights, weighted multi-goal `FlowField` with `shift_origin` & smooth gradients, context-aware local `EqsPool` generators & dual budgets, HTN `resolve_step_commit_outcome`, method executing monitors & `HtnTraceSink`, and Crowd stable transition streams, per-group cadence & commander histograms.
+- **Declarative `serde` authoring & 14-table debug symbols (`krisix-cook`)**: Introduces `authoring::BundleDocument::compile()` behind the isolated `serde` feature, expands `DEBUG_SYMBOLS` to 14 tables across Core/HTN/Crowd, adds hot-reload compatibility classification (`classify_*_compatibility`), and updates `diff_checkpoints` for every Wire v2 field.
+
+### Breaking Changes & Migration Guide (`v0.1.0` -> `v0.2.0`)
+
+- **Wire v2 section schema cutover**: All `KRISIXBN`, `KRISIXCP`, and `KRISIXDL` section payloads now require `schema_version = 2` inside the v1 envelope; re-cook `v0.1.0` bundles and regenerate persisted checkpoints rather than mixing v1 and v2 payloads.
+- **`krisix` pipeline & snapshot signatures**: `Kernel::plan_tick(world, tick, optional_budget, record_stage_digests: bool)` now takes a `bool` instead of `&mut trace` and `Option<&mut StageDigestBuffer>`, `Kernel::publish_commit(prepared, &mut trace, digests)` drops the `&batches` parameter (worker traces merge in `prepare_commit`), `Kernel::alloc_snapshot()` is now infallible (returns `KrisixSnapshot<'static>` directly), `Kernel::{capture_snapshot, restore_snapshot}` are unified as `Kernel::{capture, capture_with_digest, restore}`, and `PreparedProposalVerdict` replaces `accepted: bool` with `outcome: VerdictOutcome` (use `verdict.is_accepted()`).
+- **Uniform 7-runtime CoW recycling & digest getters**: `ChunkedGridField`, `FlowField`, and `CrowdWorld` replace `try_recycle` with fail-closed `recycle(&mut snap) -> Result<..., ...>`, make `alloc_snapshot()` infallible across all 7 runtimes, and return `Option<[u8; 32]>` from `HtnSnapshot::canonical_digest()` (uniform with Core, Spatial, and Crowd snapshots).
+- **`krisix-spatial` struct & EQS updates**: `GridConfig` and `GraphConfig` add `layer_params: [Option<LayerDiffusion>; MAX_LAYERS]`, `FlowField` goals store `FlowGoal { cell, base_cost }`, `EqsRequest` adds `generator: EqsGenerator` and `tag: u32`, EQS scoring closures receive `EqsScoreContext`, and `propose_reservation_from_eqs` is superseded by ranked `reservation_proposals_into` paired with `Kernel::push_external_proposals`.
+- **`krisix-htn` & `krisix-crowd` updates**: `MethodDef` adds `exec_cond_start` and `exec_cond_len` (use `0` to disable monitoring) and caller-owned `PlannerBuffers` adds `working_monitors`, `staged_monitors`, and `active_monitors` (sized by `PlannerRequirements::monitor_slots`); `CrowdDecision` now carries `(unit, group, previous, current)` with `CrowdBatchOutput::transitions()`, and `CrowdWorld` borrowed buffers add `cfg.cadence_capacity()` group cadence slots.
+- **`krisix-cook` trace hydration & removals**: `DebugSymbolTable::hydrate_trace(event)` now takes a single structured `TraceEvent` (dropping the two `Option` parameters); removed dead types `SnapshotContract`, `CommitReport` alias, `NodeId`, `CoverSlot`, and `EngagementSlot`.
+
 ### Added
 
-- **Pre-filter intent digest helpers (`krisix`)**: Added zero-allocation `#![no_std]` `Kernel::intent_digest(&self) -> [u8; 32]` and `KrisixSnapshot::intent_digest(&self) -> Option<[u8; 32]>` hashing canonical committed intents (`committed_slots` in `(AgentId ASC, ChannelId ASC)` order plus `committed_events`) under domain `kernel.intent.v1`, sharing the canonical field encoder with `StageId::IntentPublication` without requiring a `StageDigestBuffer` or modifying Wire v1.
+- **Core (`krisix`)**: Added `GroupId`, `SpawnOptions`, `spawn_agent_in_scope`, `spawn_agent_with_options`, `set_agent_group`, `agent_group`, 6-mode `QuotaKeying` (`Global`, `ByTargetSlot`, `ByTarget`, `ByGroup`, `ByGroupAndTarget`, `ByGroupAndSlot`), generalized `LeaseKey { pool, group, target }`, `lease_by_id`, and `push_external_proposals` for ranked single-tick fallback.
+- **Core (`krisix`)**: Added `SlotKey`, `SlotUpdate`, `read_slot`, `set_agent_slots`, `InputSource::Slot`, `TransitionTrigger::OnSlotCompare`, `WorldView::gather_candidates_into` (`CandidatePage`), `committed_continuous_slots`, `prepared_scope`, `prepared_enters`, `validate_snapshot`, and live `Kernel::try_hot_reload_brain`.
+- **Core (`krisix`)**: Added zero-allocation pre-filter `Kernel::intent_digest(&self) -> [u8; 32]` and `KrisixSnapshot::intent_digest(&self) -> Option<[u8; 32]>` matching `StageId::IntentPublication` (`brain_hash` + `min_next_tick` + committed slots + events) without requiring a `StageDigestBuffer`, plus `KrisixSnapshot::{committed_events, committed_slots, agent_count, lease_count}` and `WireLimits::DEFAULT` (`const fn new`, `PartialEq`, `Eq`, `Hash`).
+- **Core (`krisix`)**: Added structured `TraceDetail` across Stages 0–5 (`TraceOff == TraceOn`), on-demand Stage 2 explainability (`krisix::explain::{explain_agent_scoring_into, explain_agent_scoring}`), and opt-in `#![no_std]` host rollback reconciliation (`krisix::reconcile::{CallbackEpochTable, EffectDeliveryReconciler, EdgeOverflowPolicy}`).
+- **Spatial (`krisix-spatial`)**: Added per-layer `LayerDiffusion` overrides (`with_layer_diffusion`) on `ChunkedGridField` and `TacticalGraphField`, `GridRegion` queries (`visit_region`, `top_k_into`, `arg_max_in_region`, `arg_min_in_region`), typed `splat_stamp_ex` / `splat_stamps_ex_batch`, atomic `set_walls_batch` / `set_cells_batch`, `remove_portal`, dynamic `TacticalGraphField::{set_edge_weight, set_directed_edge_weight, neighbors}`, `FlowField::{set_weighted_goal, replace_goals, shift_origin, sample_direction_smooth}` and batch mutators, `EqsPool` `EqsScoreContext`, `EqsGenerator::{FullSource, GridRadius, GraphHops}`, dual `(candidate_budget, probe_budget)` stepping (`step_queries_on_grid`, `step_queries_on_graph`, `step_queries_budgeted`, `step_queries_budgeted_with_scratch`), ranked `reservation_proposals_into`, and `SpatialError::Core`.
+- **HTN (`krisix-htn`)**: Added one-call `HtnPlanner::resolve_step_commit_outcome` (and free function), `FactCondition::{ScoreGt, ScoreLt, CompareFacts}`, `FactEffectOp::{CopyFact, AddScore}`, enclosing `MethodDef` executing monitors (`exec_cond_start`/`exec_cond_len`), atomic `set_facts` with `FactChangeReport` and `facts_dirty_since_plan`, `ReplanMode`, `is_active_step_invalidated`, `has_pending_preemption`, `staged_plan`, `staged_mtr`, zero-cost `HtnTraceSink` (`step_plan_traced`), and `HtnError::Core`.
+- **Crowd (`krisix-crowd`)**: Added stable `CrowdDecision` `(unit, group, previous, current)` with `transitions()`, next-frame commander summaries (`action_counts_into`, `group_summaries_into`), per-group `CrowdGroupCadence`, atomic bulk controls (`set_units_sleep`, `set_group_sleep`, `set_units_group`, `set_group_orders`, `clear_all_group_orders`, `set_unit_archetype`), and per-chunk 16-entry cross-action stack input caching.
+- **Cooker (`krisix-cook`)**: Added declarative `serde` authoring (`authoring::{BundleDocument, BrainDocument, HtnDocument, CrowdDocument}` with `BundleDocument::compile()`), 14-table `DEBUG_SYMBOLS` v2 across Core/HTN/Crowd, `AssetCompatibility` (`classify_brain_compatibility`, `classify_bundle_compatibility`), Wire v2 builder combinators, and full Wire v2 structural `diff_checkpoints` coverage.
 
-### Documentation
+### Changed
 
-- Clarified in the bilingual Host Integration Guides (`docs/host-integration.md`, `docs/host-integration.zh-CN.md`) that host `DeduplicatedEdge` delivery ledgers and confirmation watermarks are presentation-layer state and must stay decoupled from deterministic simulation admission and fault latches.
+- **7-runtime snapshot & restore token symmetry**: Unified infallible `alloc_snapshot`, `capture`, `prepare_restore`, `publish_restore`, `restore`, `mark_recycled()`, and `mutation_epoch`/`commit_epoch` staleness guards across `Kernel`, `ChunkedGridField`, `FlowField`, `TacticalGraphField`, `EqsPool`, `HtnPlanner`, and `CrowdWorld`.
+- **Documentation**: Updated the bilingual [Host Integration Guide](https://github.com/Latias94/krisix/blob/main/docs/host-integration.md) ([简体中文](https://github.com/Latias94/krisix/blob/main/docs/host-integration.zh-CN.md)) and all crate READMEs for `v0.2.0` APIs, Wire v2, `krisix::reconcile`, explainability, declarative authoring, and hot-reload.
+
+### Fixed
+
+- **`krisix-spatial`**: Fixed `ChunkedGridField::prepare_restore` failing to recompute and verify `slot.canonical_digest` when restoring an audited snapshot captured via `capture_with_digest`.
+- **`krisix`**: Fixed `KrisixSnapshot::mark_recycled()` leaving stale metadata (`brain_hash`, cached digest, and counts) populated after recycling.
+
+### Removed
+
+- Removed dead or superseded `v0.1.0` items: `SnapshotContract`, the `CommitReport` type alias, unused `NodeId`, dead `CoverSlot`/`EngagementSlot` placeholders, and duplicate `try_recycle` methods (replaced by fail-closed `recycle`).
+
+### Known Limitations
+
+- **Peer `KernelConfig` parity on restore**: Peers restoring a Wire v2 `KRISIXCP` checkpoint must bind the same `CompiledBrain` hash and matching `KernelConfig` / `MandatoryLimits` bounds for identical post-restore overload semantics.
+- **External `shootout/` ecosystem adapters**: Third-party game AI crate adapters in `shootout/` remain `Uncovered` in `v0.2.0`; current comparisons run against handwritten scalar Rust baselines under a shared judge.
 
 ## [0.1.0] - 2026-12-26
 

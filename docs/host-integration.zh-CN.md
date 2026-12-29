@@ -24,7 +24,7 @@ Krisix 是纯 Rust 的**决策微内核（Decision Microkernel）**，而不是�
 
 ### 稳定标识与瞬态索引
 
-- **可跨帧/跨快照持久化保存**：`AgentId`、`PhaseSlot`、`ActionId`、`ChannelId`、`ScopeId`、`PoolId`、`TargetKey`、`ActivationId`、`ExecutionId`、`lease_id: u64`、`EffectId`、`EqsQueryId`。
+- **可跨帧/跨快照持久化保存**：`AgentId`、`GroupId`、`PhaseSlot`、`ActionId`、`ChannelId`、`ScopeId`、`PoolId`、`SlotKey`、`TargetKey`、`ActivationId`、`ExecutionId`、`lease_id: u64`、`EffectId`、`EqsQueryId`。
 - **每批次结束后必须丢弃**：`AgentIdx` 以及 `TickPlan` 内部工作索引仅为当帧物理槽位，严禁存入 ECS 组件、异步回调或存档。
 - **始终成对比较 `(ActionId, TargetKey)`**：Krisix 将动作与具体目标作为一个整体处理迟滞（Hysteresis）、抢占与执行身份。
 
@@ -35,7 +35,7 @@ Krisix 是纯 Rust 的**决策微内核（Decision Microkernel）**，而不是�
 跨指令集逐比特一致（`Scalar4`、`Sse2`、`Avx2`、`Neon`、`Wasm128`）依赖两条铁律：
 
 1. **所有参与仿真的线程都必须持有 `DeterministicFpGuard`。**
-   任何调用 `Kernel::{plan_tick, run_batch, prepare_commit, publish_commit, tick_all, capture_snapshot, restore_snapshot}`、`ChunkedGridField::{step_slice, commit, capture, restore}` 或 `TacticalGraphField::step_slice` 的线程，都必须进入 `verim::fp_guard::DeterministicFpGuard` 作用域：
+   任何调用 `Kernel::{plan_tick, run_batch, prepare_commit, publish_commit, tick_all, capture, capture_with_digest, restore}`、`krisix::explain::explain_agent_scoring_into`、`ChunkedGridField::{step_slice, commit, capture, restore}` 或 `TacticalGraphField::step_slice` 的线程，都必须进入 `verim::fp_guard::DeterministicFpGuard` 作用域：
 
    ```rust
    use verim::fp_guard::DeterministicFpGuard;
@@ -53,7 +53,7 @@ Krisix 是纯 Rust 的**决策微内核（Decision Microkernel）**，而不是�
    // let mut batches: Vec<BatchOutput> = (0..num_workers)
    //     .map(|_| kernel.alloc_batch_output(trace_enabled))
    //     .collect();
-   let plan = kernel.plan_tick(&world, tick, optional_budget, &mut trace, digests.as_mut())?;
+   let plan = kernel.plan_tick(&world, tick, optional_budget, digests.is_some())?;
    let num_workers = batches.len();
 
    // 在 parallel_for_each / rayon::scope 内：
@@ -82,6 +82,8 @@ Krisix 是纯 Rust 的**决策微内核（Decision Microkernel）**，而不是�
    - 仅当整 chunk 全部存活时才会调用 `spatial_probe_batch(&self, kind, agent, targets, out) -> Result<(), KrisixError>`；一旦前序维度已剪掉部分目标，内核会自动退回单点 `spatial_probe`，确保已淘汰目标绝不触发昂贵的射线或空间探针。
 2. **构建前调用 `BrainBuilder::optimize_scope_action_order()`。**
    - 接收 `&mut self`（在消耗性 `.build()?` 之前作为语句调用），将每个作用域内的动作按 `(channel 升序, weight 降序, 现任上限降序, priority 降序, ActionId 升序)` 重排：高权重动作先建立高下界使低权重动作在 `gather_candidates` 之前零轴整跳过，且按通道连续分组消除 `run_batch` 跨通道重复扫描。由于 `scope_actions` 顺序计入 `brain_hash`，该优化为显式可选，不调用时完全保留原始哈希。
+3. **按需覆写 `WorldView::gather_candidates_into` 实现零拷贝分页流式枚举。**
+   - 当候选目标来自空间查询、实时 ECS 过滤或程序化生成而非预先切片时，实现 `gather_candidates_into(&self, agent, action, cursor, out: &mut [Candidate]) -> Result<CandidatePage, KrisixError>` 即可避免临时 `Vec` 分配：返回 `CandidatePage { count, next_cursor: Some(next) }` 继续分页，`next_cursor: None` 结束。`run_batch` 与 `krisix::explain` 遵循完全一致的确定性消费顺序。
 
 ```rust
 impl WorldView for FastWorld {
@@ -120,9 +122,9 @@ let built = builder.build()?;
 
 ---
 
-## 3. 资产管线（`KRISIXBN v1`）、跨资产校验与符号剥离
+## 3. 资产管线（Wire v2 `KRISIXBN`）、声明式编排与热重载
 
-使用 `krisix-cook` 离线构建 Brain 与 HTN Domain，经由 `cook_bundle` 完成跨资产校验后打包为冻结的 `KRISIXBN v1` 二进制，并在运行时通过 `decode_bundle` 一次解码：
+使用 `krisix-cook` 离线构建 Brain、HTN Domain 与 Crowd Config——既支持命令式 Builder，也支持开启可选 `serde` 特性后通过声明式 `authoring::BundleDocument::compile()` 编译——经由 `cook_bundle` 完成跨资产校验后打包为 Wire v2 `KRISIXBN` 二进制（信封版本 1，各段 `schema_version = 2`），并在运行时通过 `decode_bundle` 一次解码：
 
 ```rust
 use krisix::prelude::*;
@@ -140,20 +142,22 @@ let cooked = cook_bundle(
         .with_symbols(cfg!(debug_assertions)),
 )?;
 
-// 运行时单次解码：
+// 运行时单次解码（使用 `WireLimits::DEFAULT` 或宿主自定义上限如 16 MiB）：
 let decoded = decode_bundle(
     cooked.as_bytes(),
-    &WireLimits::default(),
+    &WireLimits::DEFAULT,
     DecodeOptions::new().with_spatial(FieldLayoutSkew(0), tile_pool_pages),
 )?;
 ```
 
 ### 资产实践要点
 
-- **跨资产 HTN 校验**：`cook_bundle` 和 `decode_bundle` 都会校验每个 HTN 原子任务的 `ActionId` 必须存在于 `BuiltBrain` 中，且 `targeted` 动作必须提供合法的 `TargetKey` 或 `FactKind::Target` 事实槽位。若配额池按目标槽位分配，动态目标事实的默认值和所有 `Set` 写入只能是 `TargetKey::Slot(_)` 或未设置标记 `TargetKey::None`。宿主应在规划前填入槽位，目标仍为空时 `propose_current_step` 会拒绝提案。
+- **声明式 `serde` 编排（`krisix-cook` 的 `serde` 特性）**：将 JSON/RON/TOML 反序列化为 `authoring::BundleDocument` 并调用 `doc.compile()`，复用完全一致的构建器、`diagnose_bundle` 与 `cook_bundle` 流水线。全部引用均按名称解析（支持作用域与子任务前向引用），数值 ID 完全由编译器自动分配，同时 4 个运行时 crate 保持零 `serde` 依赖。
+- **跨资产 HTN 校验**：`cook_bundle` 和 `decode_bundle` 都会校验每个 HTN 原子任务的 `ActionId` 必须存在于 `BuiltBrain` 中，且 `targeted` 动作必须提供合法的 `TargetKey` 或 `FactKind::Target` 事实槽位。对于按目标槽位分区的配额池（`QuotaKeying::ByTargetSlot` / `ByGroupAndSlot`），动态目标事实的默认值和所有 `Set` 写入只能是 `TargetKey::Slot(_)` 或 `TargetKey::None`；宿主应在规划前填入槽位，目标为空时 `propose_current_step` 会拒绝提案。
+- **在线参数热重载**：先调用 `classify_brain_compatibility`（或资产包级 `classify_bundle_compatibility`）判定变更级别（`Unchanged`、`SymbolsOnly`、`ParametersOnly`、`RebuildRequired`）。当结果为 `ParametersOnly`（如调整响应曲线、权重、迟滞、冷却、优先级或配额容量）时，可在帧间调用 `kernel.try_hot_reload_brain(Arc::new(new_brain))?`；当前槽位值完整保留，若在线执行或租约占用与新配置冲突则原子拒绝、状态零损。
 - **资产解码**需要为 `krisix::wire_codec::decode_brain_*_owned` 和 `krisix_cook::decode_bundle(bytes, limits, options)` 启用 `alloc`。仅加载 Core 资产时可直接调用 `decode_brain_envelope_owned`，无需依赖烘焙器。上例需为 `krisix-cook` 启用 `alloc`、`spatial` 和 `htn`。`DecodeOptions` 指定本地布局偏移和页池容量，两者均不进入摘要。`CompiledBrain`、`CompiledDomain`、`CompiledCrowdConfig` 与 `DecodedBundle` 均以 `Arc<[T]>` 持有不可变表，支持 `O(1)` 零拷贝 `Clone`；进程内构建完成后可直接经由 `BuiltHtnDomain::into_domain()` / `BuiltCrowdConfig::into_config()` 移交所有权给 `Arc::new(...)` 与 `new_shared`。
-- **检查点零分配加载**可在 `#![no_std]` 下使用调用方提供的缓冲区。`EnvelopeView::parse_with_limits` 支持必需的 Core schema 1。若还有必需的扩展段，用 `EnvelopeView::parse_with_support` 明确声明宿主支持的段类型和版本。各段解码见第 8 节。
-- **调试符号水合（Hydration）**：开发与测试构建保留 `DEBUG_SYMBOLS`，配合 `DebugSymbolTable::{hydrate_trace, hydrate_intent_slot, hydrate_intent_event}` 可将纯数值 ID 还原为可读的动作/状态/输入名，便于日志排障与不同步对比。
+- **检查点零分配加载**可在 `#![no_std]` 下使用调用方提供的缓冲区。`EnvelopeView::parse_with_limits` 支持必需的 Core schema 2（`CORE_SCHEMA_VERSION`）。若还有必需的扩展段，用 `EnvelopeView::parse_with_support` 明确声明宿主支持的段类型和 Wire v2 版本。各段解码见第 8 节。
+- **调试符号水合（v2 扩展至 14 张符号表）**：开发与测试构建保留 `DEBUG_SYMBOLS`，配合 `DebugSymbolTable::{hydrate_trace, hydrate_intent_slot, hydrate_intent_event}` 可将纯数值 ID 还原为可读名称，便于日志排障、可视化叠加与不同步对比。
 
 ---
 
@@ -178,6 +182,8 @@ MandatoryCapacity >=
 - 各队列的推入操作和 `plan_tick` 都可能返回 `KrisixError::MandatoryOverload`。宿主应保留被拒的输入，准入失败会保留此前已入队的输入。
 - 可在调用 `plan_tick` 前通过 `pending_feedback_len()`、`pending_events_len()`、`pending_invalidations_len()`、`pending_extension_mandatory_len()` 与 `pending_external_proposals_len()` 监控全部五类队列水位。
 - 需在不销毁 Agent 的前提下动态调整 AI LOD / 关注度频率时，可搭配 `Kernel::set_agent_sleep(id, sleeping)` 与 `Kernel::set_agent_cadence(id, period)`（以及 `agent_cadence_period(id)`）实时调节步频周期（`1 -> 4 -> 16`），完整保留当前执行、冷却、槽位与租约状态。
+- 需表达实体级或小队级配额（如同一敌人最多被 2 人围攻、每小队最多 1 人侧翼包抄、单掩体独占）时，使用 `SpawnOptions`（`spawn_agent_with_options` / `set_agent_group`）分配 `GroupId`，并为配额池选择 6 模式 `QuotaKeying`（`Global`、`ByTargetSlot`、`ByTarget`、`ByGroup`、`ByGroupAndTarget`、`ByGroupAndSlot`）。
+- 使用 `InputSource::Slot(SlotKey)` 与 `TransitionTrigger::OnSlotCompare`，即可直接由已提交 Agent 槽位（`Kernel::set_agent_slots` / `read_slot`）驱动考量轴评分与作用域转换，无需绕道 `WorldView`。
 
 ### `GridConfig::tile_pool_pages` 容量规划
 
@@ -209,8 +215,8 @@ cfg.tile_pool_pages = cfg.min_tile_pool_pages()? * (rollback_ring_slots + 1);
    }
    ```
 
-2. **按序修改并冻结观测。** 先按原顺序执行本帧用户操作，再写入无人机等自主产生的热源。通过 `grid.sample(layer, cell)`、`graph.sample_node(layer, index)` 或 `graph.sample_target(layer, target)` 构建只读世界视图，用 `planner.set_fact` 更新事实，并将反馈、事件和失效信号入队。
-3. **推进 EQS 与 HTN。** 调用 `eqs.step_queries(tick, candidate_budget, &graph, score_candidate, &mut wakes)?` 和 `planner.step_plan(tick, expansion_budget)`。按返回数量取出唤醒数组的有效前缀，连同规划器返回的可选唤醒项，在规划前交给 `kernel.push_extension_mandatory`。EQS 的读取接口保证 F+1 可见性。用 `eqs.status_at_stamp(query_id, tick, graph.source_stamp())` 确认结果为 `Some(EqsStatus::Ready)`。将同一份实时数据源标记（来源 ID 和修订号）传给 `propose_reservation_from_eqs`，用 `kernel.push_external_proposal` 提交合格提案。
+2. **按序修改并冻结观测。** 先按原顺序执行本帧用户操作，再写入自主产生的热源（推荐使用 `set_walls_batch`、`set_cells_batch`、`splat_stamps_ex_batch` 做原子批量写入）。通过 `grid.sample(layer, cell)`、`grid.top_k_into(region, ...)`、`graph.sample_node(layer, index)` 或 `graph.sample_target(layer, target)` 构建只读世界视图，用 `planner.set_facts(&updates)?` 原子批量更新事实（查看 `FactChangeReport` 的执行监视器失效标记及 `facts_dirty_since_plan()`），并将反馈、事件和失效信号入队。
+3. **推进 EQS 与 HTN。** 调用 `eqs.step_queries_on_grid(...)` / `eqs.step_queries_on_graph(...)`（或带双预算的 `step_queries_budgeted`）及 `planner.step_plan(tick, expansion_budget)`（排障时可用 `step_plan_traced` 挂接有界 `HtnTraceSink`）。按返回数量取出唤醒数组有效前缀，连同规划器可选唤醒项在规划前交给 `kernel.push_extension_mandatory`。EQS 通过读取接口保证 F+1 可见性，使用 `eqs.status_at_stamp(query_id, tick, graph.source_stamp())` 确认 `Some(EqsStatus::Ready)`。如需单帧有序预留降级（如首推掩体被抢时同帧自动退选次优掩体），使用 `reservation_proposals_into` 生成候选批次并通过 `kernel.push_external_proposals` 提交。
 4. **记录本帧实际提交的 HTN 步骤。** 仅在提案成功进入 Core 队列后记录。
 
    ```rust
@@ -225,33 +231,13 @@ cfg.tile_pool_pages = cfg.min_tile_pool_pages()? * (rollback_ring_slots + 1);
    }
    ```
 
-5. **评估 Core 并准备联合决策。** 调用一次 `kernel.plan_tick`，对每个工作区间执行 `kernel.run_batch`。发布前对新提交的步骤查询 `kernel.prepared_verdict`（同时核对动作和目标），对在途步骤 `planner.active_step_key()` 查询 `kernel.prepared_exit`。`prepared_exit` 在发布前统一覆盖**所有**退出原因——包括 Stage 0/1 反馈完成、`max_duration_ticks` 超时、`quota_lease_ticks` 到期、宿主失效、作用域切换以及 Stage 3/4 同通道或跨通道 `ResourceMask` 抢占，彻底消除 1 帧取消延迟并闭合 ADR-0007 联合屏障。
+5. **评估 Core 并准备联合决策。** 调用一次 `kernel.plan_tick`，对每个工作区间执行 `kernel.run_batch`。发布前只需一行 `planner.resolve_step_commit_outcome(&kernel, &prepared_k, proposed_step)?` 即可统一解析 HTN 提交结论——其内部同时核对新提案的 `kernel.prepared_verdict`（`verdict.is_accepted()` 与精确 `(action, target)`）以及在途步骤的 `kernel.prepared_exit`（覆盖反馈完成、`max_duration_ticks` 超时、`quota_lease_ticks` 到期、宿主失效、作用域切换与同/跨通道 `ResourceMask` 抢占），零延迟闭合 ADR-0007 联合屏障。所有参与者均准备成功后统一发布（`prepare_commit` 已归并工作线程 trace，因此 `publish_commit` 不再借用 `&batches`）。
 
    ```rust
    let prepared_k = kernel.prepare_commit(&plan, &batches)?;
-   let outcome = if let Some(step) = proposed_step {
-       let action = brain.action(step.action).ok_or("unknown action")?;
-       match kernel.prepared_verdict(&prepared_k, planner.agent(), action.channel)? {
-           Some(verdict) if verdict.accepted
-               && verdict.action == step.action && verdict.target == step.target => {
-               let key = verdict.feedback_key.ok_or("accepted winner missing key")?;
-               StepCommitOutcome::AcceptedInFlight(key)
-           }
-           _ => StepCommitOutcome::Rejected,
-       }
-   } else if let Some(active_key) = planner.active_step_key() {
-       match kernel.prepared_exit(&prepared_k, active_key)? {
-           Some(ExitReason::Success) => StepCommitOutcome::StepCompleted(active_key),
-           Some(ExitReason::Failure | ExitReason::Invalidated | ExitReason::Preempted) => {
-               StepCommitOutcome::Cancelled(active_key)
-           }
-           None => StepCommitOutcome::None,
-       }
-   } else {
-       StepCommitOutcome::None
-   };
+   let outcome = planner.resolve_step_commit_outcome(&kernel, &prepared_k, proposed_step)?;
    let prepared_h = planner.prepare_commit(tick, outcome)?;
-   let report = kernel.publish_commit(prepared_k, &batches, &mut trace, digests.as_mut());
+   let report = kernel.publish_commit(prepared_k, &mut trace, digests.as_mut());
    planner.publish_commit(prepared_h);
    ```
 
@@ -263,17 +249,17 @@ cfg.tile_pool_pages = cfg.min_tile_pool_pages()? * (rollback_ring_slots + 1);
 
 ## 6. 回滚环（`reelback-core`）、分支纪元与 `EffectDelivery` 对账
 
-### 预分配历史环与懒摘要 CoW 回收铁律
+### 预分配历史环与全 7 运行时对称回收铁律
 
-启动时一次性分配长度为 `R` 的快照环（`kernel.alloc_snapshot()?`、`grid.alloc_snapshot()?`、`flow.alloc_snapshot()?`、`graph.alloc_snapshot()`、`eqs.alloc_snapshot()`、`planner.alloc_snapshot()`、`crowd.alloc_snapshot()?`）。
+启动时一次性分配长度为 `R` 的快照环——全部 7 个运行时统一提供不可失败的 `alloc_snapshot()`（`kernel.alloc_snapshot()`、`grid.alloc_snapshot()`、`flow.alloc_snapshot()`、`graph.alloc_snapshot()`、`eqs.alloc_snapshot()`、`planner.alloc_snapshot()`、`crowd.alloc_snapshot()`）以及 `capture`、`prepare_restore`、`publish_restore` 与单参与者 `restore`：
 
-> **微秒级本机回滚 vs. 带摘要审计快照**：`ChunkedGridField`、`FlowField` 与 `CrowdWorld` 均提供双档捕获模式。高频回滚环默认调用 `capture(&mut slot)?` 跳过冷页哈希（`canonical_digest()` 为 `None`，微秒级恢复）；仅在需要 BLAKE3 完整性审计或 `KRISIXDL v1` 增量基线时调用 `capture_with_digest(&mut slot)?`。
+> **微秒级本机回滚 vs. 带摘要审计快照**：`Kernel`、`ChunkedGridField`、`FlowField` 与 `CrowdWorld` 均提供双档捕获模式。高频回滚环默认调用 `capture(&mut slot)?` 跳过哈希（`canonical_digest()` 为 `None`，CoW 恢复微秒级）；仅在需要 BLAKE3 完整性审计或 Wire v2 `KRISIXDL` 增量基线时调用 `capture_with_digest(&mut slot)?`。
 >
-> 销毁退役快照前调用 `grid.try_recycle(&mut ring[slot].grid)?`（及 `flow.try_recycle` / `crowd.try_recycle`）释放页引用计数。同一页池内复用有效槽位时，`capture` 也会回收旧引用。保留无用快照可能耗尽页池并返回 `CapacityExceeded`。宿主运动状态、有序输入和待结算副作用需要与同一组快照锚点对齐。
+> 销毁退役 CoW 快照前调用 fail-closed `grid.recycle(&mut ring[slot].grid)?`（及 `flow.recycle` / `crowd.recycle`）释放页引用计数。同一页池内复用有效槽位时，`capture` 也会回收旧引用。保留无用快照可能耗尽页池并返回 `CapacityExceeded`。宿主运动状态、有序输入和待结算副作用需要与同一组快照锚点对齐。
 
-### 联合恢复屏障
+### 联合恢复屏障与内置 `krisix::reconcile` 对账组件
 
-回滚到历史帧 `T` 时：
+回滚到 `restore_tick`（将要重演的首帧）时，先完成全部参与者的 `prepare_restore`，再在统一发布屏障内推进回调纪元表（`CallbackEpochTable::on_restore`）并丢弃废弃分支的待结算副作用（`EffectDeliveryReconciler::on_rollback`）。两者均位于 `#![no_std]` `krisix::reconcile`，且严格位于仿真快照与 BLAKE3 摘要之外：
 
 ```rust
 // 1. 先校验并准备所有参与者（不修改任何已提交状态）：
@@ -283,34 +269,36 @@ let graph_restore = graph.prepare_restore(&slot.graph)?;
 let pe = eqs.prepare_restore(&slot.eqs)?;
 let ph = planner.prepare_restore(&slot.htn)?;
 
-// 2. 联合恢复完成前暂停投递回调，推进宿主纪元使废弃分支的注册立即失效。
-host_branch_epoch = host_branch_epoch.checked_add(1).ok_or("epoch exhausted")?;
+// 2. 原子发布恢复、重绑幸存回调并裁剪废弃分支的待结算副作用
+//    （已触发的 DeduplicatedEdge ID 保留在去重账本中）：
 kernel.publish_restore(pk);
 grid.publish_restore(pg);
 graph.publish_restore(graph_restore);
 eqs.publish_restore(pe);
 planner.publish_restore(ph);
+callbacks.on_restore(restore_tick, |key| kernel.validate_feedback(key).is_ok())?;
+reconciler.on_rollback(restore_tick);
 ```
 
 ### 回滚时作废旧分支的回调
 
 **D9 计数器复用风险。** 从第 15 帧回滚到第 10 帧时，快照会恢复激活和执行计数器。旧分支第 12 帧启动的任务与重演时新建的执行可能具有完全相同的 `(activation_id, execution_id)`，甚至整个 `FeedbackKey` 都一样。按键重绑迟到的回调会让旧任务错误地结算新执行。
 
-1. 启动异步任务时，在宿主注册表中用单调递增的 `registration_id` 记录 `(host_branch_epoch, FeedbackKey)`，回调携带原始注册句柄。注册号和纪元均不随快照回滚，也不进入仿真摘要。
-2. 所有参与者准备成功后，在联合恢复屏障内推进纪元，立即作废废弃分支上的全部在途注册。准备失败时保留原绑定。只允许根据恢复点保存的注册记录确认哪些任务确实延续至今，并在屏障内更新这些绑定。重演新建的任务必须领取新句柄。详见 [ADR-0006](adr/0006-rollback-feedback-and-effect-delivery.md)。
-3. 投递时，先确认原句柄仍有效且注册纪元等于当前纪元，再取出登记的 `key`。仅当 `kernel.active_execution(key.agent, key.channel)` 返回存活执行，且 `execution.feedback_key(key.agent, key.channel) == key` 时，才调用 `kernel.push_feedback`。任一检查失败就丢弃回调。终态反馈成功入队后关闭该注册，避免重复投递。
+1. 启动异步任务时调用 `callbacks.register(origin_tick, key)?`，仅把单调递增的 `RegistrationId` 交给异步回调；`CallbackEpochTable` 严格置于快照和仿真摘要之外。
+2. 所有 `prepare_restore` 全部成功后，在联合恢复屏障内调用 `callbacks.on_restore(restore_tick, |key| kernel.validate_feedback(key).is_ok())?`，推进 `HostBranchEpoch`、仅保留 `origin_tick < restore_tick` 的幸存执行，立即作废废弃分支上的所有句柄。详见 [ADR-0006](adr/0006-rollback-feedback-and-effect-delivery.md)。
+3. 回调返回时调用 `callbacks.admit_into(registration_id, status, &mut kernel)?`：内部同时校验当前分支纪元与存活执行身份，校验通过后入队 `ActionFeedback` 并在终态成功入队后自动关闭注册（遇到 `MandatoryOverload` 时保留注册可供重试）。
 
 ### 三种 `EffectDelivery` 策略处理规范
 
-按元组变体 `IntentEvent::Enter(slot, delivery)` 匹配。`IntentSlot` 提供 `slot.key`、`slot.action` 和 `slot.target`。只有 `EffectDelivery::DeduplicatedEdge { effect_id }` 携带效果 ID。`EffectDelivery::DeferredUntilSettlement` 是无字段变体。重演前丢弃已废弃分支的待结算记录。
+推荐使用 `EffectDeliveryReconciler`（或直接匹配 `IntentEvent::Enter(slot, delivery)`）：每帧发布后将 `kernel.committed_events()` 喂入 `reconciler.ingest_tick(tick, events, |slot, effect_id| { ... })`，确认水位推进时调用 `reconciler.advance_settlement(settled_tick, |tick, slot| { ... })?` 释放已结算副作用：
 
 | `EffectDelivery` | 宿主推荐处理方式 | 典型场景 |
 | --- | --- | --- |
-| `Continuous` | 每帧遍历 `kernel.committed_slots()`，筛选 `brain.action(slot.action).is_some_and(|a| a.delivery == ActionDeliveryPolicy::Continuous)`。每个槽位每帧执行一次，包括进入帧。 | 移动朝向、瞄准姿态、循环动画状态、举盾开关。 |
-| `DeduplicatedEdge` | 维护有界 `EffectId` 账本（`effect_id -> executed_tick`）：仅当账本中不存在该 `EffectId` 时触发一次副作用，待帧号低于结算线后裁剪旧条目。 | 枪口火光、受击音效、一次性抛射物特效、提示弹窗。 |
-| `DeferredUntilSettlement` | 按 `(tick, slot.key)` 暂存队列，仅当该帧确认不再回滚（`tick <= settled_tick`）后才真正执行。 | 权威经济结算、成就写入、埋点统计、外部 RPC 调用。 |
+| `Continuous` | 每帧遍历 `kernel.committed_continuous_slots()`（或筛选 `committed_slots()`），每个槽位每帧执行一次，包括进入帧。 | 移动朝向、瞄准姿态、循环动画状态、举盾开关。 |
+| `DeduplicatedEdge` | 由 `EffectDeliveryReconciler::ingest_tick` 配合有界账本与显式 `EdgeOverflowPolicy::{EvictOldest, SuppressNew}` 去重，永不向仿真返回准入错误；`advance_settlement` 自动裁剪已结算 ID。 | 枪口火光、受击音效、一次性抛射物特效、提示弹窗。 |
+| `DeferredUntilSettlement` | 由 `EffectDeliveryReconciler::ingest_tick` 暂存，回滚时经 `on_rollback(restore_tick)` 裁剪，确认后经 `advance_settlement(settled_tick, ...)` 按 `(tick, 发布序)` 释放。 | 权威经济结算、成就写入、埋点统计、外部 RPC 调用。 |
 
-> **严禁将投递去重账本容量耦合进确定性仿真准入**：`DeduplicatedEdge` 账本与确认水位（`settled_tick`）属于**宿主本地表现层状态**。切勿因宿主账本满载而阻止 `Kernel::publish_commit` 或触发确定性故障锁死——否则确认延迟更高的对端会因未裁剪窗口更大而率先触发上限，即使仿真状态完全一致也会发生联机分叉。应通过有界单帧边沿预算或宿主本地表现层降级/淘汰处理账本压力，并可使用 `kernel.intent_digest()` / `snap.intent_digest()` 在不依赖投递过滤的前提下直接比对规范前过滤意图摘要。
+> **严禁将投递去重账本容量耦合进确定性仿真准入**：`DeduplicatedEdge` 账本与确认水位（`settled_tick`）属于**宿主本地表现层状态**。`EffectDeliveryReconciler::ingest_tick` 刻意设计为无阻塞（通过 `ReconcileTickReport` 汇报淘汰/抑制次数而永不阻塞 `Kernel::publish_commit`），确保确认延迟更高的对端不会因账本满载而分叉。可通过 `kernel.intent_digest()` / `snap.intent_digest()`（与 `StageId::IntentPublication` 逐字节一致）直接比对规范前过滤意图摘要。
 
 ---
 
@@ -357,28 +345,28 @@ pub struct AiRuntime {
 
 ### 大规模战场 / 《全面战争》级万人架构（`Kernel` + `FlowField` + `CrowdWorld`，10,000–50,000+ 单位）
 
-**切勿**将 50,000 个独立单兵直接注册为 `Kernel` Agent——每个 `Kernel` Agent 都带有完整多通道状态、冷却、槽位、配额仲裁与全量拷贝回滚快照（50k 代理下内存约 `55–150 MB`），且无目标单兵动作会导致水平目标 SIMD 通道空转。推荐依托 Krisix `v0.1.0` 全栈复用《全面战争》与《最高指挥官》的分层指挥模型：
+**切勿**将 50,000 个独立单兵直接注册为 `Kernel` Agent——每个 `Kernel` Agent 都带有完整多通道状态、冷却、槽位、配额仲裁与全量拷贝回滚快照（50k 代理下内存约 `55–150 MB`），且无目标单兵动作会导致水平目标 SIMD 通道空转。推荐依托 Krisix `v0.2.0` 全栈复用《全面战争》与《最高指挥官》的分层指挥模型：
 
-| 战场层级 | 典型规模 | Krisix `v0.1.0` 对应落点 |
+| 战场层级 | 典型规模 | Krisix `v0.2.0` 对应落点 |
 | --- | --- | --- |
-| **军团 / 战区指挥官** | 2–8 支军队 | `HtnPlanner` + `TacticalGraphField` + `EqsPool`（0.2–2 Hz 宏观命令） |
-| **编制 / 团级单位与武将** | 40–400 个编制（`200 × 250 = 50,000` 士兵） | `Kernel` Agent（Target-Paired IAUS、`ResourceMask` 阵型互斥锁、`QuotaPool` 攻城/侧翼槽位、动态 `set_agent_cadence` LOD；全量 AI `< 0.25 ms`，快照 `< 2 MB`） |
-| **战术势场与攻城流场** | `256 × 256 × 4` 势场 + `256 × 256 × 2` 攻城流场 | `ChunkedGridField`（`sample_gradient`/`sample_batch`/`splat_stamps_batch`，约 `300 µs/sweep`）+ 分片反向 Dijkstra `FlowField`（`sample_flow_batch`，中途 Tile-CoW 恢复 `105.5 µs`） |
-| **海量单兵执行层** | 10,000–50,000+ 士兵 | `krisix-crowd::CrowdWorld` 按连续 `(archetype, group)` 批次跑全宽跨单位 SIMD（5 万士兵 4 线程 `2.87 ms`，CoW 恢复 `3.4 µs`） |
+| **军团 / 战区指挥官** | 2–8 支军队 | `HtnPlanner` + 动态边权 `TacticalGraphField` + `EqsPool`（0.2–2 Hz 宏观命令） |
+| **编制 / 团级单位与武将** | 40–400 个编制（`200 × 250 = 50,000` 士兵） | `Kernel` Agent（Target-Paired IAUS、`ResourceMask` 阵型互斥锁、`QuotaKeying` 编组/攻城配额、动态 `set_agent_cadence` LOD，以及下帧人群直方图反馈 `action_counts_into` / `group_summaries_into`） |
+| **战术势场与攻城流场** | `256 × 256 × 4` 势场 + `256 × 256 × 2` 攻城流场 | `ChunkedGridField`（逐层 `with_layer_diffusion`、`visit_region`/`top_k_into`、`splat_stamp_ex`）+ 多目标加权 `FlowField`（`set_weighted_goal`、`shift_origin`、`sample_direction_smooth`，中途 Tile-CoW 恢复 `105.5 µs`） |
+| **海量单兵执行层** | 10,000–50,000+ 士兵 | `krisix-crowd::CrowdWorld` 按连续 `(archetype, group)` 批次跑全宽跨单位 SIMD、分组 `CrowdGroupCadence` 与稳定 `out.transitions()` 事件流（5 万士兵 4 线程 `2.87 ms`，CoW 恢复 `3.4 µs`） |
 
 推荐的万人战场分层帧管线：
 
-1. **指挥官与寻路层（`krisix::Kernel` + `krisix-spatial::FlowField`）**：50–200 个军团在 `Kernel` 中跑完整 IAUS / 作用域 / 配额 / HTN，采样 `ChunkedGridField::{sample_gradient, sample_batch}` 与 `FlowField::sample_flow_batch`。`FlowField::step_slice(tick, budget)` 跨帧分片求解并在 `F+1` 通过 `prepare_commit` / `publish_commit` 原子发布。
-2. **F+1 军令投射**：`Kernel::publish_commit` 后，将各军团已提交战术意图投射到 `CrowdWorld::set_group_order(regiment_id, CrowdGroupOrder { action, priority, utility })`，于 `F+1` 生效。
-3. **海量士兵层（`krisix-crowd::CrowdWorld`）**：按建制连续生成同团士兵，使 256 单位 `CrowdPage` 自然形成满宽同质 `(archetype, group)` SIMD 批次；按 `plan.worker_range(w, num_workers)` 派发到 `1..=16` 个工作线程（每个线程均须进入 `DeterministicFpGuard`）。齐射伤亡调用 `CrowdWorld::despawn_units`（仅改顶层 `alive_bits`，保留快照时**零数据页 CoW 复制**）；高频本机回滚使用 `capture()` / `prepare_restore`。完整示例见 [`crates/krisix-crowd/examples/crowd_50k_regiments.rs`](../crates/krisix-crowd/examples/crowd_50k_regiments.rs)。
+1. **指挥官与寻路层（`krisix::Kernel` + `krisix-spatial::FlowField`）**：50–200 个军团在 `Kernel` 中跑完整 IAUS / 作用域 / 配额 / HTN，采样 `ChunkedGridField::{sample_gradient, sample_batch}`、`FlowField::{sample_flow_batch, sample_direction_smooth}` 以及上帧 `CrowdWorld::{action_counts_into, group_summaries_into}` 兵力/士气汇总。`FlowField::step_slice(tick, budget)` 跨帧分片求解并在 `F+1` 通过 `prepare_commit` / `publish_commit` 原子发布。
+2. **F+1 军令投射**：`Kernel::publish_commit` 后，使用 `CrowdWorld::set_group_orders` 原子批量投射各军团已提交战术意图（并可通过 `CrowdWorld::set_group_cadence` 调节远处军团 LOD），于 `F+1` 生效。
+3. **海量士兵层（`krisix-crowd::CrowdWorld`）**：按建制连续生成同团士兵，使 256 单位 `CrowdPage` 自然形成满宽同质 `(archetype, group)` SIMD 批次；按 `plan.worker_range(w, num_workers)` 派发到 `1..=16` 个工作线程（每个线程均须进入 `DeterministicFpGuard`），通过 `out.transitions()` 消费稳定 `(unit, group, previous, current)` 动画/战斗触发器。齐射伤亡与休眠调用 `CrowdWorld::despawn_units` / `set_group_sleep`（**零数据页 CoW 复制**）；高频本机回滚使用 `capture()` / `prepare_restore` / `recycle`。完整示例见 [`crates/krisix-crowd/examples/crowd_50k_regiments.rs`](../crates/krisix-crowd/examples/crowd_50k_regiments.rs)。
 
 ---
 
-## 8. 跨平台检查点（`KRISIXCP v1`）与不同步（Desync）定位
+## 8. 跨平台检查点（Wire v2 `KRISIXCP`）与不同步（Desync）定位
 
 ### 使用 `SectionWriter::push_with` 零拷贝打包检查点
 
-无需构造中间 `Vec<u8>`，可直接通过 `SectionWriter::push_with` 将 `CORE` 与各扩展段写入同一块预分配缓冲区：
+无需构造中间 `Vec<u8>`，可直接通过 `SectionWriter::push_with` 将 `CORE` 与各扩展段（v1 信封封装 + 段 `schema_version = 2`）写入同一块预分配缓冲区：
 
 ```rust
 use krisix::wire::{KRISIXCP_MAGIC, SectionFlags, SectionKind, SectionWriter};
@@ -414,7 +402,7 @@ let cp_bytes = writer.finish()?;
 
 ### 面向存档/网络 `&self` 回调的一行 Owned 编码（`alloc`）
 
-若引擎存档或网络检查点钩子仅传入 `&R` 不可变引用并期望返回 `Vec<u8>`，可直接调用对应的 `encode_*_owned` 便捷封装，免去手动算长与截断：`encode_brain_payload_owned`、`encode_snapshot_payload_owned`、`encode_core_delta_owned`、`encode_core_delta_envelope_owned`（`krisix::wire_codec`）、`encode_grid_config_owned`、`encode_grid_checkpoint_owned`、`encode_grid_delta_owned`、`encode_graph_checkpoint_owned`、`encode_eqs_checkpoint_owned`、`encode_flow_checkpoint_owned`（`krisix_spatial::wire_section`）、`encode_domain_payload_owned`、`encode_htn_checkpoint_owned`、`encode_htn_planner_set_owned`（`krisix_htn::wire_section`），以及 `encode_crowd_config_owned`、`encode_crowd_state_owned`（`krisix_crowd::prelude`）。高频本机回滚环（尤其是 5 万单位 `CrowdWorld` 或 `256×256` `FlowField`）仍建议在引擎内维护预分配 CoW 快照环（`capture` / `prepare_restore` / `try_recycle`），避免每帧字节序列化开销。
+若引擎存档或网络检查点钩子仅传入 `&R` 不可变引用并期望返回 `Vec<u8>`，可直接调用对应的 `encode_*_owned` 便捷封装，免去手动算长与截断：`encode_brain_payload_owned`、`encode_snapshot_payload_owned`、`encode_core_delta_owned`、`encode_core_delta_envelope_owned`（`krisix::wire_codec`）、`encode_grid_config_owned`、`encode_grid_checkpoint_owned`、`encode_grid_delta_owned`、`encode_graph_checkpoint_owned`、`encode_eqs_checkpoint_owned`、`encode_flow_checkpoint_owned`（`krisix_spatial::wire_section`）、`encode_domain_payload_owned`、`encode_htn_checkpoint_owned`、`encode_htn_planner_set_owned`（`krisix_htn::wire_section`），以及 `encode_crowd_config_owned`、`encode_crowd_state_owned`（`krisix_crowd::prelude`）。高频本机回滚环（尤其是 5 万单位 `CrowdWorld` 或 `256×256` `FlowField`）仍建议在引擎内维护预分配 CoW 快照环（`capture` / `prepare_restore` / `recycle`），避免每帧字节序列化开销。
 
 ### 在一个检查点中保存多个 HTN 规划器
 
@@ -441,9 +429,9 @@ if count != planners.len() {
 
 `decode_htn_planner_set_count` 只用于估算所需容量。解码后核对数量与预期名单，再为每个对应的规划器调用 `prepare_restore`。所有参与者都准备成功后才能发布。
 
-### Core 和网格增量检查点（`KRISIXDL v1`）
+### Core 和网格增量检查点（Wire v2 `KRISIXDL`）
 
-保留 Core 基线快照，在推进前调用 `grid.capture_with_digest(&mut base_grid)?`。编码完成前，网格快照必须留在原页池中。历史记录不再需要它时调用 `grid.try_recycle(&mut base_grid)?`。预分配好缓冲区后，`#![no_std]` 编解码器无需堆分配。
+保留 Core 基线快照（`kernel.capture_with_digest(&mut base_core)?`），在推进前调用 `grid.capture_with_digest(&mut base_grid)?`。编码完成前，网格快照必须留在原页池中。历史记录不再需要它时调用 `grid.recycle(&mut base_grid)?`。预分配好缓冲区后，`#![no_std]` 编解码器无需堆分配。
 
 ```rust
 use krisix::wire::KRISIXDL_MAGIC;
@@ -488,7 +476,7 @@ KRISIX_RELAY_VERIFY="$PWD/relay-packet" cargo test --locked -p krisix-oracle --t
 
 在 CI 或编辑器烘焙资产前，调用 `BrainBuilder::diagnose()`、`HtnDomainBuilder::diagnose()`、`CrowdConfigBuilder::diagnose()` 与 `krisix_cook::validate::diagnose_bundle(&built, &extras)` 可在单遍扫描内收集全部独立结构错误与静态警告（`UnreachableScope`、`UnusedAction`、`UnusedQuotaPool`、`CrowdUnusedAction`）。
 
-在相同帧比较两份完整的 `KRISIXCP v1` 检查点（如有增量先物化）。`DecodedBundle::diff_options()` 会自动绑定符号溯源（`symbols_brain_hash`）与网格几何；如需 2.5D 流场坐标路径可追加 `.with_flow_config(&flow_cfg)?`。启用 `krisix-cook` 的 `spatial`、`htn` 与 `crowd` 特性即可对全部段输出字段级明细：
+在相同帧比较两份完整的 Wire v2 `KRISIXCP` 检查点（如有增量先物化）。`DecodedBundle::diff_options()` 会自动绑定符号溯源（`symbols_brain_hash`）与网格几何；如需 2.5D 流场坐标路径可追加 `.with_flow_config(&flow_cfg)?`。启用 `krisix-cook` 的 `spatial`、`htn` 与 `crowd` 特性即可对全部段输出字段级明细：
 
 ```rust
 use krisix_cook::diff::diff_checkpoints;
@@ -505,26 +493,28 @@ cargo run --manifest-path sandbox/Cargo.toml --bin krisix_diff -- left.krisixcp 
 ```
 
 1. 每帧结束比对 `kernel.canonical_digest()`（以及 `grid.canonical_digest()`、`planner.canonical_digest()`）。若只需在不分配 `StageDigestBuffer` 的前提下单独校验已提交的前过滤意图流（`committed_slots` + `committed_events`，剥离待处理宿主队列与投递账本），可直接调用 `kernel.intent_digest()`（或对任意已捕获/解码的 `KrisixSnapshot` 调用 `snap.intent_digest()`）。
-2. 一旦发现某帧分叉，在问题窗口内传入 `StageDigestBuffer`（每帧容量 `StageDigestBuffer::STAGES_PER_TICK`，通过 `!buf.is_truncated()` 确认无截断）重放：
+2. 如需按需排查「为什么 Agent X 选了动作 A 而不是 B」且不拖慢热路径评分，在同一冻结 `WorldView` 与 `Tick` 上调用 `krisix::explain::explain_agent_scoring_into`（`alloc` 下可用 `explain_agent_scoring`）即可获取逐候选 `DecisionDisposition` 与逐轴 `ConsiderationBreakdown`；HTN 回溯诊断则通过 `planner.step_plan_traced` 挂接有界 `HtnTraceSink`。
+3. 一旦发现某帧分叉，在问题窗口内传入 `StageDigestBuffer`（向 `plan_tick` 传 `record_stage_digests = true`，每帧容量 `StageDigestBuffer::STAGES_PER_TICK`，通过 `!buf.is_truncated()` 确认无截断）重放：
    - 对比 7 个阶段的逐阶段哈希（`StageId::FreezeValidate` .. `StageId::IntentPublication`），秒级锁定**首个分叉阶段**。
-   - 启用 `TraceSink`。阶段事件记录帧号、Agent 与阶段。若当时没有记录作用域和动作，调用 `symbols.hydrate_trace(event, None, None)`，已提交的意图边沿另用 `hydrate_intent_event` 解析。
-   - 核查两端是否均进入了 `DeterministicFpGuard`、绑定了相同的 `CompiledBrain` 哈希，且 `WorldView::gather_candidates` 顺序完全一致。
+   - 启用 `TraceSink`。结构化 `TraceEvent { detail: TraceDetail, .. }` 直接记录 Stage 0–5 上下文，调用 `symbols.hydrate_trace(event)` 一行还原可读符号；已提交的意图边沿另用 `hydrate_intent_event` 解析。
+   - 核查两端是否均进入了 `DeterministicFpGuard`、绑定了相同的 `CompiledBrain` 哈希，且 `WorldView::gather_candidates` / `gather_candidates_into` 顺序完全一致。
 
-### v0.1.0 Wire v1 已知边界说明
+### v0.2.0 Wire v2 已知边界说明
 
-- **对端 `KernelConfig` 一致性**：从 `KRISIXCP v1` 恢复的对端需绑定相同的 `CompiledBrain` 哈希与一致的 `KernelConfig`（尤其是 `MandatoryLimits` 容量边界），以确保恢复后的超载与容量行为完全等价。
+- **Wire v2 协议切换**：Wire v2 保留信封封装 `version = 1`，并将全部分段载荷升至 `schema_version = 2`。请从源文件重新烘焙 `v0.1.0` 资产与检查点，切勿混用 v1 与 v2 载荷。
+- **对端 `KernelConfig` 一致性**：从 `KRISIXCP` 恢复的对端需绑定相同的 `CompiledBrain` 哈希与一致的 `KernelConfig`（尤其是 `MandatoryLimits` 容量边界），以确保恢复后的超载与容量行为完全等价。
 
 ---
 
 ## 9. 上线前核对清单（Pre-Flight Checklist）
 
-- [ ] 主仿真线程及**每一个**调用 `run_batch` / `step_slice` 的工作线程均进入了 `DeterministicFpGuard::enter()`。
-- [ ] 所有来自 ECS/网络的输入（`spawn_agent`、`push_event`、`push_feedback`、`gather_candidates`）均按稳定键（`AgentId` / `TargetKey`）排序。
+- [ ] 主仿真线程及**每一个**调用 `run_batch`、`step_slice` 或 `explain_agent_scoring_into` 的工作线程均进入了 `DeterministicFpGuard::enter()`。
+- [ ] 所有来自 ECS/网络的输入（`spawn_agent`、`push_event`、`push_feedback`、`gather_candidates` / `gather_candidates_into`）均按稳定键（`AgentId` / `TargetKey`）排序。
 - [ ] `MandatoryLimits` 满足 ADR-0004 五类最坏并发上界（含休眠 Agent）。
-- [ ] `GridConfig::tile_pool_pages` 在 `min_tile_pool_pages()` 基础上预留了快照余量，且回滚环覆写旧槽前均调用了 `grid.try_recycle`。
-- [ ] 前台写入前发布 F+1 空间结果。Core 和 HTN 联合发布前通过 `kernel.prepared_verdict` 校验新提交的 HTN 提案，并通过 `kernel.prepared_exit` 检查在途步骤的完成、超时或跨通道抢占。按数据源 ID 和修订号复核 EQS 结果。
+- [ ] `GridConfig::tile_pool_pages` 在 `min_tile_pool_pages()` 基础上预留了快照余量，且回滚环销毁退役 CoW 快照前均调用了 `grid.recycle`（及 `flow.recycle` / `crowd.recycle`）。
+- [ ] 前台写入前发布 F+1 空间结果。Core 和 HTN 联合发布前统一使用 `planner.resolve_step_commit_outcome(&kernel, &prepared_k, proposed_step)?`。按数据源 ID 和修订号复核 EQS 结果。
 - [ ] 若覆写了 `WorldView::read_input_batch` / `spatial_probe_batch`，须在 4-lane 与 8-lane chunk 长度下验证与标量 `read_input` / `spatial_probe` 逐比特一致，并在 `out` 缓冲区不足时返回 `CapacityExceeded`。
-- [ ] 回滚恢复遵循全员 `prepare_restore -> publish_restore`，递增 `host_branch_epoch` 并在重演前作废废弃分支的注册。
-- [ ] `DeduplicatedEdge` 经宿主本地 `EffectId` 账本去重且不阻塞确定性仿真准入或触发故障锁死，`DeferredUntilSettlement` 等到 `tick <= settled_tick` 后执行。
+- [ ] 回滚恢复遵循全员 `prepare_restore -> publish_restore`，并调用 `CallbackEpochTable::on_restore` 作废废弃分支回调、`EffectDeliveryReconciler::on_rollback` 裁剪待结算副作用后再重演。
+- [ ] `DeduplicatedEdge` 经宿主本地无阻塞账本（`EffectDeliveryReconciler` 或等价实现）去重且不阻塞确定性仿真准入或触发故障锁死，`DeferredUntilSettlement` 等到 `tick <= settled_tick` 后执行。
 - [ ] 发布版资产剥离了 `DEBUG_SYMBOLS`（`with_symbols(false)`），开发与 CI 保留符号用于追踪水合。
 - [ ] CI 对每个目标平台实际运行了单元测试与跨指令集摘要校验。

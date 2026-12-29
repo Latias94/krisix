@@ -46,7 +46,7 @@ krisix.workspace = true
 krisix-spatial = { workspace = true, optional = true }
 krisix-htn = { workspace = true, optional = true }
 krisix-crowd = { workspace = true, optional = true }
-serde = { workspace = true, optional = true, features = ["derive"] }
+serde = { workspace = true, optional = true }
 
 [lints]
 workspace = true

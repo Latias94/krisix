@@ -10,8 +10,8 @@
 
 ```toml
 [dependencies]
-krisix = { version = "0.1", features = ["alloc"] }
-krisix-htn = { version = "0.1", features = ["alloc"] }
+krisix = { version = "0.2", features = ["alloc"] }
+krisix-htn = { version = "0.2", features = ["alloc"] }
 verim = "0.4"
 ```
 

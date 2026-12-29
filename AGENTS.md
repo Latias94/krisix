@@ -25,7 +25,7 @@ WASM checks verify compilation. Count only executed backends for parity.
 
 ## Repository contracts
 
-- Ship five crates together at `v0.1.0`. Keep `krisix` at depth zero and
+- Ship five crates together at `v0.2.0`. Keep `krisix` at depth zero and
   all three runtime extensions (`krisix-spatial`, `krisix-htn`, `krisix-crowd`)
   directly above it at depth one. Only `krisix-cook` (depth two) may depend on
   multiple extensions. The unpublished `krisix-oracle` tests all five from outside
@@ -53,9 +53,10 @@ WASM checks verify compilation. Count only executed backends for parity.
 
 ## Release sequence
 
-M0 locks contracts and reference scaffolding. M1 implements the kernel,
-M2 spatial queries and M3 bounded HTN. M4 freezes wire v1 and cooking.
-M5 qualifies the full product. M0–M5 are internal gates for one v0.1.0.
+M0–M5 qualified `v0.1.0` across core, spatial, HTN, crowd, wire, and cook.
+`v0.2.0` upgrades section schemas to Wire v2 (envelope framing v1, section
+`schema_version = 2`), adds explainability, declarative `serde` authoring,
+host reconciliation, and cross-extension parity.
 Keep benchmark, comparison, fuzz and sandbox workspaces isolated.
 
 ## Architecture map
