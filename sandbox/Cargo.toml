@@ -16,7 +16,7 @@ krisix-spatial = { path = "../crates/krisix-spatial", default-features = false, 
 krisix-htn = { path = "../crates/krisix-htn", default-features = false, features = ["alloc"] }
 krisix-crowd = { path = "../crates/krisix-crowd", default-features = false, features = ["alloc"] }
 krisix-cook = { path = "../crates/krisix-cook", default-features = false, features = ["alloc", "spatial", "htn", "crowd"] }
-verim = { version = "0.4", default-features = false }
+verim = { version = "0.4.2", default-features = false }
 
 [profile.dev.package."*"]
 opt-level = 2
