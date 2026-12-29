@@ -10,7 +10,7 @@ use krisix::{
     intent::{ActionFeedback, TaskStatus, UnhandledCompletionPolicy},
     pipeline::{BatchOutput, Kernel, KernelConfig, PreparedCommit},
     score::{NormalizedScore, UtilityValue},
-    snapshot::{KrisixSnapshot, SnapshotContract},
+    snapshot::KrisixSnapshot,
     tick::{Tick, TickDelta},
     world::{NoopTrace, WorldView},
 };
@@ -101,7 +101,7 @@ fn siege(seed: u32) -> RefFlowSolver {
         height: 8,
         floors,
         terrain,
-        goals: vec![0, 12, 82],
+        goals: vec![(0, 0), (12, 0), (82, 0)],
         portals,
     }
 }
@@ -129,8 +129,8 @@ fn flow(s: &RefFlowSolver, skew: u32) -> FlowField<'static> {
     for (i, &cost) in s.terrain.iter().enumerate() {
         f.set_traversal_cost(flow_key(&f, i), cost).unwrap();
     }
-    for &i in &s.goals {
-        f.set_goal(flow_key(&f, i)).unwrap();
+    for &(i, base) in &s.goals {
+        f.set_weighted_goal(flow_key(&f, i), base).unwrap();
     }
     for p in &s.portals {
         f.add_portal(FlowPortal {
@@ -197,6 +197,26 @@ fn check_flow(f: &FlowField<'_>, expected: &[RefFlowCell]) {
 }
 
 #[test]
+fn weighted_stopping_cost_can_make_another_goal_cheaper() {
+    let mut case = siege(3);
+    case.goals = vec![(0, 5), (1, 20), (2, 25), (82, u32::MAX)];
+    let expected = case.solve();
+    assert_eq!(expected[0].cost, 5);
+    assert_eq!(expected[1].cost, 15);
+    assert_eq!(expected[1].next, RefFlowNext::Step(RefFlowDir::W));
+    assert_eq!(expected[2].next, RefFlowNext::Step(RefFlowDir::W));
+    let mut field = flow(&case, 64);
+    finish_flow(&mut field, 2);
+    check_flow(&field, &expected);
+    let bytes = flow_bytes(&field);
+    let mut peer = flow(&siege(3), 0);
+    let restore = prepare_flow_wire_restore(&peer, &bytes).unwrap();
+    publish_flow_wire_restore(&mut peer, restore);
+    assert_eq!(peer.goals(), field.goals());
+    check_flow(&peer, &expected);
+}
+
+#[test]
 fn weighted_siege_all_cells_budgets_layouts_and_publication() {
     for seed in 0..10 {
         let s = siege(seed);
@@ -233,7 +253,7 @@ fn breach_restore_during_incoming_portal_scan() {
         (report.status, report.portal_visits),
         (FlowStatus::Searching, 1)
     );
-    let mut snap = f.alloc_snapshot().unwrap();
+    let mut snap = f.alloc_snapshot();
     f.capture(&mut snap).unwrap();
     let bytes = flow_bytes(&f);
     let mut decoded = FlowField::new_owned(baseline.config()).unwrap();
@@ -251,7 +271,7 @@ fn breach_restore_during_incoming_portal_scan() {
         finish_flow(resumed, 3);
         assert_eq!(resumed.canonical_digest(), baseline.canonical_digest());
     }
-    f.try_recycle(&mut snap).unwrap();
+    f.recycle(&mut snap).unwrap();
     assert_eq!(f.free_pages(), free);
 }
 
@@ -266,9 +286,32 @@ fn malformed(bytes: &[u8], offsets: &[usize]) -> Vec<Vec<u8>> {
 }
 
 fn reseal_flow(bytes: &mut [u8]) {
-    let mut h = krisix::snapshot::CanonicalHasher::new(b"spatial.flow.v1");
+    let mut h = krisix::snapshot::CanonicalHasher::new(b"spatial.flow.v2");
     h.update(&bytes[..32]);
-    h.update(&bytes[64..]);
+    // Canonical fields are length-prefixed individually. These cases mutate a clean front.
+    let goals = u16::from_le_bytes(bytes[103..105].try_into().unwrap());
+    let portals = u16::from_le_bytes(bytes[105..107].try_into().unwrap());
+    let mut rest = &bytes[64..];
+    let mut feed = |sizes: &[usize]| {
+        for &size in sizes {
+            let (field, tail) = rest.split_at(size);
+            h.update(field);
+            rest = tail;
+        }
+    };
+    feed(&[8, 8, 8, 1, 8, 4, 2, 2, 2, 4, 4]);
+    for _ in 0..goals {
+        feed(&[4, 4]);
+    }
+    for _ in 0..portals {
+        feed(&[4, 4, 2]);
+    }
+    let cells = (bytes.len() - 115 - usize::from(goals) * 8 - usize::from(portals) * 10) / 14;
+    feed(&[cells]);
+    for _ in 0..cells {
+        feed(&[8, 4, 1]);
+    }
+    assert!(rest.is_empty());
     bytes[32..64].copy_from_slice(&h.finalize());
 }
 
@@ -282,6 +325,9 @@ fn flow_wire_corruption_stale_and_foreign_tokens() {
     for bad in malformed(&bytes, &[0, 32, 88, bytes.len() - 13]) {
         assert!(prepare_flow_wire_restore(&f, &bad).is_err());
     }
+    let mut control = bytes.clone();
+    reseal_flow(&mut control);
+    assert_eq!(control, bytes);
     // Re-sealed structural mutations exercise `flow::validate()` beyond digest checking.
     for mutate in [
         // Invalid status discriminant (4).
@@ -301,7 +347,7 @@ fn flow_wire_corruption_stale_and_foreign_tokens() {
     }
     assert_eq!(flow_bytes(&f), bytes);
     let mut other = flow(&s, 0);
-    let mut snap = f.alloc_snapshot().unwrap();
+    let mut snap = f.alloc_snapshot();
     f.capture(&mut snap).unwrap();
     assert!(other.prepare_restore(&snap).is_err());
     for foreign in [true, false] {
@@ -316,11 +362,12 @@ fn flow_wire_corruption_stale_and_foreign_tokens() {
         assert!(catch_unwind(AssertUnwindSafe(|| publish_flow_wire_restore(dest, token))).is_err());
         assert_eq!(flow_bytes(dest), unchanged);
     }
-    f.try_recycle(&mut snap).unwrap();
+    f.recycle(&mut snap).unwrap();
 }
 
 fn grid_config() -> GridConfig {
     GridConfig {
+        layer_params: Default::default(),
         chunk_size: 4,
         chunks_x: 3,
         chunks_y: 2,
@@ -421,7 +468,7 @@ fn stamp_pool_exhaustion_is_atomic() {
     let mut cfg = grid_config();
     cfg.tile_pool_pages = cfg.min_tile_pool_pages().unwrap() + 1;
     let mut g = ChunkedGridField::new_owned(cfg).unwrap();
-    let mut snap = g.alloc_snapshot().unwrap();
+    let mut snap = g.alloc_snapshot();
     g.capture(&mut snap).unwrap();
     let stamp = |x| (g.local_to_cell(0, 1, x).unwrap(), 0, util(3.0));
     let stamps = [stamp(1), stamp(5)];
@@ -432,7 +479,7 @@ fn stamp_pool_exhaustion_is_atomic() {
     );
     assert_eq!((g.canonical_digest(), g.revision(), g.free_pages()), before);
     g.splat_stamps_batch(0, &stamps[..1]).unwrap();
-    g.try_recycle(&mut snap).unwrap();
+    g.recycle(&mut snap).unwrap();
 }
 
 // Author each axis once, with separate scalar and runtime representations.
@@ -721,9 +768,23 @@ fn mixed_page_thirty_frames_matching_every_soldier() {
                     .unwrap();
             }
             let input = Inputs(t);
-            let changed = model.tick(t, |id, _, key| input.raw(id, key));
+            let expected = model.tick_decisions(t, |id, _, key| input.raw(id, key));
             let report = w.tick_all(&input, Tick(t), mode, &mut out).unwrap();
-            assert_eq!(report.changed_units, changed);
+            assert_eq!(report.changed_units, expected.len());
+            let mut transitions = out.transitions().collect::<Vec<_>>();
+            transitions.sort_by_key(|d| d.unit);
+            assert_eq!(transitions.len(), expected.len());
+            for (d, r) in transitions.iter().zip(expected) {
+                assert_eq!(
+                    (d.unit, d.group, d.previous, d.current),
+                    (
+                        CrowdUnitId(r.unit),
+                        group(r.group),
+                        r.previous.map(CrowdActionId),
+                        r.current.map(CrowdActionId)
+                    )
+                );
+            }
             assert_eq!(
                 report.evaluated_units,
                 model.units.values().filter(|u| !u.sleeping).count()
@@ -973,7 +1034,7 @@ fn retained_crowd_casualties_never_copy_unit_pages() {
             c.tick_all(&Inputs(0), Tick(0), SimdMode::Auto, &mut out)
                 .unwrap();
         }
-        let mut snap = w.alloc_snapshot().unwrap();
+        let mut snap = w.alloc_snapshot();
         w.capture(&mut snap).unwrap();
         let before = w.canonical_digest();
         let free = w.free_pages();
@@ -1000,7 +1061,7 @@ fn retained_crowd_casualties_never_copy_unit_pages() {
         let p = w.prepare_restore(&snap).unwrap();
         w.publish_restore(p);
         assert_eq!(w.canonical_digest(), before);
-        w.try_recycle(&mut snap).unwrap();
+        w.recycle(&mut snap).unwrap();
     }
 }
 
@@ -1020,7 +1081,7 @@ fn eight_frame_rewind_replays_and_reclaims_every_page() {
     let mut frames = vec![];
     for t in 0..12 {
         advance(&mut w, t);
-        let mut snap = w.alloc_snapshot().unwrap();
+        let mut snap = w.alloc_snapshot();
         w.capture_with_digest(&mut snap).unwrap();
         frames.push(snap);
     }
@@ -1033,7 +1094,7 @@ fn eight_frame_rewind_replays_and_reclaims_every_page() {
     }
     assert!(w.free_pages() < free);
     for frame in &mut frames {
-        w.try_recycle(frame).unwrap();
+        w.recycle(frame).unwrap();
     }
     assert_eq!(w.free_pages(), free);
 }
@@ -1046,11 +1107,17 @@ fn config_bytes(c: &CompiledCrowdConfig<'_>) -> Vec<u8> {
 
 // Repair the digest after structural mutations so checksum validation alone cannot pass.
 fn reseal_state(bytes: &mut [u8], orders: usize) {
-    let mut h = krisix::snapshot::CanonicalHasher::new(b"crowd.state.v1");
-    for field in [&bytes[..32], &bytes[64..72], &bytes[72..76], &bytes[76..80]] {
+    let mut h = krisix::snapshot::CanonicalHasher::new(b"crowd.state.v2");
+    for field in [
+        &bytes[..32],
+        &bytes[64..72],
+        &bytes[72..76],
+        &bytes[76..80],
+        &bytes[80..84],
+    ] {
         h.update(field);
     }
-    let (groups, units) = bytes[80..].split_at(orders * 16);
+    let (groups, units) = bytes[84..].split_at(orders * 16);
     for record in groups.as_chunks::<16>().0 {
         h.update(record);
     }
@@ -1093,9 +1160,9 @@ fn crowd_config_and_state_wire_validation() {
     let mut control = good.clone();
     reseal_state(&mut control, 2);
     assert_eq!(control, good);
-    let first = 80 + 2 * 16;
+    let first = 84 + 2 * 16;
     // Descending regiment IDs, descending soldier IDs and nonzero absent payloads.
-    for offset in [80, first, first + 9, first + 21] {
+    for offset in [84, first, first + 9, first + 21] {
         let mut bad = good.clone();
         assert_eq!(bad[offset], 0);
         bad[offset] = if offset == first + 21 { 1 } else { 42 };
@@ -1132,9 +1199,7 @@ fn prepare_kernel(
     now: Tick,
     out: &mut [BatchOutput<'_>; 1],
 ) -> PreparedCommit {
-    let plan = k
-        .plan_tick(view, now, u32::MAX, &mut NoopTrace, None)
-        .unwrap();
+    let plan = k.plan_tick(view, now, u32::MAX, false).unwrap();
     k.run_batch(
         &plan,
         0..plan.work_count,
@@ -1165,7 +1230,7 @@ fn kernel_casualties_release_executions_and_leases_but_keep_feedback() {
     let _fp = DeterministicFpGuard::enter();
     const N: usize = 1024;
     let mut b = BrainBuilder::new(1, 1);
-    let pool = b.add_quota_pool("mounts", N as u32, false);
+    let pool = b.add_quota_pool("mounts", N as u32, krisix::brain::QuotaKeying::Global);
     let scope = b.add_scope("battle", None, UnhandledCompletionPolicy::Stay);
     let a = b.add_action(
         "charge",
@@ -1189,7 +1254,7 @@ fn kernel_casualties_release_executions_and_leases_but_keep_feedback() {
         for k in [&mut batch, &mut seq] {
             let mut out = [k.alloc_batch_output(false)];
             let p = prepare_kernel(k, &Full, Tick(0), &mut out);
-            k.publish_commit(p, &out, &mut NoopTrace, None);
+            k.publish_commit(p, &mut NoopTrace, None);
             assert_eq!(k.live_leases(), N);
             assert_eq!(k.committed_slots().len(), N);
             for id in [ids[0], survivor] {
@@ -1228,7 +1293,7 @@ fn kernel_casualties_release_executions_and_leases_but_keep_feedback() {
             for k in [&mut batch, &mut seq] {
                 let mut out = [k.alloc_batch_output(false)];
                 let p = prepare_kernel(k, &Full, Tick(t), &mut out);
-                let report = k.publish_commit(p, &out, &mut NoopTrace, None);
+                let report = k.publish_commit(p, &mut NoopTrace, None);
                 assert_eq!(report.stale_feedback_count, u32::from(t == 1));
                 assert_eq!(k.pending_feedback_len(), 0);
             }
@@ -1318,15 +1383,15 @@ impl Battle<'_> {
 
     fn checkpoint(&mut self) -> Checkpoint {
         let mut s = Checkpoint {
-            core: self.kernel.alloc_snapshot().unwrap(),
-            grid: self.grid.alloc_snapshot().unwrap(),
+            core: self.kernel.alloc_snapshot(),
+            grid: self.grid.alloc_snapshot(),
             graph: self.graph.alloc_snapshot(),
             eqs: self.eqs.alloc_snapshot(),
-            flow: self.flow.alloc_snapshot().unwrap(),
+            flow: self.flow.alloc_snapshot(),
             planner: self.planner.alloc_snapshot(),
-            soldiers: self.soldiers.alloc_snapshot().unwrap(),
+            soldiers: self.soldiers.alloc_snapshot(),
         };
-        self.kernel.capture(&mut s.core).unwrap();
+        self.kernel.capture_with_digest(&mut s.core).unwrap();
         self.grid.capture_with_digest(&mut s.grid).unwrap();
         self.graph.capture(&mut s.graph).unwrap();
         self.eqs.capture(&mut s.eqs).unwrap();
@@ -1378,7 +1443,12 @@ impl Battle<'_> {
             )
             .unwrap();
         self.planner
-            .begin_plan(TaskId(0), now, TickDelta(4), false)
+            .begin_plan(
+                TaskId(0),
+                now,
+                TickDelta(4),
+                krisix_htn::planner::ReplanMode::Replace,
+            )
             .unwrap();
         assert_eq!(self.planner.step_plan(now, 32).0, PlanOutcome::Ready);
 
@@ -1392,6 +1462,8 @@ impl Battle<'_> {
         let q = queries
             .submit(
                 EqsRequest {
+                    query_tag: 0,
+                    generator: Default::default(),
                     agent: AgentId(0),
                     top_k: 2,
                     timeout: TickDelta(4),
@@ -1444,8 +1516,7 @@ impl Battle<'_> {
             .planner
             .prepare_commit(next, StepCommitOutcome::None)
             .unwrap();
-        self.kernel
-            .publish_commit(core, &core_out, &mut NoopTrace, None);
+        self.kernel.publish_commit(core, &mut NoopTrace, None);
         self.grid.publish_commit(grid);
         self.graph.publish_commit(graph);
         self.flow.publish_commit(flow);
@@ -1535,6 +1606,7 @@ fn seven_participant_battle_projection_atomic_restore_and_five_frame_replay() {
     };
     let graph = TacticalGraphField::new_owned(
         GraphConfig {
+            layer_params: Default::default(),
             layers: 1,
             update_policy: UpdatePolicy::EveryTick,
             diffusion: 0.5,
@@ -1588,20 +1660,20 @@ fn seven_participant_battle_projection_atomic_restore_and_five_frame_replay() {
         assert_ne!(*hash, original[i], "participant {i} never diverged");
     }
     let mut other = crowd(1024, 3);
-    let mut foreign = other.alloc_snapshot().unwrap();
+    let mut foreign = other.alloc_snapshot();
     other.capture(&mut foreign).unwrap();
     core::mem::swap(&mut saved.soldiers, &mut foreign);
     assert_eq!(battle.restore(&saved), Err(CrowdError::RestoreFailed));
     assert_eq!(battle.digests(), live);
     core::mem::swap(&mut saved.soldiers, &mut foreign);
-    other.try_recycle(&mut foreign).unwrap();
+    other.recycle(&mut foreign).unwrap();
     battle.restore(&saved).unwrap();
     assert_eq!(battle.digests(), original);
     for (t, expected) in (5..10).zip(timeline) {
         battle.frame(t);
         assert_eq!(battle.digests(), expected, "tick {t}");
     }
-    battle.grid.try_recycle(&mut saved.grid).unwrap();
-    battle.flow.try_recycle(&mut saved.flow).unwrap();
-    battle.soldiers.try_recycle(&mut saved.soldiers).unwrap();
+    battle.grid.recycle(&mut saved.grid).unwrap();
+    battle.flow.recycle(&mut saved.flow).unwrap();
+    battle.soldiers.recycle(&mut saved.soldiers).unwrap();
 }

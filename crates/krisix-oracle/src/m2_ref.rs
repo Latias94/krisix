@@ -31,7 +31,7 @@ pub struct RefPortal {
 }
 
 /// Independent geometry & physics config for [RefGrid].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct RefGridConfig {
     /// Cells per chunk side.
     pub chunk_size: usize,
@@ -47,10 +47,8 @@ pub struct RefGridConfig {
     pub origin_chunk_x: i32,
     /// Initial logical chunk Y origin.
     pub origin_chunk_y: i32,
-    /// Diffusion coupling constant.
-    pub diffusion: f32,
-    /// Per-step decay rate.
-    pub decay: f32,
+    /// Effective (diffusion, decay) pair per layer.
+    pub layer_params: Vec<(f32, f32)>,
 }
 
 #[inline]
@@ -83,10 +81,8 @@ pub struct RefGrid {
     pub origin_chunk_x: i32,
     /// Logical origin chunk Y.
     pub origin_chunk_y: i32,
-    /// Diffusion coupling constant.
-    pub diffusion: f32,
-    /// Per-step decay rate.
-    pub decay: f32,
+    /// Effective (diffusion, decay) pair per layer.
+    pub layer_params: Vec<(f32, f32)>,
     /// Open-cell mask (`true` = passable).
     pub open: Vec<bool>,
     /// Flat `(layer, floor, gy, gx)` values.
@@ -108,8 +104,7 @@ impl RefGrid {
             layers: cfg.layers,
             origin_chunk_x: cfg.origin_chunk_x,
             origin_chunk_y: cfg.origin_chunk_y,
-            diffusion: ref_canon_nonneg(cfg.diffusion),
-            decay: ref_canon_nonneg(cfg.decay),
+            layer_params: cfg.layer_params,
             open: vec![true; cfg.floors * width * height],
             values: vec![0.0_f32; cfg.layers * cfg.floors * width * height],
             portals: Vec::new(),
@@ -284,12 +279,13 @@ impl RefGrid {
     pub fn step_one(&mut self) {
         let w = self.width();
         let h = self.height();
-        let diff = self.diffusion;
-        let keep = 1.0_f32 - diff;
-        let retain = 1.0_f32 - self.decay;
         let mut next = vec![0.0_f32; self.values.len()];
 
         for l in 0..self.layers {
+            let (diff, decay) = self.layer_params[l];
+            let diff = ref_canon_nonneg(diff);
+            let keep = 1.0 - diff;
+            let retain = 1.0 - ref_canon_nonneg(decay);
             for f in 0..self.floors {
                 for gy in 0..h {
                     let yn = gy.saturating_sub(1);
@@ -361,10 +357,8 @@ impl RefGrid {
 pub struct RefGraph {
     /// Influence layer count.
     pub layers: usize,
-    /// Diffusion coupling rate.
-    pub diffusion: f32,
-    /// Per-step decay rate.
-    pub decay: f32,
+    /// Effective (diffusion, decay) pair per layer.
+    pub layer_params: Vec<(f32, f32)>,
     /// Outgoing weighted adjacency lists.
     pub adj: Vec<Vec<(usize, f32)>>,
     /// Open-node mask.
@@ -384,8 +378,7 @@ impl RefGraph {
     ) -> Self {
         Self {
             layers,
-            diffusion: ref_canon_nonneg(diffusion),
-            decay: ref_canon_nonneg(decay),
+            layer_params: vec![(diffusion, decay); layers],
             adj,
             open: vec![true; node_count],
             values: vec![vec![0.0_f32; node_count]; layers],
@@ -394,9 +387,11 @@ impl RefGraph {
 
     /// Execute one full synchronous zero-flux difference-form graph diffusion step.
     pub fn step_one(&mut self) {
-        let retain = 1.0_f32 - self.decay;
         let mut next = vec![vec![0.0_f32; self.open.len()]; self.layers];
         for l in 0..self.layers {
+            let (diffusion, decay) = self.layer_params[l];
+            let diffusion = ref_canon_nonneg(diffusion);
+            let retain = 1.0 - ref_canon_nonneg(decay);
             for u in 0..self.open.len() {
                 if !self.open[u] {
                     next[l][u] = 0.0;
@@ -418,11 +413,11 @@ impl RefGraph {
                     w_sum += w;
                     val_sum += f64::from(eff_nb) * w;
                 }
-                let blended = if !any_diff || w_sum == 0.0 || self.diffusion == 0.0 {
+                let blended = if !any_diff || w_sum == 0.0 || diffusion == 0.0 {
                     c
                 } else {
                     let avg = val_sum / w_sum;
-                    let diff = f64::from(self.diffusion);
+                    let diff = f64::from(diffusion);
                     let blended = f64::from(c) * (1.0 - diff) + avg * diff;
                     if blended >= f64::from(f32::MAX) {
                         f32::MAX

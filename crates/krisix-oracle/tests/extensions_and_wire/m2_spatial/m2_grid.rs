@@ -5,7 +5,8 @@ use super::*;
 #[test]
 fn grid_matches_independent_scalar_reference_and_digest_across_slicing() {
     let _guard = DeterministicFpGuard::enter();
-    let cfg = GridConfig {
+    let mut cfg = GridConfig {
+        layer_params: Default::default(),
         chunk_size: 4,
         chunks_x: 3,
         chunks_y: 2,
@@ -20,6 +21,10 @@ fn grid_matches_independent_scalar_reference_and_digest_across_slicing() {
         max_portals: 8,
         tile_pool_pages: 96,
     };
+    cfg.layer_params[1] = Some(krisix_spatial::LayerDiffusion {
+        diffusion: 0.125,
+        decay: 0.25,
+    });
 
     let mut prod = ChunkedGridField::new_owned(cfg).unwrap();
     let mut sliced = ChunkedGridField::new_owned(cfg).unwrap();
@@ -112,6 +117,7 @@ fn grid_matches_independent_scalar_reference_and_digest_across_slicing() {
 fn neumann_wall_uniform_field_invariance_and_zero_leakage_across_barrier() {
     let _guard = DeterministicFpGuard::enter();
     let cfg = GridConfig {
+        layer_params: Default::default(),
         chunk_size: 4,
         chunks_x: 2,
         chunks_y: 2,
@@ -188,6 +194,7 @@ fn field_layout_skew_invariance_is_bit_exact() {
     let _guard = DeterministicFpGuard::enter();
     let run = |skew: u32| -> ([u8; 32], Vec<u32>) {
         let cfg = GridConfig {
+            layer_params: Default::default(),
             chunk_size: 8,
             chunks_x: 2,
             chunks_y: 2,
@@ -246,6 +253,7 @@ fn field_layout_skew_invariance_is_bit_exact() {
 fn shift_origin_preserves_logical_cell_keys_values_and_drops_oob_portals() {
     let _guard = DeterministicFpGuard::enter();
     let cfg = GridConfig {
+        layer_params: Default::default(),
         chunk_size: 4,
         chunks_x: 3,
         chunks_y: 3,
@@ -316,6 +324,7 @@ fn shift_origin_preserves_logical_cell_keys_values_and_drops_oob_portals() {
 fn splat_stamp_large_radius_never_overflows_or_panics() {
     let _guard = DeterministicFpGuard::enter();
     let cfg = GridConfig {
+        layer_params: Default::default(),
         chunk_size: 4,
         chunks_x: 2,
         chunks_y: 2,
@@ -363,6 +372,7 @@ fn splat_stamp_large_radius_never_overflows_or_panics() {
 fn update_policies_and_f_plus_one_visibility_boundary() {
     let _guard = DeterministicFpGuard::enter();
     let cfg = GridConfig {
+        layer_params: Default::default(),
         chunk_size: 4,
         chunks_x: 1,
         chunks_y: 1,
@@ -422,6 +432,7 @@ fn update_policies_and_f_plus_one_visibility_boundary() {
 fn tile_cow_snapshot_avoids_copying_cold_tiles_and_recycles_cleanly() {
     let _guard = DeterministicFpGuard::enter();
     let cfg = GridConfig {
+        layer_params: Default::default(),
         chunk_size: 4,
         chunks_x: 4,
         chunks_y: 2,
@@ -437,7 +448,7 @@ fn tile_cow_snapshot_avoids_copying_cold_tiles_and_recycles_cleanly() {
         tile_pool_pages: 20,
     };
     let mut g = ChunkedGridField::new_owned(cfg).unwrap();
-    let mut snap = g.alloc_snapshot().unwrap();
+    let mut snap = g.alloc_snapshot();
     let hot_cell = cell(0, 0, 0, 1, 1);
     let cold_cell = cell(3, 1, 0, 2, 2);
     g.set_cell(0, cold_cell, UtilityValue::try_new(7.5).unwrap())
@@ -476,7 +487,7 @@ fn tile_cow_snapshot_avoids_copying_cold_tiles_and_recycles_cleanly() {
             UtilityValue::try_new((round + 1) as f32).unwrap(),
         )
         .unwrap();
-        g.recycle(&mut snap);
+        g.recycle(&mut snap).unwrap();
     }
     assert!(!snap.is_valid());
 }
@@ -488,6 +499,7 @@ fn audit_p2_21_chunk_direct_simd_fast_path_matches_scalar_oracle() {
     // the independent scalar reference grid (`RefGrid`).
     for &cs in &[8u16, 16u16] {
         let cfg = GridConfig {
+            layer_params: Default::default(),
             chunks_x: 2,
             chunks_y: 2,
             chunk_size: cs,
@@ -564,6 +576,7 @@ fn audit_p2_21_chunk_direct_simd_fast_path_matches_scalar_oracle() {
 fn reference_neumann_rounding_and_rebase_by_a_full_wasm_address_space() {
     let _guard = DeterministicFpGuard::enter();
     let cfg = GridConfig {
+        layer_params: Default::default(),
         chunk_size: 4,
         chunks_x: 1,
         chunks_y: 1,

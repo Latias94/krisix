@@ -8,6 +8,7 @@ fn cook_brain_and_bundle_roundtrip_with_independent_wire_oracle_and_trajectory_p
     let built = build_rich_core_brain();
     let htn_built = build_rich_htn_domain();
     let grid_cfg = GridConfig {
+        layer_params: Default::default(),
         chunk_size: 4,
         chunks_x: 2,
         chunks_y: 2,
@@ -41,18 +42,41 @@ fn cook_brain_and_bundle_roundtrip_with_independent_wire_oracle_and_trajectory_p
         .unwrap()
         .unwrap();
     assert_eq!(syms, built.symbols);
-    let hydrated = syms.hydrate_trace(
-        TraceEvent {
-            tick: Tick(7),
-            agent: AgentId(42),
-            stage_id: StageId::AtomicCommit,
+    use krisix::{identity::ScopeId, world::TraceDetail};
+    let event = TraceEvent {
+        tick: Tick(7),
+        agent: AgentId(42),
+        stage_id: StageId::MandatoryInvalidations,
+        detail: TraceDetail::ScopeTransition {
+            from: ScopeId(0),
+            to: ScopeId(1),
         },
-        Some(krisix::identity::ScopeId(1)),
-        Some(ActionId(0)),
+    };
+    assert_eq!(
+        syms.hydrate_trace(event).scope_name.as_deref(),
+        Some("combat")
     );
-    assert_eq!(hydrated.scope_name.as_deref(), Some("combat"));
+    let hydrated = syms.hydrate_trace(TraceEvent {
+        stage_id: StageId::GlobalQuotaArbitration,
+        detail: TraceDetail::QuotaGranted {
+            pool: krisix::identity::PoolId(0),
+            channel: krisix::identity::ChannelId(0),
+            action: ActionId(0),
+            lease_id: 1,
+        },
+        ..event
+    });
     assert_eq!(hydrated.action_name.as_deref(), Some("take_cover"));
-    assert!(hydrated.summary.contains("stage=AtomicCommit"));
+    assert!(hydrated.summary.contains("stage=GlobalQuotaArbitration"));
+    assert!(
+        syms.hydrate_trace(TraceEvent {
+            stage_id: StageId::AtomicCommit,
+            detail: TraceDetail::AtomicCommit,
+            ..event
+        })
+        .summary
+        .contains("stage=AtomicCommit")
+    );
 
     // 2. Full bundle (`CORE` + `SPATIAL_GRID` + `HTN_DOMAIN` + `DEBUG_SYMBOLS`).
     let bundle = cook_bundle(
@@ -133,7 +157,7 @@ fn cook_brain_and_bundle_roundtrip_with_independent_wire_oracle_and_trajectory_p
 }
 
 #[test]
-fn joint_krisixcp_v1_portable_checkpoint_matches_live_trajectory_across_layout_skew_and_unaligned_bytes()
+fn joint_krisixcp_v2_portable_checkpoint_matches_live_trajectory_across_layout_skew_and_unaligned_bytes()
  {
     let _guard = DeterministicFpGuard::enter();
     let built = build_rich_core_brain();
@@ -142,6 +166,7 @@ fn joint_krisixcp_v1_portable_checkpoint_matches_live_trajectory_across_layout_s
     let htn_lim = wire_fixture::LIMITS;
 
     let mk_grid_cfg = |skew: u32| GridConfig {
+        layer_params: Default::default(),
         chunk_size: 4,
         chunks_x: 2,
         chunks_y: 2,
@@ -157,6 +182,7 @@ fn joint_krisixcp_v1_portable_checkpoint_matches_live_trajectory_across_layout_s
         tile_pool_pages: 96,
     };
     let graph_cfg = GraphConfig {
+        layer_params: Default::default(),
         layers: 2,
         update_policy: UpdatePolicy::EveryTick,
         diffusion: 0.4,
@@ -237,6 +263,8 @@ fn joint_krisixcp_v1_portable_checkpoint_matches_live_trajectory_across_layout_s
     let _qid = eqs_src
         .submit(
             EqsRequest {
+                query_tag: 0,
+                generator: Default::default(),
                 agent: AgentId(1),
                 top_k: 2,
                 restart_policy: EqsRestartPolicy::RestartOnChange { max_restarts: 3 },
@@ -248,7 +276,12 @@ fn joint_krisixcp_v1_portable_checkpoint_matches_live_trajectory_across_layout_s
         .unwrap();
     let mut htn_src = HtnPlanner::new_owned(htn_dom, htn_lim, AgentId(1)).unwrap();
     htn_src
-        .begin_plan(TaskId(0), Tick(0), TickDelta(10), false)
+        .begin_plan(
+            TaskId(0),
+            Tick(0),
+            TickDelta(10),
+            krisix_htn::planner::ReplanMode::Replace,
+        )
         .unwrap();
 
     let mut batch = BatchOutput::new_owned(32, 32, false);
@@ -295,12 +328,12 @@ fn joint_krisixcp_v1_portable_checkpoint_matches_live_trajectory_across_layout_s
         htn_src.publish_commit(ph);
     }
 
-    // Encode unified 5-section `KRISIXCP v1` portable checkpoint!
-    let mut k_snap = k_src.alloc_snapshot().unwrap();
+    // Encode unified 5-section `KRISIXCP v2` portable checkpoint!
+    let mut k_snap = k_src.alloc_snapshot();
     let mut gr_snap = graph_src.alloc_snapshot();
     let mut e_snap = eqs_src.alloc_snapshot();
     let mut h_snap = htn_src.alloc_snapshot();
-    k_src.capture(&mut k_snap).unwrap();
+    k_src.capture_with_digest(&mut k_snap).unwrap();
     graph_src.capture(&mut gr_snap).unwrap();
     eqs_src.capture(&mut e_snap).unwrap();
     htn_src.capture(&mut h_snap).unwrap();
@@ -368,7 +401,7 @@ fn joint_krisixcp_v1_portable_checkpoint_matches_live_trajectory_across_layout_s
     let mut eqs_dst = EqsPool::new_owned(4, 3).unwrap();
     let mut htn_dst = HtnPlanner::new_owned(htn_dom, htn_lim, AgentId(1)).unwrap();
 
-    let mut kd_snap = k_dst.alloc_snapshot().unwrap();
+    let mut kd_snap = k_dst.alloc_snapshot();
     let mut grd_snap = graph_dst.alloc_snapshot();
     let mut ed_snap = eqs_dst.alloc_snapshot();
     let mut hd_snap = htn_dst.alloc_snapshot();

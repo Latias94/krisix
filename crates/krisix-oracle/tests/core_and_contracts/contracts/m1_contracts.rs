@@ -347,8 +347,7 @@ fn bind_and_cook_validation_reject_invalid_graphs_cycles_and_bad_domains() {
         1,
         TransitionTrigger::OnEvent(1),
         &[SlotWrite {
-            persistent: true,
-            slot_index: flag.0,
+            key: krisix::brain::SlotKey::Persistent(flag.0),
             op: SlotWriteOp::AddInt(1),
         }],
     );
@@ -356,7 +355,7 @@ fn bind_and_cook_validation_reject_invalid_graphs_cycles_and_bad_domains() {
 
     // 6. Quota pool with zero lease ticks rejected.
     let mut b = BrainBuilder::new(1, 1);
-    let pool = b.add_quota_pool("p", 1, false);
+    let pool = b.add_quota_pool("p", 1, krisix::brain::QuotaKeying::Global);
     let s0 = b.add_scope("s0", None, UnhandledCompletionPolicy::Stay);
     let act = b.add_action(
         "bad",

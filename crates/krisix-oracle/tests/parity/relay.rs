@@ -69,7 +69,7 @@ impl Packet {
         world.advance(0..12, SimdMode::Auto);
         let t12 = world.relay_digests();
         let base = world.snapshot();
-        let mut tiles = world.grid.alloc_snapshot().unwrap();
+        let mut tiles = world.grid.alloc_snapshot();
         world.grid.capture_with_digest(&mut tiles).unwrap();
         let checkpoint = world.encode(&base, None);
         let leases: Vec<_> = world.core.active_leases().collect();
@@ -79,7 +79,7 @@ impl Packet {
         assert_ne!(leases, world.core.active_leases().collect::<Vec<_>>());
         let t16 = world.relay_digests();
         let delta = world.encode(&world.snapshot(), Some((&base, &tiles)));
-        world.grid.try_recycle(&mut tiles).unwrap();
+        world.grid.recycle(&mut tiles).unwrap();
         world.advance(16..66, SimdMode::Auto);
         let t66 = world.relay_digests();
         let files = [bundle, checkpoint, delta];
@@ -108,7 +108,7 @@ impl Packet {
             let mut world = World::new(&assets, 4, 8);
             world.restore(checkpoint, None);
             let base = world.snapshot();
-            let mut tiles = world.grid.alloc_snapshot().unwrap();
+            let mut tiles = world.grid.alloc_snapshot();
             world.grid.capture_with_digest(&mut tiles).unwrap();
             let re_encoded_cp = world.encode(&base, None);
             assert_eq!(re_encoded_cp, *checkpoint);
@@ -123,7 +123,7 @@ impl Packet {
             world.restore(delta, Some(&base));
             let re_encoded_delta = world.encode(&world.snapshot(), Some((&base, &tiles)));
             assert_eq!(re_encoded_delta, *delta);
-            world.grid.try_recycle(&mut tiles).unwrap();
+            world.grid.recycle(&mut tiles).unwrap();
             assert_eq!(world.grid.retained_snapshot_pages(), 0);
             assert!(world.grid.is_slice_in_progress());
             assert_eq!(world.grid.origin_chunk(), (-1, 0));
@@ -203,6 +203,8 @@ impl World<'_> {
             self.eqs
                 .submit(
                     EqsRequest {
+                        query_tag: agent.0 as u32,
+                        generator: Default::default(),
                         agent,
                         top_k: 2,
                         timeout: TickDelta(8),

@@ -17,7 +17,7 @@ use krisix_spatial::{
     wire_section::{SPATIAL_SCHEMA_VERSION, prepare_grid_wire_restore},
 };
 
-/// Feed hostile / invalid inputs to EVERY public API across Core, Spatial, HTN, Cook, and Wire v1.
+/// Feed hostile / invalid inputs to EVERY public API across Core, Spatial, HTN, Cook, and Wire v2.
 /// Every rejected call MUST return a typed `Err` AND preserve the prior canonical digest bit-for-bit!
 #[test]
 fn hostile_input_atomic_rejection_gauntlet_across_all_crates() {
@@ -48,7 +48,7 @@ fn hostile_input_atomic_rejection_gauntlet_across_all_crates() {
 
     // 2. Hostile Core Kernel calls (every error preserves exact canonical digest!).
     let mut bb = BrainBuilder::new(2, 1);
-    let pool = bb.add_quota_pool("p", 1, true);
+    let pool = bb.add_quota_pool("p", 1, krisix::brain::QuotaKeying::ByTargetSlot);
     let root = bb.add_scope("root", None, UnhandledCompletionPolicy::Stay);
     let a_targeted = bb.add_action(
         "targeted",
@@ -189,7 +189,7 @@ fn hostile_input_atomic_rejection_gauntlet_across_all_crates() {
     w.set_candidates(AgentId(1), a_targeted.0, &[TargetKey::Slot(SlotId(1))]);
     w.set_input(AgentId(1), TargetKey::Slot(SlotId(1)), InputKey(0), 0.7);
     let mut trace = NoopTrace;
-    let plan = k.plan_tick(&w, Tick(0), 2, &mut trace, None).unwrap();
+    let plan = k.plan_tick(&w, Tick(0), 2, false).unwrap();
     let empty_batch = k.alloc_batch_output(false);
     // Un-run empty batch when work_count == 1 -> rejected!
     assert_eq!(
@@ -253,6 +253,7 @@ fn hostile_input_atomic_rejection_gauntlet_across_all_crates() {
 
     // 3. Hostile Spatial / Graph / EQS / HTN calls:
     let bad_gcfg = GridConfig {
+        layer_params: Default::default(),
         chunks_x: 1,
         chunks_y: 1,
         chunk_size: 4,
@@ -275,6 +276,7 @@ fn hostile_input_atomic_rejection_gauntlet_across_all_crates() {
     assert!(
         TacticalGraphField::new_owned(
             GraphConfig {
+                layer_params: Default::default(),
                 layers: 1,
                 update_policy: UpdatePolicy::EveryTick,
                 diffusion: f32::NAN,
@@ -328,7 +330,12 @@ fn hostile_input_atomic_rejection_gauntlet_across_all_crates() {
         Err(HtnError::InvalidFact)
     );
     assert_eq!(
-        htn.begin_plan(TaskId(99), Tick(0), TickDelta(2), false),
+        htn.begin_plan(
+            TaskId(99),
+            Tick(0),
+            TickDelta(2),
+            krisix_htn::planner::ReplanMode::Replace
+        ),
         Err(HtnError::InvalidDomain)
     );
     assert_eq!(
@@ -347,7 +354,7 @@ fn hostile_input_atomic_rejection_gauntlet_across_all_crates() {
     assert_eq!(htn.canonical_digest(), hd0);
     let _ = TaskDef::PausePlan;
 
-    // 4. Hostile Wire v1 framing at UNALIGNED offset `&buf[1..]`:
+    // 4. Hostile Wire v2 framing at UNALIGNED offset `&buf[1..]`:
     // (a) Unknown OPTIONAL section whose offset+length is OOB -> MUST reject before skipping!
     let mut raw = [0u8; 1 + 16 + 2 * 24 + 8];
     let slice = &mut raw[1..]; // intentionally odd/unaligned pointer!
@@ -358,7 +365,7 @@ fn hostile_input_atomic_rejection_gauntlet_across_all_crates() {
     // Entry 0: CORE REQUIRED at offset 64, len 4
     let e0 = &mut slice[16..40];
     e0[0..4].copy_from_slice(&SectionKind::CORE.0.to_le_bytes());
-    e0[4..6].copy_from_slice(&1u16.to_le_bytes());
+    e0[4..6].copy_from_slice(&CORE_SCHEMA_VERSION.to_le_bytes());
     e0[6..8].copy_from_slice(&1u16.to_le_bytes()); // SectionFlags::REQUIRED
     e0[8..16].copy_from_slice(&64u64.to_le_bytes());
     e0[16..24].copy_from_slice(&4u64.to_le_bytes());
@@ -384,8 +391,8 @@ fn hostile_input_atomic_rejection_gauntlet_across_all_crates() {
 
     // (c) Valid CORE section + corrupt SPATIAL_GRID section -> joint restore rejects atomically
     //     leaving live Kernel untouched!
-    let mut ks = k.alloc_snapshot().unwrap();
-    k.capture(&mut ks).unwrap();
+    let mut ks = k.alloc_snapshot();
+    k.capture_with_digest(&mut ks).unwrap();
     let core_len = snapshot_payload_len(&ks).unwrap();
     let corrupt_grid = [0xFFu8; 12];
     let mut env = vec![0u8; SectionWriter::envelope_len(2, core_len + corrupt_grid.len()).unwrap()];
@@ -409,7 +416,7 @@ fn hostile_input_atomic_rejection_gauntlet_across_all_crates() {
         (k, v) == (SectionKind::SPATIAL_GRID, SPATIAL_SCHEMA_VERSION)
     })
     .unwrap();
-    let mut ks2 = k.alloc_snapshot().unwrap();
+    let mut ks2 = k.alloc_snapshot();
     decode_snapshot_payload_into(view.section(SectionKind::CORE).unwrap(), &mut ks2).unwrap();
     let _pk_ok = k.prepare_restore(&ks2).unwrap();
     let g_ok = ChunkedGridField::new_owned(GridConfig {
@@ -613,8 +620,8 @@ fn check_pending_proposal_restore(built: &BuiltBrain, cfg: KernelConfig, valid: 
     let mut kernel = Kernel::new_owned(&built.brain, cfg).unwrap();
     kernel.push_external_proposal(valid).unwrap();
     let before = kernel.canonical_digest();
-    let mut snap = kernel.alloc_snapshot().unwrap();
-    kernel.capture(&mut snap).unwrap();
+    let mut snap = kernel.alloc_snapshot();
+    kernel.capture_with_digest(&mut snap).unwrap();
     let mut encoded = vec![0; snapshot_payload_len(&snap).unwrap()];
     encode_snapshot_payload(&snap, &mut encoded).unwrap();
     let mut config = CanonicalHasher::new(b"kernel.config.v1");

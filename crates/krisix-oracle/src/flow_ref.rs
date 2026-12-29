@@ -66,8 +66,8 @@ pub struct RefFlowSolver {
     pub floors: usize,
     /// Entry weights, with zero denoting a wall.
     pub terrain: Vec<u8>,
-    /// Goal indices, including any blocked goals.
-    pub goals: Vec<usize>,
+    /// Goal indices and stopping costs, including any blocked goals.
+    pub goals: Vec<(usize, u32)>,
     /// Directed links, in arbitrary order.
     pub portals: Vec<RefFlowPortal>,
 }
@@ -128,10 +128,10 @@ impl RefFlowSolver {
             };
             n
         ];
-        for &g in &self.goals {
+        for &(g, base) in &self.goals {
             if self.terrain[g] != 0 {
                 cells[g] = RefFlowCell {
-                    cost: 0,
+                    cost: u64::from(base),
                     next: RefFlowNext::Goal,
                 };
             }
@@ -153,7 +153,9 @@ impl RefFlowSolver {
                         ))
                     })
                     .min_by_key(|&(rank, _)| rank);
-                if let Some((_, cell)) = best {
+                if let Some((_, cell)) = best
+                    && cell.cost <= cells[u].cost
+                {
                     changed |= cells[u] != cell;
                     cells[u] = cell;
                 }

@@ -14,6 +14,19 @@ pub enum RefCrowdGroup {
     Regiment(u64),
 }
 
+/// One changed unit, independent of its physical storage location.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RefCrowdDecision {
+    /// Stable unit ID.
+    pub unit: u64,
+    /// Group at evaluation.
+    pub group: RefCrowdGroup,
+    /// Old action.
+    pub previous: Option<u16>,
+    /// New action.
+    pub current: Option<u16>,
+}
+
 /// Complete logical state of one soldier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RefCrowdUnit {
@@ -176,12 +189,17 @@ impl RefCrowdWorld {
     }
 
     /// Evaluate awake units independently and return the number of transitions.
-    pub fn tick(
+    pub fn tick(&mut self, now: u64, input: impl FnMut(u64, RefCrowdGroup, u16) -> f32) -> usize {
+        self.tick_decisions(now, input).len()
+    }
+
+    /// Compute logical transitions in stable unit order.
+    pub fn tick_decisions(
         &mut self,
         now: u64,
         mut input: impl FnMut(u64, RefCrowdGroup, u16) -> f32,
-    ) -> usize {
-        let mut changed = 0;
+    ) -> Vec<RefCrowdDecision> {
+        let mut changed = Vec::new();
         for u in self.units.values_mut().filter(|u| !u.sleeping) {
             let old = u.active_action.map(|id| &self.actions[id as usize]);
             let order = match u.group {
@@ -213,7 +231,12 @@ impl RefCrowdWorld {
             if winner == u.active_action {
                 continue;
             }
-            changed += 1;
+            changed.push(RefCrowdDecision {
+                unit: u.id,
+                group: u.group,
+                previous: u.active_action,
+                current: winner,
+            });
             if let Some(a) = old {
                 u.cooldown_until = u.cooldown_until.max(now + u64::from(a.cooldown_ticks));
             }

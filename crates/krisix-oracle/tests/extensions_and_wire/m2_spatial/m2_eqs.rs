@@ -30,6 +30,8 @@ fn eqs_sliced_matches_exhaustive_reference_and_enforces_f_plus_one() {
         let qid = pool
             .submit(
                 EqsRequest {
+                    query_tag: 0,
+                    generator: Default::default(),
                     agent: AgentId(1),
                     top_k: 5,
                     restart_policy: EqsRestartPolicy::FailOnChange,
@@ -46,7 +48,13 @@ fn eqs_sliced_matches_exhaustive_reference_and_enforces_f_plus_one() {
         let mut tick = Tick(0);
         let finish_tick = loop {
             let _ = pool
-                .step_queries(tick, budget, &src, scorer, &mut wakes)
+                .step_queries(
+                    tick,
+                    budget,
+                    &src,
+                    |ctx, t| scorer(ctx.agent, t),
+                    &mut wakes,
+                )
                 .unwrap();
             if pool.query_state(qid).unwrap().status == EqsStatus::Ready {
                 assert_eq!(pool.status_at(qid, tick), Some(EqsStatus::InProgress));
@@ -76,6 +84,8 @@ fn eqs_revision_churn_preserves_deadline_and_terminates_stale() {
     let q_restart = pool
         .submit(
             EqsRequest {
+                query_tag: 0,
+                generator: Default::default(),
                 agent: AgentId(1),
                 top_k: 3,
                 restart_policy: EqsRestartPolicy::RestartOnChange { max_restarts: 2 },
@@ -88,6 +98,8 @@ fn eqs_revision_churn_preserves_deadline_and_terminates_stale() {
     let q_fail = pool
         .submit(
             EqsRequest {
+                query_tag: 0,
+                generator: Default::default(),
                 agent: AgentId(2),
                 top_k: 3,
                 restart_policy: EqsRestartPolicy::FailOnChange,
@@ -160,6 +172,8 @@ fn eqs_mandatory_deadline_wakes_at_zero_budget_and_fails_closed() {
     let q1 = pool
         .submit(
             EqsRequest {
+                query_tag: 0,
+                generator: Default::default(),
                 agent: AgentId(7),
                 top_k: 2,
                 restart_policy: EqsRestartPolicy::FailOnChange,
@@ -172,6 +186,8 @@ fn eqs_mandatory_deadline_wakes_at_zero_budget_and_fails_closed() {
     let q2 = pool
         .submit(
             EqsRequest {
+                query_tag: 0,
+                generator: Default::default(),
                 agent: AgentId(9),
                 top_k: 2,
                 restart_policy: EqsRestartPolicy::FailOnChange,
@@ -213,7 +229,8 @@ fn eqs_mandatory_deadline_wakes_at_zero_budget_and_fails_closed() {
 fn eqs_revalidation_and_cover_reservation_reject_stale_and_enforce_exclusivity() {
     let _guard = DeterministicFpGuard::enter();
     let mut builder = BrainBuilder::new(1, 1);
-    let cover_pool = builder.add_quota_pool("cover_slots", 1, true);
+    let cover_pool =
+        builder.add_quota_pool("cover_slots", 1, krisix::brain::QuotaKeying::ByTargetSlot);
     let root = builder.add_scope("root", None, UnhandledCompletionPolicy::Stay);
     let take_cover = builder.add_action(
         "take_cover",
@@ -248,6 +265,8 @@ fn eqs_revalidation_and_cover_reservation_reject_stale_and_enforce_exclusivity()
     let q_a = eqs
         .submit(
             EqsRequest {
+                query_tag: 0,
+                generator: Default::default(),
                 agent: AgentId(1),
                 top_k: 3,
                 restart_policy: EqsRestartPolicy::FailOnChange,
@@ -260,6 +279,8 @@ fn eqs_revalidation_and_cover_reservation_reject_stale_and_enforce_exclusivity()
     let q_b = eqs
         .submit(
             EqsRequest {
+                query_tag: 0,
+                generator: Default::default(),
                 agent: AgentId(2),
                 top_k: 3,
                 restart_policy: EqsRestartPolicy::FailOnChange,
@@ -272,6 +293,8 @@ fn eqs_revalidation_and_cover_reservation_reject_stale_and_enforce_exclusivity()
     let q_stale = eqs
         .submit(
             EqsRequest {
+                query_tag: 0,
+                generator: Default::default(),
                 agent: AgentId(3),
                 top_k: 3,
                 restart_policy: EqsRestartPolicy::FailOnChange,
@@ -310,6 +333,7 @@ fn eqs_revalidation_and_cover_reservation_reject_stale_and_enforce_exclusivity()
             src.stamp,
             AgentId(1),
             action_def,
+            krisix::brain::QuotaKeying::ByTargetSlot,
             |_| false,
             |_| true,
         )
@@ -326,6 +350,7 @@ fn eqs_revalidation_and_cover_reservation_reject_stale_and_enforce_exclusivity()
             src.stamp,
             AgentId(2),
             action_def,
+            krisix::brain::QuotaKeying::ByTargetSlot,
             |_| false,
             |_| true,
         ),
@@ -341,6 +366,7 @@ fn eqs_revalidation_and_cover_reservation_reject_stale_and_enforce_exclusivity()
             test_stamp(2),
             AgentId(1),
             action_def,
+            krisix::brain::QuotaKeying::ByTargetSlot,
             |_| false,
             |_| true,
         )
@@ -355,6 +381,7 @@ fn eqs_revalidation_and_cover_reservation_reject_stale_and_enforce_exclusivity()
             src.stamp,
             AgentId(1),
             action_def,
+            krisix::brain::QuotaKeying::ByTargetSlot,
             |_| false,
             |_| true,
         )
@@ -371,6 +398,7 @@ fn eqs_revalidation_and_cover_reservation_reject_stale_and_enforce_exclusivity()
             src.stamp,
             AgentId(3),
             action_def,
+            krisix::brain::QuotaKeying::ByTargetSlot,
             |_| false,
             |_| true,
         )
@@ -386,6 +414,7 @@ fn eqs_revalidation_and_cover_reservation_reject_stale_and_enforce_exclusivity()
         src.stamp,
         AgentId(1),
         action_def,
+        krisix::brain::QuotaKeying::ByTargetSlot,
         |_| false,
         |t| t != TargetKey::Slot(SlotId(10)),
     )
@@ -400,6 +429,7 @@ fn eqs_revalidation_and_cover_reservation_reject_stale_and_enforce_exclusivity()
         src.stamp,
         AgentId(2),
         action_def,
+        krisix::brain::QuotaKeying::ByTargetSlot,
         |_| false,
         |t| t != TargetKey::Slot(SlotId(10)),
     )
@@ -443,6 +473,8 @@ fn audit_lock_eqs_policy_digest_dedup_and_fair_budget_prevent_hol_starvation() {
     let _ = p1
         .submit(
             EqsRequest {
+                query_tag: 0,
+                generator: Default::default(),
                 agent: AgentId(1),
                 top_k: 2,
                 restart_policy: EqsRestartPolicy::FailOnChange,
@@ -455,6 +487,8 @@ fn audit_lock_eqs_policy_digest_dedup_and_fair_budget_prevent_hol_starvation() {
     let _ = p2
         .submit(
             EqsRequest {
+                query_tag: 0,
+                generator: Default::default(),
                 agent: AgentId(1),
                 top_k: 2,
                 restart_policy: EqsRestartPolicy::RestartOnChange { max_restarts: 2 },
@@ -484,6 +518,8 @@ fn audit_lock_eqs_policy_digest_dedup_and_fair_budget_prevent_hol_starvation() {
     let q_id = q_pool
         .submit(
             EqsRequest {
+                query_tag: 0,
+                generator: Default::default(),
                 agent: AgentId(1),
                 top_k: 2,
                 restart_policy: EqsRestartPolicy::FailOnChange,
@@ -528,6 +564,8 @@ fn audit_lock_eqs_policy_digest_dedup_and_fair_budget_prevent_hol_starvation() {
     let qa = fair_pool
         .submit(
             EqsRequest {
+                query_tag: 0,
+                generator: Default::default(),
                 agent: AgentId(1),
                 top_k: 2,
                 restart_policy: EqsRestartPolicy::FailOnChange,
@@ -540,6 +578,8 @@ fn audit_lock_eqs_policy_digest_dedup_and_fair_budget_prevent_hol_starvation() {
     let qb = fair_pool
         .submit(
             EqsRequest {
+                query_tag: 0,
+                generator: Default::default(),
                 agent: AgentId(2),
                 top_k: 2,
                 restart_policy: EqsRestartPolicy::FailOnChange,

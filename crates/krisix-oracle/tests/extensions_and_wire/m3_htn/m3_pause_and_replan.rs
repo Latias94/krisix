@@ -29,6 +29,8 @@ fn pause_plan_continuation_resumes_from_new_committed_facts() {
     }];
     let methods = [
         MethodDef {
+            exec_cond_start: 0,
+            exec_cond_len: 0,
             method_index: 0,
             precond_start: 0,
             precond_len: 0,
@@ -36,6 +38,8 @@ fn pause_plan_continuation_resumes_from_new_committed_facts() {
             subtask_len: 3,
         },
         MethodDef {
+            exec_cond_start: 0,
+            exec_cond_len: 0,
             method_index: 0,
             precond_start: 0,
             precond_len: 1,
@@ -43,6 +47,8 @@ fn pause_plan_continuation_resumes_from_new_committed_facts() {
             subtask_len: 1,
         },
         MethodDef {
+            exec_cond_start: 0,
+            exec_cond_len: 0,
             method_index: 1,
             precond_start: 0,
             precond_len: 0,
@@ -107,7 +113,7 @@ fn pause_plan_continuation_resumes_from_new_committed_facts() {
 
     let mut planner = HtnPlanner::new_owned(&domain, default_limits(4), AgentId(1)).unwrap();
     planner
-        .begin_plan(TaskId(0), Tick(0), TickDelta(20), false)
+        .begin_plan(TaskId(0), Tick(0), TickDelta(20), ReplanMode::Replace)
         .unwrap();
     let (out, t1) = finish_and_publish(&mut planner, Tick(0), 20);
     assert_eq!(out, PlanOutcome::Pending);
@@ -141,7 +147,7 @@ fn audit_lock_mid_search_active_completion_clears_strict_mtr_guard() {
     // Publish an initial plan with MTR [1, 1, 0] (SingleFire, 1 step).
     planner.set_fact(FactKey(1), FactValue::Integer(1)).unwrap();
     planner
-        .begin_plan(TaskId(0), Tick(0), TickDelta(20), false)
+        .begin_plan(TaskId(0), Tick(0), TickDelta(20), ReplanMode::Replace)
         .unwrap();
     let (_, t1) = finish_and_publish(&mut planner, Tick(0), 50);
     assert_eq!(planner.active_mtr(), &[1, 1, 0]);
@@ -150,7 +156,7 @@ fn audit_lock_mid_search_active_completion_clears_strict_mtr_guard() {
     // Start strict-MTR replan and pause after 1 expansion.
     planner.set_fact(FactKey(1), FactValue::Integer(3)).unwrap();
     planner
-        .begin_plan(TaskId(0), t1, TickDelta(20), true)
+        .begin_plan(TaskId(0), t1, TickDelta(20), ReplanMode::StrictlyBetter)
         .unwrap();
     let (o_slice, _) = planner.step_plan(t1, 1);
     assert_eq!(o_slice, PlanOutcome::BudgetExhausted);
@@ -186,6 +192,8 @@ fn audit_lock_pause_plan_resume_preserves_root_mtr_prevents_thrash_and_keeps_ful
     }];
     let methods = [
         MethodDef {
+            exec_cond_start: 0,
+            exec_cond_len: 0,
             method_index: 0,
             precond_start: 0,
             precond_len: 1,
@@ -193,6 +201,8 @@ fn audit_lock_pause_plan_resume_preserves_root_mtr_prevents_thrash_and_keeps_ful
             subtask_len: 1,
         },
         MethodDef {
+            exec_cond_start: 0,
+            exec_cond_len: 0,
             method_index: 1,
             precond_start: 0,
             precond_len: 0,
@@ -200,6 +210,8 @@ fn audit_lock_pause_plan_resume_preserves_root_mtr_prevents_thrash_and_keeps_ful
             subtask_len: 1,
         },
         MethodDef {
+            exec_cond_start: 0,
+            exec_cond_len: 0,
             method_index: 0,
             precond_start: 0,
             precond_len: 0,
@@ -207,6 +219,8 @@ fn audit_lock_pause_plan_resume_preserves_root_mtr_prevents_thrash_and_keeps_ful
             subtask_len: 3,
         },
         MethodDef {
+            exec_cond_start: 0,
+            exec_cond_len: 0,
             method_index: 0,
             precond_start: 0,
             precond_len: 0,
@@ -274,7 +288,7 @@ fn audit_lock_pause_plan_resume_preserves_root_mtr_prevents_thrash_and_keeps_ful
     assert!(is_strictly_better_mtr_for_pause(&[0], &[1, 0]));
 
     let mut p = HtnPlanner::new_owned(&domain, lim, AgentId(7)).unwrap();
-    p.begin_plan(TaskId(0), Tick(0), TickDelta(20), false)
+    p.begin_plan(TaskId(0), Tick(0), TickDelta(20), ReplanMode::Replace)
         .unwrap();
     let (o1, t1) = finish_and_publish(&mut p, Tick(0), 20);
     assert_eq!(o1, PlanOutcome::Pending);
@@ -290,14 +304,16 @@ fn audit_lock_pause_plan_resume_preserves_root_mtr_prevents_thrash_and_keeps_ful
     assert_eq!(p.active_mtr(), &[1, 0]);
 
     // Routine strict-MTR replan while Retreat executes (facts unchanged) -> MUST NOT thrash back to Scout!
-    p.begin_plan(TaskId(0), t3, TickDelta(10), true).unwrap();
+    p.begin_plan(TaskId(0), t3, TickDelta(10), ReplanMode::StrictlyBetter)
+        .unwrap();
     let (o_thrash, t4) = finish_and_publish(&mut p, t3, 20);
     assert_eq!(o_thrash, PlanOutcome::NoPlan);
     assert_eq!(p.active_plan()[0].action, ActionId(20));
 
     // Emergency flips true -> Root.m0 ([0] < [1, 0]) cleanly interrupts Retreat!
     p.set_fact(FactKey(0), FactValue::Bool(true)).unwrap();
-    p.begin_plan(TaskId(0), t4, TickDelta(10), true).unwrap();
+    p.begin_plan(TaskId(0), t4, TickDelta(10), ReplanMode::StrictlyBetter)
+        .unwrap();
     let (o_emerg, _) = finish_and_publish(&mut p, t4, 20);
     assert_eq!(o_emerg, PlanOutcome::Ready);
     assert_eq!(p.active_plan()[0].action, ActionId(99));
@@ -351,6 +367,8 @@ fn audit_lock_strict_mtr_replan_ne_intlte_cell_and_cancelled_in_flight_outcomes(
     let methods = [
         // m0: when step_count <= 0 && target != None -> [Step0(1), Step1(2)]
         MethodDef {
+            exec_cond_start: 0,
+            exec_cond_len: 0,
             method_index: 0,
             precond_start: 0,
             precond_len: 2,
@@ -359,6 +377,8 @@ fn audit_lock_strict_mtr_replan_ne_intlte_cell_and_cancelled_in_flight_outcomes(
         },
         // m1: when step_count == 1 -> [Step1(2)]
         MethodDef {
+            exec_cond_start: 0,
+            exec_cond_len: 0,
             method_index: 1,
             precond_start: 2,
             precond_len: 1,
@@ -438,7 +458,7 @@ fn audit_lock_strict_mtr_replan_ne_intlte_cell_and_cancelled_in_flight_outcomes(
     ];
 
     let mut p = HtnPlanner::new_owned(&domain, default_limits(4), AgentId(1)).unwrap();
-    p.begin_plan(TaskId(0), Tick(0), TickDelta(10), false)
+    p.begin_plan(TaskId(0), Tick(0), TickDelta(10), ReplanMode::Replace)
         .unwrap();
     let (out, t1) = finish_and_publish(&mut p, Tick(0), 20);
     assert_eq!(out, PlanOutcome::Ready);
@@ -481,7 +501,12 @@ fn audit_lock_strict_mtr_replan_ne_intlte_cell_and_cancelled_in_flight_outcomes(
         .set_fact(FactKey(0), p.fact(FactKey(0)).unwrap())
         .unwrap();
     rebuilt
-        .begin_plan(TaskId(0), Tick(t1.0 + 2), TickDelta(10), false)
+        .begin_plan(
+            TaskId(0),
+            Tick(t1.0 + 2),
+            TickDelta(10),
+            ReplanMode::Replace,
+        )
         .unwrap();
     let _ = finish_and_publish(&mut rebuilt, Tick(t1.0 + 2), 20);
     assert_eq!(rebuilt.active_plan()[0].action, ActionId(1));
@@ -507,14 +532,14 @@ fn audit_lock_strict_mtr_replan_ne_intlte_cell_and_cancelled_in_flight_outcomes(
         let mut pl =
             HtnPlanner::new_owned(&tac_dom, default_limits(16), AgentId(case + 1)).unwrap();
         pl.set_fact(FactKey(1), FactValue::Integer(1)).unwrap();
-        pl.begin_plan(TaskId(0), Tick(0), TickDelta(20), false)
+        pl.begin_plan(TaskId(0), Tick(0), TickDelta(20), ReplanMode::Replace)
             .unwrap();
         let (_, t_inc) = finish_and_publish(&mut pl, Tick(0), 50);
         assert_eq!(pl.active_mtr(), &[1, 1, 0]);
         for (k, &v) in init.iter().enumerate() {
             pl.set_fact(FactKey(k as u16), v).unwrap();
         }
-        pl.begin_plan(TaskId(0), t_inc, TickDelta(20), true)
+        pl.begin_plan(TaskId(0), t_inc, TickDelta(20), ReplanMode::StrictlyBetter)
             .unwrap();
         let (o_rep, _) = finish_and_publish(&mut pl, t_inc, 3);
         let exp_rep = ref_plan_exhaustive(&tac_ref, 0, &rf, 8, Some(&[1, 1, 0]));

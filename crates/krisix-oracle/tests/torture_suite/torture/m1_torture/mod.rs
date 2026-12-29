@@ -18,7 +18,7 @@ use krisix::{
     quota::LeaseKey,
     scheduler::{AgentEvent, AgentInvalidation, ExtensionMandatoryItem, MandatoryLimits},
     score::{NormalizedScore, UtilityValue},
-    snapshot::{KrisixSnapshot, SnapshotContract},
+    snapshot::KrisixSnapshot,
     tick::{Tick, TickDelta},
     world::{Candidate, CandidateBatch, NoopTrace, TraceEvent, TraceSink, WorldView},
 };
@@ -91,8 +91,8 @@ impl WorldView for Procedural10kWorld {
 
 fn build_rich_m1_brain() -> BuiltBrain {
     let mut b = BrainBuilder::new(2, 4);
-    let cover_pool = b.add_quota_pool("cover_slot", 1, true);
-    let squad_pool = b.add_quota_pool("attack_token", 4, false);
+    let cover_pool = b.add_quota_pool("cover_slot", 1, krisix::brain::QuotaKeying::ByTargetSlot);
+    let squad_pool = b.add_quota_pool("attack_token", 4, krisix::brain::QuotaKeying::Global);
     let tr_step = b.add_transient_slot("cursor", SlotValue::Int(0));
     let pe_done = b.add_persistent_slot("completed", SlotValue::Int(0));
 
@@ -179,13 +179,11 @@ fn build_rich_m1_brain() -> BuiltBrain {
         TransitionTrigger::OnEvent(99),
         &[
             SlotWrite {
-                persistent: false,
-                slot_index: tr_step.0,
+                key: krisix::brain::SlotKey::Transient(tr_step.0),
                 op: SlotWriteOp::Set(SlotValue::Int(1)),
             },
             SlotWrite {
-                persistent: true,
-                slot_index: pe_done.0,
+                key: krisix::brain::SlotKey::Persistent(pe_done.0),
                 op: SlotWriteOp::AddInt(1),
             },
         ],
@@ -201,8 +199,7 @@ fn build_rich_m1_brain() -> BuiltBrain {
             status: CompletionMatch::Success,
         },
         &[SlotWrite {
-            persistent: true,
-            slot_index: pe_done.0,
+            key: krisix::brain::SlotKey::Persistent(pe_done.0),
             op: SlotWriteOp::AddInt(1),
         }],
     );

@@ -62,14 +62,16 @@ fn differential_10k_agents_run_and_dense_subset_matches_independent_reference() 
             assert!(
                 k10k.active_lease_count(LeaseKey {
                     pool: PoolId(0),
-                    slot: Some(SlotId(s)),
+                    group: None,
+                    target: TargetKey::Slot(SlotId(s)),
                 }) <= 1
             );
         }
         assert!(
             k10k.active_lease_count(LeaseKey {
                 pool: PoolId(1),
-                slot: None,
+                group: None,
+                target: TargetKey::None,
             }) <= 4
         );
     }
@@ -249,7 +251,7 @@ fn d2_worker_parity_1_through_16_and_reversed_batch_order() {
                     }
                 }
                 let plan: TickPlan = kernel
-                    .plan_tick(world, Tick(t as u64), n as u32, &mut trace, None)
+                    .plan_tick(world, Tick(t as u64), n as u32, false)
                     .unwrap();
 
                 // Partition work into uneven ranges across `workers` OS threads via std::thread::scope!
@@ -397,7 +399,7 @@ fn real_multithreaded_worker_range_with_traces_stage_digests_and_worker_error_at
             }; 16];
             let mut db = StageDigestBuffer::new(&mut entries);
             let plan = kernel
-                .plan_tick(world, Tick(t as u64), n as u32, &mut trace, Some(&mut db))
+                .plan_tick(world, Tick(t as u64), n as u32, true)
                 .unwrap();
 
             // Explicitly exercise `TickPlan::worker_range` including `workers > work_count`!
@@ -457,7 +459,7 @@ fn real_multithreaded_worker_range_with_traces_stage_digests_and_worker_error_at
                 outputs.reverse();
             }
             let prep = kernel.prepare_commit(&plan, &outputs).unwrap();
-            let _ = kernel.publish_commit(prep, &outputs, &mut trace, Some(&mut db));
+            let _ = kernel.publish_commit(prep, &mut trace, Some(&mut db));
             assert_eq!(db.as_slice().len(), StageDigestBuffer::STAGES_PER_TICK);
             assert!(!db.is_truncated());
             all_stage_digests.extend(db.as_slice().iter().map(|e| e.digest));
@@ -507,9 +509,7 @@ fn real_multithreaded_worker_range_with_traces_stage_digests_and_worker_error_at
     }
     let before_digest = k.canonical_digest();
     let mut trace = NoopTrace;
-    let plan = k
-        .plan_tick(&worlds[0], Tick(0), n as u32, &mut trace, None)
-        .unwrap();
+    let plan = k.plan_tick(&worlds[0], Tick(0), n as u32, false).unwrap();
     let mut good_or_bad: [BatchOutput<'static>; 4] = [
         BatchOutput::new_owned(n * 2, n * 2, true),
         BatchOutput::new_owned(0, 0, true), // Forces CapacityExceeded in worker 1!
@@ -569,6 +569,6 @@ fn real_multithreaded_worker_range_with_traces_stage_digests_and_worker_error_at
     )
     .unwrap();
     let prep = k.prepare_commit(&plan, &good_or_bad).unwrap();
-    let _ = k.publish_commit(prep, &good_or_bad, &mut trace, None);
+    let _ = k.publish_commit(prep, &mut trace, None);
     assert_ne!(k.canonical_digest(), before_digest);
 }

@@ -6,7 +6,7 @@ use super::*;
 fn mandatory_five_class_admission_runs_with_zero_optional_and_fails_closed_on_overload() {
     let _guard = DeterministicFpGuard::enter();
     let mut b = BrainBuilder::new(2, 10);
-    let pool = b.add_quota_pool("slot_pool", 2, false);
+    let pool = b.add_quota_pool("slot_pool", 2, krisix::brain::QuotaKeying::Global);
     let root = b.add_scope("root", None, UnhandledCompletionPolicy::Stay);
     let next_scope = b.add_scope("alert", Some(root), UnhandledCompletionPolicy::Stay);
     let a0 = b.add_action(
@@ -90,7 +90,7 @@ fn mandatory_five_class_admission_runs_with_zero_optional_and_fails_closed_on_ov
     k.push_feedback(fb1).unwrap();
     let digest_before = k.canonical_digest();
     assert_eq!(
-        k.plan_tick(&w, Tick(2), 0, &mut trace, None),
+        k.plan_tick(&w, Tick(2), 0, false),
         Err(KrisixError::MandatoryOverload)
     );
     assert_eq!(
@@ -201,7 +201,7 @@ fn phase_starvation_fairness_and_reservation_livelock_detection() {
     //    6 equal-priority equal-utility agents contend for a capacity=1 quota pool with lease=2 ticks.
     //    Verify waiting_age rotates ownership across all 6 agents AND tracks completion vs churn.
     let mut b2 = BrainBuilder::new(1, 1);
-    let pool = b2.add_quota_pool("exclusive", 1, false);
+    let pool = b2.add_quota_pool("exclusive", 1, krisix::brain::QuotaKeying::Global);
     let r2 = b2.add_scope("root", None, UnhandledCompletionPolicy::Stay);
     let job = b2.add_action(
         "job",
@@ -315,7 +315,7 @@ fn reference_matches_global_lease_limit_missing_axes_and_tick_boundaries() {
         },
         &[],
     );
-    let pool = b.add_quota_pool("tokens", 2, false);
+    let pool = b.add_quota_pool("tokens", 2, krisix::brain::QuotaKeying::Global);
     let action = b.add_action(
         "use",
         ActionDraft::new(ChannelId(0))
@@ -425,8 +425,8 @@ fn reference_matches_cross_pool_release_and_always_before_event() {
     let s2 = b.add_scope("s2", None, UnhandledCompletionPolicy::Stay);
     b.add_transition(s0, s1, 0, 1, TransitionTrigger::Always, &[]);
     b.add_transition(s1, s2, 0, 1, TransitionTrigger::OnEvent(7), &[]);
-    let p0 = b.add_quota_pool("p0", 1, false);
-    let p1 = b.add_quota_pool("p1", 1, false);
+    let p0 = b.add_quota_pool("p0", 1, krisix::brain::QuotaKeying::Global);
+    let p1 = b.add_quota_pool("p1", 1, krisix::brain::QuotaKeying::Global);
     let a_p0_hi = b.add_action(
         "p0_hi",
         ActionDraft::new(ChannelId(0))

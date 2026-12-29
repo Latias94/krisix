@@ -12,10 +12,20 @@ fn contiguous_envelope_and_core_schema_are_mandatory_even_with_extension_support
     let mut buf = [0; 68];
     let mut writer = SectionWriter::new(&mut buf, KRISIXCP_MAGIC, 2).unwrap();
     writer
-        .push(SectionKind::CORE, 1, SectionFlags::REQUIRED, b"ab")
+        .push(
+            SectionKind::CORE,
+            krisix::wire_codec::CORE_SCHEMA_VERSION,
+            SectionFlags::REQUIRED,
+            b"ab",
+        )
         .unwrap();
     writer
-        .push(SectionKind::SPATIAL_GRID, 1, SectionFlags::REQUIRED, b"cd")
+        .push(
+            SectionKind::SPATIAL_GRID,
+            SPATIAL_SCHEMA_VERSION,
+            SectionFlags::REQUIRED,
+            b"cd",
+        )
         .unwrap();
     let good = writer.finish().unwrap();
     let limits = WireLimits::default();
@@ -27,7 +37,7 @@ fn contiguous_envelope_and_core_schema_are_mandatory_even_with_extension_support
     let mut trailer = good.to_vec();
     trailer.push(0);
     let mut schema = good.to_vec();
-    schema[20..22].copy_from_slice(&2u16.to_le_bytes());
+    schema[20..22].copy_from_slice(&1u16.to_le_bytes());
     for (bytes, expected, reference) in [
         (gap, WireError::Overlap, RefWireError::Overlap),
         (trailer, WireError::OutOfBounds, RefWireError::OutOfBounds),
@@ -110,17 +120,36 @@ fn independently_valid_htn_and_core_must_agree_at_cook_and_decode() {
 
 #[test]
 fn missing_trace_symbols_keep_numeric_identifiers() {
-    let trace = DebugSymbolTable::default().hydrate_trace(
-        TraceEvent {
+    use krisix::{identity::ScopeId, world::TraceDetail};
+    for (detail, stage_id, numeric) in [
+        (
+            TraceDetail::ScopeTransition {
+                from: ScopeId(0),
+                to: ScopeId(42),
+            },
+            StageId::MandatoryInvalidations,
+            "ScopeId(42)",
+        ),
+        (
+            TraceDetail::QuotaGranted {
+                pool: krisix::identity::PoolId(1),
+                channel: krisix::identity::ChannelId(0),
+                action: ActionId(23),
+                lease_id: 1,
+            },
+            StageId::GlobalQuotaArbitration,
+            "ActionId(23)",
+        ),
+    ] {
+        let trace = DebugSymbolTable::default().hydrate_trace(TraceEvent {
             tick: Tick(9),
             agent: AgentId(3),
-            stage_id: StageId::AtomicCommit,
-        },
-        Some(krisix::identity::ScopeId(42)),
-        Some(ActionId(23)),
-    );
-    assert!(trace.scope_name.is_none() && trace.action_name.is_none());
-    assert!(trace.summary.contains("scope=#42 action=#23"));
+            stage_id,
+            detail,
+        });
+        assert!(trace.scope_name.is_none() && trace.action_name.is_none());
+        assert!(trace.summary.contains(numeric));
+    }
 }
 
 #[test]
@@ -172,8 +201,13 @@ fn htn_planner_set_multi_agent_roundtrip_and_rejection() {
     let mut live = fresh();
     let snaps: [_; 4] = core::array::from_fn(|i| {
         let p = &mut live[i];
-        p.begin_plan(TaskId(0), Tick(0), TickDelta(10), false)
-            .unwrap();
+        p.begin_plan(
+            TaskId(0),
+            Tick(0),
+            TickDelta(10),
+            krisix_htn::planner::ReplanMode::Replace,
+        )
+        .unwrap();
         p.step_plan(Tick(0), i as u32 + 1);
         p.commit(Tick(0), StepCommitOutcome::None).unwrap();
         let mut snap = p.alloc_snapshot();
@@ -268,7 +302,7 @@ fn htn_planner_set_multi_agent_roundtrip_and_rejection() {
 }
 
 #[test]
-fn krisixdl_v1_core_and_grid_delta_envelope_roundtrip_and_compression() {
+fn krisixdl_v2_core_and_grid_delta_envelope_roundtrip_and_compression() {
     use krisix::{wire::KRISIXDL_MAGIC, wire_codec::apply_core_delta_into};
     use krisix_spatial::wire_section::{prepare_grid_delta_restore, publish_grid_delta_restore};
     let _guard = DeterministicFpGuard::enter();
@@ -297,9 +331,10 @@ fn krisixdl_v1_core_and_grid_delta_envelope_roundtrip_and_compression() {
         .unwrap();
     };
     tick(&mut live, 0);
-    let mut base = live.alloc_snapshot().unwrap();
-    live.capture(&mut base).unwrap();
+    let mut base = live.alloc_snapshot();
+    live.capture_with_digest(&mut base).unwrap();
     let config = GridConfig {
+        layer_params: Default::default(),
         chunk_size: 4,
         chunks_x: 8,
         chunks_y: 8,
@@ -315,7 +350,7 @@ fn krisixdl_v1_core_and_grid_delta_envelope_roundtrip_and_compression() {
         tile_pool_pages: 256,
     };
     let mut grid = ChunkedGridField::new_owned(config).unwrap();
-    let mut old = grid.alloc_snapshot().unwrap();
+    let mut old = grid.alloc_snapshot();
     grid.capture_with_digest(&mut old).unwrap();
     for xy in [1, 25] {
         grid.set_cell(
@@ -326,8 +361,8 @@ fn krisixdl_v1_core_and_grid_delta_envelope_roundtrip_and_compression() {
         .unwrap();
     }
     tick(&mut live, 1);
-    let mut target = live.alloc_snapshot().unwrap();
-    live.capture(&mut target).unwrap();
+    let mut target = live.alloc_snapshot();
+    live.capture_with_digest(&mut target).unwrap();
     assert_eq!(
         (1..=128)
             .filter(|&id| live.is_agent_sleeping(AgentId(id)) == Some(true))
@@ -354,13 +389,13 @@ fn krisixdl_v1_core_and_grid_delta_envelope_roundtrip_and_compression() {
     let g = view.section(SectionKind::SPATIAL_GRID).unwrap();
     let mut peer = new_kernel();
     peer.restore(&base).unwrap();
-    let mut dst = peer.alloc_snapshot().unwrap();
+    let mut dst = peer.alloc_snapshot();
     let mut receiver = ChunkedGridField::new_owned(GridConfig {
         layout_skew: FieldLayoutSkew(11),
         ..config
     })
     .unwrap();
-    let mut pinned = receiver.alloc_snapshot().unwrap();
+    let mut pinned = receiver.alloc_snapshot();
     receiver.capture_with_digest(&mut pinned).unwrap();
     assert_eq!(pinned.canonical_digest(), old.canonical_digest());
 
@@ -383,7 +418,7 @@ fn krisixdl_v1_core_and_grid_delta_envelope_roundtrip_and_compression() {
             "grid byte {offset}"
         );
     }
-    assert_eq!(peer.canonical_digest(), base.canonical_digest());
+    assert_eq!(Some(peer.canonical_digest()), base.canonical_digest());
     assert_eq!(Some(receiver.canonical_digest()), old.canonical_digest());
     apply_core_delta_into(&base, c, &mut dst).unwrap();
     let pk = peer.prepare_restore(&dst).unwrap();
@@ -394,8 +429,8 @@ fn krisixdl_v1_core_and_grid_delta_envelope_roundtrip_and_compression() {
     assert_eq!(peer.canonical_digest(), live.canonical_digest());
     assert_eq!(receiver.canonical_digest(), grid.canonical_digest());
     assert!(prepare_grid_delta_restore(&receiver, g).is_err());
-    receiver.try_recycle(&mut pinned).unwrap();
-    grid.try_recycle(&mut old).unwrap();
+    receiver.recycle(&mut pinned).unwrap();
+    grid.recycle(&mut old).unwrap();
 }
 
 #[test]
@@ -441,8 +476,8 @@ fn core_delta_multi_hop_chain_and_all_seven_aux_queue_capacities() {
         .unwrap();
     };
     step(&mut live, 0);
-    let mut s0 = live.alloc_snapshot().unwrap();
-    live.capture(&mut s0).unwrap();
+    let mut s0 = live.alloc_snapshot();
+    live.capture_with_digest(&mut s0).unwrap();
 
     // Hop 1: despawn 2, spawn 5, sleep 4, push event, tick 1.
     live.despawn_agent(AgentId(2)).unwrap();
@@ -454,15 +489,15 @@ fn core_delta_multi_hop_chain_and_all_seven_aux_queue_capacities() {
     })
     .unwrap();
     step(&mut live, 1);
-    let mut s1 = live.alloc_snapshot().unwrap();
-    live.capture(&mut s1).unwrap();
+    let mut s1 = live.alloc_snapshot();
+    live.capture_with_digest(&mut s1).unwrap();
 
     // Hop 2: wake 4, spawn 6, tick 2.
     live.set_agent_sleep(AgentId(4), false).unwrap();
     live.spawn_agent(AgentId(6), PhaseSlot(1)).unwrap();
     step(&mut live, 2);
-    let mut s2 = live.alloc_snapshot().unwrap();
-    live.capture(&mut s2).unwrap();
+    let mut s2 = live.alloc_snapshot();
+    live.capture_with_digest(&mut s2).unwrap();
 
     let mut d1 = vec![0u8; core_delta_len(&s0, &s1).unwrap()];
     encode_core_delta(&s0, &s1, &mut d1).unwrap();
@@ -470,15 +505,15 @@ fn core_delta_multi_hop_chain_and_all_seven_aux_queue_capacities() {
     encode_core_delta(&s1, &s2, &mut d2).unwrap();
 
     let mut peer = Kernel::new_owned(&built.brain, base_cfg).unwrap();
-    let mut r1 = peer.alloc_snapshot().unwrap();
-    let mut r2 = peer.alloc_snapshot().unwrap();
+    let mut r1 = peer.alloc_snapshot();
+    let mut r2 = peer.alloc_snapshot();
     apply_core_delta_into(&s0, &d1, &mut r1).unwrap();
     peer.restore(&r1).unwrap();
-    assert_eq!(peer.canonical_digest(), s1.canonical_digest());
+    assert_eq!(Some(peer.canonical_digest()), s1.canonical_digest());
 
     apply_core_delta_into(&r1, &d2, &mut r2).unwrap();
     peer.restore(&r2).unwrap();
-    assert_eq!(peer.canonical_digest(), s2.canonical_digest());
+    assert_eq!(Some(peer.canonical_digest()), s2.canonical_digest());
 
     // Continued simulation after chained restore matches live bit-for-bit!
     for t in 3..7 {
@@ -554,8 +589,8 @@ fn core_delta_multi_hop_chain_and_all_seven_aux_queue_capacities() {
             .unwrap();
         aux_k.push_external_proposal(ext_prop).unwrap();
     }
-    let mut aux_base = aux_k.alloc_snapshot().unwrap();
-    aux_k.capture(&mut aux_base).unwrap();
+    let mut aux_base = aux_k.alloc_snapshot();
+    aux_k.capture_with_digest(&mut aux_base).unwrap();
 
     // Create a second snapshot that mutates ALL 6 pending queues (plus leases/committed via tick).
     aux_k.push_feedback(fb).unwrap();
@@ -578,8 +613,8 @@ fn core_delta_multi_hop_chain_and_all_seven_aux_queue_capacities() {
         })
         .unwrap();
     aux_k.push_external_proposal(ext_prop).unwrap();
-    let mut aux_changed = aux_k.alloc_snapshot().unwrap();
-    aux_k.capture(&mut aux_changed).unwrap();
+    let mut aux_changed = aux_k.alloc_snapshot();
+    aux_k.capture_with_digest(&mut aux_changed).unwrap();
 
     // Inherited-queue delta (same state) AND replaced-queue delta (mutated queues).
     let mut dl_inherit = vec![0u8; core_delta_len(&aux_base, &aux_base).unwrap()];
@@ -643,7 +678,7 @@ fn core_delta_multi_hop_chain_and_all_seven_aux_queue_capacities() {
     ];
     for (label, tcfg) in tight_configs {
         let tk = Kernel::new_owned(&built.brain, tcfg).unwrap();
-        let mut tdst = tk.alloc_snapshot().unwrap();
+        let mut tdst = tk.alloc_snapshot();
         assert!(
             apply_core_delta_into(&aux_base, &dl_inherit, &mut tdst).is_err(),
             "inherited delta should fail tight {label}"
@@ -668,16 +703,16 @@ fn core_delta_multi_hop_chain_and_all_seven_aux_queue_capacities() {
             channel: Some(ChannelId(0)),
         })
         .unwrap();
-    let mut inv_base = inv_k.alloc_snapshot().unwrap();
-    inv_k.capture(&mut inv_base).unwrap();
+    let mut inv_base = inv_k.alloc_snapshot();
+    inv_k.capture_with_digest(&mut inv_base).unwrap();
     inv_k
         .push_invalidation(AgentInvalidation {
             agent: AgentId(1),
             channel: Some(ChannelId(1)),
         })
         .unwrap();
-    let mut inv_next = inv_k.alloc_snapshot().unwrap();
-    inv_k.capture(&mut inv_next).unwrap();
+    let mut inv_next = inv_k.alloc_snapshot();
+    inv_k.capture_with_digest(&mut inv_next).unwrap();
     let mut dl_inv_inh = vec![0u8; core_delta_len(&inv_base, &inv_base).unwrap()];
     encode_core_delta(&inv_base, &inv_base, &mut dl_inv_inh).unwrap();
     let mut dl_inv_rep = vec![0u8; core_delta_len(&inv_base, &inv_next).unwrap()];
@@ -693,7 +728,7 @@ fn core_delta_multi_hop_chain_and_all_seven_aux_queue_capacities() {
         },
     )
     .unwrap();
-    let mut tight_inv_dst = tight_inv_k.alloc_snapshot().unwrap();
+    let mut tight_inv_dst = tight_inv_k.alloc_snapshot();
     assert!(apply_core_delta_into(&inv_base, &dl_inv_inh, &mut tight_inv_dst).is_err());
     assert!(apply_core_delta_into(&inv_base, &dl_inv_rep, &mut tight_inv_dst).is_err());
 }
@@ -706,6 +741,7 @@ fn joint_core_grid_delta_fault_injection_is_atomic_and_retryable() {
     let built = build_rich_core_brain();
     let kcfg = KernelConfig::for_brain(&built.brain, 4, 8);
     let gcfg = GridConfig {
+        layer_params: Default::default(),
         chunk_size: 2,
         chunks_x: 2,
         chunks_y: 2,
@@ -736,11 +772,11 @@ fn joint_core_grid_delta_fault_injection_is_atomic_and_retryable() {
             None,
         )
         .unwrap();
-    let mut k_base = k_src.alloc_snapshot().unwrap();
-    k_src.capture(&mut k_base).unwrap();
+    let mut k_base = k_src.alloc_snapshot();
+    k_src.capture_with_digest(&mut k_base).unwrap();
 
     let mut g_src = ChunkedGridField::new_owned(gcfg).unwrap();
-    let mut g_base = g_src.alloc_snapshot().unwrap();
+    let mut g_base = g_src.alloc_snapshot();
     g_src.capture_with_digest(&mut g_base).unwrap();
 
     // Mutate both Core and Grid at tick 1.
@@ -756,8 +792,8 @@ fn joint_core_grid_delta_fault_injection_is_atomic_and_retryable() {
             None,
         )
         .unwrap();
-    let mut k_next = k_src.alloc_snapshot().unwrap();
-    k_src.capture(&mut k_next).unwrap();
+    let mut k_next = k_src.alloc_snapshot();
+    k_src.capture_with_digest(&mut k_next).unwrap();
     g_src
         .set_cell(
             0,
@@ -771,7 +807,7 @@ fn joint_core_grid_delta_fault_injection_is_atomic_and_retryable() {
     let mut k_dst = Kernel::new_owned(&built.brain, kcfg).unwrap();
     k_dst.restore(&k_base).unwrap();
     let mut g_dst = ChunkedGridField::new_owned(gcfg).unwrap();
-    let mut k_slot = k_dst.alloc_snapshot().unwrap();
+    let mut k_slot = k_dst.alloc_snapshot();
     let d_before = (k_dst.canonical_digest(), g_dst.canonical_digest());
 
     let try_joint_delta = |c_bytes: &[u8],
@@ -813,7 +849,7 @@ fn joint_core_grid_delta_fault_injection_is_atomic_and_retryable() {
     try_joint_delta(&core_dl, &grid_dl, &mut k_dst, &mut g_dst, &mut k_slot).unwrap();
     assert_eq!(k_dst.canonical_digest(), k_src.canonical_digest());
     assert_eq!(g_dst.canonical_digest(), g_src.canonical_digest());
-    g_src.try_recycle(&mut g_base).unwrap();
+    g_src.recycle(&mut g_base).unwrap();
 }
 
 #[test]
@@ -824,6 +860,7 @@ fn grid_delta_foreign_token_cannot_publish_across_instances() {
     };
     let _guard = DeterministicFpGuard::enter();
     let cfg = GridConfig {
+        layer_params: Default::default(),
         chunk_size: 2,
         chunks_x: 1,
         chunks_y: 1,
@@ -841,7 +878,7 @@ fn grid_delta_foreign_token_cannot_publish_across_instances() {
     let mut g_src = ChunkedGridField::new_owned(cfg).unwrap();
     let mut g_a = ChunkedGridField::new_owned(cfg).unwrap();
     let mut g_b = ChunkedGridField::new_owned(cfg).unwrap();
-    let mut base = g_src.alloc_snapshot().unwrap();
+    let mut base = g_src.alloc_snapshot();
     g_src.capture_with_digest(&mut base).unwrap();
     g_src
         .set_cell(
@@ -855,12 +892,12 @@ fn grid_delta_foreign_token_cannot_publish_across_instances() {
     let token_for_a = prepare_grid_delta_restore(&g_a, &delta).unwrap();
     // Publishing A's prepared grid delta token onto distinct instance B MUST panic!
     publish_grid_delta_restore(&mut g_b, token_for_a);
-    let _ = g_src.try_recycle(&mut base);
+    let _ = g_src.recycle(&mut base);
     let _ = &mut g_a;
 }
 
 #[test]
-fn frozen_full_v1_bundle_checkpoint_and_delta_goldens_roundtrip_byte_exact() {
+fn frozen_full_v2_bundle_checkpoint_and_delta_goldens_roundtrip_byte_exact() {
     use krisix::{wire::KRISIXDL_MAGIC, wire_codec::apply_core_delta_into};
     use krisix_htn::wire_section::{
         decode_htn_planner_set_into, encode_htn_planner_set, htn_planner_set_len,
@@ -871,6 +908,7 @@ fn frozen_full_v1_bundle_checkpoint_and_delta_goldens_roundtrip_byte_exact() {
     let built = build_rich_core_brain();
     let htn_built = build_rich_htn_domain();
     let gcfg = GridConfig {
+        layer_params: Default::default(),
         chunk_size: 2,
         chunks_x: 2,
         chunks_y: 1,
@@ -904,6 +942,7 @@ fn frozen_full_v1_bundle_checkpoint_and_delta_goldens_roundtrip_byte_exact() {
     let htn_dom = decoded.htn_domain.as_ref().unwrap();
     let kcfg = KernelConfig::for_brain(&decoded.brain, 3, 6);
     let grcfg = GraphConfig {
+        layer_params: Default::default(),
         layers: 1,
         update_policy: UpdatePolicy::EveryTick,
         diffusion: 0.4,
@@ -934,6 +973,8 @@ fn frozen_full_v1_bundle_checkpoint_and_delta_goldens_roundtrip_byte_exact() {
     let _ = eqs
         .submit(
             EqsRequest {
+                query_tag: 0,
+                generator: Default::default(),
                 agent: AgentId(1),
                 top_k: 2,
                 restart_policy: EqsRestartPolicy::RestartOnChange { max_restarts: 1 },
@@ -948,8 +989,13 @@ fn frozen_full_v1_bundle_checkpoint_and_delta_goldens_roundtrip_byte_exact() {
         HtnPlanner::new_owned(htn_dom, wire_fixture::LIMITS, AgentId(2)).unwrap(),
     ];
     for p in &mut planners {
-        p.begin_plan(TaskId(0), Tick(0), TickDelta(8), false)
-            .unwrap();
+        p.begin_plan(
+            TaskId(0),
+            Tick(0),
+            TickDelta(8),
+            krisix_htn::planner::ReplanMode::Replace,
+        )
+        .unwrap();
     }
 
     let mut batch = core.alloc_batch_output(false);
@@ -1022,9 +1068,9 @@ fn frozen_full_v1_bundle_checkpoint_and_delta_goldens_roundtrip_byte_exact() {
     );
 
     // Build full 5-section checkpoint at tick 2.
-    let mut k_base = core.alloc_snapshot().unwrap();
+    let mut k_base = core.alloc_snapshot();
     core.capture(&mut k_base).unwrap();
-    let mut g_base = grid.alloc_snapshot().unwrap();
+    let mut g_base = grid.alloc_snapshot();
     grid.capture_with_digest(&mut g_base).unwrap();
     let (p_core, p_grid) = wire_fixture::core_grid_payloads(&k_base, &grid, None);
     let mut gr_s = graph.alloc_snapshot();
@@ -1054,7 +1100,7 @@ fn frozen_full_v1_bundle_checkpoint_and_delta_goldens_roundtrip_byte_exact() {
         ],
     );
 
-    // Advance one more tick and produce KRISIXDL v1 (Core + Grid delta).
+    // Advance one more tick and produce KRISIXDL v2 (Core + Grid delta).
     advance_one(
         2,
         &mut core,
@@ -1065,7 +1111,7 @@ fn frozen_full_v1_bundle_checkpoint_and_delta_goldens_roundtrip_byte_exact() {
         &mut batch,
         &mut wakes,
     );
-    let mut k_t3 = core.alloc_snapshot().unwrap();
+    let mut k_t3 = core.alloc_snapshot();
     core.capture(&mut k_t3).unwrap();
     let (d_core, d_grid) = wire_fixture::core_grid_payloads(&k_t3, &grid, Some((&k_base, &g_base)));
     let delta = wire_fixture::envelope(
@@ -1075,11 +1121,11 @@ fn frozen_full_v1_bundle_checkpoint_and_delta_goldens_roundtrip_byte_exact() {
             (SectionKind::SPATIAL_GRID, &d_grid),
         ],
     );
-    grid.try_recycle(&mut g_base).unwrap();
+    grid.recycle(&mut g_base).unwrap();
 
-    let golden_bn: &[u8] = include_bytes!("bundle-full-v1.krisixbn");
-    let golden_cp: &[u8] = include_bytes!("checkpoint-full-v1.krisixcp");
-    let golden_dl: &[u8] = include_bytes!("delta-core-grid-v1.krisixdl");
+    let golden_bn: &[u8] = include_bytes!("bundle-full-v2.krisixbn");
+    let golden_cp: &[u8] = include_bytes!("checkpoint-full-v2.krisixcp");
+    let golden_dl: &[u8] = include_bytes!("delta-core-grid-v2.krisixdl");
     assert!(
         golden_bn.len() + golden_cp.len() + golden_dl.len() < 5 * 1024,
         "frozen goldens exceeded 5 KB budget"
@@ -1087,17 +1133,17 @@ fn frozen_full_v1_bundle_checkpoint_and_delta_goldens_roundtrip_byte_exact() {
     assert_eq!(
         bundle.as_slice(),
         golden_bn,
-        "bundle-full-v1.krisixbn drift"
+        "bundle-full-v2.krisixbn drift"
     );
     assert_eq!(
         checkpoint.as_slice(),
         golden_cp,
-        "checkpoint-full-v1.krisixcp drift"
+        "checkpoint-full-v2.krisixcp drift"
     );
     assert_eq!(
         delta.as_slice(),
         golden_dl,
-        "delta-core-grid-v1.krisixdl drift"
+        "delta-core-grid-v2.krisixdl drift"
     );
 
     // Decode all 3 frozen goldens on a fresh peer world and verify exact digest & byte-for-byte re-encode!
@@ -1118,7 +1164,7 @@ fn frozen_full_v1_bundle_checkpoint_and_delta_goldens_roundtrip_byte_exact() {
     ];
 
     let cp_view = wire_fixture::parse(golden_cp, KRISIXCP_MAGIC, 5);
-    let mut pk_slot = peer_core.alloc_snapshot().unwrap();
+    let mut pk_slot = peer_core.alloc_snapshot();
     let mut pgr_slot = peer_graph.alloc_snapshot();
     let mut peq_slot = peer_eqs.alloc_snapshot();
     let mut ph_slots = peer_planners.each_ref().map(HtnPlanner::alloc_snapshot);
@@ -1161,7 +1207,7 @@ fn frozen_full_v1_bundle_checkpoint_and_delta_goldens_roundtrip_byte_exact() {
 
     // Apply frozen KRISIXDL delta onto tick-2 restored peer -> MUST match live tick-3 digests!
     let dl_view = wire_fixture::parse(golden_dl, KRISIXDL_MAGIC, 2);
-    let mut pk_t3 = peer_core.alloc_snapshot().unwrap();
+    let mut pk_t3 = peer_core.alloc_snapshot();
     apply_core_delta_into(
         &pk_slot,
         dl_view.section(SectionKind::CORE).unwrap(),

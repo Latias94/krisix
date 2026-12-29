@@ -7,20 +7,20 @@
 //! `krisix_oracle::{reference, m1_ref, m3_ref}`.
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, BTreeSet};
+use krisix::reconcile::{CallbackEpochTable, EdgeOverflowPolicy, EffectDeliveryReconciler};
+use std::collections::BTreeMap;
 
 use krisix::{
     brain::{ActionDeliveryPolicy, InputSource, ResponseCurve},
     iaus::ScoringMode,
     identity::{ActionId, AgentId, ChannelId, InputKey, PhaseSlot, SlotId, TargetKey},
     intent::{
-        ActionFeedback, EffectDelivery, EffectId, FeedbackKey, IntentEvent, ResourceMask,
-        TaskStatus, UnhandledCompletionPolicy,
+        EffectDelivery, FeedbackKey, IntentEvent, ResourceMask, TaskStatus,
+        UnhandledCompletionPolicy,
     },
     pipeline::{Kernel, KernelConfig},
     quota::ActionProposal,
     score::{NormalizedScore, UtilityValue},
-    snapshot::SnapshotContract,
     tick::{Tick, TickDelta},
     wire::{KRISIXCP_MAGIC, KRISIXDL_MAGIC, SectionFlags, SectionKind, SectionWriter, WireLimits},
     wire_codec::{
@@ -71,55 +71,6 @@ const TEST_LIMITS: PlannerLimits = PlannerLimits {
     max_facts: 16,
 };
 
-/// Minimal host callback registry implementing Section 6 of `docs/host-integration.md`:
-/// monotonic `registration_id` + `host_branch_epoch` + live execution check to defeat D9 reuse.
-#[derive(Default)]
-struct HostCallbackRegistry {
-    branch_epoch: u64,
-    next_reg_id: u64,
-    entries: BTreeMap<u64, (u64, FeedbackKey)>,
-}
-
-impl HostCallbackRegistry {
-    fn register(&mut self, key: FeedbackKey) -> u64 {
-        self.next_reg_id += 1;
-        let reg = self.next_reg_id;
-        self.entries.insert(reg, (self.branch_epoch, key));
-        reg
-    }
-
-    fn advance_epoch_in_restore_barrier(&mut self) {
-        self.branch_epoch = self.branch_epoch.checked_add(1).expect("epoch overflow");
-    }
-
-    fn deliver_feedback(
-        &mut self,
-        reg_id: u64,
-        status: TaskStatus,
-        kernel: &mut Kernel<'_, '_>,
-    ) -> bool {
-        let Some(&(reg_epoch, key)) = self.entries.get(&reg_id) else {
-            return false;
-        };
-        if reg_epoch != self.branch_epoch {
-            return false;
-        }
-        let Some(live) = kernel.active_execution(key.agent, key.channel) else {
-            return false;
-        };
-        if live.feedback_key(key.agent, key.channel) != key {
-            return false;
-        }
-        kernel
-            .push_feedback(ActionFeedback { key, status })
-            .unwrap();
-        if status != TaskStatus::Running {
-            self.entries.remove(&reg_id);
-        }
-        true
-    }
-}
-
 /// P1-9: Compiled doc recipe exercising `docs/host-integration.md` Sections 3, 5, 6, 8:
 /// - `cook_bundle` + `decode_bundle` with `SpatialGrid` + `HtnDomain` + `DebugSymbols`
 /// - Scheme A spatial F+1 publish -> EQS `status_at_stamp` + `propose_reservation_from_eqs`
@@ -127,14 +78,14 @@ impl HostCallbackRegistry {
 /// - 5-subsystem joint restore barrier (`Kernel + Grid + Graph + EQS + HTN`)
 /// - D9 counter reuse defense via `HostCallbackRegistry` (`branch_epoch` + `registration_id`)
 /// - All three `EffectDelivery` policies (`Continuous`, `DeduplicatedEdge`, `DeferredUntilSettlement`)
-/// - Zero-copy `SectionWriter::push_with` multi-section `KRISIXCP v1` envelope encoding.
+/// - Zero-copy `SectionWriter::push_with` multi-section `KRISIXCP v2` envelope encoding.
 #[test]
 fn doc_recipe_host_integration_joint_lifecycle_and_d9_callback_retirement() {
     let _fp = DeterministicFpGuard::enter();
 
     let mut bb = BrainBuilder::new(2, 1);
     let root = bb.add_scope("Root", None, UnhandledCompletionPolicy::Stay);
-    let pool = bb.add_quota_pool("CoverSlots", 2, true);
+    let pool = bb.add_quota_pool("CoverSlots", 2, krisix::brain::QuotaKeying::ByTargetSlot);
     let lin = ResponseCurve::Linear {
         y0: NormalizedScore::ZERO,
         y1: NormalizedScore::ONE,
@@ -196,6 +147,7 @@ fn doc_recipe_host_integration_joint_lifecycle_and_d9_callback_retirement() {
     let built_htn = hb.build().unwrap();
 
     let grid_cfg = GridConfig {
+        layer_params: Default::default(),
         chunk_size: 4,
         chunks_x: 2,
         chunks_y: 2,
@@ -239,6 +191,7 @@ fn doc_recipe_host_integration_joint_lifecycle_and_d9_callback_retirement() {
     ];
     let mut graph = TacticalGraphField::new_owned(
         GraphConfig {
+            layer_params: Default::default(),
             layers: 1,
             update_policy: UpdatePolicy::EveryTick,
             diffusion: 0.3,
@@ -259,12 +212,12 @@ fn doc_recipe_host_integration_joint_lifecycle_and_d9_callback_retirement() {
         .unwrap();
 
     // Capture clean anchor at tick 0 across all 5 subsystems.
-    let mut snap_core = kernel.alloc_snapshot().unwrap();
-    let mut snap_grid = grid.alloc_snapshot().unwrap();
+    let mut snap_core = kernel.alloc_snapshot();
+    let mut snap_grid = grid.alloc_snapshot();
     let mut snap_graph = graph.alloc_snapshot();
     let mut snap_eqs = eqs.alloc_snapshot();
     let mut snap_htn = planner.alloc_snapshot();
-    kernel.capture(&mut snap_core).unwrap();
+    kernel.capture_with_digest(&mut snap_core).unwrap();
     grid.capture(&mut snap_grid).unwrap();
     graph.capture(&mut snap_graph).unwrap();
     eqs.capture(&mut snap_eqs).unwrap();
@@ -299,14 +252,15 @@ fn doc_recipe_host_integration_joint_lifecycle_and_d9_callback_retirement() {
     let mut world = MapWorld::default();
     world.set_input(agent, TargetKey::None, InputKey(0), 0.75);
     let mut batch = kernel.alloc_batch_output(false);
-    let mut callbacks = HostCallbackRegistry::default();
-    let mut dedup_ledger: BTreeSet<EffectId> = BTreeSet::new();
-    let mut deferred_queue: Vec<(Tick, FeedbackKey)> = Vec::new();
+    let mut callbacks = CallbackEpochTable::new_owned(2);
+    let mut effects = EffectDeliveryReconciler::new_owned(1, 2, EdgeOverflowPolicy::SuppressNew);
 
     // Tick 0: submit EQS + plan HTN (stages plan for F+1).
     let qid = eqs
         .submit(
             EqsRequest {
+                query_tag: 0,
+                generator: Default::default(),
                 agent,
                 top_k: 2,
                 timeout: TickDelta(4),
@@ -328,13 +282,16 @@ fn doc_recipe_host_integration_joint_lifecycle_and_d9_callback_retirement() {
         .unwrap();
     assert!(done0 > 0);
     planner
-        .begin_plan(TaskId(0), Tick(0), TickDelta(4), false)
+        .begin_plan(
+            TaskId(0),
+            Tick(0),
+            TickDelta(4),
+            krisix_htn::planner::ReplanMode::Replace,
+        )
         .unwrap();
     let (out0, _) = planner.step_plan(Tick(0), 32);
     assert_eq!(out0, PlanOutcome::Ready);
-    let plan0 = kernel
-        .plan_tick(&world, Tick(0), 4, &mut NoopTrace, None)
-        .unwrap();
+    let plan0 = kernel.plan_tick(&world, Tick(0), 4, false).unwrap();
     batch.clear(false);
     kernel
         .run_batch(
@@ -352,8 +309,14 @@ fn doc_recipe_host_integration_joint_lifecycle_and_d9_callback_retirement() {
     let ph0 = planner
         .prepare_commit(Tick(0), StepCommitOutcome::None)
         .unwrap();
-    kernel.publish_commit(pk0, core::slice::from_ref(&batch), &mut NoopTrace, None);
+    kernel.publish_commit(pk0, &mut NoopTrace, None);
     planner.publish_commit(ph0);
+    let first = effects.ingest_tick(Tick(0), kernel.committed_events(), |_, _| panic!());
+    assert_eq!(first.queued_deferred, 1);
+    let report_key = kernel
+        .active_execution(agent, ChannelId(0))
+        .unwrap()
+        .feedback_key(agent, ChannelId(0));
 
     // Tick 1: EQS ready at live stamp; HTN publishes `t_cover` at F+1.
     assert_eq!(
@@ -367,15 +330,14 @@ fn doc_recipe_host_integration_joint_lifecycle_and_d9_callback_retirement() {
         graph.source_stamp(),
         agent,
         &brain.actions()[usize::from(take_cover.0.0)],
+        krisix::brain::QuotaKeying::ByTargetSlot,
         |_| false,
         |_| true,
     )
     .unwrap();
     assert!(eqs_prop.is_some());
 
-    let plan1 = kernel
-        .plan_tick(&world, Tick(1), 4, &mut NoopTrace, None)
-        .unwrap();
+    let plan1 = kernel.plan_tick(&world, Tick(1), 4, false).unwrap();
     batch.clear(false);
     kernel
         .run_batch(
@@ -393,7 +355,7 @@ fn doc_recipe_host_integration_joint_lifecycle_and_d9_callback_retirement() {
     let ph1 = planner
         .prepare_commit(Tick(1), StepCommitOutcome::None)
         .unwrap();
-    kernel.publish_commit(pk1, core::slice::from_ref(&batch), &mut NoopTrace, None);
+    kernel.publish_commit(pk1, &mut NoopTrace, None);
     planner.publish_commit(ph1);
 
     // Tick 2: propose HTN step `take_cover` -> enters with `DeduplicatedEdge` and registers callback.
@@ -407,9 +369,7 @@ fn doc_recipe_host_integration_joint_lifecycle_and_d9_callback_retirement() {
         .unwrap()
         .unwrap();
     kernel.push_external_proposal(prop2).unwrap();
-    let plan2 = kernel
-        .plan_tick(&world, Tick(2), 4, &mut NoopTrace, None)
-        .unwrap();
+    let plan2 = kernel.plan_tick(&world, Tick(2), 4, false).unwrap();
     batch.clear(false);
     kernel
         .run_batch(
@@ -428,30 +388,23 @@ fn doc_recipe_host_integration_joint_lifecycle_and_d9_callback_retirement() {
         .prepared_verdict(&pk2, agent, ChannelId(1))
         .unwrap()
         .unwrap();
-    assert!(verdict2.accepted);
+    assert!(verdict2.is_accepted());
     let branch1_key = verdict2.feedback_key.unwrap();
     let ph2 = planner
         .prepare_commit(Tick(2), StepCommitOutcome::AcceptedInFlight(branch1_key))
         .unwrap();
-    kernel.publish_commit(pk2, core::slice::from_ref(&batch), &mut NoopTrace, None);
+    kernel.publish_commit(pk2, &mut NoopTrace, None);
     planner.publish_commit(ph2);
 
-    let abandoned_reg = callbacks.register(branch1_key);
-    for &ev in kernel.committed_events() {
-        if let IntentEvent::Enter(slot, delivery) = ev {
-            match delivery {
-                EffectDelivery::Continuous => {}
-                EffectDelivery::DeduplicatedEdge { effect_id } => {
-                    assert!(dedup_ledger.insert(effect_id));
-                }
-                EffectDelivery::DeferredUntilSettlement => {
-                    deferred_queue.push((Tick(2), slot.key));
-                }
-            }
-        }
-    }
-    assert_eq!(dedup_ledger.len(), 1);
-    assert!(deferred_queue.is_empty());
+    let abandoned_reg = callbacks
+        .register(Tick(2), branch1_key)
+        .unwrap()
+        .registration;
+    let delivered = effects.ingest_tick(Tick(2), kernel.committed_events(), |slot, _| {
+        assert_eq!(slot.key, branch1_key)
+    });
+    assert_eq!((delivered.fired_edges, delivered.queued_deferred), (1, 0));
+    assert_eq!(effects.ledger_len(), 1);
 
     // Section 6: 5-subsystem joint restore to tick 0 + advance host branch epoch!
     let rk = kernel.prepare_restore(&snap_core).unwrap();
@@ -459,22 +412,31 @@ fn doc_recipe_host_integration_joint_lifecycle_and_d9_callback_retirement() {
     let rgr = graph.prepare_restore(&snap_graph).unwrap();
     let re = eqs.prepare_restore(&snap_eqs).unwrap();
     let rh = planner.prepare_restore(&snap_htn).unwrap();
-    callbacks.advance_epoch_in_restore_barrier();
+
     kernel.publish_restore(rk);
     grid.publish_restore(rg);
     graph.publish_restore(rgr);
     eqs.publish_restore(re);
     planner.publish_restore(rh);
+    callbacks
+        .on_restore(Tick(0), |key| kernel.validate_feedback(key).is_ok())
+        .unwrap();
+    effects.on_rollback(Tick(0));
+    assert_eq!(effects.deferred_len(), 0);
+    assert_eq!(effects.ledger_len(), 1);
 
     // Replay ticks 0..=2 identically: Core counters reuse the EXACT same `FeedbackKey` (D9)!
     planner
-        .begin_plan(TaskId(0), Tick(0), TickDelta(4), false)
+        .begin_plan(
+            TaskId(0),
+            Tick(0),
+            TickDelta(4),
+            krisix_htn::planner::ReplanMode::Replace,
+        )
         .unwrap();
     let _ = planner.step_plan(Tick(0), 32);
     for t in [0u64, 1u64] {
-        let p = kernel
-            .plan_tick(&world, Tick(t), 4, &mut NoopTrace, None)
-            .unwrap();
+        let p = kernel.plan_tick(&world, Tick(t), 4, false).unwrap();
         batch.clear(false);
         kernel
             .run_batch(
@@ -492,8 +454,10 @@ fn doc_recipe_host_integration_joint_lifecycle_and_d9_callback_retirement() {
         let ph = planner
             .prepare_commit(Tick(t), StepCommitOutcome::None)
             .unwrap();
-        kernel.publish_commit(pk, core::slice::from_ref(&batch), &mut NoopTrace, None);
+        kernel.publish_commit(pk, &mut NoopTrace, None);
         planner.publish_commit(ph);
+        let replay = effects.ingest_tick(Tick(t), kernel.committed_events(), |_, _| panic!());
+        assert_eq!(replay.queued_deferred, usize::from(t == 0));
     }
     let replay_step = planner.current_step().unwrap();
     let replay_prop = planner
@@ -505,9 +469,7 @@ fn doc_recipe_host_integration_joint_lifecycle_and_d9_callback_retirement() {
         .unwrap()
         .unwrap();
     kernel.push_external_proposal(replay_prop).unwrap();
-    let p2 = kernel
-        .plan_tick(&world, Tick(2), 4, &mut NoopTrace, None)
-        .unwrap();
+    let p2 = kernel.plan_tick(&world, Tick(2), 4, false).unwrap();
     batch.clear(false);
     kernel
         .run_batch(
@@ -535,28 +497,62 @@ fn doc_recipe_host_integration_joint_lifecycle_and_d9_callback_retirement() {
     let ph2_r = planner
         .prepare_commit(Tick(2), StepCommitOutcome::AcceptedInFlight(branch2_key))
         .unwrap();
-    kernel.publish_commit(pk2_r, core::slice::from_ref(&batch), &mut NoopTrace, None);
+    kernel.publish_commit(pk2_r, &mut NoopTrace, None);
     planner.publish_commit(ph2_r);
 
-    // DeduplicatedEdge fires the EXACT same EffectId on replay -> host ledger suppresses double VFX!
-    for &ev in kernel.committed_events() {
-        if let IntentEvent::Enter(_, EffectDelivery::DeduplicatedEdge { effect_id }) = ev {
-            assert!(
-                !dedup_ledger.insert(effect_id),
-                "replayed DeduplicatedEdge must deduplicate against host ledger"
-            );
-        }
-    }
-
-    // D9 defense: late callback from abandoned branch 1 MUST be rejected even though FeedbackKey matches!
+    let replay = effects.ingest_tick(Tick(2), kernel.committed_events(), |_, _| {
+        panic!("duplicate edge")
+    });
+    assert_eq!(replay.deduplicated_edges, 1);
     assert!(
-        !callbacks.deliver_feedback(abandoned_reg, TaskStatus::Success, &mut kernel),
-        "abandoned-branch callback handle must be retired after joint restore"
+        !callbacks
+            .admit_into(abandoned_reg, TaskStatus::Success, &mut kernel)
+            .unwrap()
     );
-    let live_reg = callbacks.register(branch2_key);
-    assert!(callbacks.deliver_feedback(live_reg, TaskStatus::Success, &mut kernel));
+    let live = callbacks.register(Tick(2), branch2_key).unwrap();
+    assert_ne!(live.registration, abandoned_reg);
 
-    grid.try_recycle(&mut snap_grid).unwrap();
+    // A subsequent restore retains the task that predates the replay boundary.
+    let mut surviving = kernel.alloc_snapshot();
+    kernel.capture(&mut surviving).unwrap();
+    kernel.despawn_agent(agent).unwrap();
+    assert_eq!(
+        callbacks.validate_callback(live.registration, &kernel),
+        None
+    );
+    kernel.restore(&surviving).unwrap();
+    let epoch = callbacks
+        .on_restore(Tick(3), |key| kernel.validate_feedback(key).is_ok())
+        .unwrap();
+    assert_ne!(epoch, live.epoch);
+    assert_eq!(
+        callbacks.validate_callback(live.registration, &kernel),
+        Some(branch2_key)
+    );
+    assert!(
+        callbacks
+            .admit_into(live.registration, TaskStatus::Success, &mut kernel)
+            .unwrap()
+    );
+    assert!(callbacks.is_empty());
+    assert_eq!(
+        effects
+            .advance_settlement(Tick(0), |tick, slot| assert_eq!(
+                (tick, slot.key),
+                (Tick(0), report_key)
+            ))
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        effects
+            .advance_settlement(Tick(2), |_, _| panic!())
+            .unwrap(),
+        0
+    );
+    assert_eq!((effects.ledger_len(), effects.deferred_len()), (0, 0));
+
+    grid.recycle(&mut snap_grid).unwrap();
 }
 
 /// P1-8: Independent pure-`std` differential checks for:
@@ -570,7 +566,7 @@ fn expanded_independent_reference_models_match_production_core_htn_and_deltas() 
     // --- 1. Core `RefKernel` external proposals + all 3 `EffectDelivery` policies ---
     let mut bb = BrainBuilder::new(2, 1);
     let root = bb.add_scope("Root", None, UnhandledCompletionPolicy::Stay);
-    let pool = bb.add_quota_pool("Shared", 1, false);
+    let pool = bb.add_quota_pool("Shared", 1, krisix::brain::QuotaKeying::Global);
     let lin = ResponseCurve::Linear {
         y0: NormalizedScore::ZERO,
         y1: NormalizedScore::ONE,
@@ -684,6 +680,48 @@ fn expanded_independent_reference_models_match_production_core_htn_and_deltas() 
         IntentEvent::Enter(_, EffectDelivery::DeduplicatedEdge { .. })
     )));
 
+    // The host can suppress a new edge or evict the oldest without blocking simulation.
+    let events = kernel.committed_events().to_vec();
+    let key = kernel.active_leases().next().unwrap().owner;
+    kernel
+        .push_feedback(krisix::intent::ActionFeedback {
+            key,
+            status: TaskStatus::Success,
+        })
+        .unwrap();
+    kernel
+        .tick_all(
+            &world,
+            Tick(1),
+            4,
+            SimdMode::Auto,
+            ScoringMode::Pruned,
+            &mut batch,
+            &mut NoopTrace,
+            None,
+        )
+        .unwrap();
+    let committed = kernel.canonical_digest();
+    let second = kernel.committed_events();
+    for policy in [
+        EdgeOverflowPolicy::SuppressNew,
+        EdgeOverflowPolicy::EvictOldest,
+    ] {
+        let mut ledger = EffectDeliveryReconciler::new_owned(1, 4, policy);
+        assert_eq!(
+            ledger.ingest_tick(Tick(0), &events, |_, _| {}).fired_edges,
+            1
+        );
+        let mut fired = 0;
+        let overflow = ledger.ingest_tick(Tick(1), second, |_, _| fired += 1);
+        let evict = usize::from(policy == EdgeOverflowPolicy::EvictOldest);
+        assert_eq!(
+            (overflow.evicted_edges, overflow.suppressed_edges, fired),
+            (evict, 1 - evict, evict)
+        );
+        assert_eq!(ledger.ledger_len(), 1);
+        assert_eq!(kernel.canonical_digest(), committed);
+    }
     // --- 2. HTN `m3_ref::RefExecState` (`exec_conds` + `PlanOnly` vs `PlanAndExecute`) ---
     let mut hb = HtnDomainBuilder::new();
     let f_plan_only = hb.add_int_fact("PlanOnlyCounter", 0);
@@ -715,12 +753,29 @@ fn expanded_independent_reference_models_match_production_core_htn_and_deltas() 
             value: FactValue::Bool(true),
         }),
     );
-    hb.add_method(t_root, [], [t_s1, t_s2]).unwrap();
+    hb.add_method_draft(
+        t_root,
+        krisix_cook::htn_builder::MethodDraft {
+            preconds: vec![],
+            exec_conds: vec![FactCondition::CompareFacts {
+                lhs: f_exec_commit.0,
+                rhs: f_plan_only.0,
+                op: krisix_htn::domain::FactCompareOp::Ge,
+            }],
+            subtasks: vec![t_s1, t_s2],
+        },
+    )
+    .unwrap();
     let built_htn = hb.build().unwrap();
     let domain = built_htn.domain();
     let mut planner = HtnPlanner::new_owned(domain, TEST_LIMITS, AgentId(7)).unwrap();
     planner
-        .begin_plan(TaskId(0), Tick(0), TickDelta(5), false)
+        .begin_plan(
+            TaskId(0),
+            Tick(0),
+            TickDelta(5),
+            krisix_htn::planner::ReplanMode::Replace,
+        )
         .unwrap();
     assert_eq!(planner.step_plan(Tick(0), 16).0, PlanOutcome::Ready);
     planner.commit(Tick(1), StepCommitOutcome::None).unwrap();
@@ -729,6 +784,11 @@ fn expanded_independent_reference_models_match_production_core_htn_and_deltas() 
         facts: vec![RefFact::Int(0), RefFact::Int(0), RefFact::Bool(true)],
         steps: vec![
             RefExecSpec {
+                method_monitors: vec![RefCond::CompareFacts(
+                    1,
+                    krisix_oracle::m3_ref::RefFactCompare::Ge,
+                    0,
+                )],
                 exec_conds: vec![RefCond::Eq(2, RefFact::Bool(true))],
                 effects: vec![
                     RefExecEffect {
@@ -742,6 +802,11 @@ fn expanded_independent_reference_models_match_production_core_htn_and_deltas() 
                 ],
             },
             RefExecSpec {
+                method_monitors: vec![RefCond::CompareFacts(
+                    1,
+                    krisix_oracle::m3_ref::RefFactCompare::Ge,
+                    0,
+                )],
                 exec_conds: vec![RefCond::Eq(2, RefFact::Bool(true))],
                 effects: Vec::new(),
             },
@@ -784,6 +849,20 @@ fn expanded_independent_reference_models_match_production_core_htn_and_deltas() 
     assert_eq!(ref_exec.facts[1], RefFact::Int(1));
     assert_eq!(planner.active_cursor(), ref_exec.cursor);
 
+    // Fail only the enclosing method monitor, then restore and fail only the primitive.
+    let mut before_monitor = planner.alloc_snapshot();
+    planner.capture(&mut before_monitor).unwrap();
+    let mut monitored = ref_exec.clone();
+    planner
+        .set_fact(f_plan_only.0, FactValue::Integer(2))
+        .unwrap();
+    monitored.facts[0] = RefFact::Int(2);
+    planner.commit(Tick(4), StepCommitOutcome::None).unwrap();
+    assert!(monitored.step_commit(RefStepSettlement::None).unwrap());
+    assert_eq!(planner.current_step().is_some(), monitored.has_active_plan);
+    assert_eq!(planner.last_outcome(), Some(PlanOutcome::Invalidated));
+    planner.restore(&before_monitor).unwrap();
+
     // Break `exec_conds` (`Alive = false`) while Step2 is NOT in flight -> immediate invalidation!
     planner.set_fact(f_alive.0, FactValue::Bool(false)).unwrap();
     ref_exec.facts[2] = RefFact::Bool(false);
@@ -793,13 +872,13 @@ fn expanded_independent_reference_models_match_production_core_htn_and_deltas() 
     assert_eq!(planner.last_outcome(), Some(PlanOutcome::Invalidated));
 
     // --- 3. Pure-`std` `KRISIXDL` Core & Grid reference delta maps ---
-    let mut snap0 = kernel.alloc_snapshot().unwrap();
-    let mut snap1 = kernel.alloc_snapshot().unwrap();
-    let mut applied = kernel.alloc_snapshot().unwrap();
-    kernel.capture(&mut snap0).unwrap();
+    let mut snap0 = kernel.alloc_snapshot();
+    let mut snap1 = kernel.alloc_snapshot();
+    let mut applied = kernel.alloc_snapshot();
+    kernel.capture_with_digest(&mut snap0).unwrap();
     kernel.despawn_agent(AgentId(2)).unwrap();
     kernel.spawn_agent(AgentId(3), PhaseSlot(2)).unwrap();
-    kernel.capture(&mut snap1).unwrap();
+    kernel.capture_with_digest(&mut snap1).unwrap();
 
     let mut delta_buf = vec![0u8; core_delta_len(&snap0, &snap1).unwrap()];
     encode_core_delta(&snap0, &snap1, &mut delta_buf).unwrap();
@@ -821,6 +900,7 @@ fn expanded_independent_reference_models_match_production_core_htn_and_deltas() 
     );
 
     let grid_cfg = GridConfig {
+        layer_params: Default::default(),
         chunk_size: 4,
         chunks_x: 2,
         chunks_y: 2,
@@ -836,7 +916,7 @@ fn expanded_independent_reference_models_match_production_core_htn_and_deltas() 
         tile_pool_pages: 32,
     };
     let mut g_live = ChunkedGridField::new_owned(grid_cfg).unwrap();
-    let mut g_base = g_live.alloc_snapshot().unwrap();
+    let mut g_base = g_live.alloc_snapshot();
     g_live.capture_with_digest(&mut g_base).unwrap();
     let mut g_base_wire = vec![0u8; grid_checkpoint_len(&g_live).unwrap()];
     encode_grid_checkpoint(&g_live, &mut g_base_wire).unwrap();
@@ -867,7 +947,7 @@ fn expanded_independent_reference_models_match_production_core_htn_and_deltas() 
     let td = prepare_grid_delta_restore(&g_mirror, &g_delta).unwrap();
     publish_grid_delta_restore(&mut g_mirror, td);
     assert_eq!(g_mirror.canonical_digest(), g_live.canonical_digest());
-    g_live.try_recycle(&mut g_base).unwrap();
+    g_live.recycle(&mut g_base).unwrap();
 
     let mut base_tiles = BTreeMap::new();
     base_tiles.insert((0, 0, 0), vec![0u8; 4]);

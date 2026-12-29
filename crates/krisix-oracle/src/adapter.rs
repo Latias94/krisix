@@ -8,7 +8,8 @@ use std::collections::BTreeMap;
 use krisix::{
     brain::{
         ActionDeliveryPolicy, Aggregation, CompareOp, CompiledBrain, CompletionMatch, InputSource,
-        ResponseCurve, SlotValue, SlotWriteOp, TransitionTrigger, UnavailableProbePolicy,
+        QuotaKeying, ResponseCurve, SlotKey, SlotValue, SlotWriteOp, TransitionTrigger,
+        UnavailableProbePolicy,
     },
     error::KrisixError,
     identity::{ActionId, AgentId, CellKey, ChannelId, InputKey, ScopeId, SlotId, TargetKey},
@@ -169,6 +170,22 @@ pub fn to_ref_slot_val(v: SlotValue) -> RefSlotVal {
     }
 }
 
+fn slot_parts(key: SlotKey) -> (bool, u16) {
+    match key {
+        SlotKey::Persistent(i) => (true, i),
+        SlotKey::Transient(i) => (false, i),
+    }
+}
+fn ref_pool(p: &krisix::brain::QuotaPoolDef) -> RefPool {
+    use QuotaKeying::*;
+    RefPool {
+        id: p.id.0,
+        capacity: p.capacity,
+        by_group: matches!(p.keying, ByGroup | ByGroupAndSlot | ByGroupAndTarget),
+        by_target: !matches!(p.keying, Global | ByGroup),
+        slots_only: matches!(p.keying, ByTargetSlot | ByGroupAndSlot),
+    }
+}
 /// Translate a bound [CompiledBrain] into the independent [RefBrain] specification.
 pub fn to_ref_brain(brain: &CompiledBrain<'_>) -> RefBrain {
     let lut = brain.lut_table();
@@ -183,6 +200,10 @@ pub fn to_ref_brain(brain: &CompiledBrain<'_>) -> RefBrain {
                 .iter()
                 .map(|c| RefConsideration {
                     source: match c.source {
+                        InputSource::Slot { key } => {
+                            let (p, i) = slot_parts(key);
+                            RefInputSource::Slot(p, i)
+                        }
                         InputSource::Agent(k) => RefInputSource::Agent(k.0),
                         InputSource::TargetPaired(k) => RefInputSource::TargetPaired(k.0),
                         InputSource::SpatialProbe {
@@ -288,8 +309,8 @@ pub fn to_ref_brain(brain: &CompiledBrain<'_>) -> RefBrain {
                         .unwrap()
                         .iter()
                         .map(|w| RefSlotWrite {
-                            persistent: w.persistent,
-                            index: w.slot_index,
+                            persistent: slot_parts(w.key).0,
+                            index: slot_parts(w.key).1,
                             op: match w.op {
                                 SlotWriteOp::Set(v) => RefSlotWriteOp::Set(to_ref_slot_val(v)),
                                 SlotWriteOp::AddInt(d) => RefSlotWriteOp::AddInt(d),
@@ -331,15 +352,27 @@ pub fn to_ref_brain(brain: &CompiledBrain<'_>) -> RefBrain {
                                 },
                                 threshold: threshold.get(),
                             },
-                            TransitionTrigger::OnSlotEquals {
-                                persistent,
-                                slot_index,
-                                expected,
-                            } => RefTrigger::OnSlotEquals {
-                                persistent,
-                                index: slot_index,
-                                expected: to_ref_slot_val(expected),
-                            },
+                            TransitionTrigger::OnSlotEquals { key, expected } => {
+                                RefTrigger::OnSlotEquals {
+                                    persistent: slot_parts(key).0,
+                                    index: slot_parts(key).1,
+                                    expected: to_ref_slot_val(expected),
+                                }
+                            }
+                            TransitionTrigger::OnSlotCompare { key, op, expected } => {
+                                let (p, i) = slot_parts(key);
+                                RefTrigger::OnSlotCompare(
+                                    p,
+                                    i,
+                                    match op {
+                                        CompareOp::Lt => RefCmpOp::Lt,
+                                        CompareOp::Le => RefCmpOp::Le,
+                                        CompareOp::Gt => RefCmpOp::Gt,
+                                        CompareOp::Ge => RefCmpOp::Ge,
+                                    },
+                                    to_ref_slot_val(expected),
+                                )
+                            }
                             TransitionTrigger::Always => RefTrigger::Always,
                         },
                         writes,
@@ -378,15 +411,7 @@ pub fn to_ref_brain(brain: &CompiledBrain<'_>) -> RefBrain {
             .iter()
             .map(|d| to_ref_slot_val(d.initial))
             .collect(),
-        pools: brain
-            .quota_pools()
-            .iter()
-            .map(|p| RefPool {
-                id: p.id.0,
-                capacity: p.capacity,
-                keyed_by_target_slot: p.keyed_by_target_slot,
-            })
-            .collect(),
+        pools: brain.quota_pools().iter().map(ref_pool).collect(),
     }
 }
 
@@ -424,7 +449,11 @@ pub fn extract_kernel_state(
         assert_eq!(exec.execution_id, owner.execution);
         let record = RefLease {
             lease_id: lease.lease_id,
-            key: (lease.key.pool.0, lease.key.slot.map(|s| s.0)),
+            key: (
+                lease.key.pool.0,
+                lease.key.group.map(|g| g.0),
+                to_ref_target(lease.key.target),
+            ),
             owner: (
                 owner.agent.0,
                 owner.activation.0,
@@ -444,20 +473,18 @@ pub fn extract_kernel_state(
                 assert_eq!(exec.lease_id, 0);
                 continue;
             };
-            let slot = if kernel.brain().quota_pools()[usize::from(pool.0)].keyed_by_target_slot {
-                let TargetKey::Slot(slot) = exec.target else {
-                    panic!("missing lease slot")
-                };
-                Some(slot.0)
-            } else {
-                None
-            };
+            let expected = ref_pool(&kernel.brain().quota_pools()[usize::from(pool.0)])
+                .partition(
+                    kernel.agent_group(id).unwrap().0,
+                    to_ref_target(exec.target),
+                )
+                .unwrap();
             let lease = &leases[&exec.lease_id];
             assert_eq!(
                 lease.owner,
                 (id.0, exec.activation_id.0, c, exec.execution_id.0)
             );
-            assert_eq!(lease.key, (pool.0, slot));
+            assert_eq!(lease.key, expected);
         }
     }
     RefCommittedState {

@@ -10,7 +10,6 @@ use krisix::{
     pipeline::{BatchOutput, Kernel, KernelConfig},
     scheduler::ExtensionMandatoryItem,
     score::{NormalizedScore, UtilityValue},
-    snapshot::SnapshotContract,
     tick::{Tick, TickDelta},
     world::{Candidate, CandidateBatch, NoopTrace, WorldView},
 };
@@ -63,8 +62,10 @@ fn rcfg(c: GridConfig) -> RefGridConfig {
         layers: usize::from(c.layers),
         origin_chunk_x: c.origin_chunk_x,
         origin_chunk_y: c.origin_chunk_y,
-        diffusion: c.diffusion,
-        decay: c.decay,
+        layer_params: c.layer_params[..usize::from(c.layers)]
+            .iter()
+            .map(|p| p.map_or((c.diffusion, c.decay), |l| (l.diffusion, l.decay)))
+            .collect(),
     }
 }
 

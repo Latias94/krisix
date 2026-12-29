@@ -84,15 +84,14 @@ fn d3_rollback_chaos_16_slot_ring_nested_1_to_8_frame_rewinds() {
             .spawn_agent(AgentId(i as u64 + 1), PhaseSlot(i as u32))
             .unwrap();
     }
-    let mut ring: Vec<KrisixSnapshot<'static>> = (0..ring_size)
-        .map(|_| chaos.alloc_snapshot().unwrap())
-        .collect();
-    let mut bad_slot = chaos.alloc_snapshot().unwrap();
+    let mut ring: Vec<KrisixSnapshot<'static>> =
+        (0..ring_size).map(|_| chaos.alloc_snapshot()).collect();
+    let mut bad_slot = chaos.alloc_snapshot();
     let mut chaos_rng = SplitMix64::new(0xC4A0_5999);
 
     for t in 0..total_ticks {
         // Capture pre-tick state into ring slot `t % 16` (recycling previous contents).
-        chaos.recycle(&mut ring[t % ring_size]);
+        ring[t % ring_size].mark_recycled();
         chaos.capture(&mut ring[t % ring_size]).unwrap();
 
         // Periodically inject a speculative mispredicted suffix + rewind 1..=8 frames!
@@ -102,7 +101,7 @@ fn d3_rollback_chaos_16_slot_ring_nested_1_to_8_frame_rewinds() {
 
             // First verify an invalid/recycled restore leaves state completely intact!
             let pre_corrupt_digest = chaos.canonical_digest();
-            chaos.recycle(&mut bad_slot);
+            bad_slot.mark_recycled();
             assert_eq!(chaos.restore(&bad_slot), Err(KrisixError::RestoreFailed));
             assert_eq!(chaos.canonical_digest(), pre_corrupt_digest);
 
@@ -133,7 +132,7 @@ fn d3_rollback_chaos_16_slot_ring_nested_1_to_8_frame_rewinds() {
             // Now rewind AGAIN to `rewind_to` and replay the true timeline up to `t`.
             chaos.restore(&ring[rewind_to % ring_size]).unwrap();
             for step in rewind_to..t {
-                chaos.recycle(&mut ring[step % ring_size]);
+                ring[step % ring_size].mark_recycled();
                 chaos.capture(&mut ring[step % ring_size]).unwrap();
                 if let Some(ev) = event_schedule[step] {
                     chaos.push_event(ev).unwrap();
@@ -157,7 +156,7 @@ fn d3_rollback_chaos_16_slot_ring_nested_1_to_8_frame_rewinds() {
                 );
             }
             // Refresh slot for tick `t`.
-            chaos.recycle(&mut ring[t % ring_size]);
+            ring[t % ring_size].mark_recycled();
             chaos.capture(&mut ring[t % ring_size]).unwrap();
         }
 
@@ -291,7 +290,7 @@ fn d9_aba_reuse_swap_remove_and_host_branch_epoch_rebind() {
     let mut k2 = Kernel::new_owned(&built.brain, KernelConfig::uniform(2, 2)).unwrap();
     k2.spawn_agent_with_cadence(AgentId(7), PhaseSlot(0), 1)
         .unwrap();
-    let mut snap10 = k2.alloc_snapshot().unwrap();
+    let mut snap10 = k2.alloc_snapshot();
     let mut host_epoch: u64 = 1;
     // Host callback registry: `(FeedbackKey, origin_tick) -> HostBranchEpoch`.
     let mut host_bindings: BTreeMap<FeedbackKey, (u64, u64)> = BTreeMap::new();

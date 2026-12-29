@@ -1,4 +1,4 @@
-//! M4 Frozen Wire v1 (`KRISIXBN v1`, `KRISIXCP v1` & `KRISIXDL v1`), `krisix-cook` bundler, cross-layout
+//! M4 Frozen Wire v2 (`KRISIXBN v2`, `KRISIXCP v2` & `KRISIXDL v2`), `krisix-cook` bundler, cross-layout
 //! portable checkpoints, joint failure injection, and hostile payload suite (ADR-0007, ADR-0008).
 #![forbid(unsafe_code)]
 
@@ -11,7 +11,7 @@ use krisix::{
     pipeline::{BatchOutput, Kernel, KernelConfig},
     scheduler::ExtensionMandatoryItem,
     score::{NormalizedScore, UtilityValue},
-    snapshot::{SnapshotContract, StageId},
+    snapshot::StageId,
     tick::{Tick, TickDelta},
     wire::{
         EnvelopeView, KRISIXBN_MAGIC, KRISIXCP_MAGIC, SectionFlags, SectionKind, SectionWriter,

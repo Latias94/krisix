@@ -7,7 +7,6 @@ use krisix::{
     intent::UnhandledCompletionPolicy,
     pipeline::{BatchOutput, Kernel, KernelConfig},
     score::{NormalizedScore, UtilityValue},
-    snapshot::SnapshotContract,
     tick::{Tick, TickDelta},
     world::NoopTrace,
 };
@@ -17,7 +16,7 @@ use verim::{fp_guard::DeterministicFpGuard, simd::SimdMode};
 
 fn build_meta_brain() -> BuiltBrain {
     let mut b = BrainBuilder::new(2, 3);
-    let pool = b.add_quota_pool("cover", 1, true);
+    let pool = b.add_quota_pool("cover", 1, krisix::brain::QuotaKeying::ByTargetSlot);
     let root = b.add_scope("root", None, UnhandledCompletionPolicy::Stay);
     let act0 = b.add_action(
         "cover",
@@ -132,7 +131,7 @@ fn dense_storage_permutation_and_swap_remove_preserve_exact_canonical_digest() {
     }
     // Verify capture+restore compacts dense storage into canonical AgentId ASC order while
     // preserving the exact canonical_digest bit-for-bit!
-    let mut snap_rev = k_rev.alloc_snapshot().unwrap();
+    let mut snap_rev = k_rev.alloc_snapshot();
     let digest_before_compact_restore = k_rev.canonical_digest();
     k_rev.capture(&mut snap_rev).unwrap();
     k_rev.restore(&snap_rev).unwrap();
@@ -260,12 +259,12 @@ fn candidate_order_permutation_and_dominated_candidates_preserve_exact_winners()
         for i in 1..=16u64 {
             k.spawn_agent(AgentId(i), PhaseSlot(i as u32)).unwrap();
         }
-        let mut snap = k.alloc_snapshot().unwrap();
+        let mut snap = k.alloc_snapshot();
         let mut batch = BatchOutput::new_owned(64, 64, false);
         let mut trace = NoopTrace;
         for t in 0..8u64 {
             if noop_restore && t % 2 == 1 {
-                k.capture(&mut snap).unwrap();
+                k.capture_with_digest(&mut snap).unwrap();
                 k.restore(&snap).unwrap();
             }
             k.tick_all(

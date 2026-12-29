@@ -6,7 +6,7 @@ use super::*;
 fn atomic_resource_mask_and_quota_denial_reverts_provisional_local_preemption() {
     let _guard = DeterministicFpGuard::enter();
     let mut b = BrainBuilder::new(2, 1);
-    let pool = b.add_quota_pool("exclusive_weapon", 1, false);
+    let pool = b.add_quota_pool("exclusive_weapon", 1, krisix::brain::QuotaKeying::Global);
     let root = b.add_scope("root", None, UnhandledCompletionPolicy::Stay);
 
     // Ch0: left hand only (priority 10).
@@ -128,7 +128,7 @@ fn atomic_resource_mask_and_quota_denial_reverts_provisional_local_preemption() 
 fn idempotent_lease_renewal_survives_original_expiry_without_consuming_extra_token() {
     let _guard = DeterministicFpGuard::enter();
     let mut b = BrainBuilder::new(1, 1);
-    let pool = b.add_quota_pool("single_token", 1, false);
+    let pool = b.add_quota_pool("single_token", 1, krisix::brain::QuotaKeying::Global);
     let root = b.add_scope("root", None, UnhandledCompletionPolicy::Stay);
     let hold = b.add_action(
         "hold_token",
@@ -189,7 +189,8 @@ fn idempotent_lease_renewal_survives_original_expiry_without_consuming_extra_tok
         assert_eq!(
             k.active_lease_count(LeaseKey {
                 pool: pool.0,
-                slot: None,
+                group: None,
+                target: TargetKey::None,
             }),
             1
         );
@@ -203,7 +204,7 @@ fn idempotent_lease_renewal_survives_original_expiry_without_consuming_extra_tok
 fn p0_1_provisional_quota_denial_never_allows_overlapping_resource_masks() {
     let _guard = DeterministicFpGuard::enter();
     let mut b = BrainBuilder::new(3, 1);
-    let pool = b.add_quota_pool("busy_pool", 1, false);
+    let pool = b.add_quota_pool("busy_pool", 1, krisix::brain::QuotaKeying::Global);
     let root = b.add_scope("root", None, UnhandledCompletionPolicy::Stay);
     let a0 = b.add_action(
         "e0",
@@ -415,7 +416,7 @@ fn audit_p1_2_stage4_multi_lease_self_preemption_reuses_low_freed_slots() {
     // BOTH ch0 and ch1 with a single 2-handed quota action (freeing 2 slots, taking 1); Agent 3
     // MUST acquire the remaining freed slot instead of hitting spurious CapacityExceeded!
     let mut b = BrainBuilder::new(2, 1);
-    let pool = b.add_quota_pool("tokens", 3, false);
+    let pool = b.add_quota_pool("tokens", 3, krisix::brain::QuotaKeying::Global);
     let root = b.add_scope("root", None, UnhandledCompletionPolicy::Stay);
     let a_ch0 = b.add_action(
         "ch0_lease",

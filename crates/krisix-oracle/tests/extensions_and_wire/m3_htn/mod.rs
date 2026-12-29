@@ -15,7 +15,6 @@ use krisix::{
     pipeline::{BatchOutput, Kernel, KernelConfig},
     scheduler::ExtensionMandatoryItem,
     score::{NormalizedScore, UtilityValue},
-    snapshot::SnapshotContract,
     tick::{Tick, TickDelta},
     world::{Candidate, CandidateBatch, NoopTrace, WorldView},
 };
@@ -31,8 +30,8 @@ use krisix_htn::{
         mtr_prefix_cannot_beat,
     },
     planner::{
-        HtnPlanner, HtnSnapshot, PlanStep, PlannerBuffers, PlannerRequirements, SearchFrame,
-        StackTask, StepCommitOutcome, UndoEntry,
+        HtnPlanner, HtnSnapshot, PlanStep, PlannerBuffers, PlannerRequirements, ReplanMode,
+        SearchFrame, StackTask, StepCommitOutcome, UndoEntry,
     },
 };
 use krisix_oracle::{
@@ -294,6 +293,8 @@ fn build_tactical_pair() -> (CompiledDomain<'static>, Vec<RefTask>) {
     let methods = [
         // Root (0..3)
         MethodDef {
+            exec_cond_start: 0,
+            exec_cond_len: 0,
             method_index: 0,
             precond_start: 0,
             precond_len: 1,
@@ -301,6 +302,8 @@ fn build_tactical_pair() -> (CompiledDomain<'static>, Vec<RefTask>) {
             subtask_len: 2,
         },
         MethodDef {
+            exec_cond_start: 0,
+            exec_cond_len: 0,
             method_index: 1,
             precond_start: 2,
             precond_len: 1,
@@ -308,6 +311,8 @@ fn build_tactical_pair() -> (CompiledDomain<'static>, Vec<RefTask>) {
             subtask_len: 1,
         },
         MethodDef {
+            exec_cond_start: 0,
+            exec_cond_len: 0,
             method_index: 2,
             precond_start: 0,
             precond_len: 0,
@@ -316,6 +321,8 @@ fn build_tactical_pair() -> (CompiledDomain<'static>, Vec<RefTask>) {
         },
         // EngageSub (3..5)
         MethodDef {
+            exec_cond_start: 0,
+            exec_cond_len: 0,
             method_index: 0,
             precond_start: 4,
             precond_len: 1,
@@ -323,6 +330,8 @@ fn build_tactical_pair() -> (CompiledDomain<'static>, Vec<RefTask>) {
             subtask_len: 2,
         },
         MethodDef {
+            exec_cond_start: 0,
+            exec_cond_len: 0,
             method_index: 1,
             precond_start: 0,
             precond_len: 0,
@@ -331,6 +340,8 @@ fn build_tactical_pair() -> (CompiledDomain<'static>, Vec<RefTask>) {
         },
         // ReloadIfNeeded (5..7)
         MethodDef {
+            exec_cond_start: 0,
+            exec_cond_len: 0,
             method_index: 0,
             precond_start: 3,
             precond_len: 1,
@@ -338,6 +349,8 @@ fn build_tactical_pair() -> (CompiledDomain<'static>, Vec<RefTask>) {
             subtask_len: 0,
         },
         MethodDef {
+            exec_cond_start: 0,
+            exec_cond_len: 0,
             method_index: 1,
             precond_start: 0,
             precond_len: 0,

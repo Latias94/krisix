@@ -66,8 +66,13 @@ fn production(bytes: &[u8]) -> Result<(RefHeader, Vec<RefEntry<'_>>), RefWireErr
 fn example(magic: [u8; 8]) -> [u8; 72] {
     let mut buf = [0; 72];
     let mut w = SectionWriter::new(&mut buf, magic, 2).unwrap();
-    w.push(SectionKind::CORE, 1, SectionFlags::REQUIRED, b"core")
-        .unwrap();
+    w.push(
+        SectionKind::CORE,
+        krisix::wire_codec::CORE_SCHEMA_VERSION,
+        SectionFlags::REQUIRED,
+        b"core",
+    )
+    .unwrap();
     w.push(SectionKind(42), 3, SectionFlags::OPTIONAL, b"meta")
         .unwrap();
     assert_eq!(w.finish().unwrap().len(), 72);

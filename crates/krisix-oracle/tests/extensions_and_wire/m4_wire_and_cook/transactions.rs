@@ -11,6 +11,7 @@ fn joint_five_section_portable_restore_failure_injection_is_atomic_and_retryable
     let htn_lim = wire_fixture::LIMITS;
 
     let grid_cfg = GridConfig {
+        layer_params: Default::default(),
         chunk_size: 4,
         chunks_x: 1,
         chunks_y: 1,
@@ -26,6 +27,7 @@ fn joint_five_section_portable_restore_failure_injection_is_atomic_and_retryable
         tile_pool_pages: 16,
     };
     let graph_cfg = GraphConfig {
+        layer_params: Default::default(),
         layers: 1,
         update_policy: UpdatePolicy::EveryTick,
         diffusion: 0.4,
@@ -63,6 +65,8 @@ fn joint_five_section_portable_restore_failure_injection_is_atomic_and_retryable
     let _ = eq_src
         .submit(
             EqsRequest {
+                query_tag: 0,
+                generator: Default::default(),
                 agent: AgentId(1),
                 top_k: 1,
                 restart_policy: EqsRestartPolicy::RestartOnChange { max_restarts: 1 },
@@ -74,7 +78,12 @@ fn joint_five_section_portable_restore_failure_injection_is_atomic_and_retryable
         .unwrap();
     let mut h_src = HtnPlanner::new_owned(htn_dom, htn_lim, AgentId(1)).unwrap();
     h_src
-        .begin_plan(TaskId(0), Tick(0), TickDelta(5), false)
+        .begin_plan(
+            TaskId(0),
+            Tick(0),
+            TickDelta(5),
+            krisix_htn::planner::ReplanMode::Replace,
+        )
         .unwrap();
 
     let mut batch = BatchOutput::new_owned(16, 16, false);
@@ -124,11 +133,11 @@ fn joint_five_section_portable_restore_failure_injection_is_atomic_and_retryable
     }
 
     // Encode valid source payloads.
-    let mut ks_src = k_src.alloc_snapshot().unwrap();
+    let mut ks_src = k_src.alloc_snapshot();
     let mut grs_src = gr_src.alloc_snapshot();
     let mut eqs_src = eq_src.alloc_snapshot();
     let mut hs_src = h_src.alloc_snapshot();
-    k_src.capture(&mut ks_src).unwrap();
+    k_src.capture_with_digest(&mut ks_src).unwrap();
     gr_src.capture(&mut grs_src).unwrap();
     eq_src.capture(&mut eqs_src).unwrap();
     h_src.capture(&mut hs_src).unwrap();
@@ -177,7 +186,7 @@ fn joint_five_section_portable_restore_failure_injection_is_atomic_and_retryable
         h_dst.canonical_digest(),
     );
 
-    let mut ks_dst = k_dst.alloc_snapshot().unwrap();
+    let mut ks_dst = k_dst.alloc_snapshot();
     let mut grs_dst = gr_dst.alloc_snapshot();
     let mut eqs_dst = eq_dst.alloc_snapshot();
     let mut hs_dst = h_dst.alloc_snapshot();
@@ -320,11 +329,14 @@ fn m4_audit_regressions_locked() {
         SectionKind::HTN_DOMAIN,
         SectionKind::HTN_PLANNER,
         SectionKind::HTN_PLANNER_SET,
+        SectionKind::CROWD_CONFIG,
+        SectionKind::CROWD_STATE,
+        SectionKind::SPATIAL_FLOW_FIELD,
     ] {
         let mut buf = [0u8; 64];
         let mut sw = SectionWriter::new(&mut buf, KRISIXBN_MAGIC, 1).unwrap();
         assert_eq!(
-            sw.push(kind, 1, SectionFlags::OPTIONAL, &[]),
+            sw.push(kind, 2, SectionFlags::OPTIONAL, &[]),
             Err(WireError::InvalidFlags)
         );
         // Forge raw bytes directly to verify parser + independent oracle both reject!
@@ -333,7 +345,7 @@ fn m4_audit_regressions_locked() {
         raw[8..10].copy_from_slice(&1u16.to_le_bytes());
         raw[12..16].copy_from_slice(&1u32.to_le_bytes());
         raw[16..20].copy_from_slice(&kind.0.to_le_bytes());
-        raw[20..22].copy_from_slice(&1u16.to_le_bytes());
+        raw[20..22].copy_from_slice(&2u16.to_le_bytes());
         raw[22..24].copy_from_slice(&0u16.to_le_bytes()); // OPTIONAL!
         raw[24..32].copy_from_slice(&40u64.to_le_bytes());
         raw[32..40].copy_from_slice(&0u64.to_le_bytes());
@@ -407,8 +419,8 @@ fn m4_audit_regressions_locked() {
         let built = build_rich_core_brain();
         let mut k = Kernel::new_owned(&built.brain, KernelConfig::uniform(2, 4)).unwrap();
         k.spawn_agent(AgentId(1), PhaseSlot(0)).unwrap();
-        let mut snap = k.alloc_snapshot().unwrap();
-        k.capture(&mut snap).unwrap();
+        let mut snap = k.alloc_snapshot();
+        k.capture_with_digest(&mut snap).unwrap();
         assert!(snap.is_valid());
         assert!(
             decode_core_checkpoint_into(b"BADMAGIC", &WireLimits::default(), &mut snap).is_err()
@@ -419,6 +431,7 @@ fn m4_audit_regressions_locked() {
     // P0-5: EQS physical slot order MUST NOT leak onto wire bytes!
     {
         let graph_cfg = GraphConfig {
+            layer_params: Default::default(),
             layers: 1,
             update_policy: UpdatePolicy::EveryTick,
             diffusion: 0.4,
@@ -433,6 +446,8 @@ fn m4_audit_regressions_locked() {
         )
         .unwrap();
         let req = |agent: u64| EqsRequest {
+            query_tag: 0,
+            generator: Default::default(),
             agent: AgentId(agent),
             top_k: 2,
             restart_policy: EqsRestartPolicy::FailOnChange,

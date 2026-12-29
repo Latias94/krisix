@@ -32,9 +32,28 @@ pub enum RefFact {
     Target(RefTarget),
 }
 
+/// Typed comparison between two slots in a reference fact table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RefFactCompare {
+    /// Equality.
+    Eq,
+    /// Inequality.
+    Ne,
+    /// Strictly less.
+    Lt,
+    /// Less than or equal.
+    Le,
+    /// Strictly greater.
+    Gt,
+    /// Greater than or equal.
+    Ge,
+}
+
 /// Independent reference condition.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RefCond {
+    /// Compare two facts by index.
+    CompareFacts(usize, RefFactCompare, usize),
     /// Exact equality.
     Eq(usize, RefFact),
     /// Inequality.
@@ -50,8 +69,34 @@ pub enum RefCond {
 }
 
 impl RefCond {
-    fn holds(self, facts: &[RefFact]) -> bool {
+    /// Evaluate against committed or speculative observations.
+    pub fn holds(self, facts: &[RefFact]) -> bool {
         match self {
+            Self::CompareFacts(l, op, r) => {
+                let (Some(a), Some(b)) = (facts.get(l), facts.get(r)) else {
+                    return false;
+                };
+                if core::mem::discriminant(a) != core::mem::discriminant(b) {
+                    return false;
+                }
+                match op {
+                    RefFactCompare::Eq => a == b,
+                    RefFactCompare::Ne => a != b,
+                    _ => {
+                        let order = match (a, b) {
+                            (RefFact::Int(x), RefFact::Int(y)) => x.cmp(y),
+                            (RefFact::ScoreBits(x), RefFact::ScoreBits(y)) => x.cmp(y),
+                            _ => return false,
+                        };
+                        matches!(
+                            (op, order),
+                            (RefFactCompare::Lt | RefFactCompare::Le, Ordering::Less)
+                                | (RefFactCompare::Gt | RefFactCompare::Ge, Ordering::Greater)
+                                | (RefFactCompare::Le | RefFactCompare::Ge, Ordering::Equal)
+                        )
+                    }
+                }
+            }
             Self::Eq(k, v) => facts.get(k).is_some_and(|&cur| cur == v),
             Self::Ne(k, v) => facts.get(k).is_some_and(|&cur| cur != v),
             Self::IntGte(k, min) => matches!(facts.get(k), Some(&RefFact::Int(v)) if v >= min),
@@ -300,6 +345,8 @@ pub struct RefExecEffect {
 /// Independent execution specification for one primitive HTN step.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RefExecSpec {
+    /// Predicates inherited from enclosing methods on the chosen decomposition path.
+    pub method_monitors: Vec<RefCond>,
     /// Executing conditions that must remain true while the step is active.
     pub exec_conds: Vec<RefCond>,
     /// Typed effects (`PlanOnly` + `PlanAndExecute`).
@@ -350,7 +397,10 @@ impl RefExecState {
         let Some(step) = self.steps.get(self.cursor) else {
             return true;
         };
-        step.exec_conds.iter().all(|c| c.holds(&self.facts))
+        step.method_monitors
+            .iter()
+            .chain(&step.exec_conds)
+            .all(|c| c.holds(&self.facts))
     }
 
     /// Apply one tick of HTN settlement and `exec_conds` monitoring independently of `krisix-htn`.

@@ -40,6 +40,11 @@ fn assert_send_sync_static<T: Send + Sync + 'static>() {}
 
 #[test]
 fn all_owned_runtime_and_cook_types_are_send_sync_static() {
+    assert_send_sync_static::<CallbackEpochTable<'static>>();
+    assert_send_sync_static::<EffectDeliveryReconciler<'static>>();
+    assert_send_sync_static::<AgentExplanation>();
+    assert_send_sync_static::<BundleDocument>();
+    assert_send_sync_static::<CompiledAuthoring>();
     // krisix core
     assert_send_sync_static::<CompiledBrain<'static>>();
     assert_send_sync_static::<Kernel<'static, 'static>>();
@@ -105,6 +110,7 @@ fn build_demo_assets() -> (BuiltBrain, GridConfig, BuiltHtnDomain, BuiltCrowdCon
     let built_brain = brain_b.build().unwrap();
 
     let mut grid_cfg = GridConfig {
+        layer_params: Default::default(),
         chunks_x: 1,
         chunks_y: 1,
         chunk_size: 4,
@@ -264,7 +270,7 @@ fn crowd_world_view_from_krisix_error_and_group_orders_and_restore() {
     world.set_group_order(AgentId(7), order).unwrap();
     assert_eq!(world.group_orders(), &[(AgentId(7), order)]);
 
-    let mut snap = world.alloc_snapshot().unwrap();
+    let mut snap = world.alloc_snapshot();
     world.capture_with_digest(&mut snap).unwrap();
     let before_digest = world.canonical_digest();
     let state_wire = encode_crowd_state_owned(&world).unwrap();
@@ -304,7 +310,7 @@ fn crowd_world_view_from_krisix_error_and_group_orders_and_restore() {
     assert_eq!(world.canonical_digest(), before_digest);
     assert_eq!(world.group_orders(), &[(AgentId(7), order)]);
 
-    world.recycle(&mut snap);
+    world.recycle(&mut snap).unwrap();
 }
 
 #[test]
@@ -362,10 +368,16 @@ fn flow_field_single_runtime_commit_restore_accessors_and_wire_roundtrip() {
 
     assert!(!flow.is_open(wall));
     assert!(flow.is_open(goal));
-    assert_eq!(flow.goals().collect::<Vec<_>>(), vec![goal]);
+    assert_eq!(
+        flow.goals(),
+        &[krisix_spatial::flow::FlowGoal {
+            cell: goal,
+            base_cost: 0
+        }]
+    );
     assert_eq!(flow.portals().collect::<Vec<_>>(), vec![portal]);
 
-    let mut snap = flow.alloc_snapshot().unwrap();
+    let mut snap = flow.alloc_snapshot();
     flow.capture_with_digest(&mut snap).unwrap();
     let digest_before = flow.canonical_digest();
     let wire_before = encode_flow_checkpoint_owned(&flow).unwrap();
@@ -387,7 +399,7 @@ fn flow_field_single_runtime_commit_restore_accessors_and_wire_roundtrip() {
     restore_flow_wire(&mut flow, &wire_before).unwrap();
     assert_eq!(flow.canonical_digest(), digest_before);
 
-    flow.recycle(&mut snap);
+    flow.recycle(&mut snap).unwrap();
 }
 
 #[test]
@@ -425,10 +437,10 @@ fn owned_wire_helpers_and_single_runtime_restores_across_all_crates() {
     .unwrap();
     kernel.spawn_agent(AgentId(1), PhaseSlot(0)).unwrap();
 
-    let mut snap0 = kernel.alloc_snapshot().unwrap();
-    kernel.capture(&mut snap0).unwrap();
+    let mut snap0 = kernel.alloc_snapshot();
+    kernel.capture_with_digest(&mut snap0).unwrap();
     let snap0_payload = encode_snapshot_payload_owned(&snap0).unwrap();
-    let mut snap0_decoded = kernel.alloc_snapshot().unwrap();
+    let mut snap0_decoded = kernel.alloc_snapshot();
     decode_snapshot_payload_into(&snap0_payload, &mut snap0_decoded).unwrap();
     assert_eq!(snap0_decoded.canonical_digest(), snap0.canonical_digest());
 
@@ -446,16 +458,16 @@ fn owned_wire_helpers_and_single_runtime_restores_across_all_crates() {
             None,
         )
         .unwrap();
-    let mut snap1 = kernel.alloc_snapshot().unwrap();
-    kernel.capture(&mut snap1).unwrap();
+    let mut snap1 = kernel.alloc_snapshot();
+    kernel.capture_with_digest(&mut snap1).unwrap();
 
     let delta_payload = encode_core_delta_owned(&snap0, &snap1).unwrap();
-    let mut applied_raw = kernel.alloc_snapshot().unwrap();
+    let mut applied_raw = kernel.alloc_snapshot();
     apply_core_delta_into(&snap0, &delta_payload, &mut applied_raw).unwrap();
     assert_eq!(applied_raw.canonical_digest(), snap1.canonical_digest());
 
     let delta_env = encode_core_delta_envelope_owned(&snap0, &snap1).unwrap();
-    let mut applied_env = kernel.alloc_snapshot().unwrap();
+    let mut applied_env = kernel.alloc_snapshot();
     apply_core_delta_envelope_into(&snap0, &delta_env, &WireLimits::default(), &mut applied_env)
         .unwrap();
     assert_eq!(applied_env.canonical_digest(), snap1.canonical_digest());
@@ -476,7 +488,7 @@ fn owned_wire_helpers_and_single_runtime_restores_across_all_crates() {
     };
     grid.set_cell(0, c0, UtilityValue::ONE).unwrap();
     grid.mark_dirty();
-    let mut g_snap0 = grid.alloc_snapshot().unwrap();
+    let mut g_snap0 = grid.alloc_snapshot();
     grid.capture_with_digest(&mut g_snap0).unwrap();
     let grid_cp0 = encode_grid_checkpoint_owned(&grid).unwrap();
     let digest_g0 = grid.canonical_digest();
@@ -492,10 +504,11 @@ fn owned_wire_helpers_and_single_runtime_restores_across_all_crates() {
 
     restore_grid_delta(&mut grid, &grid_delta01).unwrap();
     assert_eq!(grid.canonical_digest(), digest_g1);
-    grid.recycle(&mut g_snap0);
+    grid.recycle(&mut g_snap0).unwrap();
 
     let nodes = [TargetKey::Entity(1), TargetKey::Entity(2)];
     let graph_cfg = GraphConfig {
+        layer_params: Default::default(),
         layers: 1,
         update_policy: UpdatePolicy::DirtyEvent,
         diffusion: 0.2,
@@ -514,7 +527,10 @@ fn owned_wire_helpers_and_single_runtime_restores_across_all_crates() {
     let graph_bytes = encode_graph_checkpoint_owned(&graph_snap).unwrap();
     let mut graph_snap_dec = graph.alloc_snapshot();
     decode_graph_checkpoint_into(&graph_bytes, &mut graph_snap_dec).unwrap();
-    assert_eq!(graph_snap_dec.canonical_digest(), graph.canonical_digest());
+    assert_eq!(
+        graph_snap_dec.canonical_digest(),
+        Some(graph.canonical_digest())
+    );
 
     let eqs = EqsPool::new_owned(4, 2).unwrap();
     let mut eqs_snap = eqs.alloc_snapshot();
@@ -522,7 +538,10 @@ fn owned_wire_helpers_and_single_runtime_restores_across_all_crates() {
     let eqs_bytes = encode_eqs_checkpoint_owned(&eqs_snap).unwrap();
     let mut eqs_snap_dec = eqs.alloc_snapshot();
     decode_eqs_checkpoint_into(&eqs_bytes, &mut eqs_snap_dec).unwrap();
-    assert_eq!(eqs_snap_dec.canonical_digest(), eqs.canonical_digest());
+    assert_eq!(
+        eqs_snap_dec.canonical_digest(),
+        Some(eqs.canonical_digest())
+    );
 
     // 3. HTN owned wire helpers (domain payload, single planner checkpoint, planner set).
     let dom = built_htn.into_domain();
@@ -544,7 +563,10 @@ fn owned_wire_helpers_and_single_runtime_restores_across_all_crates() {
     let htn_bytes = encode_htn_checkpoint_owned(&htn_snap).unwrap();
     let mut htn_snap_dec = planner.alloc_snapshot();
     decode_htn_checkpoint_into(&htn_bytes, &mut htn_snap_dec).unwrap();
-    assert_eq!(htn_snap_dec.canonical_digest(), planner.canonical_digest());
+    assert_eq!(
+        htn_snap_dec.canonical_digest(),
+        Some(planner.canonical_digest())
+    );
 
     let set_bytes = encode_htn_planner_set_owned(&[&htn_snap]).unwrap();
     assert_eq!(decode_htn_planner_set_count(&set_bytes).unwrap(), 1);
@@ -552,7 +574,10 @@ fn owned_wire_helpers_and_single_runtime_restores_across_all_crates() {
     let mut slots = [&mut set_slot];
     let decoded_count = decode_htn_planner_set_into(&set_bytes, &mut slots).unwrap();
     assert_eq!(decoded_count, 1);
-    assert_eq!(set_slot.canonical_digest(), planner.canonical_digest());
+    assert_eq!(
+        set_slot.canonical_digest(),
+        Some(planner.canonical_digest())
+    );
 }
 
 #[test]
@@ -634,4 +659,649 @@ fn value_types_implement_hash_consistently() {
     };
     assert_eq!(hash_of(&limits), hash_of(&limits));
     assert_ne!(hash_of(&PlanOutcome::Ready), hash_of(&PlanOutcome::NoPlan));
+}
+
+fn cover_graph() -> TacticalGraphField<'static> {
+    TacticalGraphField::new_owned(
+        GraphConfig {
+            layers: 1,
+            update_policy: UpdatePolicy::DirtyEvent,
+            diffusion: 0.2,
+            decay: 0.05,
+            layer_params: Default::default(),
+        },
+        &[9, 7, 8].map(|i| TargetKey::Slot(SlotId(i))),
+        &[0, 0, 0, 0],
+        &[],
+        &[],
+    )
+    .unwrap()
+}
+
+#[test]
+fn snapshot_lifecycle_and_restore_tokens_across_seven_runtimes() {
+    let _guard = DeterministicFpGuard::enter();
+    let (brain, grid_cfg, domain, crowd_config) = build_demo_assets();
+    let mut kernel =
+        Kernel::new_owned(&brain.brain, KernelConfig::for_brain(&brain.brain, 2, 2)).unwrap();
+    let mut grid = ChunkedGridField::new_owned(grid_cfg).unwrap();
+    let cell = grid.local_to_cell(0, 0, 0).unwrap();
+    let mut flow = FlowField::new_owned(FlowConfig {
+        chunk_size: 4,
+        chunks_x: 1,
+        chunks_y: 1,
+        floors: 1,
+        origin_chunk_x: 0,
+        origin_chunk_y: 0,
+        max_goals: 2,
+        max_portals: 0,
+        layout_skew: FieldLayoutSkew(0),
+        tile_pool_pages: 8,
+    })
+    .unwrap();
+    let mut graph = cover_graph();
+    let mut eqs = EqsPool::new_owned(2, 2).unwrap();
+    let mut planner = HtnPlanner::new_owned(
+        domain.domain(),
+        PlannerLimits {
+            max_depth: 4,
+            max_frames: 8,
+            max_facts: 4,
+            max_expansions: 16,
+            max_plan_steps: 4,
+            max_undo_entries: 16,
+        },
+        AgentId(1),
+    )
+    .unwrap();
+    let mut crowd = CrowdWorld::new_shared(
+        Arc::new(crowd_config.into_config()),
+        CrowdWorldConfig::new(16, 2, 4),
+    )
+    .unwrap();
+
+    macro_rules! check {
+        (release $runtime:ident, $snap:ident, shared) => {
+            $runtime.recycle(&mut $snap).unwrap()
+        };
+        (release $runtime:ident, $snap:ident, local) => {
+            $snap.mark_recycled()
+        };
+        ($runtime:ident, $ty:ident, $capture:ident, $storage:ident, $mutation:expr) => {{
+            const fn valid(s: &$ty<'_>) -> bool {
+                s.is_valid()
+            }
+            let owner = &$runtime;
+            let mut snapshot: $ty<'static> = owner.alloc_snapshot();
+            assert!(!valid(&snapshot));
+            assert_eq!(snapshot.canonical_digest(), None);
+            let original = owner.canonical_digest();
+            $runtime.$capture(&mut snapshot).unwrap();
+            assert!(valid(&snapshot));
+            assert_eq!(snapshot.canonical_digest(), Some(original));
+
+            // Wasm aborts on panic. Native builds also verify stale publication fails.
+            #[cfg(panic = "unwind")]
+            let stale = $runtime.prepare_restore(&snapshot).unwrap();
+            $mutation;
+            let changed = $runtime.canonical_digest();
+            assert_ne!(changed, original);
+            #[cfg(panic = "unwind")]
+            {
+                let rejected = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
+                    $runtime.publish_restore(stale);
+                }));
+                assert!(rejected.is_err(), "{} published stale state", stringify!($runtime));
+                assert_eq!($runtime.canonical_digest(), changed);
+            }
+            let prepared = $runtime.prepare_restore(&snapshot).unwrap();
+            assert_eq!(prepared.canonical_digest(), snapshot.canonical_digest());
+            $runtime.publish_restore(prepared);
+            assert_eq!($runtime.canonical_digest(), original);
+            check!(release $runtime, snapshot, $storage);
+            assert!(!valid(&snapshot));
+            assert_eq!(snapshot.canonical_digest(), None);
+            assert!($runtime.prepare_restore(&snapshot).is_err());
+        }};
+    }
+    check!(
+        kernel,
+        KrisixSnapshot,
+        capture_with_digest,
+        local,
+        kernel.spawn_agent(AgentId(1), PhaseSlot(0)).unwrap()
+    );
+    check!(
+        grid,
+        GridSnapshot,
+        capture_with_digest,
+        shared,
+        grid.set_cell(0, cell, UtilityValue::ONE).unwrap()
+    );
+    check!(
+        flow,
+        FlowFieldSnapshot,
+        capture_with_digest,
+        shared,
+        flow.set_weighted_goal(cell, 4).unwrap()
+    );
+    check!(
+        graph,
+        GraphSnapshot,
+        capture,
+        local,
+        graph.set_node_value(0, 0, UtilityValue::ONE).unwrap()
+    );
+    check!(
+        eqs,
+        EqsSnapshot,
+        capture,
+        local,
+        eqs.submit(EqsRequest::default(), graph.source_stamp(), Tick(0))
+            .unwrap()
+    );
+    check!(
+        planner,
+        HtnSnapshot,
+        capture,
+        local,
+        planner.set_fact(FactKey(0), FactValue::Bool(true)).unwrap()
+    );
+    check!(
+        crowd,
+        CrowdSnapshot,
+        capture_with_digest,
+        shared,
+        crowd
+            .spawn_unit(CrowdUnitId(1), CrowdGroup::Independent, CrowdArchetypeId(0))
+            .unwrap()
+    );
+}
+
+#[test]
+fn ranked_cover_falls_back_in_one_commit_and_matches_intent_stage() {
+    let _guard = DeterministicFpGuard::enter();
+    let mut builder = BrainBuilder::new(1, 1);
+    let root = builder.add_scope("defend", None, UnhandledCompletionPolicy::Stay);
+    let pool = builder.add_quota_pool("cover", 1, QuotaKeying::ByTargetSlot);
+    let cover = builder.add_action(
+        "reserve",
+        ActionDraft::new(ChannelId(0))
+            .targeted(true)
+            .quota(pool, TickDelta(4)),
+    );
+    builder.scope_action(root, cover);
+    let built = builder.build().unwrap();
+    let mut cfg = KernelConfig::for_brain(&built.brain, 3, 3);
+    cfg.max_external_proposals = 9;
+    let mut kernel = Kernel::new_owned(&built.brain, cfg).unwrap();
+    let graph = cover_graph();
+    let stamp = graph.source_stamp();
+    let mut eqs = EqsPool::new_owned(3, 3).unwrap();
+    use krisix_oracle::{
+        adapter::{assert_matches_reference, to_ref_brain, to_ref_target},
+        m1_ref::{RefExternalProposal, RefKernel},
+    };
+    let mut reference = RefKernel::new(to_ref_brain(&built.brain), 3);
+    let agents = [AgentId(1), AgentId(2), AgentId(3)];
+    let queries = agents.map(|agent| {
+        reference.spawn(agent.0, 0, 1);
+        kernel.spawn_agent(agent, PhaseSlot(0)).unwrap();
+        eqs.submit(
+            EqsRequest {
+                agent,
+                top_k: 3,
+                timeout: TickDelta(4),
+                query_tag: 77,
+                ..Default::default()
+            },
+            stamp,
+            Tick(0),
+        )
+        .unwrap()
+    });
+    let (evaluated, _) = eqs
+        .step_queries(
+            Tick(0),
+            9,
+            &graph,
+            |ctx, target| {
+                assert_eq!((ctx.source, ctx.query_tag), (stamp, 77));
+                assert_eq!(ctx.query, queries[ctx.agent.0 as usize - 1]);
+                let TargetKey::Slot(slot) = target else {
+                    panic!()
+                };
+                UtilityValue::try_new((10 - slot.0) as f32).ok()
+            },
+            &mut [ExtensionMandatoryItem::default(); 3],
+        )
+        .unwrap();
+    assert_eq!(evaluated, 9);
+    // Reverse submission order makes admission order observable on ties.
+    for (agent, query) in agents.into_iter().zip(queries).rev() {
+        assert!(eqs.ready_results(query, Tick(0)).is_none());
+        let mut proposals = [ActionProposal::default(); 3];
+        let n = reservation_proposals_into(
+            &eqs,
+            query,
+            Tick(1),
+            stamp,
+            agent,
+            &built.brain.actions()[0],
+            built.brain.quota_pools()[0].keying,
+            |_| false,
+            |_| true,
+            3,
+            &mut proposals,
+        )
+        .unwrap();
+        assert_eq!(n, 3);
+        assert_eq!(
+            proposals.map(|p| p.target),
+            [7, 8, 9].map(|i| TargetKey::Slot(SlotId(i)))
+        );
+        kernel.push_external_proposals(&proposals[..n]).unwrap();
+        for p in proposals {
+            reference
+                .push_external_proposal(RefExternalProposal {
+                    agent: p.agent.0,
+                    channel: p.channel.0,
+                    action: p.action.0,
+                    target: to_ref_target(p.target),
+                    priority: p.priority,
+                    resources: p.resources.0,
+                    utility: p.utility.get(),
+                    quota_pool: p.quota_pool.map(|pool| pool.0),
+                    quota_lease_ticks: p.quota_lease_ticks.0,
+                })
+                .unwrap();
+        }
+    }
+    let world = krisix_oracle::adapter::MapWorld::default();
+    let plan = kernel.plan_tick(&world, Tick(1), 3, true).unwrap();
+    let mut batch = kernel.alloc_batch_output(false);
+    kernel
+        .run_batch(
+            &plan,
+            0..plan.work_count,
+            &world,
+            SimdMode::Auto,
+            ScoringMode::Pruned,
+            &mut batch,
+        )
+        .unwrap();
+    let prepared = kernel.prepare_commit(&plan, &[batch]).unwrap();
+    for (id, slot) in agents.into_iter().zip(7..=9) {
+        let verdict = kernel
+            .prepared_verdict(&prepared, id, ChannelId(0))
+            .unwrap()
+            .unwrap();
+        assert_eq!(verdict.scope, root.0);
+        assert_eq!(verdict.outcome, VerdictOutcome::Accepted);
+        assert!(verdict.is_accepted());
+        assert_eq!(verdict.utility.get(), (10 - slot) as f32);
+        assert_eq!(
+            (verdict.action, verdict.target),
+            (cover.0, TargetKey::Slot(SlotId(slot)))
+        );
+    }
+    let mut entries = [StageDigestEntry {
+        step_index: 0,
+        stage_id: StageId::FreezeValidate,
+        digest: [0; 32],
+    }; StageDigestBuffer::STAGES_PER_TICK];
+    let mut digests = StageDigestBuffer::new(&mut entries);
+    kernel.publish_commit(prepared, &mut NoopTrace, Some(&mut digests));
+    let expected = reference.step_tick(&world.to_ref_world(), 1, 3).unwrap();
+    assert_matches_reference(
+        &kernel,
+        &agents,
+        0,
+        &expected,
+        "ranked reservation fallback",
+    );
+    assert_eq!(kernel.live_leases(), 3);
+    for (id, slot) in agents.into_iter().zip(7..=9) {
+        let active = kernel.active_execution(id, ChannelId(0)).unwrap();
+        assert_eq!(
+            (active.action, active.target),
+            (cover.0, TargetKey::Slot(SlotId(slot)))
+        );
+    }
+    let published = digests.as_slice()[StageId::IntentPublication.as_u8() as usize];
+    assert_eq!(published.stage_id, StageId::IntentPublication);
+    assert_eq!(published.digest, kernel.intent_digest());
+    let mut snap = kernel.alloc_snapshot();
+    assert_eq!(snap.intent_digest(), None);
+    kernel.capture(&mut snap).unwrap();
+    assert_eq!(snap.canonical_digest(), None);
+    assert_eq!(snap.intent_digest(), Some(published.digest));
+    snap.mark_recycled();
+    assert_eq!(snap.intent_digest(), None);
+}
+
+fn commander_document() -> BundleDocument {
+    serde_json::from_str(r#"{
+        "include_symbols": true,
+        "brain": {
+            "schema_version": 2, "num_channels": 2, "default_cadence_period": 1,
+            "root_scope": "assemble",
+            "channels": {"0":"movement", "1":"orders"},
+            "resource_bits": {"0":"legs", "1":"radio"},
+            "quota_pools": [
+                {"name":"positions", "capacity":1, "keying":"ByTarget"},
+                {"name":"commanders", "capacity":1, "keying":"ByGroup"}
+            ],
+            "persistent_slots": [
+                {"name":"ready_units", "initial":{"Int":0}},
+                {"name":"confidence", "initial":{"Score":0.0}}
+            ],
+            "scopes": [
+                {"name":"assemble"},
+                {"name":"advance", "parent":"assemble", "actions":["occupy","signal"]}
+            ],
+            "transitions": [{"from":"assemble", "to":"advance",
+                "trigger":{"OnSlotCompare":{"slot":"ready_units", "op":"Ge", "expected":{"Int":2}}},
+                "slot_writes":[{"slot":"confidence", "op":{"Set":{"Score":0.75}}}]
+            }],
+            "actions": [
+                {"name":"occupy", "channel":"movement", "resources":["legs"], "targeted":true,
+                 "quota_pool":"positions", "quota_lease_ticks":5},
+                {"name":"signal", "channel":"orders", "resources":["radio"],
+                 "quota_pool":"commanders", "quota_lease_ticks":5,
+                 "considerations":[{"source":{"Slot":"confidence"}, "curve":{"Linear":{"y0":0.0,"y1":1.0}}}]}
+            ]
+        },
+        "htn": {
+            "facts":[
+                {"name":"strength", "kind":"Integer", "default":{"Integer":2}},
+                {"name":"required", "kind":"Integer", "default":{"Integer":1}}
+            ],
+            "tasks":[
+                {"name":"deploy", "kind":{"Compound":{"methods":[{
+                    "preconditions":[{"CompareFacts":{"lhs":"strength","op":"Ge","rhs":"required"}}],
+                    "exec_conditions":[{"CompareFacts":{"lhs":"strength","op":"Ge","rhs":"required"}}],
+                    "subtasks":["move"]
+                }]}}},
+                {"name":"move", "kind":{"Primitive":{"action":"occupy", "target":{"Entity":42}}}}
+            ]
+        },
+        "crowd": {
+            "inputs":{"0":"morale"},
+            "actions":[{"name":"rally", "considerations":[{"input":"morale", "curve":{"Linear":{"y0":0.0,"y1":1.0}}}]}],
+            "archetypes":[{"name":"infantry", "actions":["rally"]}]
+        }
+    }"#).unwrap()
+}
+
+#[derive(Default)]
+struct CommanderTrace(Vec<TraceEvent>);
+impl TraceSink for CommanderTrace {
+    fn is_enabled(&self) -> bool {
+        true
+    }
+    fn record(&mut self, event: TraceEvent) {
+        self.0.push(event);
+    }
+}
+
+#[test]
+fn authored_commander_consumes_next_frame_crowd_feedback_and_reloads_live() {
+    use krisix_oracle::{
+        adapter::{MapWorld, assert_matches_reference, to_ref_brain},
+        m1_ref::{RefKernel, RefSlotVal},
+    };
+    struct Rally;
+    impl CrowdWorldView for Rally {
+        fn read_unit_input(
+            &self,
+            _: CrowdUnitId,
+            _: CrowdGroup,
+            input: InputKey,
+        ) -> Result<NormalizedScore, CrowdError> {
+            assert_eq!(input, InputKey(0));
+            Ok(NormalizedScore::ONE)
+        }
+    }
+    let _guard = DeterministicFpGuard::enter();
+    let source = commander_document();
+    let mut doc: BundleDocument =
+        serde_json::from_slice(&serde_json::to_vec(&source).unwrap()).unwrap();
+    assert_eq!(doc, source);
+    let compiled = doc.compile().unwrap();
+    assert_eq!(compiled.cooked, source.compile().unwrap().cooked);
+    let assets = decode_bundle(
+        compiled.cooked.as_ref(),
+        &WireLimits::default(),
+        DecodeOptions::new(),
+    )
+    .unwrap();
+    let symbols = assets.symbols.unwrap();
+    let brain = Arc::new(assets.brain);
+    assert_eq!(brain.quota_pools()[0].keying, QuotaKeying::ByTarget);
+    assert_eq!(brain.quota_pools()[1].keying, QuotaKeying::ByGroup);
+    let agent = AgentId(7);
+    let mut kernel =
+        Kernel::new_shared(brain.clone(), KernelConfig::for_brain(&brain, 1, 2)).unwrap();
+    kernel.spawn_agent(agent, PhaseSlot(0)).unwrap();
+    kernel.set_agent_group(agent, GroupId(11)).unwrap();
+    let mut reference = RefKernel::new(to_ref_brain(&brain), 2);
+    reference.spawn(agent.0, 0, 1);
+    reference.agents.get_mut(&agent.0).unwrap().group = 11;
+    let domain = assets.htn_domain.unwrap();
+    assert_eq!(domain.methods()[0].exec_cond_len, 1);
+    let mut planner = HtnPlanner::new_owned(
+        &domain,
+        PlannerLimits {
+            max_depth: 4,
+            max_frames: 8,
+            max_facts: 4,
+            max_expansions: 16,
+            max_plan_steps: 4,
+            max_undo_entries: 16,
+        },
+        agent,
+    )
+    .unwrap();
+    planner
+        .begin_plan(TaskId(0), Tick(0), TickDelta(6), ReplanMode::Replace)
+        .unwrap();
+    assert_eq!(planner.step_plan(Tick(0), 16).0, PlanOutcome::Ready);
+    let mut crowd = CrowdWorld::new_shared(
+        Arc::new(assets.crowd_config.unwrap()),
+        CrowdWorldConfig::new(8, 2, 2),
+    )
+    .unwrap();
+    for id in [1, 2] {
+        crowd
+            .spawn_unit(
+                CrowdUnitId(id),
+                CrowdGroup::Regiment(agent),
+                CrowdArchetypeId(0),
+            )
+            .unwrap();
+    }
+    let mut soldiers = crowd.alloc_batch_output(1);
+    let world = MapWorld::default();
+    let mut batch = kernel.alloc_batch_output(true);
+    let mut trace = CommanderTrace::default();
+    let mut counts = [CrowdActionCount::default(); 2];
+    for frame in 0..=1 {
+        if frame == 1 {
+            assert_eq!(crowd.action_counts_into(&mut counts).unwrap(), 1);
+            assert_eq!(
+                (counts[0].group, counts[0].action, counts[0].count),
+                (CrowdGroup::Regiment(agent), Some(CrowdActionId(0)), 2)
+            );
+            let ready = counts[0].count as i32;
+            kernel
+                .set_agent_slots(
+                    agent,
+                    &[SlotUpdate {
+                        key: SlotKey::Persistent(0),
+                        value: SlotValue::Int(ready),
+                    }],
+                )
+                .unwrap();
+            reference.agents.get_mut(&agent.0).unwrap().persistent[0] = RefSlotVal::Int(ready);
+        }
+        let now = Tick(frame);
+        let plan = kernel.plan_tick(&world, now, 1, false).unwrap();
+        batch.clear(true);
+        kernel
+            .run_batch(
+                &plan,
+                0..plan.work_count,
+                &world,
+                SimdMode::Auto,
+                ScoringMode::Pruned,
+                &mut batch,
+            )
+            .unwrap();
+        let core = kernel
+            .prepare_commit(&plan, core::slice::from_ref(&batch))
+            .unwrap();
+        let htn = planner
+            .prepare_commit(
+                now,
+                resolve_step_commit_outcome(&kernel, &core, &planner, None).unwrap(),
+            )
+            .unwrap();
+        let units = crowd.plan_tick(now).unwrap();
+        crowd
+            .run_batch(
+                &units,
+                0..units.page_count,
+                &Rally,
+                SimdMode::Auto,
+                &mut soldiers,
+            )
+            .unwrap();
+        let outputs = core::slice::from_ref(&soldiers);
+        let group = crowd.prepare_commit(&units, outputs).unwrap();
+        kernel.publish_commit(core, &mut trace, None);
+        planner.publish_commit(htn);
+        crowd.publish_commit(group, outputs);
+        let expected = reference
+            .step_tick(&world.to_ref_world(), frame, 1)
+            .unwrap();
+        assert_matches_reference(&kernel, &[agent], 0, &expected, "commander feedback");
+        assert_eq!(kernel.agent_scope(agent).unwrap().0, ScopeId(frame as u16));
+        if frame == 0 {
+            assert!(kernel.committed_slots().is_empty());
+            assert!(planner.current_step().is_none());
+        }
+    }
+    let explained = kernel
+        .explain_agent_scoring(agent, &world, Tick(2))
+        .unwrap();
+    let row = explained
+        .candidates
+        .iter()
+        .find(|r| r.action == ActionId(1))
+        .unwrap();
+    assert_eq!(row.final_utility.get(), 0.75);
+    let axis = explained.considerations_for(row)[0];
+    assert_eq!(
+        axis.source,
+        InputSource::Slot {
+            key: SlotKey::Persistent(1)
+        }
+    );
+    assert_eq!(axis.raw_input, Some(0.75));
+    let step = planner.current_step().unwrap();
+    assert_eq!(step.target, TargetKey::Entity(42));
+    let proposal = planner
+        .propose_current_step(&brain.actions()[0], UtilityValue::ONE, false)
+        .unwrap()
+        .unwrap();
+    kernel.push_external_proposal(proposal).unwrap();
+    let plan = kernel.plan_tick(&world, Tick(2), 1, false).unwrap();
+    batch.clear(true);
+    kernel
+        .run_batch(
+            &plan,
+            0..plan.work_count,
+            &world,
+            SimdMode::Auto,
+            ScoringMode::Pruned,
+            &mut batch,
+        )
+        .unwrap();
+    let core = kernel.prepare_commit(&plan, &[batch]).unwrap();
+    let outcome = resolve_step_commit_outcome(&kernel, &core, &planner, Some(step)).unwrap();
+    let StepCommitOutcome::AcceptedInFlight(key) = outcome else {
+        panic!("expected HTN acceptance")
+    };
+    let htn = planner.prepare_commit(Tick(2), outcome).unwrap();
+    kernel.publish_commit(core, &mut trace, None);
+    planner.publish_commit(htn);
+    assert_eq!(planner.active_step_key(), Some(key));
+    let hydrated: Vec<_> = trace
+        .0
+        .into_iter()
+        .map(|event| symbols.hydrate_trace(event))
+        .collect();
+    assert!(
+        hydrated
+            .iter()
+            .any(|t| t.from_scope_name.as_deref() == Some("assemble")
+                && t.scope_name.as_deref() == Some("advance"))
+    );
+    assert!(
+        hydrated
+            .iter()
+            .any(|t| t.action_name.as_deref() == Some("occupy")
+                && t.channel_name.as_deref() == Some("movement")
+                && t.pool_name.as_deref() == Some("positions"))
+    );
+    let leases = kernel.active_leases().collect::<Vec<_>>();
+    assert_eq!(leases.len(), 2);
+    assert!(
+        leases
+            .iter()
+            .any(|l| l.key.target == TargetKey::Entity(42) && l.key.group.is_none())
+    );
+    assert!(
+        leases
+            .iter()
+            .any(|l| l.key.group == Some(GroupId(11)) && l.key.target == TargetKey::None)
+    );
+    let slots = kernel.committed_slots().to_vec();
+    let scope = kernel.agent_scope(agent);
+    doc.brain.actions[1].weight = 0.5;
+    let replacement = doc.compile().unwrap().built_brain.brain;
+    assert_eq!(
+        classify_brain_compatibility(&brain, &replacement),
+        AssetCompatibility::ParametersOnly
+    );
+    kernel.try_hot_reload_brain(Arc::new(replacement)).unwrap();
+    assert_eq!(kernel.agent_scope(agent), scope);
+    assert_eq!(kernel.committed_slots(), slots);
+    assert_eq!(kernel.active_leases().collect::<Vec<_>>(), leases);
+    assert_eq!(
+        kernel.read_slot(agent, SlotKey::Persistent(0)),
+        Some(SlotValue::Int(2))
+    );
+    kernel.validate_feedback(key).unwrap();
+    let after = kernel
+        .explain_agent_scoring(agent, &world, Tick(3))
+        .unwrap();
+    assert_eq!(
+        after
+            .candidates
+            .iter()
+            .find(|r| r.action == ActionId(1))
+            .unwrap()
+            .final_utility
+            .get(),
+        0.375
+    );
+    let changed = planner
+        .set_facts(&[FactUpdate {
+            key: FactKey(0),
+            value: FactValue::Integer(0),
+        }])
+        .unwrap();
+    assert!(changed.executing_conditions_failed);
 }

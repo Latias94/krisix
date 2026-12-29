@@ -10,7 +10,7 @@ use krisix::{
     pipeline::{BatchOutput, Kernel, KernelConfig},
     scheduler::ExtensionMandatoryItem,
     score::{NormalizedScore, UtilityValue},
-    snapshot::{KrisixSnapshot, SnapshotContract},
+    snapshot::KrisixSnapshot,
     tick::{Tick, TickDelta},
     wire::{KRISIXCP_MAGIC, KRISIXDL_MAGIC, SectionKind, WireLimits},
     wire_codec::{apply_core_delta_into, decode_snapshot_payload_into},
@@ -55,14 +55,14 @@ pub(crate) fn bundle(chunks: u16, pages: usize) -> Vec<u8> {
         10,
         TransitionTrigger::OnEvent(7),
         &[SlotWrite {
-            persistent: true,
-            slot_index: 0,
+            key: krisix::brain::SlotKey::Persistent(0),
             op: SlotWriteOp::AddInt(1),
         }],
     );
     let brain = builder.build().unwrap();
     let domain = fixture::build_rich_htn_domain();
     let config = GridConfig {
+        layer_params: Default::default(),
         chunk_size: 4,
         chunks_x: chunks,
         chunks_y: chunks,
@@ -191,6 +191,7 @@ impl<'a> World<'a> {
         let weights = [0.8, 0.8, 0.5, 0.5].map(|v| NormalizedScore::try_new(v).unwrap());
         let graph = TacticalGraphField::new_owned(
             GraphConfig {
+                layer_params: Default::default(),
                 layers: 2,
                 update_policy: UpdatePolicy::EveryTick,
                 diffusion: 0.4,
@@ -304,13 +305,7 @@ impl<'a> World<'a> {
         }
         let plan = self
             .core
-            .plan_tick(
-                &fixture::StaticWorld,
-                now,
-                optional_budget,
-                &mut NoopTrace,
-                None,
-            )
+            .plan_tick(&fixture::StaticWorld, now, optional_budget, false)
             .unwrap();
         self.core
             .run_batch(
@@ -334,7 +329,7 @@ impl<'a> World<'a> {
                     .prepared_verdict(&prepared, p.agent(), action.channel)
                     .unwrap();
                 if let Some(key) = verdict.and_then(|v| {
-                    (v.accepted && (v.action, v.target) == (step.action, step.target))
+                    (v.is_accepted() && (v.action, v.target) == (step.action, step.target))
                         .then_some(v.feedback_key)
                         .flatten()
                 }) {
@@ -345,14 +340,18 @@ impl<'a> World<'a> {
             } else {
                 StepCommitOutcome::None
             };
-            p.prepare_commit(now, outcome).unwrap()
+            let proposed = p.current_step().filter(|_| !p.is_active_step_in_flight());
+            let resolved =
+                krisix_htn::resolve_step_commit_outcome(&self.core, &prepared, p, proposed)
+                    .unwrap();
+            assert_eq!(resolved, outcome, "HTN handshake at {now:?}");
+            p.prepare_commit(now, resolved).unwrap()
         });
         // Snapshot t+1 includes spatial work completed at t, before any t+1 inputs.
         let grid = self.grid.prepare_commit(Tick(now.0 + 1)).unwrap();
         let graph = self.graph.prepare_commit(Tick(now.0 + 1)).unwrap();
         let flow = self.flow.prepare_commit(Tick(now.0 + 1)).unwrap();
-        self.core
-            .publish_commit(prepared, batches, &mut NoopTrace, None);
+        self.core.publish_commit(prepared, &mut NoopTrace, None);
         for (p, token) in self.planners.iter_mut().zip(htn) {
             p.publish_commit(token);
         }
@@ -396,7 +395,7 @@ impl<'a> World<'a> {
     }
 
     pub(crate) fn snapshot(&self) -> KrisixSnapshot<'static> {
-        let mut snap = self.core.alloc_snapshot().unwrap();
+        let mut snap = self.core.alloc_snapshot();
         self.core.capture(&mut snap).unwrap();
         snap
     }
@@ -453,7 +452,7 @@ impl<'a> World<'a> {
         };
         let view = fixture::parse(bytes, magic, 7);
         let section = |kind| view.section(kind).unwrap();
-        let mut core = self.core.alloc_snapshot().unwrap();
+        let mut core = self.core.alloc_snapshot();
         let mut graph = self.graph.alloc_snapshot();
         let mut eqs = self.eqs.alloc_snapshot();
         let mut snaps = self.planners.each_ref().map(HtnPlanner::alloc_snapshot);
@@ -516,7 +515,13 @@ fn plan_step(p: &mut HtnPlanner<'_, '_>, kernel: &mut Kernel<'_, '_>, now: Tick,
                 FactValue::Target(TargetKey::Slot(SlotId(id as u32))),
             )
             .unwrap();
-            p.begin_plan(TaskId(0), now, TickDelta(10), false).unwrap();
+            p.begin_plan(
+                TaskId(0),
+                now,
+                TickDelta(10),
+                krisix_htn::planner::ReplanMode::Replace,
+            )
+            .unwrap();
         }
     }
     if p.is_search_active() {

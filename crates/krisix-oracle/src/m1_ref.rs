@@ -56,6 +56,8 @@ pub enum RefSlotWriteOp {
 /// Independent input source.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum RefInputSource {
+    /// Slot lifetime and index.
+    Slot(bool, u16),
     /// Agent-only input key.
     Agent(u16),
     /// Target-paired input key.
@@ -246,6 +248,8 @@ pub enum RefTrigger {
         /// Expected value.
         expected: RefSlotVal,
     },
+    /// Numeric slot predicate (lifetime, index, comparison, bound).
+    OnSlotCompare(bool, u16, RefCmpOp, RefSlotVal),
     /// Unconditional.
     Always,
 }
@@ -295,10 +299,34 @@ pub struct RefPool {
     pub id: u16,
     /// Maximum simultaneous holders.
     pub capacity: u32,
-    /// Keyed per target `RefTarget::Slot(id)` when `true`.
-    pub keyed_by_target_slot: bool,
+    /// Partition leases by group.
+    pub by_group: bool,
+    /// Partition leases by target.
+    pub by_target: bool,
+    /// Restrict concrete targets to slots.
+    pub slots_only: bool,
 }
 
+/// Pool, optional group and target partition.
+pub type RefLeaseKey = (u16, Option<u32>, RefTarget);
+impl RefPool {
+    pub(crate) fn partition(self, group: u32, target: RefTarget) -> Option<RefLeaseKey> {
+        if (self.slots_only && !matches!(target, RefTarget::Slot(_)))
+            || (self.by_target && target == RefTarget::None)
+        {
+            return None;
+        }
+        Some((
+            self.id,
+            self.by_group.then_some(group),
+            if self.by_target {
+                target
+            } else {
+                RefTarget::None
+            },
+        ))
+    }
+}
 /// Independent compiled brain model.
 #[derive(Debug, Clone)]
 pub struct RefBrain {
@@ -471,9 +499,24 @@ pub fn ref_score_pair(
     is_incumbent: bool,
     world: &RefWorld,
 ) -> Result<Option<f32>, &'static str> {
+    score_with_slots(action, agent, target, is_incumbent, world, |_, _| None)
+}
+fn score_with_slots(
+    action: &RefAction,
+    agent: u64,
+    target: RefTarget,
+    is_incumbent: bool,
+    world: &RefWorld,
+    read: impl Fn(bool, u16) -> Option<RefSlotVal>,
+) -> Result<Option<f32>, &'static str> {
     let mut acc = 1.0_f32;
     for c in &action.considerations {
         let raw = match c.source {
+            RefInputSource::Slot(p, i) => match read(p, i) {
+                Some(RefSlotVal::Bool(v)) => f32::from(u8::from(v)),
+                Some(RefSlotVal::Score(bits)) => f32::from_bits(bits),
+                _ => return Err("InvalidInput"),
+            },
             RefInputSource::Agent(k) => *world
                 .inputs
                 .get(&(agent, RefTarget::None, k))
@@ -568,8 +611,8 @@ pub struct RefExec {
 pub struct RefLease {
     /// Lease ID.
     pub lease_id: u64,
-    /// `(pool_id, optional_slot_id)`.
-    pub key: (u16, Option<u32>),
+    /// `(pool_id, optional_group, target)`.
+    pub key: RefLeaseKey,
     /// Owner `(agent, activation, channel, execution)`.
     pub owner: (u64, u64, u8, u64),
     /// Expiration tick.
@@ -579,6 +622,8 @@ pub struct RefLease {
 /// Per-agent state in the independent reference model.
 #[derive(Debug, Clone)]
 pub struct RefAgent {
+    /// Group partition for quota arbitration.
+    pub group: u32,
     /// Stable ID.
     pub id: u64,
     /// Stable phase slot.
@@ -801,7 +846,7 @@ impl RefKernel {
             let Some(pdef) = self.brain.pools.get(usize::from(pid)) else {
                 return Err("InvalidInput");
             };
-            if pdef.keyed_by_target_slot && !matches!(prop.target, RefTarget::Slot(_)) {
+            if pdef.partition(0, prop.target).is_none() {
                 return Err("InvalidInput");
             }
         }
@@ -822,6 +867,7 @@ impl RefKernel {
         self.agents.insert(
             id,
             RefAgent {
+                group: 0,
                 id,
                 phase_slot,
                 cadence_period,
@@ -885,6 +931,7 @@ impl RefKernel {
                         tr.trigger,
                         RefTrigger::OnInputThreshold { .. }
                             | RefTrigger::OnSlotEquals { .. }
+                            | RefTrigger::OnSlotCompare(..)
                             | RefTrigger::Always
                     ),
                 };
@@ -931,6 +978,24 @@ impl RefKernel {
                             self.read_transient(agent, index)
                         };
                         actual == expected
+                    }
+                    RefTrigger::OnSlotCompare(persistent, index, op, expected) => {
+                        let actual = if persistent {
+                            agent.persistent[usize::from(index)]
+                        } else {
+                            self.read_transient(agent, index)
+                        };
+                        let ordering = match (actual, expected) {
+                            (RefSlotVal::Int(x), RefSlotVal::Int(y)) => x.cmp(&y),
+                            (RefSlotVal::Score(x), RefSlotVal::Score(y)) => x.cmp(&y),
+                            _ => return Err("InvalidInput"),
+                        };
+                        match op {
+                            RefCmpOp::Lt => ordering.is_lt(),
+                            RefCmpOp::Le => ordering.is_le(),
+                            RefCmpOp::Gt => ordering.is_gt(),
+                            RefCmpOp::Ge => ordering.is_ge(),
+                        }
                     }
                     RefTrigger::Always => true,
                 };
@@ -1371,6 +1436,13 @@ impl RefKernel {
                             .unwrap_or_default()
                     };
                     for target in targets {
+                        if let Some(pool) = act.quota_pool
+                            && next.brain.pools[usize::from(pool)]
+                                .partition(a.group, target)
+                                .is_none()
+                        {
+                            continue;
+                        }
                         if let Some((la, lt, lp)) = commit_lock
                             && act.priority <= lp
                             && (act_id != la || target != lt)
@@ -1383,7 +1455,14 @@ impl RefKernel {
                             continue;
                         }
                         let is_inc = inc == Some((act_id, target));
-                        let Some(u) = ref_score_pair(act, aid, target, is_inc, world)? else {
+                        let Some(u) = score_with_slots(act, aid, target, is_inc, world, |p, i| {
+                            Some(if p {
+                                a.persistent[usize::from(i)]
+                            } else {
+                                next.read_transient(a, i)
+                            })
+                        })?
+                        else {
                             continue;
                         };
                         let cand = Prop {
@@ -1465,7 +1544,7 @@ impl RefKernel {
             preempted_mask: u32,
             is_renewal: bool,
             renew_lease_id: Option<u64>,
-            quota_key: Option<(u16, Option<u32>)>,
+            quota_key: Option<RefLeaseKey>,
             accepted: bool,
             assigned_lease_id: u64,
             assigned_expires: u64,
@@ -1530,14 +1609,7 @@ impl RefKernel {
                             };
                             let qk = p.quota_pool.and_then(|pid| {
                                 let pdef = next.brain.pools[usize::from(pid)];
-                                if pdef.keyed_by_target_slot {
-                                    match p.target {
-                                        RefTarget::Slot(sid) => Some((pid, Some(sid))),
-                                        _ => None,
-                                    }
-                                } else {
-                                    Some((pid, None))
-                                }
+                                pdef.partition(a.group, p.target)
                             });
                             winners.push(Winner {
                                 prop: p,
@@ -1588,17 +1660,11 @@ impl RefKernel {
                     }
                     let qk = if let Some(pid) = p.quota_pool {
                         let pdef = next.brain.pools[usize::from(pid)];
-                        if pdef.keyed_by_target_slot {
-                            match p.target {
-                                RefTarget::Slot(sid) => Some((pid, Some(sid))),
-                                _ => {
-                                    agent_had_blocked.insert(aid);
-                                    continue;
-                                }
-                            }
-                        } else {
-                            Some((pid, None))
-                        }
+                        let Some(key) = pdef.partition(a.group, p.target) else {
+                            agent_had_blocked.insert(aid);
+                            continue;
+                        };
+                        Some(key)
                     } else {
                         None
                     };
@@ -1637,7 +1703,7 @@ impl RefKernel {
                 }
             }
 
-            let mut used_map: BTreeMap<(u16, Option<u32>), u32> = BTreeMap::new();
+            let mut used_map: BTreeMap<RefLeaseKey, u32> = BTreeMap::new();
             let mut occupied = trial_leases.len();
             for l in trial_leases.values() {
                 *used_map.entry(l.key).or_default() += 1;

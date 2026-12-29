@@ -8,16 +8,18 @@ use core::{
 use krisix::{
     brain::{ActionDeliveryPolicy, InputSource, ResponseCurve, SlotValue},
     error::KrisixError,
+    explain::{CandidateBreakdown, ConsiderationBreakdown, ExplainBuffers},
     iaus::ScoringMode,
-    identity::{
-        ActionId, ActivationId, AgentId, CellKey, ChannelId, ExecutionId, InputKey, PhaseSlot,
-        SlotId, TargetKey,
-    },
-    intent::{ActionFeedback, FeedbackKey, ResourceMask, TaskStatus, UnhandledCompletionPolicy},
+    identity::{ActionId, AgentId, CellKey, ChannelId, InputKey, PhaseSlot, SlotId, TargetKey},
+    intent::{ActionFeedback, ResourceMask, TaskStatus, UnhandledCompletionPolicy},
     pipeline::{BatchOutput, Kernel, KernelConfig, StageDigestBuffer},
+    reconcile::{
+        CallbackEpochTable, DeferredEntry, EdgeOverflowPolicy, EffectDeliveryReconciler,
+        LedgerEntry,
+    },
     scheduler::{AgentEvent, AgentInvalidation, ExtensionMandatoryItem, MandatoryLimits},
     score::{NormalizedScore, UtilityValue},
-    snapshot::{SnapshotContract, StageDigestEntry},
+    snapshot::StageDigestEntry,
     tick::{Tick, TickDelta},
     wire::*,
     wire_codec::{
@@ -154,7 +156,7 @@ fn steady_state_ticks_snapshots_and_error_paths_allocate_nothing() {
 
     // Cold setup (preallocation happens ONCE before the measured region).
     let mut builder = BrainBuilder::new(2, 1);
-    let pool = builder.add_quota_pool("cover", 1, true);
+    let pool = builder.add_quota_pool("cover", 1, krisix::brain::QuotaKeying::ByTargetSlot);
     let _tr = builder.add_transient_slot("t0", SlotValue::Int(0));
     let _pe = builder.add_persistent_slot("p0", SlotValue::Int(0));
     let root = builder.add_scope("root", None, UnhandledCompletionPolicy::Fault);
@@ -211,12 +213,9 @@ fn steady_state_ticks_snapshots_and_error_paths_allocate_nothing() {
             .spawn_agent(AgentId(i as u64 + 1), PhaseSlot(i as u32))
             .unwrap();
     }
-    let mut snap = kernel.alloc_snapshot().unwrap();
-    let mut ring = [
-        kernel.alloc_snapshot().unwrap(),
-        kernel.alloc_snapshot().unwrap(),
-    ];
-    let mut bad_snap = kernel.alloc_snapshot().unwrap();
+    let mut snap = kernel.alloc_snapshot();
+    let mut ring = [kernel.alloc_snapshot(), kernel.alloc_snapshot()];
+    let mut bad_snap = kernel.alloc_snapshot();
     let mut batch = BatchOutput::new_owned(32, 64, true);
     let mut digest_entries = [StageDigestEntry {
         step_index: 0,
@@ -226,8 +225,13 @@ fn steady_state_ticks_snapshots_and_error_paths_allocate_nothing() {
 
     let mut wire_buf = [0u8; 64];
     let mut w = SectionWriter::new(&mut wire_buf[1..], KRISIXBN_MAGIC, 1).unwrap();
-    w.push(SectionKind::CORE, 1, SectionFlags::REQUIRED, b"abc")
-        .unwrap();
+    w.push(
+        SectionKind::CORE,
+        krisix::wire_codec::CORE_SCHEMA_VERSION,
+        SectionFlags::REQUIRED,
+        b"abc",
+    )
+    .unwrap();
     let wire_bytes = w.finish().unwrap();
 
     let world = ZeroAllocWorld {
@@ -250,6 +254,7 @@ fn steady_state_ticks_snapshots_and_error_paths_allocate_nothing() {
 
     // M2 spatial cold setup (preallocated once before the measured region).
     let gcfg = GridConfig {
+        layer_params: Default::default(),
         chunk_size: 4,
         chunks_x: 2,
         chunks_y: 2,
@@ -265,15 +270,16 @@ fn steady_state_ticks_snapshots_and_error_paths_allocate_nothing() {
         tile_pool_pages: 32,
     };
     let mut grid = ChunkedGridField::new_owned(gcfg).unwrap();
-    let mut g_snap = grid.alloc_snapshot().unwrap();
+    let mut g_snap = grid.alloc_snapshot();
     // Four front and four back pages, with only one spare page for CoW.
     let mut tight_grid = ChunkedGridField::new_owned(GridConfig {
         tile_pool_pages: 9,
         ..gcfg
     })
     .unwrap();
-    let mut pinned = tight_grid.alloc_snapshot().unwrap();
+    let mut pinned = tight_grid.alloc_snapshot();
     let grcfg = GraphConfig {
+        layer_params: Default::default(),
         layers: 1,
         update_policy: UpdatePolicy::EveryTick,
         diffusion: 0.5,
@@ -334,6 +340,8 @@ fn steady_state_ticks_snapshots_and_error_paths_allocate_nothing() {
         // The second only succeeds if the planner rewound that effect correctly.
         methods: &[
             MethodDef {
+                exec_cond_start: 0,
+                exec_cond_len: 0,
                 method_index: 0,
                 precond_start: 0,
                 precond_len: 0,
@@ -341,6 +349,8 @@ fn steady_state_ticks_snapshots_and_error_paths_allocate_nothing() {
                 subtask_len: 2,
             },
             MethodDef {
+                exec_cond_start: 0,
+                exec_cond_len: 0,
                 method_index: 1,
                 precond_start: 0,
                 precond_len: 0,
@@ -396,14 +406,15 @@ fn steady_state_ticks_snapshots_and_error_paths_allocate_nothing() {
             .spawn_agent(AgentId((i + 1) as u64), PhaseSlot((i % 4) as u32))
             .unwrap();
     }
-    let mut big_base = big_kernel.alloc_snapshot().unwrap();
-    let mut big_target = big_kernel.alloc_snapshot().unwrap();
-    let mut big_dst = big_kernel.alloc_snapshot().unwrap();
+    let mut big_base = big_kernel.alloc_snapshot();
+    let mut big_target = big_kernel.alloc_snapshot();
+    let mut big_dst = big_kernel.alloc_snapshot();
     let mut big_batches: [BatchOutput<'static>; 4] =
         core::array::from_fn(|_| BatchOutput::new_owned(1024, 1024, true));
     let mut big_env = vec![0u8; 512 * 1024];
 
     let big_gcfg = GridConfig {
+        layer_params: Default::default(),
         chunk_size: 4,
         chunks_x: 8,
         chunks_y: 8, // 64 tiles!
@@ -419,7 +430,7 @@ fn steady_state_ticks_snapshots_and_error_paths_allocate_nothing() {
         tile_pool_pages: 256,
     };
     let mut big_grid = ChunkedGridField::new_owned(big_gcfg).unwrap();
-    let mut big_g_base = big_grid.alloc_snapshot().unwrap();
+    let mut big_g_base = big_grid.alloc_snapshot();
 
     let mut big_eqs = EqsPool::new_owned(64, 4).unwrap();
     let mut big_eqs_snap = big_eqs.alloc_snapshot();
@@ -463,7 +474,7 @@ fn steady_state_ticks_snapshots_and_error_paths_allocate_nothing() {
         tile_pool_pages: 48,
     };
     let mut flow = FlowField::new_owned(flow_cfg).unwrap();
-    let mut flow_snap = flow.alloc_snapshot().unwrap();
+    let mut flow_snap = flow.alloc_snapshot();
     let mut flow_wire_buf = vec![0u8; 64 * 1024];
     let flow_query_cells = [
         flow.local_to_cell(0, 0, 0).unwrap(),
@@ -583,7 +594,7 @@ fn steady_state_ticks_snapshots_and_error_paths_allocate_nothing() {
         let arch = CrowdArchetypeId((i % 2) as u16);
         crowd.spawn_unit(CrowdUnitId(i + 1), group, arch).unwrap();
     }
-    let mut crowd_snap = crowd.alloc_snapshot().unwrap();
+    let mut crowd_snap = crowd.alloc_snapshot();
     let mut crowd_batches = [crowd.alloc_batch_output(1), crowd.alloc_batch_output(1)];
     let mut crowd_wire_buf = vec![0u8; 64 * 1024];
     struct ZeroAllocCrowdView {
@@ -608,6 +619,21 @@ fn steady_state_ticks_snapshots_and_error_paths_allocate_nothing() {
     let despawn_agent_ids = [AgentId(401), AgentId(410), AgentId(420), AgentId(430)];
     let despawn_crowd_ids = [CrowdUnitId(10), CrowdUnitId(200), CrowdUnitId(450)];
 
+    let mut handshake = Kernel::new_owned(&built.brain, config).unwrap();
+    handshake.spawn_agent(AgentId(1), PhaseSlot(0)).unwrap();
+    let mut handshake_batch = handshake.alloc_batch_output(false);
+    let mut owned_callbacks = CallbackEpochTable::new_owned(8);
+    let mut owned_effects =
+        EffectDeliveryReconciler::new_owned(8, 8, EdgeOverflowPolicy::SuppressNew);
+    let mut registrations = [None; 8];
+    let mut ledger = [LedgerEntry::default(); 8];
+    let mut pending = [DeferredEntry::default(); 8];
+    let mut rows = [CandidateBreakdown::default(); 8];
+    let mut axes = [ConsiderationBreakdown::default(); 8];
+    let mut counts = [CrowdActionCount::default(); 32];
+    let mut summaries = [CrowdGroupSummary::default(); 4];
+    let mut ranked = [krisix_spatial::eqs::EqsResult::default(); 4];
+
     // ===== MEASURED HOT REGION: ZERO HEAP ALLOCATIONS PERMITTED =====
     let before = CALLS.load(Ordering::SeqCst);
 
@@ -617,6 +643,28 @@ fn steady_state_ticks_snapshots_and_error_paths_allocate_nothing() {
     black_box(view.section(SectionKind::CORE));
     black_box(NormalizedScore::try_new(black_box(0.5)).unwrap());
     assert!(NormalizedScore::try_new(black_box(f32::NAN)).is_err());
+
+    let mut borrowed_callbacks = CallbackEpochTable::from_buffers(&mut registrations);
+    let mut borrowed_effects = EffectDeliveryReconciler::from_buffers(
+        &mut ledger,
+        &mut pending,
+        EdgeOverflowPolicy::EvictOldest,
+    );
+    let summary = kernel
+        .explain_agent_scoring_into(
+            AgentId(1),
+            &world,
+            Tick(0),
+            ExplainBuffers {
+                candidates: &mut rows,
+                considerations: &mut axes,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        (summary.candidate_count, summary.consideration_count),
+        (5, 5)
+    );
 
     // 2. Steady-state multi-tick execution with tracing, stage digests, leases, and deadlines.
     for t in 0..10 {
@@ -637,24 +685,65 @@ fn steady_state_ticks_snapshots_and_error_paths_allocate_nothing() {
         let slot = &mut ring[(t % 2) as usize];
         if t >= 2 {
             assert_eq!(slot.min_next_tick(), Tick(t - 1));
-            kernel.recycle(slot);
+            slot.mark_recycled();
         }
-        kernel.capture(slot).unwrap();
-        assert_eq!(slot.canonical_digest(), kernel.canonical_digest());
+        kernel.capture_with_digest(slot).unwrap();
+        assert_eq!(slot.canonical_digest(), Some(kernel.canonical_digest()));
         assert_eq!(slot.intent_digest(), Some(kernel.intent_digest()));
+        if t == 0 {
+            let key = kernel
+                .active_execution(AgentId(1), ChannelId(1))
+                .unwrap()
+                .feedback_key(AgentId(1), ChannelId(1));
+            for callbacks in [&mut owned_callbacks, &mut borrowed_callbacks] {
+                let task = callbacks.register(Tick(0), key).unwrap();
+                callbacks
+                    .on_restore(Tick(1), |k| kernel.validate_feedback(k).is_ok())
+                    .unwrap();
+                assert_eq!(
+                    callbacks.validate_callback(task.registration, &kernel),
+                    Some(key)
+                );
+                assert!(callbacks.close(task.registration));
+            }
+            for effects in [&mut owned_effects, &mut borrowed_effects] {
+                let edges = effects
+                    .ingest_tick(Tick(0), kernel.committed_events(), |_, _| {})
+                    .fired_edges;
+                assert!(edges > 0);
+                let deferred = [krisix::intent::IntentEvent::Enter(
+                    kernel.committed_slots()[0],
+                    krisix::intent::EffectDelivery::DeferredUntilSettlement,
+                )];
+                assert_eq!(
+                    effects
+                        .ingest_tick(Tick(0), &deferred, |_, _| panic!())
+                        .queued_deferred,
+                    1
+                );
+                effects.on_rollback(Tick(1));
+                assert_eq!(
+                    effects
+                        .ingest_tick(Tick(0), kernel.committed_events(), |_, _| panic!())
+                        .deduplicated_edges,
+                    edges
+                );
+                assert_eq!(effects.advance_settlement(Tick(0), |_, _| {}).unwrap(), 1);
+            }
+        }
         if t == 3 {
-            kernel.capture(&mut snap).unwrap();
+            kernel.capture_with_digest(&mut snap).unwrap();
         }
     }
 
     kernel.restore(&ring[0]).unwrap();
-    assert_eq!(kernel.canonical_digest(), ring[0].canonical_digest());
+    assert_eq!(Some(kernel.canonical_digest()), ring[0].canonical_digest());
     assert_eq!(ring[0].intent_digest(), Some(kernel.intent_digest()));
     // 3. Snapshot capture, restore, and recycle allocate nothing.
-    kernel.recycle(&mut bad_snap);
+    bad_snap.mark_recycled();
     assert_eq!(kernel.restore(&bad_snap), Err(KrisixError::RestoreFailed));
     kernel.restore(&snap).unwrap();
-    kernel.recycle(&mut bad_snap);
+    bad_snap.mark_recycled();
 
     // 4. Error paths (MandatoryOverload, UnhandledCompletion Fault, StaleFeedback) allocate nothing.
     let live = kernel.active_execution(AgentId(1), ChannelId(1)).unwrap();
@@ -663,7 +752,7 @@ fn steady_state_ticks_snapshots_and_error_paths_allocate_nothing() {
         status: TaskStatus::Success,
     };
     kernel.push_feedback(fb).unwrap();
-    let plan_err = kernel.plan_tick(&world, Tick(4), 8, &mut trace, None);
+    let plan_err = kernel.plan_tick(&world, Tick(4), 8, false);
     assert_eq!(plan_err, Err(KrisixError::UnhandledCompletion));
 
     // Overflow mandatory feedback queue cleanly.
@@ -703,7 +792,7 @@ fn steady_state_ticks_snapshots_and_error_paths_allocate_nothing() {
     );
     assert_eq!(tight_grid.canonical_digest(), pinned_digest);
     assert!(!tight_grid.is_slice_in_progress());
-    tight_grid.recycle(&mut pinned);
+    tight_grid.recycle(&mut pinned).unwrap();
     tight_grid.step_slice(Tick(0), 64, SimdMode::Auto).unwrap();
     grid.splat_stamp(
         0,
@@ -718,6 +807,30 @@ fn steady_state_ticks_snapshots_and_error_paths_allocate_nothing() {
         UtilityValue::try_new(5.0).unwrap(),
     )
     .unwrap();
+    let region = krisix_spatial::grid::GridRegion::Rect {
+        min: grid.local_to_cell(0, 0, 0).unwrap(),
+        max: grid.local_to_cell(0, 3, 3).unwrap(),
+    };
+    let mut visited = 0;
+    grid.visit_region(region, true, |_| visited += 1).unwrap();
+    assert_eq!(visited, 16);
+    let score = |c: CellKey| f32::from(c.local_x) + 4.0 * f32::from(c.local_y);
+    assert_eq!(
+        grid.top_k_into(
+            region,
+            true,
+            |c| UtilityValue::try_new(score(c)).ok(),
+            &mut ranked
+        )
+        .unwrap(),
+        4
+    );
+    let (best, value) = grid
+        .arg_max_in_region(region, true, |c| Some(score(c)))
+        .unwrap()
+        .unwrap();
+    assert_eq!(value, 15.0);
+    assert_eq!(ranked[0].target, TargetKey::Cell(best));
     grid.capture(&mut g_snap).unwrap();
     let _ = grid.step_slice(Tick(0), 64, SimdMode::Auto).unwrap();
     let g_prep = grid.prepare_commit(Tick(1)).unwrap();
@@ -725,7 +838,7 @@ fn steady_state_ticks_snapshots_and_error_paths_allocate_nothing() {
     black_box(grid.canonical_digest());
     let g_rprep = grid.prepare_restore(&g_snap).unwrap();
     grid.publish_restore(g_rprep);
-    grid.recycle(&mut g_snap);
+    grid.recycle(&mut g_snap).unwrap();
 
     graph
         .set_node_value(0, 0, UtilityValue::try_new(4.0).unwrap())
@@ -738,6 +851,8 @@ fn steady_state_ticks_snapshots_and_error_paths_allocate_nothing() {
     graph.publish_restore(gr_rprep);
 
     let request = EqsRequest {
+        query_tag: 0,
+        generator: Default::default(),
         agent: AgentId(1),
         top_k: 2,
         restart_policy: EqsRestartPolicy::RestartOnChange { max_restarts: 1 },
@@ -779,6 +894,8 @@ fn steady_state_ticks_snapshots_and_error_paths_allocate_nothing() {
     let qid = eqs
         .submit(
             EqsRequest {
+                query_tag: 0,
+                generator: Default::default(),
                 agent: AgentId(1),
                 top_k: 2,
                 restart_policy: EqsRestartPolicy::FailOnChange,
@@ -806,6 +923,7 @@ fn steady_state_ticks_snapshots_and_error_paths_allocate_nothing() {
             graph.source_stamp(),
             AgentId(1),
             &built.brain.actions()[0],
+            krisix::brain::QuotaKeying::ByTargetSlot,
             |_| false,
             |_| true,
         )
@@ -819,7 +937,12 @@ fn steady_state_ticks_snapshots_and_error_paths_allocate_nothing() {
         .set_fact(FactKey(0), FactValue::Integer(1))
         .unwrap();
     impossible
-        .begin_plan(TaskId(0), Tick(0), TickDelta(5), false)
+        .begin_plan(
+            TaskId(0),
+            Tick(0),
+            TickDelta(5),
+            krisix_htn::planner::ReplanMode::Replace,
+        )
         .unwrap();
     assert_eq!(
         impossible.step_plan(Tick(0), 32).0,
@@ -827,8 +950,13 @@ fn steady_state_ticks_snapshots_and_error_paths_allocate_nothing() {
     );
     assert!(!impossible.has_staged_plan());
     assert_eq!(impossible.fact(FactKey(0)), Some(FactValue::Integer(1)));
-    htn.begin_plan(TaskId(0), Tick(0), TickDelta(5), false)
-        .unwrap();
+    htn.begin_plan(
+        TaskId(0),
+        Tick(0),
+        TickDelta(5),
+        krisix_htn::planner::ReplanMode::Replace,
+    )
+    .unwrap();
     assert_eq!(htn.step_plan(Tick(0), 16).0, krisix_htn::PlanOutcome::Ready);
     htn.capture(&mut htn_snap).unwrap();
     let hp = htn
@@ -837,33 +965,53 @@ fn steady_state_ticks_snapshots_and_error_paths_allocate_nothing() {
     htn.publish_commit(hp);
     assert_eq!(htn.active_plan().len(), 1);
     assert_eq!(htn.current_step().unwrap().action, act_cover.0);
-    let _ = black_box(
-        htn.propose_current_step(
+    let step = htn.current_step();
+    let proposal = htn
+        .propose_current_step(
             &built.brain.actions()[0],
-            UtilityValue::try_new(0.8).unwrap(),
+            UtilityValue::try_new(2.0).unwrap(),
             false,
         )
-        .unwrap(),
-    );
-    let htn_key = FeedbackKey {
-        agent: AgentId(1),
-        activation: ActivationId(1),
-        channel: ChannelId(0),
-        execution: ExecutionId(1),
-    };
-    let hp_acc = htn
-        .prepare_commit(Tick(2), StepCommitOutcome::AcceptedInFlight(htn_key))
+        .unwrap()
         .unwrap();
+    handshake.push_external_proposal(proposal).unwrap();
+    let plan = handshake.plan_tick(&world, Tick(2), 1, false).unwrap();
+    handshake
+        .run_batch(
+            &plan,
+            0..plan.work_count,
+            &world,
+            SimdMode::Auto,
+            ScoringMode::Pruned,
+            &mut handshake_batch,
+        )
+        .unwrap();
+    let core = handshake
+        .prepare_commit(&plan, core::slice::from_ref(&handshake_batch))
+        .unwrap();
+    let outcome = krisix_htn::resolve_step_commit_outcome(&handshake, &core, &htn, step).unwrap();
+    let StepCommitOutcome::AcceptedInFlight(htn_key) = outcome else {
+        panic!("HTN proposal lost")
+    };
+    let hp_acc = htn.prepare_commit(Tick(2), outcome).unwrap();
+    handshake.publish_commit(core, &mut trace, None);
     htn.publish_commit(hp_acc);
     let hp2 = htn
         .prepare_commit(Tick(3), StepCommitOutcome::StepCompleted(htn_key))
         .unwrap();
     htn.publish_commit(hp2);
+    let changes = htn
+        .set_facts(&[krisix_htn::planner::FactUpdate {
+            key: FactKey(0),
+            value: FactValue::Integer(42),
+        }])
+        .unwrap();
+    assert_eq!(changes.changed, 1);
     black_box(htn.canonical_digest());
     let h_rprep = htn.prepare_restore(&htn_snap).unwrap();
     htn.publish_restore(h_rprep);
 
-    // 7. M4 portable Wire v1 config + checkpoint encode/decode + full prepare/publish across ALL 5 subsystems allocate nothing!
+    // 7. M4 portable Wire v2 config + checkpoint encode/decode + full prepare/publish across ALL 5 subsystems allocate nothing!
     let gcfg_val = grid.config();
     let cfg_n = encode_grid_config(&gcfg_val, &mut cp_scratch).unwrap();
     assert_eq!(cfg_n, grid_config_payload_len(&gcfg_val).unwrap());
@@ -904,7 +1052,7 @@ fn steady_state_ticks_snapshots_and_error_paths_allocate_nothing() {
     //    HTN_PLANNER_SET + SectionWriter::push_with + 4-worker plan/run_batch/prepare/verdict/publish!
     for t in 0..3u64 {
         let plan = big_kernel
-            .plan_tick(&big_world, Tick(t), BIG_AGENTS as u32, &mut trace, None)
+            .plan_tick(&big_world, Tick(t), BIG_AGENTS as u32, false)
             .unwrap();
         for (w, out) in big_batches.iter_mut().enumerate() {
             out.clear(true);
@@ -925,12 +1073,12 @@ fn steady_state_ticks_snapshots_and_error_paths_allocate_nothing() {
                 .prepared_verdict(&prep, AgentId(1), ChannelId(0))
                 .unwrap(),
         );
-        let report = big_kernel.publish_commit(prep, &big_batches, &mut trace, None);
+        let report = big_kernel.publish_commit(prep, &mut trace, None);
         black_box(report.quotas_granted);
         if t == 1 {
-            big_kernel.capture(&mut big_base).unwrap();
+            big_kernel.capture_with_digest(&mut big_base).unwrap();
         } else if t == 2 {
-            big_kernel.capture(&mut big_target).unwrap();
+            big_kernel.capture_with_digest(&mut big_target).unwrap();
         }
     }
     assert!(big_kernel.live_leases() >= 64);
@@ -989,14 +1137,17 @@ fn steady_state_ticks_snapshots_and_error_paths_allocate_nothing() {
     apply_core_delta_into(&big_base, core_dl, &mut big_dst).unwrap();
     let pk_big = big_kernel.prepare_restore(&big_dst).unwrap();
     big_kernel.publish_restore(pk_big);
-    assert_eq!(big_kernel.canonical_digest(), big_target.canonical_digest());
+    assert_eq!(
+        Some(big_kernel.canonical_digest()),
+        big_target.canonical_digest()
+    );
 
     let pg_base = big_grid.prepare_restore(&big_g_base).unwrap();
     big_grid.publish_restore(pg_base);
     let pg_dl = prepare_grid_delta_restore(&big_grid, grid_dl).unwrap();
     publish_grid_delta_restore(&mut big_grid, pg_dl);
     assert_eq!(big_grid.canonical_digest(), big_grid_target_digest);
-    big_grid.recycle(&mut big_g_base);
+    big_grid.recycle(&mut big_g_base).unwrap();
 
     // Large-N 64-query EQS pool (submit + step + stamp visibility + snapshot/restore + release).
     let big_src = StaticEqsSource(big_grid.source_stamp(), &big_eqs_targets);
@@ -1005,6 +1156,8 @@ fn steady_state_ticks_snapshots_and_error_paths_allocate_nothing() {
         *slot = big_eqs
             .submit(
                 EqsRequest {
+                    query_tag: 0,
+                    generator: Default::default(),
                     agent: AgentId((i + 1) as u64),
                     top_k: 4,
                     restart_policy: EqsRestartPolicy::FailOnChange,
@@ -1022,7 +1175,7 @@ fn steady_state_ticks_snapshots_and_error_paths_allocate_nothing() {
             &big_src,
             |a, t| match t {
                 TargetKey::Slot(SlotId(s)) => {
-                    UtilityValue::try_new((((a.0 as u32 + s) % 10) + 1) as f32 * 0.1).ok()
+                    UtilityValue::try_new((((a.agent.0 as u32 + s) % 10) + 1) as f32 * 0.1).ok()
                 }
                 _ => None,
             },
@@ -1046,8 +1199,13 @@ fn steady_state_ticks_snapshots_and_error_paths_allocate_nothing() {
 
     // Large-N 32-planner HTN_PLANNER_SET via SectionWriter::push_with + zero-alloc decode/restore.
     for (i, p) in big_planners.iter_mut().enumerate() {
-        p.begin_plan(TaskId(0), Tick(0), TickDelta(8), false)
-            .unwrap();
+        p.begin_plan(
+            TaskId(0),
+            Tick(0),
+            TickDelta(8),
+            krisix_htn::planner::ReplanMode::Replace,
+        )
+        .unwrap();
         let _ = p.step_plan(Tick(0), 16);
         let tok = p.prepare_commit(Tick(1), StepCommitOutcome::None).unwrap();
         p.publish_commit(tok);
@@ -1093,7 +1251,7 @@ fn steady_state_ticks_snapshots_and_error_paths_allocate_nothing() {
     big_grid.splat_stamps_batch(0, &grid_batch_stamps).unwrap();
     assert_eq!(big_kernel.despawn_agents(&despawn_agent_ids), Ok(4));
 
-    // FlowField sliced solve, F+1 publish, Tile-CoW snapshot/restore, and Wire v1 zero-alloc.
+    // FlowField sliced solve, F+1 publish, Tile-CoW snapshot/restore, and Wire v2 zero-alloc.
     let f_goal = flow.local_to_cell(1, 7, 7).unwrap();
     let f_wall = flow.local_to_cell(0, 3, 3).unwrap();
     flow.set_traversal_cost(f_wall, 0).unwrap();
@@ -1123,9 +1281,9 @@ fn steady_state_ticks_snapshots_and_error_paths_allocate_nothing() {
     let fwr = prepare_flow_wire_restore(&flow, &flow_wire_buf[..flow_written]).unwrap();
     publish_flow_wire_restore(&mut flow, fwr);
     assert_eq!(flow.canonical_digest(), flow_expected);
-    flow.try_recycle(&mut flow_snap).unwrap();
+    flow.recycle(&mut flow_snap).unwrap();
 
-    // CrowdWorld 2-worker SIMD tick, group order, zero-CoW casualties, snapshot & Wire v1 zero-alloc.
+    // CrowdWorld 2-worker SIMD tick, group order, zero-CoW casualties, snapshot & Wire v2 zero-alloc.
     crowd
         .set_group_order(
             AgentId(1),
@@ -1147,6 +1305,14 @@ fn steady_state_ticks_snapshots_and_error_paths_allocate_nothing() {
         let cp = crowd.prepare_commit(&cplan, &crowd_batches).unwrap();
         let _ = crowd.publish_commit(cp, &crowd_batches);
     }
+    let n = crowd.action_counts_into(&mut counts).unwrap();
+    assert_eq!(counts[..n].iter().map(|row| row.count).sum::<u32>(), 512);
+    assert_eq!(crowd.group_summaries_into(&mut summaries).unwrap(), 4);
+    assert!(
+        summaries
+            .iter()
+            .all(|g| g.live_count == 128 && g.awake_count == 128)
+    );
     crowd.capture(&mut crowd_snap).unwrap();
     let free_before_casualties = crowd.free_pages();
     assert_eq!(crowd.despawn_units(&despawn_crowd_ids), Ok(3));
@@ -1162,7 +1328,7 @@ fn steady_state_ticks_snapshots_and_error_paths_allocate_nothing() {
     let cwr = prepare_crowd_wire_restore(&crowd, &crowd_wire_buf[..crowd_written]).unwrap();
     publish_crowd_wire_restore(&mut crowd, cwr);
     assert_eq!(crowd.canonical_digest(), crowd_after_casualties);
-    crowd.try_recycle(&mut crowd_snap).unwrap();
+    crowd.recycle(&mut crowd_snap).unwrap();
 
     let after = CALLS.load(Ordering::SeqCst);
     assert_eq!(

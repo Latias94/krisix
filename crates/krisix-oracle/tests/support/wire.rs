@@ -74,7 +74,7 @@ impl WorldView for StaticWorld {
 
 pub fn rich_core_builder() -> (BrainBuilder, ScopeHandle, ScopeHandle) {
     let mut b = BrainBuilder::new(2, 1);
-    let cover_pool = b.add_quota_pool("cover", 1, true);
+    let cover_pool = b.add_quota_pool("cover", 1, krisix::brain::QuotaKeying::ByTargetSlot);
     let tr = b.add_transient_slot("staged_flag", SlotValue::Bool(false));
     let _pe = b.add_persistent_slot("kills", SlotValue::Int(0));
     let lut = b
@@ -154,8 +154,7 @@ pub fn rich_core_builder() -> (BrainBuilder, ScopeHandle, ScopeHandle) {
             threshold: NormalizedScore::try_new(0.5).unwrap(),
         },
         &[krisix::brain::SlotWrite {
-            persistent: false,
-            slot_index: tr.0,
+            key: krisix::brain::SlotKey::Transient(tr.0),
             op: krisix::brain::SlotWriteOp::Set(SlotValue::Bool(true)),
         }],
     );

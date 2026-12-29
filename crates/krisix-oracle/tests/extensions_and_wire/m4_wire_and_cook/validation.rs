@@ -27,8 +27,8 @@ fn hostile_and_malformed_wire_payloads_never_panic_and_fail_closed() {
     // Capture valid checkpoints for every subsystem.
     let mut k = Kernel::new_owned(&built.brain, KernelConfig::uniform(4, 8)).unwrap();
     k.spawn_agent(AgentId(1), PhaseSlot(0)).unwrap();
-    let mut k_snap = k.alloc_snapshot().unwrap();
-    k.capture(&mut k_snap).unwrap();
+    let mut k_snap = k.alloc_snapshot();
+    k.capture_with_digest(&mut k_snap).unwrap();
     let mut k_cp_payload = vec![0u8; snapshot_payload_len(&k_snap).unwrap()];
     encode_snapshot_payload(&k_snap, &mut k_cp_payload).unwrap();
     let mut k_env_buf = vec![0u8; 16 + 24 + k_cp_payload.len()];
@@ -37,6 +37,7 @@ fn hostile_and_malformed_wire_payloads_never_panic_and_fail_closed() {
         .to_vec();
 
     let gcfg = GridConfig {
+        layer_params: Default::default(),
         chunk_size: 2,
         chunks_x: 1,
         chunks_y: 1,
@@ -56,6 +57,7 @@ fn hostile_and_malformed_wire_payloads_never_panic_and_fail_closed() {
     encode_grid_checkpoint(&grid, &mut grid_cp).unwrap();
 
     let grcfg = GraphConfig {
+        layer_params: Default::default(),
         layers: 1,
         update_policy: UpdatePolicy::EveryTick,
         diffusion: 0.5,
@@ -91,7 +93,7 @@ fn hostile_and_malformed_wire_payloads_never_panic_and_fail_closed() {
         decode_brain_envelope_owned(&valid_core_cp_env, &WireLimits::default()).unwrap_err(),
         KrisixError::Wire(WireError::InvalidMagic)
     );
-    let mut k_dst_snap = k.alloc_snapshot().unwrap();
+    let mut k_dst_snap = k.alloc_snapshot();
     assert_eq!(
         decode_core_checkpoint_into(&cooked_brain.0, &WireLimits::default(), &mut k_dst_snap)
             .unwrap_err(),
@@ -138,7 +140,7 @@ fn hostile_and_malformed_wire_payloads_never_panic_and_fail_closed() {
         assert!(decode_htn_checkpoint_into(&htn_cp[..cut], &mut h_snap).is_err());
     }
 
-    // 3b. Exhaustive byte-by-byte 1-bit flip across EVERY byte of ALL 7 BLAKE3-verified Wire v1
+    // 3b. Exhaustive byte-by-byte 1-bit flip across EVERY byte of ALL 7 BLAKE3-verified Wire v2
     //     payloads so no non-canonical or unverified byte can exist in any codec!
     for idx in 0..valid_brain_payload.len() {
         let mut bad = valid_brain_payload.to_vec();
@@ -271,13 +273,13 @@ fn hostile_and_malformed_wire_payloads_never_panic_and_fail_closed() {
         ..gcfg
     };
     let mut tight_grid = ChunkedGridField::new_owned(tight_cfg).unwrap();
-    let mut tight_pin = tight_grid.alloc_snapshot().unwrap();
+    let mut tight_pin = tight_grid.alloc_snapshot();
     tight_grid.capture(&mut tight_pin).unwrap();
     assert_eq!(
         prepare_grid_wire_restore(&tight_grid, &grid_cp).unwrap_err(),
         krisix_spatial::SpatialError::CapacityExceeded
     );
-    tight_grid.recycle(&mut tight_pin);
+    tight_grid.recycle(&mut tight_pin).unwrap();
     // Once unpinned, the exact same restore succeeds cleanly!
     let prep_ok = prepare_grid_wire_restore(&tight_grid, &grid_cp).unwrap();
     publish_grid_wire_restore(&mut tight_grid, prep_ok);
@@ -285,8 +287,18 @@ fn hostile_and_malformed_wire_payloads_never_panic_and_fail_closed() {
 }
 
 #[test]
-fn frozen_v1_wire_determinism_is_byte_exact_across_repeated_cooks() {
+fn frozen_v2_wire_determinism_is_byte_exact_across_repeated_cooks() {
     let _guard = DeterministicFpGuard::enter();
+    assert_eq!(
+        [
+            CORE_SCHEMA_VERSION,
+            SPATIAL_SCHEMA_VERSION,
+            HTN_SCHEMA_VERSION,
+            krisix_crowd::CROWD_SCHEMA_VERSION,
+            krisix_cook::SYMBOLS_SCHEMA_VERSION
+        ],
+        [2; 5]
+    );
     let b1 = build_rich_core_brain();
     let b2 = build_rich_core_brain();
     let h1 = build_rich_htn_domain();
@@ -301,7 +313,7 @@ fn frozen_v1_wire_determinism_is_byte_exact_across_repeated_cooks() {
         BundleExtras::new().with_htn_domain(&h2).with_symbols(true),
     )
     .unwrap();
-    assert_eq!(c1.0, c2.0, "cooked KRISIXBN v1 bytes must be deterministic");
+    assert_eq!(c1.0, c2.0, "cooked KRISIXBN v2 bytes must be deterministic");
     // Verify header fields follow the frozen v1 specification byte-for-byte.
     assert_eq!(&c1.0[0..8], &KRISIXBN_MAGIC);
     assert_eq!(u16::from_le_bytes([c1.0[8], c1.0[9]]), 1);
@@ -318,33 +330,32 @@ fn frozen_v1_wire_determinism_is_byte_exact_across_repeated_cooks() {
         None
     );
 
-    // Checked-in historical Wire v1 golden fixtures (ADR-0008, ADR-0010 Release Blocker #4).
-    // Decoding directly from raw frozen bytes MUST stay bit-exact across future releases!
-    const FROZEN_V1_KRISIXBN: [u8; 190] = [
-        0x4b, 0x52, 0x49, 0x53, 0x49, 0x58, 0x42, 0x4e, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00,
-        0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x28, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x96, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xd8, 0xca, 0x9c, 0x87, 0x34,
-        0x7a, 0x55, 0x7b, 0x77, 0x79, 0x46, 0x9f, 0x49, 0xd5, 0x76, 0xc9, 0x0e, 0x32, 0x77, 0x9a,
-        0xa9, 0x31, 0xd2, 0x59, 0xae, 0x5a, 0x7f, 0x97, 0x87, 0x1e, 0xf5, 0x8d, 0x01, 0x00, 0x00,
-        0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x3f, 0x00, 0x00, 0x80, 0x3f,
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    ];
-    let hist_brain =
-        decode_brain_envelope_owned(&FROZEN_V1_KRISIXBN, &WireLimits::default()).unwrap();
-    // 2. Freshly cooking/encoding the identical semantic model MUST match frozen v1 byte-for-byte!
+    // Historical v1 bytes must fail at the required section boundary.
+    for legacy in [
+        include_bytes!("bundle-full-v1.krisixbn").as_slice(),
+        include_bytes!("checkpoint-full-v1.krisixcp"),
+        include_bytes!("delta-core-grid-v1.krisixdl"),
+        include_bytes!("active-v1.krisixcp"),
+    ] {
+        assert_eq!(
+            EnvelopeView::parse_with_support(legacy, &WireLimits::default(), |_, _| true)
+                .unwrap_err(),
+            WireError::UnknownRequired(SectionKind::CORE)
+        );
+        assert_eq!(
+            krisix_oracle::reference::wire(legacy).unwrap_err(),
+            krisix_oracle::reference::RefWireError::UnknownRequired(1)
+        );
+    }
+    let frozen = include_bytes!("minimal-v2.krisixbn");
     let mut min_b = BrainBuilder::new(1, 1);
     let s0 = min_b.add_scope("root", None, UnhandledCompletionPolicy::Stay);
     let a0 = min_b.add_action("idle", ActionDraft::new(ChannelId(0)));
     min_b.scope_action(s0, a0);
     let min_built = min_b.build().unwrap();
     let min_cooked = cook_brain(&min_built, false).unwrap();
-    assert_eq!(min_cooked.0.as_slice(), &FROZEN_V1_KRISIXBN);
+    assert_eq!(min_cooked.0.as_slice(), frozen);
+    let hist_brain = decode_brain_envelope_owned(frozen, &WireLimits::default()).unwrap();
     assert_eq!(hist_brain.hash(), min_built.brain.hash());
 }
 
@@ -380,16 +391,16 @@ fn frozen_checkpoint_with_active_leases_transient_writes_and_logical_limits() {
     };
     run(&mut live, 0);
     run(&mut live, 1);
-    let mut snap = live.alloc_snapshot().unwrap();
-    live.capture(&mut snap).unwrap();
+    let mut snap = live.alloc_snapshot();
+    live.capture_with_digest(&mut snap).unwrap();
     let len = snapshot_payload_len(&snap).unwrap();
     let mut buf = vec![0; 40 + len];
     let bytes = encode_core_checkpoint(&snap, &mut buf).unwrap();
-    let frozen = include_bytes!("active-v1.krisixcp");
+    let frozen = include_bytes!("active-v2.krisixcp");
     assert_eq!(bytes, frozen);
 
     let mut restored = Kernel::new_owned(&built.brain, cfg).unwrap();
-    let mut decoded = restored.alloc_snapshot().unwrap();
+    let mut decoded = restored.alloc_snapshot();
     decode_core_checkpoint_into(frozen, &WireLimits::default(), &mut decoded).unwrap();
     let mut more_leases = cfg;
     more_leases.max_leases += 1;

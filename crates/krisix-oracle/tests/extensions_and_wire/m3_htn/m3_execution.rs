@@ -8,7 +8,7 @@ fn zero_speculative_poisoning_forced_rejection_at_every_step_and_exec_invalidati
     // Build a 3-step sequential plan where EVERY step has a PlanAndExecute counter increment
     // AND an ExecutingCondition (`abort_flag == false`), all competing for an exclusive Core slot!
     let mut bb = BrainBuilder::new(1, 1);
-    let slot_pool = bb.add_quota_pool("exclusive_op", 1, true);
+    let slot_pool = bb.add_quota_pool("exclusive_op", 1, krisix::brain::QuotaKeying::ByTargetSlot);
     let root_s = bb.add_scope("root", None, UnhandledCompletionPolicy::Stay);
     let a0 = bb.add_action(
         "step0",
@@ -99,6 +99,8 @@ fn zero_speculative_poisoning_forced_rejection_at_every_step_and_exec_invalidati
         effect_type: EffectType::PlanAndExecute,
     }];
     let methods = [MethodDef {
+        exec_cond_start: 0,
+        exec_cond_len: 0,
         method_index: 0,
         precond_start: 0,
         precond_len: 0,
@@ -144,7 +146,7 @@ fn zero_speculative_poisoning_forced_rejection_at_every_step_and_exec_invalidati
 
     let mut planner = HtnPlanner::new_owned(&domain, default_limits(4), AgentId(2)).unwrap();
     planner
-        .begin_plan(TaskId(0), Tick(0), TickDelta(20), false)
+        .begin_plan(TaskId(0), Tick(0), TickDelta(20), ReplanMode::Replace)
         .unwrap();
     let (out, mut tick) = finish_and_publish(&mut planner, Tick(0), 20);
     assert_eq!(out, PlanOutcome::Ready);
@@ -175,9 +177,7 @@ fn zero_speculative_poisoning_forced_rejection_at_every_step_and_exec_invalidati
         kernel.push_external_proposal(prop_block).unwrap();
         kernel.push_external_proposal(prop_htn).unwrap();
 
-        let plan = kernel
-            .plan_tick(&EmptyWorld, tick, 0, &mut trace, None)
-            .unwrap();
+        let plan = kernel.plan_tick(&EmptyWorld, tick, 0, false).unwrap();
         batches[0].clear(false);
         kernel
             .run_batch(
@@ -190,7 +190,7 @@ fn zero_speculative_poisoning_forced_rejection_at_every_step_and_exec_invalidati
             )
             .unwrap();
         let pk = kernel.prepare_commit(&plan, &batches).unwrap();
-        let _ = kernel.publish_commit(pk, &batches, &mut trace, None);
+        let _ = kernel.publish_commit(pk, &mut trace, None);
 
         // Core rejected Agent 2!
         assert!(kernel.active_execution(AgentId(2), ChannelId(0)).is_none());
@@ -214,7 +214,7 @@ fn zero_speculative_poisoning_forced_rejection_at_every_step_and_exec_invalidati
             rebuilt.set_fact(FactKey(k as u16), v).unwrap();
         }
         rebuilt
-            .begin_plan(TaskId(0), tick, TickDelta(20), false)
+            .begin_plan(TaskId(0), tick, TickDelta(20), ReplanMode::Replace)
             .unwrap();
         let _ = finish_and_publish(&mut rebuilt, tick, 20);
         assert_eq!(rebuilt.active_plan()[expected_step], step);
@@ -222,9 +222,7 @@ fn zero_speculative_poisoning_forced_rejection_at_every_step_and_exec_invalidati
         // Next tick (blocker's 1-tick lease expired): HTN step now wins and completes!
         tick = Tick(tick.0 + 1);
         kernel.push_external_proposal(prop_htn).unwrap();
-        let plan2 = kernel
-            .plan_tick(&EmptyWorld, tick, 0, &mut trace, None)
-            .unwrap();
+        let plan2 = kernel.plan_tick(&EmptyWorld, tick, 0, false).unwrap();
         batches[0].clear(false);
         kernel
             .run_batch(
@@ -246,7 +244,7 @@ fn zero_speculative_poisoning_forced_rejection_at_every_step_and_exec_invalidati
         let ph_in = planner
             .prepare_commit(tick, StepCommitOutcome::AcceptedInFlight(accepted_key))
             .unwrap();
-        let _ = kernel.publish_commit(pk2, &batches, &mut trace, None);
+        let _ = kernel.publish_commit(pk2, &mut trace, None);
         planner.publish_commit(ph_in);
         let live = kernel.active_execution(AgentId(2), ChannelId(0)).unwrap();
         assert_eq!(live.action, step.action);
@@ -271,7 +269,7 @@ fn zero_speculative_poisoning_forced_rejection_at_every_step_and_exec_invalidati
 
     // Now test ExecutingConditions invalidation + mandatory timeout at zero slice budget!
     planner
-        .begin_plan(TaskId(0), tick, TickDelta(3), false)
+        .begin_plan(TaskId(0), tick, TickDelta(3), ReplanMode::Replace)
         .unwrap();
     // Zero slice budget at deadline terminates cleanly (`Invalidated`, NOT resumable `BudgetExhausted`)
     // and emits mandatory wake!
@@ -284,7 +282,7 @@ fn zero_speculative_poisoning_forced_rejection_at_every_step_and_exec_invalidati
     // Replan, publish, then flip `ok_to_run = false` -> `ExecutingConditions` invalidates plan!
     let t_re = Tick(tick.0 + 4);
     planner
-        .begin_plan(TaskId(0), t_re, TickDelta(10), false)
+        .begin_plan(TaskId(0), t_re, TickDelta(10), ReplanMode::Replace)
         .unwrap();
     let (_, t_pub) = finish_and_publish(&mut planner, t_re, 20);
     planner
@@ -315,7 +313,7 @@ fn zero_speculative_poisoning_forced_rejection_at_every_step_and_exec_invalidati
 fn headless_arena_1_tactical_squad_cover_exclusivity_and_progress() {
     let _guard = DeterministicFpGuard::enter();
     let mut bb = BrainBuilder::new(1, 1);
-    let cover_pool = bb.add_quota_pool("cover", 1, true);
+    let cover_pool = bb.add_quota_pool("cover", 1, krisix::brain::QuotaKeying::ByTargetSlot);
     let root = bb.add_scope("root", None, UnhandledCompletionPolicy::Stay);
     let take_cover = bb.add_action(
         "take_cover",
@@ -341,6 +339,7 @@ fn headless_arena_1_tactical_squad_cover_exclusivity_and_progress() {
         kernel.spawn_agent(AgentId(i), PhaseSlot(0)).unwrap();
     }
     let gcfg = GridConfig {
+        layer_params: Default::default(),
         chunk_size: 4,
         chunks_x: 2,
         chunks_y: 2,
@@ -386,6 +385,8 @@ fn headless_arena_1_tactical_squad_cover_exclusivity_and_progress() {
         qids.push(
             eqs.submit(
                 EqsRequest {
+                    query_tag: 0,
+                    generator: Default::default(),
                     agent: AgentId(i),
                     top_k: 3,
                     restart_policy: EqsRestartPolicy::RestartOnChange { max_restarts: 4 },
@@ -415,7 +416,7 @@ fn headless_arena_1_tactical_squad_cover_exclusivity_and_progress() {
                 |ag, tk| {
                     let s = match tk {
                         TargetKey::Slot(SlotId(id)) => {
-                            0.4 + (((ag.0 + u64::from(id)) % 3) as f32) * 0.2
+                            0.4 + (((ag.agent.0 + u64::from(id)) % 3) as f32) * 0.2
                         }
                         _ => 0.0,
                     };
@@ -434,6 +435,7 @@ fn headless_arena_1_tactical_squad_cover_exclusivity_and_progress() {
                     grid.source_stamp(),
                     aid,
                     act_def,
+                    krisix::brain::QuotaKeying::ByTargetSlot,
                     |_| false,
                     |_| true,
                 )
@@ -483,7 +485,7 @@ fn headless_arena_2_priority_survival_interrupt_without_htn_effect_leak() {
     let mut planner = HtnPlanner::new_owned(&domain, default_limits(16), AgentId(1)).unwrap();
     // Start healthy patrol/engage plan (health = 0.8, ammo = 2 -> BurstFire MTR [1, 0]).
     planner
-        .begin_plan(TaskId(0), Tick(0), TickDelta(10), false)
+        .begin_plan(TaskId(0), Tick(0), TickDelta(10), ReplanMode::Replace)
         .unwrap();
     let (_, t1) = finish_and_publish(&mut planner, Tick(0), 50);
     assert_eq!(planner.active_mtr(), &[1, 0]);
@@ -497,7 +499,7 @@ fn headless_arena_2_priority_survival_interrupt_without_htn_effect_leak() {
         )
         .unwrap();
     planner
-        .begin_plan(TaskId(0), t1, TickDelta(10), true)
+        .begin_plan(TaskId(0), t1, TickDelta(10), ReplanMode::StrictlyBetter)
         .unwrap();
     let (out, _) = finish_and_publish(&mut planner, t1, 50);
     assert_eq!(out, PlanOutcome::Ready);
@@ -510,7 +512,7 @@ fn headless_arena_2_priority_survival_interrupt_without_htn_effect_leak() {
 fn headless_arena_3_shared_station_quota_fairness_zero_starvation() {
     let _guard = DeterministicFpGuard::enter();
     let mut bb = BrainBuilder::new(1, 1);
-    let station_pool = bb.add_quota_pool("ammo_station", 2, false); // 2 shared stations for 6 agents
+    let station_pool = bb.add_quota_pool("ammo_station", 2, krisix::brain::QuotaKeying::Global); // 2 shared stations for 6 agents
     let root = bb.add_scope("root", None, UnhandledCompletionPolicy::Stay);
     let resupply = bb.add_action(
         "resupply",
@@ -608,6 +610,8 @@ fn headless_arena_4_multi_phase_pause_plan_recon_branches_accurately() {
     }];
     let methods = [
         MethodDef {
+            exec_cond_start: 0,
+            exec_cond_len: 0,
             method_index: 0,
             precond_start: 0,
             precond_len: 0,
@@ -615,6 +619,8 @@ fn headless_arena_4_multi_phase_pause_plan_recon_branches_accurately() {
             subtask_len: 3,
         },
         MethodDef {
+            exec_cond_start: 0,
+            exec_cond_len: 0,
             method_index: 0,
             precond_start: 0,
             precond_len: 1,
@@ -622,6 +628,8 @@ fn headless_arena_4_multi_phase_pause_plan_recon_branches_accurately() {
             subtask_len: 1,
         },
         MethodDef {
+            exec_cond_start: 0,
+            exec_cond_len: 0,
             method_index: 1,
             precond_start: 0,
             precond_len: 0,
@@ -667,7 +675,7 @@ fn headless_arena_4_multi_phase_pause_plan_recon_branches_accurately() {
 
     for (threat_after_recon, expected_action) in [(true, ActionId(2)), (false, ActionId(3))] {
         let mut p = HtnPlanner::new_owned(&domain, default_limits(4), AgentId(1)).unwrap();
-        p.begin_plan(TaskId(0), Tick(0), TickDelta(10), false)
+        p.begin_plan(TaskId(0), Tick(0), TickDelta(10), ReplanMode::Replace)
             .unwrap();
         let (o1, t1) = finish_and_publish(&mut p, Tick(0), 10);
         assert_eq!(o1, PlanOutcome::Pending);

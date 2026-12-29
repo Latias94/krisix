@@ -36,7 +36,7 @@ fn small_domain_exhaustive_reference_agreement_across_randomized_facts_and_slici
                 planner.set_fact(FactKey(k as u16), v).unwrap();
             }
             planner
-                .begin_plan(TaskId(0), Tick(0), TickDelta(200), false)
+                .begin_plan(TaskId(0), Tick(0), TickDelta(200), ReplanMode::Replace)
                 .unwrap();
             let (outcome, _) = finish_and_publish(&mut planner, Tick(0), slice_budget);
 
@@ -122,6 +122,8 @@ fn backtrack_undo_stack_never_leaks_shadow_facts() {
     ];
     let methods = [
         MethodDef {
+            exec_cond_start: 0,
+            exec_cond_len: 0,
             method_index: 0,
             precond_start: 0,
             precond_len: 0,
@@ -129,6 +131,8 @@ fn backtrack_undo_stack_never_leaks_shadow_facts() {
             subtask_len: 2,
         },
         MethodDef {
+            exec_cond_start: 0,
+            exec_cond_len: 0,
             method_index: 1,
             precond_start: 0,
             precond_len: 0,
@@ -188,7 +192,7 @@ fn backtrack_undo_stack_never_leaks_shadow_facts() {
 
     let mut planner = HtnPlanner::new_owned(&domain, default_limits(4), AgentId(1)).unwrap();
     planner
-        .begin_plan(TaskId(0), Tick(0), TickDelta(20), false)
+        .begin_plan(TaskId(0), Tick(0), TickDelta(20), ReplanMode::Replace)
         .unwrap();
     let (out, _) = finish_and_publish(&mut planner, Tick(0), 2);
     assert_eq!(out, PlanOutcome::Ready);
@@ -217,7 +221,7 @@ fn mtr_strict_lexicographic_ordering_and_replan_no_thrash() {
     // Start with enemy_visible=true, health=0.8, ammo=1 -> chooses MTR [1, 1, 0] (SingleFire).
     planner.set_fact(FactKey(1), FactValue::Integer(1)).unwrap();
     planner
-        .begin_plan(TaskId(0), Tick(0), TickDelta(20), false)
+        .begin_plan(TaskId(0), Tick(0), TickDelta(20), ReplanMode::Replace)
         .unwrap();
     let (out, t1) = finish_and_publish(&mut planner, Tick(0), 50);
     assert_eq!(out, PlanOutcome::Ready);
@@ -226,7 +230,7 @@ fn mtr_strict_lexicographic_ordering_and_replan_no_thrash() {
     // Strict replan with unchanged facts -> equal MTR [1, 1, 0] is NOT strictly better -> NoPlan,
     // incumbent plan remains undisturbed!
     planner
-        .begin_plan(TaskId(0), t1, TickDelta(20), true)
+        .begin_plan(TaskId(0), t1, TickDelta(20), ReplanMode::StrictlyBetter)
         .unwrap();
     let (replan_eq, t2) = finish_and_publish(&mut planner, t1, 50);
     assert_eq!(replan_eq, PlanOutcome::NoPlan);
@@ -235,7 +239,7 @@ fn mtr_strict_lexicographic_ordering_and_replan_no_thrash() {
     // Now ammo increases to 3 -> BurstFire MTR [1, 0] < [1, 1, 0] strictly beats incumbent!
     planner.set_fact(FactKey(1), FactValue::Integer(3)).unwrap();
     planner
-        .begin_plan(TaskId(0), t2, TickDelta(20), true)
+        .begin_plan(TaskId(0), t2, TickDelta(20), ReplanMode::StrictlyBetter)
         .unwrap();
     let (replan_better, _) = finish_and_publish(&mut planner, t2, 50);
     assert_eq!(replan_better, PlanOutcome::Ready);
@@ -252,6 +256,8 @@ fn cumulative_expansion_precedence_cyclic_bounds_and_capacity_vs_no_plan() {
     }];
     let methods = [
         MethodDef {
+            exec_cond_start: 0,
+            exec_cond_len: 0,
             method_index: 0,
             precond_start: 0,
             precond_len: 0,
@@ -259,6 +265,8 @@ fn cumulative_expansion_precedence_cyclic_bounds_and_capacity_vs_no_plan() {
             subtask_len: 2,
         },
         MethodDef {
+            exec_cond_start: 0,
+            exec_cond_len: 0,
             method_index: 1,
             precond_start: 0,
             precond_len: 0,
@@ -292,7 +300,7 @@ fn cumulative_expansion_precedence_cyclic_bounds_and_capacity_vs_no_plan() {
         max_undo_entries: 8,
     };
     let mut p = HtnPlanner::new_owned(&cyclic, lim, AgentId(1)).unwrap();
-    p.begin_plan(TaskId(0), Tick(0), TickDelta(50), false)
+    p.begin_plan(TaskId(0), Tick(0), TickDelta(50), ReplanMode::Replace)
         .unwrap();
     let (o1, _) = p.step_plan(Tick(0), 3);
     assert_eq!(o1, PlanOutcome::BudgetExhausted);
@@ -318,13 +326,15 @@ fn cumulative_expansion_precedence_cyclic_bounds_and_capacity_vs_no_plan() {
     };
     let mut p_cap = HtnPlanner::new_owned(&cyclic, tiny_frames, AgentId(2)).unwrap();
     p_cap
-        .begin_plan(TaskId(0), Tick(0), TickDelta(50), false)
+        .begin_plan(TaskId(0), Tick(0), TickDelta(50), ReplanMode::Replace)
         .unwrap();
     let (oc, _) = p_cap.step_plan(Tick(0), 100);
     assert_eq!(oc, PlanOutcome::CapacityExceeded);
 
     // Case C: Single-branch cycle bounded by `max_depth = 3` terminates cleanly with `NoPlan`!
     let one_m = [MethodDef {
+        exec_cond_start: 0,
+        exec_cond_len: 0,
         method_index: 0,
         precond_start: 0,
         precond_len: 0,
@@ -345,7 +355,7 @@ fn cumulative_expansion_precedence_cyclic_bounds_and_capacity_vs_no_plan() {
     .unwrap();
     let mut p_cyc = HtnPlanner::new_owned(&one_cycle, default_limits(4), AgentId(3)).unwrap();
     p_cyc
-        .begin_plan(TaskId(0), Tick(0), TickDelta(50), false)
+        .begin_plan(TaskId(0), Tick(0), TickDelta(50), ReplanMode::Replace)
         .unwrap();
     let (o_cyc, _) = p_cyc.step_plan(Tick(0), 100);
     assert_eq!(o_cyc, PlanOutcome::NoPlan);
@@ -411,7 +421,7 @@ fn audit_lock_negative_validation_and_set_fact_epoch_invalidation() {
         Err(HtnError::InvalidFact)
     );
     assert_eq!(
-        p.begin_plan(TaskId(99), Tick(0), TickDelta(5), false),
+        p.begin_plan(TaskId(99), Tick(0), TickDelta(5), ReplanMode::Replace),
         Err(HtnError::InvalidDomain)
     );
     assert_eq!(
@@ -423,12 +433,12 @@ fn audit_lock_negative_validation_and_set_fact_epoch_invalidation() {
     assert!(!domain.eval_conditions(u32::MAX, 1, p.committed_facts()));
 
     // Verify `propose_current_step` rejects zero `quota_lease_ticks` when `quota_pool.is_some()` (P2-8)!
-    p.begin_plan(TaskId(0), Tick(0), TickDelta(20), false)
+    p.begin_plan(TaskId(0), Tick(0), TickDelta(20), ReplanMode::Replace)
         .unwrap();
     let _ = finish_and_publish(&mut p, Tick(0), 50);
     let step = p.current_step().unwrap();
     let mut bb = BrainBuilder::new(1, 1);
-    let qp = bb.add_quota_pool("q", 1, false);
+    let qp = bb.add_quota_pool("q", 1, krisix::brain::QuotaKeying::Global);
     let sc = bb.add_scope("r", None, UnhandledCompletionPolicy::Stay);
     let act = bb.add_action(
         "a",

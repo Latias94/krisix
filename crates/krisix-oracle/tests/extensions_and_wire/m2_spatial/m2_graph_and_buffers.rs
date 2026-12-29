@@ -5,12 +5,17 @@ use super::*;
 #[test]
 fn tactical_graph_matches_independent_reference_and_rolls_back() {
     let _guard = DeterministicFpGuard::enter();
-    let cfg = GraphConfig {
+    let mut cfg = GraphConfig {
+        layer_params: Default::default(),
         layers: 2,
         update_policy: UpdatePolicy::EveryTick,
         diffusion: 0.6,
         decay: 0.05,
     };
+    cfg.layer_params[1] = Some(krisix_spatial::LayerDiffusion {
+        diffusion: 0.125,
+        decay: 0.25,
+    });
     let nodes = [
         TargetKey::Entity(10),
         TargetKey::Entity(20),
@@ -44,6 +49,7 @@ fn tactical_graph_matches_independent_reference_and_rolls_back() {
             .unwrap();
     let mut reference = RefGraph::new(2, nodes.len(), cfg.diffusion, cfg.decay, adj_spec);
 
+    reference.layer_params[1] = (0.125, 0.25);
     graph.set_node_blocked(2, true).unwrap();
     sliced.set_node_blocked(2, true).unwrap();
     reference.open[2] = false;
@@ -69,7 +75,13 @@ fn tactical_graph_matches_independent_reference_and_rolls_back() {
 
     let mut t_full = Tick(0);
     let mut t_slice = Tick(0);
-    for _ in 0..8 {
+    for step in 0..8 {
+        if step == 3 {
+            let weight = NormalizedScore::try_new(0.125).unwrap();
+            graph.set_directed_edge_weight(1, 3, weight).unwrap();
+            sliced.set_edge_weight(1, 2, weight).unwrap();
+            reference.adj[1][2].1 = weight.get();
+        }
         let _ = graph.step_slice(t_full, 100).unwrap();
         let p_same = graph.prepare_commit(t_full).unwrap();
         graph.publish_commit(p_same);
@@ -117,6 +129,7 @@ fn audit_lock_numeric_extremes_subnormal_cfg_and_graph_uniform_zero_drift() {
     let _guard = DeterministicFpGuard::enter();
     // P0-9: Subnormal diffusion (1e-40) canonicalizes to 0.0 identically in config_hash AND stepping!
     let mk = |diff: f32| GridConfig {
+        layer_params: Default::default(),
         chunk_size: 2,
         chunks_x: 1,
         chunks_y: 1,
@@ -194,6 +207,7 @@ fn audit_lock_numeric_extremes_subnormal_cfg_and_graph_uniform_zero_drift() {
         NormalizedScore::ONE,
     ];
     let cfg_every = GraphConfig {
+        layer_params: Default::default(),
         layers: 1,
         update_policy: UpdatePolicy::EveryTick,
         diffusion: 0.75,
@@ -239,6 +253,7 @@ fn graph_f64_accumulation_avoids_subnormal_underflow_and_premature_saturation() 
         (1.0, f32::MAX, 0.5, f32::MAX * 0.5),
     ] {
         let cfg = GraphConfig {
+            layer_params: Default::default(),
             layers: 1,
             update_policy: UpdatePolicy::EveryTick,
             diffusion: 1.0,
@@ -282,6 +297,7 @@ fn graph_f64_accumulation_avoids_subnormal_underflow_and_premature_saturation() 
 fn no_std_from_buffers_matches_owned_bit_exact_even_with_dirty_memory() {
     let _guard = DeterministicFpGuard::enter();
     let gcfg = GridConfig {
+        layer_params: Default::default(),
         chunk_size: 4,
         chunks_x: 2,
         chunks_y: 1,
@@ -365,9 +381,10 @@ fn no_std_from_buffers_matches_owned_bit_exact_even_with_dirty_memory() {
         borrowed_grid.canonical_digest(),
         owned_grid.canonical_digest()
     );
-    borrowed_grid.recycle(&mut borrowed_snap);
+    borrowed_grid.recycle(&mut borrowed_snap).unwrap();
 
     let grcfg = GraphConfig {
+        layer_params: Default::default(),
         layers: 1,
         update_policy: UpdatePolicy::EveryTick,
         diffusion: 0.5,
@@ -409,10 +426,12 @@ fn no_std_from_buffers_matches_owned_bit_exact_even_with_dirty_memory() {
     let mut sfv = vec![1.0_f32; greq.values];
     let mut sbv = vec![1.0_f32; greq.values];
     let mut son = vec![0u8; greq.nodes];
+    let mut weights = vec![NormalizedScore::ZERO; ew.len()];
     let mut b_gsnap = GraphSnapshot::from_buffers(
         grcfg,
         2,
         GraphSnapshotBuffers {
+            edge_weights: &mut weights,
             front_values: &mut sfv,
             back_values: &mut sbv,
             open_nodes: &mut son,

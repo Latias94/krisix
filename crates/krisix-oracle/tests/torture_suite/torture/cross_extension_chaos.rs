@@ -31,7 +31,7 @@ use krisix_spatial::{
 
 fn build_heavy_mode_assets() -> (BuiltBrain, BuiltHtnDomain, GridConfig) {
     let mut bb = BrainBuilder::new(2, 2);
-    let cover_pool = bb.add_quota_pool("cover", 1, true);
+    let cover_pool = bb.add_quota_pool("cover", 1, krisix::brain::QuotaKeying::ByTargetSlot);
     let root = bb.add_scope("root", None, UnhandledCompletionPolicy::Stay);
     let a_cover = bb.add_action(
         "take_cover",
@@ -89,6 +89,7 @@ fn build_heavy_mode_assets() -> (BuiltBrain, BuiltHtnDomain, GridConfig) {
     let htn_dom = hb.build().unwrap();
 
     let mut gcfg = GridConfig {
+        layer_params: Default::default(),
         chunks_x: 2,
         chunks_y: 2,
         chunk_size: 4,
@@ -108,11 +109,11 @@ fn build_heavy_mode_assets() -> (BuiltBrain, BuiltHtnDomain, GridConfig) {
 }
 
 /// Factorio FFF #63/#315 "Heavy Mode": compare (A) uninterrupted run vs (B) every-tick hot
-/// snapshot capture->restore vs (C) every-tick `KRISIXCP v1` wire encode->decode into a freshly
+/// snapshot capture->restore vs (C) every-tick `KRISIXCP v2` wire encode->decode into a freshly
 /// allocated runtime with different `FieldLayoutSkew`. Any unserialized hidden tie-break counter,
 /// waiting_age, cursor, or revision field causes immediate drift!
 #[test]
-fn factorio_heavy_mode_every_tick_snapshot_and_wire_v1_zero_drift() {
+fn factorio_heavy_mode_every_tick_snapshot_and_wire_v2_zero_drift() {
     let _guard = DeterministicFpGuard::enter();
     let (built, built_htn, gcfg) = build_heavy_mode_assets();
     let htn_dom = built_htn.domain();
@@ -126,6 +127,7 @@ fn factorio_heavy_mode_every_tick_snapshot_and_wire_v1_zero_drift() {
         max_undo_entries: 16,
     };
     let graph_cfg = GraphConfig {
+        layer_params: Default::default(),
         layers: 1,
         update_policy: UpdatePolicy::DirtyEvent,
         diffusion: 0.35,
@@ -221,8 +223,8 @@ fn factorio_heavy_mode_every_tick_snapshot_and_wire_v1_zero_drift() {
     let mut rig_snap = make_rig(64);
     let mut rig_wire = make_rig(256);
 
-    let mut snap_k = rig_snap.k.alloc_snapshot().unwrap();
-    let mut snap_grid = rig_snap.grid.alloc_snapshot().unwrap();
+    let mut snap_k = rig_snap.k.alloc_snapshot();
+    let mut snap_grid = rig_snap.grid.alloc_snapshot();
     let mut snap_graph = rig_snap.graph.alloc_snapshot();
     let mut snap_eqs = rig_snap.eqs.alloc_snapshot();
     let mut snap_htn = rig_snap.htn.alloc_snapshot();
@@ -238,6 +240,8 @@ fn factorio_heavy_mode_every_tick_snapshot_and_wire_v1_zero_drift() {
                 rig.eqs
                     .submit(
                         EqsRequest {
+                            query_tag: 0,
+                            generator: Default::default(),
                             agent: AgentId(2),
                             top_k: 2,
                             restart_policy: EqsRestartPolicy::RestartOnChange { max_restarts: 2 },
@@ -251,7 +255,12 @@ fn factorio_heavy_mode_every_tick_snapshot_and_wire_v1_zero_drift() {
         }
         if t == 0 {
             rig.htn
-                .begin_plan(TaskId(3), Tick(t), TickDelta(8), false)
+                .begin_plan(
+                    TaskId(3),
+                    Tick(t),
+                    TickDelta(8),
+                    krisix_htn::planner::ReplanMode::Replace,
+                )
                 .unwrap();
         } else if rig.htn.is_awaiting_pause_continuation() {
             let _ = rig.htn.begin_resume_pause(Tick(t), TickDelta(8));
@@ -317,10 +326,7 @@ fn factorio_heavy_mode_every_tick_snapshot_and_wire_v1_zero_drift() {
         }
 
         let mut trace = NoopTrace;
-        let plan = rig
-            .k
-            .plan_tick(world, Tick(t), 6, &mut trace, None)
-            .unwrap();
+        let plan = rig.k.plan_tick(world, Tick(t), 6, false).unwrap();
         rig.batch.clear(false);
         rig.k
             .run_batch(
@@ -343,7 +349,9 @@ fn factorio_heavy_mode_every_tick_snapshot_and_wire_v1_zero_drift() {
                 .prepared_verdict(&pk, AgentId(1), def.channel)
                 .unwrap()
             {
-                Some(v) if v.accepted && v.action == step.action && v.target == step.target => {
+                Some(v)
+                    if v.is_accepted() && v.action == step.action && v.target == step.target =>
+                {
                     StepCommitOutcome::AcceptedInFlight(v.feedback_key.unwrap())
                 }
                 _ => StepCommitOutcome::Rejected,
@@ -359,9 +367,7 @@ fn factorio_heavy_mode_every_tick_snapshot_and_wire_v1_zero_drift() {
         let pgr = rig.graph.prepare_commit(Tick(t)).unwrap();
         let ph = rig.htn.prepare_commit(Tick(t), outcome).unwrap();
 
-        let _ = rig
-            .k
-            .publish_commit(pk, core::slice::from_ref(&rig.batch), &mut trace, None);
+        let _ = rig.k.publish_commit(pk, &mut trace, None);
         rig.grid.publish_commit(pg);
         rig.graph.publish_commit(pgr);
         rig.htn.publish_commit(ph);
@@ -387,8 +393,8 @@ fn factorio_heavy_mode_every_tick_snapshot_and_wire_v1_zero_drift() {
         step_one(&mut rig_wire, t, &world);
 
         // Trajectory B: every-tick hot capture -> restore!
-        rig_snap.grid.try_recycle(&mut snap_grid).unwrap();
-        rig_snap.k.capture(&mut snap_k).unwrap();
+        rig_snap.grid.recycle(&mut snap_grid).unwrap();
+        rig_snap.k.capture_with_digest(&mut snap_k).unwrap();
         rig_snap.grid.capture(&mut snap_grid).unwrap();
         rig_snap.graph.capture(&mut snap_graph).unwrap();
         rig_snap.eqs.capture(&mut snap_eqs).unwrap();
@@ -399,12 +405,12 @@ fn factorio_heavy_mode_every_tick_snapshot_and_wire_v1_zero_drift() {
         rig_snap.eqs.restore(&snap_eqs).unwrap();
         rig_snap.htn.restore(&snap_htn).unwrap();
 
-        // Trajectory C: every-tick KRISIXCP v1 wire round-trip into a brand-new skewed runtime!
-        let mut wk = rig_wire.k.alloc_snapshot().unwrap();
+        // Trajectory C: every-tick KRISIXCP v2 wire round-trip into a brand-new skewed runtime!
+        let mut wk = rig_wire.k.alloc_snapshot();
         let mut wgr = rig_wire.graph.alloc_snapshot();
         let mut weq = rig_wire.eqs.alloc_snapshot();
         let mut wht = rig_wire.htn.alloc_snapshot();
-        rig_wire.k.capture(&mut wk).unwrap();
+        rig_wire.k.capture_with_digest(&mut wk).unwrap();
         rig_wire.graph.capture(&mut wgr).unwrap();
         rig_wire.eqs.capture(&mut weq).unwrap();
         rig_wire.htn.capture(&mut wht).unwrap();
@@ -553,7 +559,7 @@ fn factorio_heavy_mode_every_tick_snapshot_and_wire_v1_zero_drift() {
         }
         assert_eq!(rig.eqs.active_count(), 0);
     }
-    rig_snap.grid.recycle(&mut snap_grid);
+    rig_snap.grid.recycle(&mut snap_grid).unwrap();
 }
 
 /// Photon Quantum 3 Diff-Copy / Tile-CoW Dirty-Tracking Completeness Oracle:
@@ -564,6 +570,7 @@ fn factorio_heavy_mode_every_tick_snapshot_and_wire_v1_zero_drift() {
 fn photon_quantum_tile_cow_dirty_tracking_completeness_and_out_of_order_recycle() {
     let _guard = DeterministicFpGuard::enter();
     let mut cfg = GridConfig {
+        layer_params: Default::default(),
         chunks_x: 4,
         chunks_y: 4,
         chunk_size: 4,
@@ -656,7 +663,7 @@ fn photon_quantum_tile_cow_dirty_tracking_completeness_and_out_of_order_recycle(
         }
 
         if snaps.len() < 8 && step % 4 == 0 {
-            let mut s = grid.alloc_snapshot().unwrap();
+            let mut s = grid.alloc_snapshot();
             grid.capture(&mut s).unwrap();
             snaps.push((s, snapshot_oracle(&grid)));
         }
@@ -667,7 +674,7 @@ fn photon_quantum_tile_cow_dirty_tracking_completeness_and_out_of_order_recycle(
     // Out-of-order recycle S0, S2, S4, S7; mutate live grid; then restore & verify S3, S5, S1, S6!
     for idx in [7usize, 4, 2, 0] {
         let (mut old, _) = snaps.remove(idx);
-        grid.try_recycle(&mut old).unwrap();
+        grid.recycle(&mut old).unwrap();
     }
 
     // Mutate after partial recycle — MUST NOT bleed into remaining snapshots!
@@ -697,7 +704,7 @@ fn photon_quantum_tile_cow_dirty_tracking_completeness_and_out_of_order_recycle(
     }
 
     for (mut snap, _) in snaps {
-        grid.try_recycle(&mut snap).unwrap();
+        grid.recycle(&mut snap).unwrap();
     }
 }
 
@@ -711,6 +718,7 @@ fn combined_arms_eqs_abort_portal_rebase_and_htn_rejection_fault_matrix() {
 
     // 1. UE-41293 / Recast #797/#826: extreme negative & near-max origin shift + portal wire roundtrip.
     let mut gcfg = GridConfig {
+        layer_params: Default::default(),
         chunks_x: 2,
         chunks_y: 2,
         chunk_size: 4,
@@ -767,6 +775,7 @@ fn combined_arms_eqs_abort_portal_rebase_and_htn_rejection_fault_matrix() {
     // 2. UE-200115: EQS same-frame abort race + F->F+1 Top-K #1 invalidation fallback to #2!
     let graph = TacticalGraphField::new_owned(
         GraphConfig {
+            layer_params: Default::default(),
             layers: 1,
             update_policy: UpdatePolicy::DirtyEvent,
             diffusion: 0.2,
@@ -786,6 +795,8 @@ fn combined_arms_eqs_abort_portal_rebase_and_htn_rejection_fault_matrix() {
     let q_abort = eqs
         .submit(
             EqsRequest {
+                query_tag: 0,
+                generator: Default::default(),
                 agent: AgentId(1),
                 top_k: 2,
                 restart_policy: EqsRestartPolicy::FailOnChange,
@@ -798,6 +809,8 @@ fn combined_arms_eqs_abort_portal_rebase_and_htn_rejection_fault_matrix() {
     let q_fallback = eqs
         .submit(
             EqsRequest {
+                query_tag: 0,
+                generator: Default::default(),
                 agent: AgentId(2),
                 top_k: 2,
                 restart_policy: EqsRestartPolicy::FailOnChange,
@@ -910,8 +923,13 @@ fn combined_arms_eqs_abort_portal_rebase_and_htn_rejection_fault_matrix() {
         max_undo_entries: 16,
     };
     let mut htn = HtnPlanner::new_owned(dom, lim, AgentId(1)).unwrap();
-    htn.begin_plan(root.0, Tick(0), TickDelta(10), false)
-        .unwrap();
+    htn.begin_plan(
+        root.0,
+        Tick(0),
+        TickDelta(10),
+        krisix_htn::planner::ReplanMode::Replace,
+    )
+    .unwrap();
     assert_eq!(htn.step_plan(Tick(0), 16).0, PlanOutcome::Ready);
     htn.commit(Tick(1), StepCommitOutcome::None).unwrap();
     assert_eq!(htn.active_mtr(), &[1]); // Method 1 selected (f_alt == false)
@@ -941,13 +959,23 @@ fn combined_arms_eqs_abort_portal_rebase_and_htn_rejection_fault_matrix() {
     assert_eq!(htn.active_plan_remaining().len(), 2);
 
     // MTR identical replan (`require_better_mtr = true`) must NOT preempt method [1] with [1]!
-    htn.begin_plan(root.0, Tick(5), TickDelta(10), true)
-        .unwrap();
+    htn.begin_plan(
+        root.0,
+        Tick(5),
+        TickDelta(10),
+        krisix_htn::planner::ReplanMode::StrictlyBetter,
+    )
+    .unwrap();
     assert_eq!(htn.step_plan(Tick(5), 16).0, PlanOutcome::NoPlan);
     // Now flip `f_alt = true` -> method [0] strictly beats [1] -> replan succeeds!
     htn.set_fact(f_alt.0, FactValue::Bool(true)).unwrap();
-    htn.begin_plan(root.0, Tick(6), TickDelta(10), true)
-        .unwrap();
+    htn.begin_plan(
+        root.0,
+        Tick(6),
+        TickDelta(10),
+        krisix_htn::planner::ReplanMode::StrictlyBetter,
+    )
+    .unwrap();
     assert_eq!(htn.step_plan(Tick(6), 16).0, PlanOutcome::Ready);
     htn.commit(Tick(7), StepCommitOutcome::None).unwrap();
     assert_eq!(htn.active_mtr(), &[0]);

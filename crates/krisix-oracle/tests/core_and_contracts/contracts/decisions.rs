@@ -103,6 +103,7 @@ fn digest_and_trace_share_exactly_seven_fixed_stage_codes() {
     }
     for stage_id in stages {
         let event = TraceEvent {
+            detail: krisix::world::TraceDetail::AtomicCommit,
             tick: Tick(7),
             agent: AgentId(1),
             stage_id,

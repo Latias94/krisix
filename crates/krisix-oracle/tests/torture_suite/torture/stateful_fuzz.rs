@@ -31,7 +31,6 @@ use krisix::{
     quota::{ActionProposal, LeaseKey},
     scheduler::{AgentEvent, AgentInvalidation, MandatoryLimits},
     score::{NormalizedScore, UtilityValue},
-    snapshot::SnapshotContract,
     tick::{Tick, TickDelta},
     world::{NoopTrace, TraceEvent, TraceSink},
 };
@@ -51,8 +50,12 @@ impl TraceSink for CountingTrace {
 
 fn build_tight_chaos_brain() -> BuiltBrain {
     let mut b = BrainBuilder::new(3, 2);
-    let shared_pool = b.add_quota_pool("shared_tokens", 2, false);
-    let cover_pool = b.add_quota_pool("exclusive_cover", 1, true);
+    let shared_pool = b.add_quota_pool("shared_tokens", 2, krisix::brain::QuotaKeying::Global);
+    let cover_pool = b.add_quota_pool(
+        "exclusive_cover",
+        1,
+        krisix::brain::QuotaKeying::ByTargetSlot,
+    );
     let ts_cnt = b.add_transient_slot("t_cnt", SlotValue::Int(0));
     let ps_cnt = b.add_persistent_slot("p_cnt", SlotValue::Int(0));
 
@@ -142,13 +145,11 @@ fn build_tight_chaos_brain() -> BuiltBrain {
         TransitionTrigger::OnEvent(1),
         &[
             SlotWrite {
-                persistent: false,
-                slot_index: ts_cnt.0,
+                key: krisix::brain::SlotKey::Transient(ts_cnt.0),
                 op: SlotWriteOp::AddInt(1),
             },
             SlotWrite {
-                persistent: true,
-                slot_index: ps_cnt.0,
+                key: krisix::brain::SlotKey::Persistent(ps_cnt.0),
                 op: SlotWriteOp::AddInt(1),
             },
         ],
@@ -160,8 +161,7 @@ fn build_tight_chaos_brain() -> BuiltBrain {
         5,
         TransitionTrigger::OnEvent(2), // self-transition resets transient slot, keeps persistent
         &[SlotWrite {
-            persistent: true,
-            slot_index: ps_cnt.0,
+            key: krisix::brain::SlotKey::Persistent(ps_cnt.0),
             op: SlotWriteOp::AddInt(1),
         }],
     );
@@ -240,18 +240,23 @@ fn assert_kernel_invariants(
                 if let Some(pool) = def.quota_pool {
                     expected_quota_execs += 1;
                     let pool_def = &brain.quota_pools()[usize::from(pool.0)];
-                    let key = if pool_def.keyed_by_target_slot {
+                    let key = if pool_def.keying == krisix::brain::QuotaKeying::ByTargetSlot {
                         match exec.target {
                             TargetKey::Slot(slot) => LeaseKey {
                                 pool,
-                                slot: Some(slot),
+                                group: None,
+                                target: TargetKey::Slot(slot),
                             },
                             other => panic!(
                                 "keyed_by_target_slot execution has non-Slot target {other:?} ({context})"
                             ),
                         }
                     } else {
-                        LeaseKey { pool, slot: None }
+                        LeaseKey {
+                            pool,
+                            group: None,
+                            target: TargetKey::None,
+                        }
                     };
                     *expected_per_key.entry(key).or_insert(0) += 1;
                 }
@@ -424,7 +429,7 @@ impl TickInputs {
             k.push_external_proposal(prop).unwrap();
         }
         let before = k.canonical_digest();
-        let plan = match k.plan_tick(&self.world, tick, self.budget, trace, None) {
+        let plan = match k.plan_tick(&self.world, tick, self.budget, false) {
             Ok(p) => p,
             Err(KrisixError::MandatoryOverload) => {
                 assert_eq!(before, k.canonical_digest());
@@ -447,7 +452,7 @@ impl TickInputs {
         .unwrap();
         let batches = core::slice::from_ref(batch);
         let prepared = k.prepare_commit(&plan, batches).unwrap();
-        k.publish_commit(prepared, batches, trace, None);
+        k.publish_commit(prepared, trace, None);
         assert_eq!(
             k.pending_events_len(),
             usize::from(self.post_freeze.is_some())
@@ -480,7 +485,7 @@ fn stateful_tight_capacity_sequence_fuzz_with_invariants_and_full_teardown() {
         let mut live: BTreeSet<AgentId> = BTreeSet::new();
         let mut shadow_active: BTreeMap<(AgentId, ChannelId), ExecutionId> = BTreeMap::new();
         let mut next_agent_num = 1u64;
-        let mut anchor = k.alloc_snapshot().unwrap();
+        let mut anchor = k.alloc_snapshot();
         let mut anchor_live = BTreeSet::new();
         let mut anchor_shadow = BTreeMap::new();
         let mut history = Vec::new();
@@ -488,7 +493,7 @@ fn stateful_tight_capacity_sequence_fuzz_with_invariants_and_full_teardown() {
         const REWIND: u64 = 22;
         for t in 0..=45u64 {
             if t == ANCHOR {
-                k.capture(&mut anchor).unwrap();
+                k.capture_with_digest(&mut anchor).unwrap();
                 anchor_live.clone_from(&live);
                 anchor_shadow.clone_from(&shadow_active);
             }
@@ -635,7 +640,7 @@ fn stateful_tight_capacity_sequence_fuzz_with_invariants_and_full_teardown() {
             }
             if t == REWIND {
                 k.restore(&anchor).unwrap();
-                assert_eq!(k.canonical_digest(), anchor.canonical_digest());
+                assert_eq!(Some(k.canonical_digest()), anchor.canonical_digest());
                 live.clone_from(&anchor_live);
                 shadow_active.clone_from(&anchor_shadow);
                 assert_kernel_invariants(&k, &live, &shadow_active, &ctx);
@@ -695,7 +700,7 @@ fn stateful_fuzz_cross_simd_and_worker_parity() {
 
             for t in 0..20u64 {
                 populate_world(&mut rng, &mut world, &live);
-                let plan = k.plan_tick(&world, Tick(t), 8, &mut trace, None).unwrap();
+                let plan = k.plan_tick(&world, Tick(t), 8, false).unwrap();
                 for (wi, b) in batches.iter_mut().enumerate() {
                     b.clear(false);
                     k.run_batch(
@@ -712,7 +717,7 @@ fn stateful_fuzz_cross_simd_and_worker_parity() {
                     batches.reverse();
                 }
                 let pk = k.prepare_commit(&plan, &batches).unwrap();
-                let _ = k.publish_commit(pk, &batches, &mut trace, None);
+                let _ = k.publish_commit(pk, &mut trace, None);
                 digests.push(k.canonical_digest());
             }
             digests

@@ -8,7 +8,7 @@ fn joint_core_spatial_htn_transaction_failure_injection_and_rollback_chaos() {
     let (domain, _) = build_tactical_pair();
 
     let mut bb = BrainBuilder::new(1, 1);
-    let pool = bb.add_quota_pool("cover", 1, true);
+    let pool = bb.add_quota_pool("cover", 1, krisix::brain::QuotaKeying::ByTargetSlot);
     let root_s = bb.add_scope("root", None, UnhandledCompletionPolicy::Stay);
     // ID 0 is a competing EQS reservation. IDs 1..=7 follow the tactical domain.
     for (i, name) in [
@@ -35,6 +35,7 @@ fn joint_core_spatial_htn_transaction_failure_injection_and_rollback_chaos() {
     let mut kernel = Kernel::new_owned(&built.brain, KernelConfig::uniform(4, 8)).unwrap();
     kernel.spawn_agent(AgentId(1), PhaseSlot(0)).unwrap();
     let gcfg = GridConfig {
+        layer_params: Default::default(),
         chunk_size: 4,
         chunks_x: 2,
         chunks_y: 1,
@@ -54,12 +55,12 @@ fn joint_core_spatial_htn_transaction_failure_injection_and_rollback_chaos() {
     let mut htn = HtnPlanner::new_owned(&domain, default_limits(16), AgentId(1)).unwrap();
 
     // Inject HTN restore failure -> ZERO subsystems mutated!
-    let mut ks = kernel.alloc_snapshot().unwrap();
-    let mut gs = grid.alloc_snapshot().unwrap();
+    let mut ks = kernel.alloc_snapshot();
+    let mut gs = grid.alloc_snapshot();
     let mut es = eqs.alloc_snapshot();
     let mut hs = htn.alloc_snapshot();
     let bad_hs = htn.alloc_snapshot();
-    kernel.capture(&mut ks).unwrap();
+    kernel.capture_with_digest(&mut ks).unwrap();
     grid.capture(&mut gs).unwrap();
     eqs.capture(&mut es).unwrap();
     htn.capture(&mut hs).unwrap();
@@ -94,11 +95,11 @@ fn joint_core_spatial_htn_transaction_failure_injection_and_rollback_chaos() {
         ),
         live_d
     );
-    grid.recycle(&mut gs);
+    grid.recycle(&mut gs).unwrap();
 
     // 100-tick 4-subsystem nested 1..=6 frame rollback chaos!
-    let mut k_ring: Vec<_> = (0..16).map(|_| kernel.alloc_snapshot().unwrap()).collect();
-    let mut g_ring: Vec<_> = (0..16).map(|_| grid.alloc_snapshot().unwrap()).collect();
+    let mut k_ring: Vec<_> = (0..16).map(|_| kernel.alloc_snapshot()).collect();
+    let mut g_ring: Vec<_> = (0..16).map(|_| grid.alloc_snapshot()).collect();
     let mut e_ring: Vec<_> = (0..16).map(|_| eqs.alloc_snapshot()).collect();
     let mut h_ring: Vec<_> = (0..16).map(|_| htn.alloc_snapshot()).collect();
     let mut d_ring = vec![([0u8; 32], [0u8; 32], [0u8; 32], [0u8; 32]); 16];
@@ -127,7 +128,7 @@ fn joint_core_spatial_htn_transaction_failure_injection_and_rollback_chaos() {
         (0, 0, 0, 0, 0, 0);
     for _step in 0..100u64 {
         let slot = (cur_tick as usize) % 16;
-        kernel.capture(&mut k_ring[slot]).unwrap();
+        kernel.capture_with_digest(&mut k_ring[slot]).unwrap();
         grid.capture(&mut g_ring[slot]).unwrap();
         eqs.capture(&mut e_ring[slot]).unwrap();
         query_ring[slot] = query;
@@ -152,6 +153,8 @@ fn joint_core_spatial_htn_transaction_failure_injection_and_rollback_chaos() {
             query = Some(
                 eqs.submit(
                     EqsRequest {
+                        query_tag: 0,
+                        generator: Default::default(),
                         agent,
                         top_k: 2,
                         restart_policy: EqsRestartPolicy::FailOnChange,
@@ -182,6 +185,7 @@ fn joint_core_spatial_htn_transaction_failure_injection_and_rollback_chaos() {
                         src.0,
                         agent,
                         reservation,
+                        krisix::brain::QuotaKeying::ByTargetSlot,
                         |_| false,
                         |_| true,
                     )
@@ -201,8 +205,13 @@ fn joint_core_spatial_htn_transaction_failure_injection_and_rollback_chaos() {
             )
             .unwrap();
             htn.set_fact(FactKey(2), FactValue::Bool(false)).unwrap();
-            htn.begin_plan(TaskId(0), Tick(cur_tick), TickDelta(10), false)
-                .unwrap();
+            htn.begin_plan(
+                TaskId(0),
+                Tick(cur_tick),
+                TickDelta(10),
+                ReplanMode::Replace,
+            )
+            .unwrap();
         }
         let (_, wake_opt) = htn.step_plan(Tick(cur_tick), 2);
         if let Some(w) = wake_opt {
@@ -244,7 +253,7 @@ fn joint_core_spatial_htn_transaction_failure_injection_and_rollback_chaos() {
             }
         }
         let plan = kernel
-            .plan_tick(&EmptyWorld, Tick(cur_tick), 4, &mut trace, None)
+            .plan_tick(&EmptyWorld, Tick(cur_tick), 4, false)
             .unwrap();
         assert_eq!(plan.stale_feedback_count, 0);
         batches[0].clear(false);
@@ -265,12 +274,14 @@ fn joint_core_spatial_htn_transaction_failure_injection_and_rollback_chaos() {
                 .prepared_verdict(&pk, agent, channel)
                 .unwrap()
                 .unwrap();
-            if verdict.accepted && (verdict.action, verdict.target) == (prop.action, prop.target) {
+            if verdict.is_accepted()
+                && (verdict.action, verdict.target) == (prop.action, prop.target)
+            {
                 accepted += 1;
                 StepCommitOutcome::AcceptedInFlight(verdict.feedback_key.unwrap())
             } else {
                 let winner = competitor.unwrap();
-                assert!(verdict.accepted);
+                assert!(verdict.is_accepted());
                 assert_eq!(
                     (verdict.action, verdict.target),
                     (winner.action, winner.target)
@@ -285,7 +296,7 @@ fn joint_core_spatial_htn_transaction_failure_injection_and_rollback_chaos() {
             StepCommitOutcome::None
         };
         let ph = htn.prepare_commit(Tick(cur_tick), step_outcome).unwrap();
-        let _ = kernel.publish_commit(pk, &batches, &mut trace, None);
+        let _ = kernel.publish_commit(pk, &mut trace, None);
         grid.publish_commit(pg);
         htn.publish_commit(ph);
         cur_tick += 1;
@@ -332,7 +343,7 @@ fn joint_core_spatial_htn_transaction_failure_injection_and_rollback_chaos() {
         "ready={ready} rollbacks={rollbacks}"
     );
     for s in &mut g_ring {
-        grid.recycle(s);
+        grid.recycle(s).unwrap();
     }
 }
 
@@ -358,11 +369,16 @@ fn no_std_from_buffers_matches_owned_bit_exact() {
     let mut am = vec![99u16; req.mtr_len + 2];
     let mut apt = vec![StackTask::default(); req.task_stack + 2];
 
+    let mut monitors = core::array::from_fn::<_, 3, _>(|_| vec![0; req.monitor_slots]);
+    let [working, active, staged] = &mut monitors;
     let mut b_htn = HtnPlanner::from_buffers(
         &domain,
         lim,
         AgentId(42),
         PlannerBuffers {
+            working_monitors: working,
+            active_monitors: active,
+            staged_monitors: staged,
             committed_facts: &mut cf,
             shadow_facts: &mut sf,
             undo_stack: &mut us,
@@ -398,10 +414,15 @@ fn no_std_from_buffers_matches_owned_bit_exact() {
     let mut sap = vec![PlanStep::default(); req.plan_steps];
     let mut sam = vec![0u16; req.mtr_len];
     let mut sapt = vec![StackTask::default(); req.task_stack];
+    let mut monitors = core::array::from_fn::<_, 3, _>(|_| vec![0; req.monitor_slots]);
+    let [working, active, staged] = &mut monitors;
     let mut b_snap = HtnSnapshot::from_buffers(
         &domain,
         lim,
         PlannerBuffers {
+            working_monitors: working,
+            active_monitors: active,
+            staged_monitors: staged,
             committed_facts: &mut scf,
             shadow_facts: &mut ssf,
             undo_stack: &mut sus,
@@ -421,10 +442,10 @@ fn no_std_from_buffers_matches_owned_bit_exact() {
     .unwrap();
 
     b_htn
-        .begin_plan(TaskId(0), Tick(0), TickDelta(10), false)
+        .begin_plan(TaskId(0), Tick(0), TickDelta(10), ReplanMode::Replace)
         .unwrap();
     o_htn
-        .begin_plan(TaskId(0), Tick(0), TickDelta(10), false)
+        .begin_plan(TaskId(0), Tick(0), TickDelta(10), ReplanMode::Replace)
         .unwrap();
     let _ = finish_and_publish(&mut b_htn, Tick(0), 3);
     let _ = finish_and_publish(&mut o_htn, Tick(0), 100);

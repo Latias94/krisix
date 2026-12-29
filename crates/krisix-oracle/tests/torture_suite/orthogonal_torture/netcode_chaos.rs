@@ -1,5 +1,5 @@
 //! Client vs Server 160-tick rollback chaos, GGRS sparse snapshot ring (`K=4, S=3`, frame-0
-//! rewind), mid-chaos `KRISIXCP v1` late-joiner, `bevy_ggrs` #39 restore non-amplification,
+//! rewind), mid-chaos `KRISIXCP v2` late-joiner, `bevy_ggrs` #39 restore non-amplification,
 //! and Photon Quantum 3 `EffectDelivery` + `HostBranchEpoch` ghost-callback isolation.
 #![forbid(unsafe_code)]
 
@@ -33,7 +33,7 @@ fn admit_callback(
 
 fn build_netcode_brain() -> BuiltBrain {
     let mut b = BrainBuilder::new(2, 1);
-    let cover_pool = b.add_quota_pool("cover", 1, true);
+    let cover_pool = b.add_quota_pool("cover", 1, krisix::brain::QuotaKeying::ByTargetSlot);
     let p_slot = b.add_persistent_slot("score_keep", SlotValue::Int(7));
     let _ = p_slot;
     let root = b.add_scope("arena", None, UnhandledCompletionPolicy::Stay);
@@ -72,6 +72,7 @@ fn build_netcode_brain() -> BuiltBrain {
 
 fn make_grid_cfg(skew: u32) -> GridConfig {
     let mut cfg = GridConfig {
+        layer_params: Default::default(),
         chunks_x: 2,
         chunks_y: 2,
         chunk_size: 4,
@@ -112,7 +113,7 @@ fn build_frame_world(seed: u64, tick: u64, predicted_miss: bool) -> MapWorld {
 }
 
 /// Client vs Server 120-tick rollback with GGRS sparse snapshot ring (`K=4, S=3` + frame-0),
-/// nested wraparound rewinds, mid-chaos `KRISIXCP v1` late-joiner at tick 60, `EffectDelivery`
+/// nested wraparound rewinds, mid-chaos `KRISIXCP v2` late-joiner at tick 60, `EffectDelivery`
 /// deduplication & settlement, and Photon Quantum `HostBranchEpoch` ghost-callback rejection.
 #[test]
 fn client_server_rollback_sparse_ring_late_join_and_effect_delivery() {
@@ -144,7 +145,7 @@ fn client_server_rollback_sparse_ring_late_join_and_effect_delivery() {
     };
 
     // 1. Run authoritative Server for ticks 0..120, recording ground-truth digests, mid-chaos
-    //    `KRISIXCP v1` checkpoint at tick 60, and exact settled DeferredUntilSettlement effects.
+    //    `KRISIXCP v2` checkpoint at tick 60, and exact settled DeferredUntilSettlement effects.
     let (mut srv_k, mut srv_g, mut srv_b) = init_peer(0);
     let mut srv_core_digests = Vec::with_capacity(120);
     let mut srv_grid_digests = Vec::with_capacity(120);
@@ -187,8 +188,8 @@ fn client_server_rollback_sparse_ring_late_join_and_effect_delivery() {
         srv_grid_digests.push(srv_g.canonical_digest());
 
         if t == 59 {
-            // Capture mid-chaos portable `KRISIXCP v1` checkpoint for Late-Joiner!
-            let mut ks = srv_k.alloc_snapshot().unwrap();
+            // Capture mid-chaos portable `KRISIXCP v2` checkpoint for Late-Joiner!
+            let mut ks = srv_k.alloc_snapshot();
             srv_k.capture(&mut ks).unwrap();
             let total = snapshot_payload_len(&ks).unwrap() + grid_checkpoint_len(&srv_g).unwrap();
             let mut buf = vec![0u8; SectionWriter::envelope_len(2, total).unwrap()];
@@ -221,16 +222,16 @@ fn client_server_rollback_sparse_ring_late_join_and_effect_delivery() {
         grid: GridSnapshot<'static>,
         valid: bool,
     }
-    let mut frame0_core = cli_k.alloc_snapshot().unwrap();
-    let mut frame0_grid = cli_g.alloc_snapshot().unwrap();
+    let mut frame0_core = cli_k.alloc_snapshot();
+    let mut frame0_grid = cli_g.alloc_snapshot();
     cli_k.capture(&mut frame0_core).unwrap();
     cli_g.capture(&mut frame0_grid).unwrap();
 
     let mut sparse_ring: Vec<RingSlot> = (0..4)
         .map(|_| RingSlot {
             tick: 0,
-            core: cli_k.alloc_snapshot().unwrap(),
-            grid: cli_g.alloc_snapshot().unwrap(),
+            core: cli_k.alloc_snapshot(),
+            grid: cli_g.alloc_snapshot(),
             valid: false,
         })
         .collect();
@@ -323,7 +324,7 @@ fn client_server_rollback_sparse_ring_late_join_and_effect_delivery() {
         if t % 3 == 0 {
             let slot = &mut sparse_ring[ring_cursor % 4];
             if slot.valid {
-                cli_g.try_recycle(&mut slot.grid).unwrap();
+                cli_g.recycle(&mut slot.grid).unwrap();
             }
             cli_k.capture(&mut slot.core).unwrap();
             cli_g.capture(&mut slot.grid).unwrap();
@@ -479,20 +480,20 @@ fn client_server_rollback_sparse_ring_late_join_and_effect_delivery() {
     assert_eq!(cli_deferred_settled, srv_deferred_settled);
 
     // Clean up Tile-CoW snapshots properly.
-    cli_g.try_recycle(&mut frame0_grid).unwrap();
+    cli_g.recycle(&mut frame0_grid).unwrap();
     for s in &mut sparse_ring {
         if s.valid {
-            cli_g.try_recycle(&mut s.grid).unwrap();
+            cli_g.recycle(&mut s.grid).unwrap();
         }
     }
 
-    // 3. Late-Joiner restores `KRISIXCP v1` at tick 60 with `FieldLayoutSkew(512)` and runs 60..120!
+    // 3. Late-Joiner restores `KRISIXCP v2` at tick 60 with `FieldLayoutSkew(512)` and runs 60..120!
     let (mut lj_k, mut lj_g, mut lj_b) = init_peer(512);
     let view = EnvelopeView::parse_with_support(&late_join_cp, &WireLimits::default(), |k, v| {
         (k, v) == (SectionKind::SPATIAL_GRID, SPATIAL_SCHEMA_VERSION)
     })
     .unwrap();
-    let mut lj_ks = lj_k.alloc_snapshot().unwrap();
+    let mut lj_ks = lj_k.alloc_snapshot();
     decode_snapshot_payload_into(view.section(SectionKind::CORE).unwrap(), &mut lj_ks).unwrap();
     let pk = lj_k.prepare_restore(&lj_ks).unwrap();
     let pg =
@@ -539,6 +540,7 @@ fn bevy_ggrs_restore_does_not_amplify_dirty_flags_or_eqs_restarts() {
     let mut grid = ChunkedGridField::new_owned(gcfg).unwrap();
     let graph = TacticalGraphField::new_owned(
         GraphConfig {
+            layer_params: Default::default(),
             layers: 1,
             update_policy: UpdatePolicy::DirtyEvent,
             diffusion: 0.3,
@@ -554,6 +556,8 @@ fn bevy_ggrs_restore_does_not_amplify_dirty_flags_or_eqs_restarts() {
     let qid = eqs
         .submit(
             EqsRequest {
+                query_tag: 0,
+                generator: Default::default(),
                 agent: AgentId(1),
                 top_k: 2,
                 restart_policy: EqsRestartPolicy::RestartOnChange { max_restarts: 1 },
@@ -564,10 +568,10 @@ fn bevy_ggrs_restore_does_not_amplify_dirty_flags_or_eqs_restarts() {
         )
         .unwrap();
 
-    let mut sk = k.alloc_snapshot().unwrap();
-    let mut sg = grid.alloc_snapshot().unwrap();
+    let mut sk = k.alloc_snapshot();
+    let mut sg = grid.alloc_snapshot();
     let mut se = eqs.alloc_snapshot();
-    k.capture(&mut sk).unwrap();
+    k.capture_with_digest(&mut sk).unwrap();
     grid.capture(&mut sg).unwrap();
     eqs.capture(&mut se).unwrap();
 
@@ -612,5 +616,5 @@ fn bevy_ggrs_restore_does_not_amplify_dirty_flags_or_eqs_restarts() {
         )
         .unwrap();
     assert_eq!(eqs.status_at(qid, Tick(1)), Some(EqsStatus::Ready));
-    grid.recycle(&mut sg);
+    grid.recycle(&mut sg).unwrap();
 }

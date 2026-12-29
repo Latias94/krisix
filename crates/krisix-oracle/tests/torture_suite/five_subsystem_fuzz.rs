@@ -3,7 +3,7 @@
 
 use super::integrated_world::{World, bundle, decode};
 use krisix::{
-    identity::{AgentId, ChannelId, PhaseSlot, TargetKey},
+    identity::{AgentId, ChannelId, PhaseSlot},
     intent::{ActionFeedback, TaskStatus},
     pipeline::BatchOutput,
     scheduler::{AgentEvent, AgentInvalidation},
@@ -182,6 +182,8 @@ impl Frame {
                 w.eqs
                     .submit(
                         EqsRequest {
+                            query_tag: 0,
+                            generator: Default::default(),
                             agent,
                             top_k: 2,
                             timeout: TickDelta(5),
@@ -206,7 +208,8 @@ impl Frame {
                 stamp,
                 owner,
                 &w.core.brain().actions()[0],
-                |s| incumbent.is_some_and(|e| e.target == TargetKey::Slot(s)),
+                krisix::brain::QuotaKeying::ByTargetSlot,
+                |s| incumbent.is_some_and(|e| e.target == s),
                 |target| w.graph.sample_target(0, target).is_some(),
             )
             .unwrap()
@@ -254,7 +257,7 @@ fn check_laws(w: &World<'_>) {
             assert!(lease.active && lease.lease_id != 0);
             assert_eq!(lease.owner, exec.feedback_key(agent, channel));
             assert_eq!(lease.key.pool, pool);
-            assert_eq!(exec.target, TargetKey::Slot(lease.key.slot.unwrap()));
+            assert_eq!(exec.target, lease.key.target);
             assert_eq!(core.active_lease_count(lease.key), 1);
             owners += 1;
         }
@@ -277,7 +280,7 @@ fn five_subsystem_stateful_sequence_fuzz_with_deltas_and_rollbacks() {
                 .unwrap();
         }
         let mut batch = w.core.alloc_batch_output(false);
-        let mut tiles = w.grid.alloc_snapshot().unwrap();
+        let mut tiles = w.grid.alloc_snapshot();
         let mut handles = [None; 3];
         let mut saw_portal = false;
         let mut saw_reservation = false;
@@ -299,7 +302,7 @@ fn five_subsystem_stateful_sequence_fuzz_with_deltas_and_rollbacks() {
                 history.push((frame, w.digests()));
             }
             let delta = w.encode(&w.snapshot(), Some((&base, &tiles)));
-            w.grid.try_recycle(&mut tiles).unwrap();
+            w.grid.recycle(&mut tiles).unwrap();
             assert_eq!(w.grid.retained_snapshot_pages(), 0);
             w.restore(&cp, None);
             check_laws(&w);

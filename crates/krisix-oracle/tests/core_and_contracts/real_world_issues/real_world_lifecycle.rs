@@ -67,13 +67,11 @@ fn self_transition_clears_transient_preserves_persistent_and_rejects_late_feedba
         TransitionTrigger::OnEvent(1),
         &[
             SlotWrite {
-                persistent: false,
-                slot_index: tr_cursor.0,
+                key: krisix::brain::SlotKey::Transient(tr_cursor.0),
                 op: SlotWriteOp::Set(SlotValue::Int(77)),
             },
             SlotWrite {
-                persistent: true,
-                slot_index: pe_visits.0,
+                key: krisix::brain::SlotKey::Persistent(pe_visits.0),
                 op: SlotWriteOp::AddInt(1),
             },
         ],
@@ -87,8 +85,7 @@ fn self_transition_clears_transient_preserves_persistent_and_rejects_late_feedba
         10,
         TransitionTrigger::OnEvent(2),
         &[SlotWrite {
-            persistent: true,
-            slot_index: pe_visits.0,
+            key: krisix::brain::SlotKey::Persistent(pe_visits.0),
             op: SlotWriteOp::AddInt(1),
         }],
     );
@@ -500,7 +497,7 @@ fn audit_p0_2_post_freeze_pending_inputs_survive_publish() {
     let live = k.active_execution(a, ChannelId(0)).unwrap();
 
     // Tick 1: plan_tick freezes empty feedback queue, then async feedback arrives before publish.
-    let plan = k.plan_tick(&w, Tick(1), 2, &mut trace, None).unwrap();
+    let plan = k.plan_tick(&w, Tick(1), 2, false).unwrap();
     k.push_feedback(ActionFeedback {
         key: live.feedback_key(a, ChannelId(0)),
         status: TaskStatus::Success,
@@ -532,7 +529,7 @@ fn audit_p0_2_post_freeze_pending_inputs_survive_publish() {
         quota_lease_ticks: TickDelta(0),
     })
     .unwrap();
-    let _ = k.publish_commit(prep, core::slice::from_ref(&batch), &mut trace, None);
+    let _ = k.publish_commit(prep, &mut trace, None);
 
     assert_eq!(
         k.pending_feedback_len(),

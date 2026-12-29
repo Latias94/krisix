@@ -6,7 +6,7 @@ use super::*;
 fn p0_3_p0_5_p1_6_to_p1_12_p2_16_audit_lockins() {
     use krisix::pipeline::StageDigestBuffer;
     use krisix::quota::ActionProposal;
-    use krisix::snapshot::{SnapshotContract, StageDigestEntry, StageId};
+    use krisix::snapshot::{StageDigestEntry, StageId};
 
     let _guard = DeterministicFpGuard::enter();
 
@@ -35,13 +35,11 @@ fn p0_3_p0_5_p1_6_to_p1_12_p2_16_audit_lockins() {
             TransitionTrigger::OnEvent(1),
             &[
                 SlotWrite {
-                    persistent: true,
-                    slot_index: pe0.0,
+                    key: krisix::brain::SlotKey::Persistent(pe0.0),
                     op: SlotWriteOp::Set(SlotValue::Int(1)),
                 },
                 SlotWrite {
-                    persistent: false,
-                    slot_index: tr0.0,
+                    key: krisix::brain::SlotKey::Transient(tr0.0),
                     op: SlotWriteOp::Set(SlotValue::Int(42)),
                 },
             ],
@@ -52,8 +50,7 @@ fn p0_3_p0_5_p1_6_to_p1_12_p2_16_audit_lockins() {
             5,
             5,
             TransitionTrigger::OnSlotEquals {
-                persistent: true,
-                slot_index: pe0.0,
+                key: krisix::brain::SlotKey::Persistent(pe0.0),
                 expected: SlotValue::Int(1),
             },
             &[],
@@ -100,7 +97,7 @@ fn p0_3_p0_5_p1_6_to_p1_12_p2_16_audit_lockins() {
     // P1-7, P1-9, P0-3, P0-5, P1-6, P2-16:
     {
         let mut b = BrainBuilder::new(1, 1);
-        let pool = b.add_quota_pool("solo", 1, false);
+        let pool = b.add_quota_pool("solo", 1, krisix::brain::QuotaKeying::Global);
         let root = b.add_scope("root", None, UnhandledCompletionPolicy::Stay);
         let act_a = b.add_action(
             "act_a",
@@ -203,7 +200,7 @@ fn p0_3_p0_5_p1_6_to_p1_12_p2_16_audit_lockins() {
             k.push_external_proposal(bad_ext),
             Err(KrisixError::InvalidInput)
         );
-        let plan2 = k.plan_tick(&w, Tick(2), 1, &mut trace, None).unwrap();
+        let plan2 = k.plan_tick(&w, Tick(2), 1, false).unwrap();
         k.run_batch(
             &plan2,
             0..plan2.work_count,
@@ -216,7 +213,7 @@ fn p0_3_p0_5_p1_6_to_p1_12_p2_16_audit_lockins() {
         let prep2 = k
             .prepare_commit(&plan2, core::slice::from_ref(&batch))
             .unwrap();
-        let _ = k.publish_commit(prep2, core::slice::from_ref(&batch), &mut trace, None);
+        let _ = k.publish_commit(prep2, &mut trace, None);
 
         // P1-6 & P1-7: Self-preemption at capacity=1 + snapshot preserves pending_external_proposals.
         let mut k_self = Kernel::new_owned(&built.brain, KernelConfig::uniform(2, 1)).unwrap();
@@ -250,7 +247,7 @@ fn p0_3_p0_5_p1_6_to_p1_12_p2_16_audit_lockins() {
             quota_lease_ticks: TickDelta(2),
         };
         k_self.push_external_proposal(valid_ext).unwrap();
-        let mut snap = k_self.alloc_snapshot().unwrap();
+        let mut snap = k_self.alloc_snapshot();
         k_self.capture(&mut snap).unwrap();
         let d_with_ext = k_self.canonical_digest();
         k_self.restore(&snap).unwrap();
@@ -289,7 +286,7 @@ fn p0_4_no_std_from_buffers_handles_oversized_slices_and_dirty_reuse() {
 
     let _guard = DeterministicFpGuard::enter();
     let mut b = BrainBuilder::new(1, 1);
-    let pool = b.add_quota_pool("p", 1, false);
+    let pool = b.add_quota_pool("p", 1, krisix::brain::QuotaKeying::Global);
     let root = b.add_scope("root", None, UnhandledCompletionPolicy::Stay);
     let act = b.add_action(
         "a",
@@ -366,6 +363,7 @@ fn p0_4_no_std_from_buffers_handles_oversized_slices_and_dirty_reuse() {
     let mut trace_s = vec![
         (
             TraceEvent {
+                detail: krisix::world::TraceDetail::AtomicCommit,
                 tick: Tick(0),
                 agent: AgentId(0),
                 stage_id: StageId::FreezeValidate,
@@ -496,6 +494,7 @@ fn audit_p1_1_and_p1_3_prepared_verdict_and_batch_validation_and_error_traits() 
     good_htn.add_method(root_pause, [], [p0, pause]).unwrap();
     let good_dom = good_htn.build().unwrap();
     let gcfg = GridConfig {
+        layer_params: Default::default(),
         chunks_x: 1,
         chunks_y: 1,
         chunk_size: 4,
@@ -571,8 +570,13 @@ fn audit_p1_1_and_p1_3_prepared_verdict_and_batch_validation_and_error_traits() 
         HtnError::InvalidSettlement
     );
 
-    htn.begin_plan(TaskId(0), Tick(0), TickDelta(4), false)
-        .unwrap();
+    htn.begin_plan(
+        TaskId(0),
+        Tick(0),
+        TickDelta(4),
+        krisix_htn::planner::ReplanMode::Replace,
+    )
+    .unwrap();
     let _ = htn.step_plan(Tick(0), 8);
     htn.commit(Tick(1), StepCommitOutcome::None).unwrap();
     let step = htn.current_step().unwrap();
@@ -585,7 +589,7 @@ fn audit_p1_1_and_p1_3_prepared_verdict_and_batch_validation_and_error_traits() 
     let mut w = MapWorld::default();
     w.set_input(AgentId(1), TargetKey::None, InputKey(0), 0.1);
     let mut trace = NoopTrace;
-    let plan = k.plan_tick(&w, Tick(1), 2, &mut trace, None).unwrap();
+    let plan = k.plan_tick(&w, Tick(1), 2, false).unwrap();
     // Passing an un-run empty batch when work_count == 1 MUST fail P1-3 coverage validation!
     let mut batch = k.alloc_batch_output(false);
     assert_eq!(
@@ -610,24 +614,31 @@ fn audit_p1_1_and_p1_3_prepared_verdict_and_batch_validation_and_error_traits() 
         .prepared_verdict(&pk, AgentId(1), ChannelId(0))
         .unwrap()
         .expect("verdict visible before publish");
-    assert!(verdict.accepted);
+    assert!(verdict.is_accepted());
     assert_eq!(verdict.action, step.action);
-    let outcome =
-        if verdict.accepted && verdict.action == step.action && verdict.target == step.target {
-            StepCommitOutcome::AcceptedInFlight(verdict.feedback_key.unwrap())
-        } else {
-            StepCommitOutcome::Rejected
-        };
+    let outcome = if verdict.is_accepted()
+        && verdict.action == step.action
+        && verdict.target == step.target
+    {
+        StepCommitOutcome::AcceptedInFlight(verdict.feedback_key.unwrap())
+    } else {
+        StepCommitOutcome::Rejected
+    };
     let ph = htn.prepare_commit(Tick(1), outcome).unwrap();
-    let _ = k.publish_commit(pk, core::slice::from_ref(&batch), &mut trace, None);
+    let _ = k.publish_commit(pk, &mut trace, None);
     htn.publish_commit(ph);
     assert!(htn.is_active_step_in_flight());
 
     // P1-11 + P1-12: While step 0 is in flight, stage a replacement `[p0, pause]` compound task.
     // On Tick(2) commit with None (still in flight), the replacement plan must stay staged
     // and NOT overwrite the active in-flight step; once StepCompleted fires, it swaps in.
-    htn.begin_plan(root_pause.0, Tick(1), TickDelta(4), false)
-        .unwrap();
+    htn.begin_plan(
+        root_pause.0,
+        Tick(1),
+        TickDelta(4),
+        krisix_htn::planner::ReplanMode::Replace,
+    )
+    .unwrap();
     let _ = htn.step_plan(Tick(1), 8);
     assert!(!htn.is_awaiting_pause_continuation());
     htn.commit(Tick(2), StepCommitOutcome::None).unwrap();

@@ -6,7 +6,7 @@ use super::*;
 fn joint_core_plus_spatial_transaction_failure_injection_and_rollback_chaos() {
     let _guard = DeterministicFpGuard::enter();
     let mut builder = BrainBuilder::new(1, 1);
-    let pool = builder.add_quota_pool("cover", 1, true);
+    let pool = builder.add_quota_pool("cover", 1, krisix::brain::QuotaKeying::ByTargetSlot);
     let root = builder.add_scope("root", None, UnhandledCompletionPolicy::Stay);
     let act = builder.add_action(
         "take_cover",
@@ -33,6 +33,7 @@ fn joint_core_plus_spatial_transaction_failure_injection_and_rollback_chaos() {
     }
 
     let gcfg = GridConfig {
+        layer_params: Default::default(),
         chunk_size: 4,
         chunks_x: 2,
         chunks_y: 2,
@@ -50,8 +51,8 @@ fn joint_core_plus_spatial_transaction_failure_injection_and_rollback_chaos() {
     let mut grid = ChunkedGridField::new_owned(gcfg).unwrap();
     let mut eqs = EqsPool::new_owned(8, 2).unwrap();
 
-    let mut k_snaps: Vec<_> = (0..16).map(|_| kernel.alloc_snapshot().unwrap()).collect();
-    let mut g_snaps: Vec<_> = (0..16).map(|_| grid.alloc_snapshot().unwrap()).collect();
+    let mut k_snaps: Vec<_> = (0..16).map(|_| kernel.alloc_snapshot()).collect();
+    let mut g_snaps: Vec<_> = (0..16).map(|_| grid.alloc_snapshot()).collect();
     let mut e_snaps: Vec<_> = (0..16).map(|_| eqs.alloc_snapshot()).collect();
     let mut digests: Vec<([u8; 32], [u8; 32], [u8; 32])> = vec![([0; 32], [0; 32], [0; 32]); 16];
 
@@ -69,7 +70,7 @@ fn joint_core_plus_spatial_transaction_failure_injection_and_rollback_chaos() {
 
     grid.set_cell(0, cell(0, 0, 0, 1, 1), UtilityValue::try_new(5.0).unwrap())
         .unwrap();
-    kernel.capture(&mut k_snaps[0]).unwrap();
+    kernel.capture_with_digest(&mut k_snaps[0]).unwrap();
     grid.capture(&mut g_snaps[0]).unwrap();
     eqs.capture(&mut e_snaps[0]).unwrap();
     let snap_d = (
@@ -84,6 +85,8 @@ fn joint_core_plus_spatial_transaction_failure_injection_and_rollback_chaos() {
     let _ = eqs
         .submit(
             EqsRequest {
+                query_tag: 0,
+                generator: Default::default(),
                 agent: AgentId(1),
                 top_k: 2,
                 restart_policy: EqsRestartPolicy::RestartOnChange { max_restarts: 2 },
@@ -103,7 +106,7 @@ fn joint_core_plus_spatial_transaction_failure_injection_and_rollback_chaos() {
     let mut other_cfg = gcfg;
     other_cfg.decay = 0.25;
     let mut other_grid = ChunkedGridField::new_owned(other_cfg).unwrap();
-    let mut bad_g = other_grid.alloc_snapshot().unwrap();
+    let mut bad_g = other_grid.alloc_snapshot();
     other_grid.capture(&mut bad_g).unwrap();
     let joint_res = (|| -> Result<(), &'static str> {
         let pk = kernel.prepare_restore(&k_snaps[0]).map_err(|_| "core")?;
@@ -123,7 +126,8 @@ fn joint_core_plus_spatial_transaction_failure_injection_and_rollback_chaos() {
         ),
         live_d,
     );
-    grid.recycle(&mut bad_g);
+    assert_eq!(grid.recycle(&mut bad_g), Err(SpatialError::InvalidField));
+    other_grid.recycle(&mut bad_g).unwrap();
 
     let pk = kernel.prepare_restore(&k_snaps[0]).unwrap();
     let pg = grid.prepare_restore(&g_snaps[0]).unwrap();
@@ -148,7 +152,7 @@ fn joint_core_plus_spatial_transaction_failure_injection_and_rollback_chaos() {
     let mut handle_history = [active_qids; 16];
     for step in 0..120u64 {
         let slot = (cur_tick as usize) % 16;
-        kernel.capture(&mut k_snaps[slot]).unwrap();
+        kernel.capture_with_digest(&mut k_snaps[slot]).unwrap();
         grid.capture(&mut g_snaps[slot]).unwrap();
         eqs.capture(&mut e_snaps[slot]).unwrap();
         handle_history[slot] = active_qids;
@@ -182,6 +186,8 @@ fn joint_core_plus_spatial_transaction_failure_injection_and_rollback_chaos() {
             let qid = eqs
                 .submit(
                     EqsRequest {
+                        query_tag: 0,
+                        generator: Default::default(),
                         agent: AgentId(a_idx as u64 + 1),
                         top_k: 2,
                         restart_policy: EqsRestartPolicy::RestartOnChange { max_restarts: 2 },
@@ -201,7 +207,7 @@ fn joint_core_plus_spatial_transaction_failure_injection_and_rollback_chaos() {
                 |ag, t| {
                     let bonus = match t {
                         TargetKey::Slot(SlotId(s)) => {
-                            ((ag.0 + u64::from(s)) % 5) as f32 * 0.2 + 0.1
+                            ((ag.agent.0 + u64::from(s)) % 5) as f32 * 0.2 + 0.1
                         }
                         _ => 0.1,
                     };
@@ -222,6 +228,7 @@ fn joint_core_plus_spatial_transaction_failure_injection_and_rollback_chaos() {
                     grid.source_stamp(),
                     AgentId(i as u64 + 1),
                     action_def,
+                    krisix::brain::QuotaKeying::ByTargetSlot,
                     |_| false,
                     |_| true,
                 )
@@ -242,7 +249,7 @@ fn joint_core_plus_spatial_transaction_failure_injection_and_rollback_chaos() {
 
         assert_eq!(eqs.active_count(), active_qids.iter().flatten().count());
         let plan = kernel
-            .plan_tick(&EmptyWorld, Tick(cur_tick), 6, &mut trace, None)
+            .plan_tick(&EmptyWorld, Tick(cur_tick), 6, false)
             .unwrap();
         batches[0].clear(false);
         kernel
@@ -257,7 +264,7 @@ fn joint_core_plus_spatial_transaction_failure_injection_and_rollback_chaos() {
             .unwrap();
         let pk = kernel.prepare_commit(&plan, &batches).unwrap();
         let pg = grid.prepare_commit(Tick(cur_tick)).unwrap();
-        let _ = kernel.publish_commit(pk, &batches, &mut trace, None);
+        let _ = kernel.publish_commit(pk, &mut trace, None);
         grid.publish_commit(pg);
         cur_tick += 1;
 
@@ -294,7 +301,7 @@ fn joint_core_plus_spatial_transaction_failure_injection_and_rollback_chaos() {
     }
     assert_eq!(eqs.active_count(), 0);
     for s in &mut g_snaps {
-        grid.recycle(s);
+        grid.recycle(s).unwrap();
     }
 }
 
@@ -304,6 +311,7 @@ fn joint_core_plus_spatial_transaction_failure_injection_and_rollback_chaos() {
 fn audit_lock_cross_instance_grid_snapshot_cannot_corrupt_refcounts_or_panic() {
     let _guard = DeterministicFpGuard::enter();
     let cfg = GridConfig {
+        layer_params: Default::default(),
         chunk_size: 4,
         chunks_x: 1,
         chunks_y: 1,
@@ -320,18 +328,18 @@ fn audit_lock_cross_instance_grid_snapshot_cannot_corrupt_refcounts_or_panic() {
     };
     let mut g1 = ChunkedGridField::new_owned(cfg).unwrap();
     let mut g2 = ChunkedGridField::new_owned(cfg).unwrap();
-    let mut snap = g1.alloc_snapshot().unwrap();
+    let mut snap = g1.alloc_snapshot();
     g1.set_cell(0, cell(0, 0, 0, 0, 0), UtilityValue::try_new(5.0).unwrap())
         .unwrap();
     g1.capture(&mut snap).unwrap();
 
-    // Foreign capture, restore, and try_recycle are strictly rejected!
+    // Foreign capture, restore, and recycle are strictly rejected!
     assert_eq!(g2.capture(&mut snap), Err(SpatialError::InvalidField));
     assert_eq!(
         g2.prepare_restore(&snap).unwrap_err(),
         SpatialError::InvalidField
     );
-    assert_eq!(g2.try_recycle(&mut snap), Err(SpatialError::InvalidField));
+    assert_eq!(g2.recycle(&mut snap), Err(SpatialError::InvalidField));
     // Safe recycle on a larger grid must not panic OOB!
     let big_cfg = GridConfig {
         chunks_x: 3,
@@ -339,9 +347,9 @@ fn audit_lock_cross_instance_grid_snapshot_cannot_corrupt_refcounts_or_panic() {
         ..cfg
     };
     let mut big = ChunkedGridField::new_owned(big_cfg).unwrap();
-    big.recycle(&mut snap);
+    assert_eq!(big.recycle(&mut snap), Err(SpatialError::InvalidField));
     assert!(snap.is_valid());
-    g1.recycle(&mut snap);
+    g1.recycle(&mut snap).unwrap();
     assert!(!snap.is_valid());
 }
 
@@ -349,6 +357,7 @@ fn audit_lock_cross_instance_grid_snapshot_cannot_corrupt_refcounts_or_panic() {
 fn audit_lock_atomic_cow_exhaustion_prevents_portal_double_apply_and_partial_writes() {
     let _guard = DeterministicFpGuard::enter();
     let cfg = GridConfig {
+        layer_params: Default::default(),
         chunk_size: 2,
         chunks_x: 2,
         chunks_y: 1, // 2 tiles -> 2 front + 2 back + only 1 free page = 5 pages
@@ -376,7 +385,7 @@ fn audit_lock_atomic_cow_exhaustion_prevents_portal_double_apply_and_partial_wri
         .unwrap();
 
     // Pin all 4 live pages via snapshot -> only 1 free page left.
-    let mut snap = g.alloc_snapshot().unwrap();
+    let mut snap = g.alloc_snapshot();
     g.capture(&mut snap).unwrap();
     let d_before = g.canonical_digest();
 
@@ -399,13 +408,14 @@ fn audit_lock_atomic_cow_exhaustion_prevents_portal_double_apply_and_partial_wri
     );
     assert_eq!(g.canonical_digest(), d_before);
 
-    g.recycle(&mut snap);
+    g.recycle(&mut snap).unwrap();
 }
 
 #[test]
 fn audit_lock_mid_slice_wall_and_digest_completeness_and_max_tick_f_plus_one() {
     let _guard = DeterministicFpGuard::enter();
     let cfg = GridConfig {
+        layer_params: Default::default(),
         chunk_size: 2,
         chunks_x: 2,
         chunks_y: 1,

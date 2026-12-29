@@ -237,6 +237,7 @@ fn m2_grid_simd_stencil_is_bit_exact_across_modes_and_partial_widths() {
     // Test multiple chunk sizes (covers partial SIMD tails across W4 and W8 lanes!).
     for chunk_size in [2u16, 3, 5, 7, 9, 13] {
         let cfg = GridConfig {
+            layer_params: Default::default(),
             chunk_size,
             chunks_x: 2,
             chunks_y: 2,
@@ -329,10 +330,9 @@ fn m2_grid_simd_stencil_is_bit_exact_across_modes_and_partial_widths() {
 }
 
 #[test]
-fn m4_portable_wire_v1_roundtrip_is_bit_exact_across_simd_modes_and_isa() {
+fn m4_portable_wire_v2_roundtrip_is_bit_exact_across_simd_modes_and_isa() {
     use krisix::{
         identity::CellKey,
-        snapshot::SnapshotContract,
         wire::{KRISIXCP_MAGIC, SectionFlags, SectionKind, SectionWriter, WireLimits},
         wire_codec::{
             CORE_SCHEMA_VERSION, decode_brain_envelope_owned, decode_snapshot_payload_into,
@@ -396,6 +396,7 @@ fn m4_portable_wire_v1_roundtrip_is_bit_exact_across_simd_modes_and_isa() {
             k.spawn_agent(AgentId(i), PhaseSlot(i as u32)).unwrap();
         }
         let gcfg = GridConfig {
+            layer_params: Default::default(),
             chunk_size: 4,
             chunks_x: 2,
             chunks_y: 2,
@@ -444,8 +445,8 @@ fn m4_portable_wire_v1_roundtrip_is_bit_exact_across_simd_modes_and_isa() {
             g.publish_commit(pg);
         }
 
-        let mut snap = k.alloc_snapshot().unwrap();
-        k.capture(&mut snap).unwrap();
+        let mut snap = k.alloc_snapshot();
+        k.capture_with_digest(&mut snap).unwrap();
         let mut p_core = vec![0u8; snapshot_payload_len(&snap).unwrap()];
         encode_snapshot_payload(&snap, &mut p_core).unwrap();
         let mut p_grid = vec![0u8; grid_checkpoint_len(&g).unwrap()];
@@ -478,7 +479,7 @@ fn m4_portable_wire_v1_roundtrip_is_bit_exact_across_simd_modes_and_isa() {
         )
         .unwrap();
         let mut k2 = Kernel::new_owned(&decoded_brain, KernelConfig::uniform(8, 16)).unwrap();
-        let mut snap2 = k2.alloc_snapshot().unwrap();
+        let mut snap2 = k2.alloc_snapshot();
         let (c_entry, c_payload) = view.section_entry(SectionKind::CORE).unwrap();
         assert_eq!(c_entry.flags, SectionFlags::REQUIRED);
         assert_eq!(c_entry.schema_version, CORE_SCHEMA_VERSION);
@@ -519,14 +520,26 @@ fn m4_portable_wire_v1_roundtrip_is_bit_exact_across_simd_modes_and_isa() {
     let base = run_with_mode(SimdMode::Scalar4);
     assert_eq!(run_with_mode(SimdMode::Wide4), base);
     assert_eq!(run_with_mode(SimdMode::Auto), base);
-    for (label, digest, prefix) in [
-        ("M4_CP_WIRE_HASH", base.0, 0x50ae28379a375839_u64),
-        ("M4_CP_CORE_DIGEST", base.1, 0xf702cd415c468e27),
-        ("M4_CP_GRID_DIGEST", base.2, 0x2f0721a47d717258),
+    for (label, digest, expected) in [
+        (
+            "M4_CP_WIRE_HASH",
+            base.0,
+            "98195a8ab4ac05d19b3fae4036c5ef7333065f72812680b975cd7922c7e456ab",
+        ),
+        (
+            "M4_CP_CORE_DIGEST",
+            base.1,
+            "9ca559e50fe6981265706264c83a1ca194d6c8ea23ddac7e2414b7ecd4d52c18",
+        ),
+        (
+            "M4_CP_GRID_DIGEST",
+            base.2,
+            "62c5e40cb5a9317a9b725230f2cb374d8e058a4522302108ee930cfedb0a5c73",
+        ),
     ] {
-        let actual = u64::from_be_bytes(digest[..8].try_into().unwrap());
-        eprintln!("{label}={actual:016x}");
-        assert_eq!(actual, prefix, "{label}");
+        let actual = blake3::Hash::from(digest);
+        eprintln!("{label}={actual}");
+        assert_eq!(actual, blake3::Hash::from_hex(expected).unwrap(), "{label}");
     }
 }
 
