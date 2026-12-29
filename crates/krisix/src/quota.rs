@@ -3,7 +3,8 @@
 use core::cmp::Ordering;
 
 use crate::{
-    identity::{ActionId, AgentId, AgentIdx, ChannelId, PoolId, SlotId, TargetKey},
+    brain::QuotaKeying,
+    identity::{ActionId, AgentId, AgentIdx, ChannelId, GroupId, PoolId, TargetKey},
     intent::{FeedbackKey, ResourceMask},
     score::UtilityValue,
     tick::{Tick, TickDelta},
@@ -14,8 +15,10 @@ use crate::{
 pub struct LeaseKey {
     /// Owning quota pool.
     pub pool: PoolId,
-    /// Concrete slot when the pool is `keyed_by_target_slot`, or `None` for shared pool tokens.
-    pub slot: Option<SlotId>,
+    /// Group partition, if enabled.
+    pub group: Option<GroupId>,
+    /// Target partition, or the empty target for shared capacity.
+    pub target: TargetKey,
 }
 
 /// Authoritative active lease held in the global quota table.
@@ -37,10 +40,7 @@ impl Default for LeaseRecord {
     fn default() -> Self {
         Self {
             lease_id: 0,
-            key: LeaseKey {
-                pool: PoolId(0),
-                slot: None,
-            },
+            key: LeaseKey::default(),
             owner: FeedbackKey {
                 agent: AgentId(0),
                 activation: crate::identity::ActivationId(0),
@@ -172,18 +172,18 @@ impl StagedQuotaRequest {
 #[inline]
 pub(crate) fn lease_key_for_proposal(
     pool: PoolId,
-    keyed_by_target_slot: bool,
+    keying: QuotaKeying,
+    agent_group: GroupId,
     target: TargetKey,
 ) -> Option<LeaseKey> {
-    if keyed_by_target_slot {
-        match target {
-            TargetKey::Slot(slot_id) => Some(LeaseKey {
-                pool,
-                slot: Some(slot_id),
-            }),
-            _ => None,
-        }
-    } else {
-        Some(LeaseKey { pool, slot: None })
-    }
+    use QuotaKeying::*;
+    keying.admits(target).then_some(LeaseKey {
+        pool,
+        group: matches!(keying, ByGroup | ByGroupAndTarget | ByGroupAndSlot).then_some(agent_group),
+        target: if matches!(keying, Global | ByGroup) {
+            TargetKey::None
+        } else {
+            target
+        },
+    })
 }

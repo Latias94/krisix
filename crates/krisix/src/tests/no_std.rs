@@ -26,7 +26,7 @@ use crate::{
         WorkItem,
     },
     score::{NormalizedScore, UtilityValue},
-    snapshot::{KrisixSnapshot, SnapshotBuffers, SnapshotContract, StageId},
+    snapshot::{KrisixSnapshot, SnapshotBuffers, StageId},
     state::{ActiveExecution, AgentHeader, IdMapEntry, TransientSlotEntry},
     tick::{Tick, TickDelta},
     wire::{EnvelopeView, KRISIXDL_MAGIC, SectionFlags, SectionKind, SectionWriter, WireLimits},
@@ -96,8 +96,7 @@ fn pure_no_std_kernel_lifecycle_checkpoint_and_delta_roundtrip() {
         },
     ];
     let slot_writes = [SlotWrite {
-        persistent: true,
-        slot_index: 0,
+        key: crate::brain::SlotKey::Persistent(0),
         op: SlotWriteOp::AddInt(1),
     }];
     let transitions = [TransitionDef {
@@ -143,7 +142,7 @@ fn pure_no_std_kernel_lifecycle_checkpoint_and_delta_roundtrip() {
     let quota_pools = [QuotaPoolDef {
         id: PoolId(0),
         capacity: 1,
-        keyed_by_target_slot: true,
+        keying: crate::brain::QuotaKeying::ByTargetSlot,
     }];
 
     let brain = CompiledBrain::bind(BrainSpec {
@@ -246,6 +245,7 @@ fn pure_no_std_kernel_lifecycle_checkpoint_and_delta_roundtrip() {
     let mut prepare_lease_released_gen = [0u64; 4];
     let mut trace_scratch = [(
         TraceEvent {
+            detail: crate::world::TraceDetail::AtomicCommit,
             tick: Tick(0),
             agent: AgentId(0),
             stage_id: StageId::FreezeValidate,
@@ -345,6 +345,7 @@ fn pure_no_std_kernel_lifecycle_checkpoint_and_delta_roundtrip() {
     let mut batch_props = [ActionProposal::default(); 8];
     let mut batch_traces = [(
         TraceEvent {
+            detail: crate::world::TraceDetail::AtomicCommit,
             tick: Tick(0),
             agent: AgentId(0),
             stage_id: StageId::ReadOnlyProposals,
@@ -368,7 +369,26 @@ fn pure_no_std_kernel_lifecycle_checkpoint_and_delta_roundtrip() {
             None,
         )
         .unwrap();
-    kernel.capture(&mut base).unwrap();
+    let mut candidates = [crate::explain::CandidateBreakdown::default(); 4];
+    let mut axes = [crate::explain::ConsiderationBreakdown::default(); 4];
+    let summary = kernel
+        .explain_agent_scoring_into(
+            AgentId(1),
+            &StackWorld { tick_bias: 0.0 },
+            Tick(1),
+            crate::explain::ExplainBuffers {
+                candidates: &mut candidates,
+                considerations: &mut axes,
+            },
+        )
+        .unwrap();
+    let winner = candidates[..summary.candidate_count]
+        .iter()
+        .find(|c| c.disposition == crate::explain::DecisionDisposition::Selected)
+        .unwrap();
+    assert_eq!(winner.target, kernel.committed_slots()[0].target);
+    assert!(axes[winner.consideration_start].evaluated);
+    kernel.capture_with_digest(&mut base).unwrap();
 
     // Advance one tick with a scope transition event + persistent slot write.
     kernel
@@ -399,15 +419,15 @@ fn pure_no_std_kernel_lifecycle_checkpoint_and_delta_roundtrip() {
         Some(SlotValue::Int(1))
     );
 
-    // 1. Full KRISIXCP v1 stack roundtrip.
+    // 1. Full KRISIXCP Core v2 stack roundtrip.
     let mut cp_env = [0u8; 2048];
     let cp_bytes = encode_core_checkpoint(&base, &mut cp_env).unwrap();
     decode_core_checkpoint_into(cp_bytes, &WireLimits::default(), &mut restored).unwrap();
     let p_base = kernel.prepare_restore(&restored).unwrap();
     kernel.publish_restore(p_base);
-    assert_eq!(kernel.canonical_digest(), base.canonical_digest());
+    assert_eq!(kernel.canonical_digest(), base.canonical_digest().unwrap());
 
-    // 2. KRISIXDL v1 stack roundtrip using `SectionWriter::push_with` + `apply_core_delta_into`.
+    // 2. KRISIXDL Core v2 stack roundtrip using `SectionWriter::push_with` + `apply_core_delta_into`.
     let delta_len = core_delta_len(&base, &target).unwrap();
     let mut dl_env = [0u8; 2048];
     let mut sw = SectionWriter::new(&mut dl_env, KRISIXDL_MAGIC, 1).unwrap();

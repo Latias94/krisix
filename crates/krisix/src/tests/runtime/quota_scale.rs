@@ -2,25 +2,19 @@ use super::*;
 use alloc::vec::Vec;
 
 // Give the forged snapshot a matching digest so a digest mismatch cannot mask a
-// missing invariant check. Only the test fixture bypasses the preparation barrier.
+// missing invariant check.
 fn reject_forgery(k: &mut Kernel<'_, 'static>, forge: impl FnOnce(&mut KrisixSnapshot<'_>)) {
-    let mut original = k.alloc_snapshot().unwrap();
-    let mut forged = k.alloc_snapshot().unwrap();
-    k.capture_snapshot(&mut original).unwrap();
-    k.capture_snapshot(&mut forged).unwrap();
+    let mut original = k.alloc_snapshot();
+    let mut forged = k.alloc_snapshot();
+    k.capture_with_digest(&mut original).unwrap();
+    k.capture_with_digest(&mut forged).unwrap();
     forge(&mut forged);
-    let token = k.prepare_restore(&original).unwrap();
-    k.publish_restore(PreparedRestore {
-        slot: &forged,
-        ..token
-    });
-    forged.canonical_digest = k.canonical_digest();
-    k.restore_snapshot(&original).unwrap();
+    forged.canonical_digest = Some(forged.compute_canonical_digest());
     assert_eq!(
         k.prepare_restore(&forged).unwrap_err(),
         KrisixError::RestoreFailed
     );
-    assert_eq!(k.canonical_digest(), original.canonical_digest());
+    assert_eq!(k.canonical_digest(), original.canonical_digest().unwrap());
 }
 
 #[test]
@@ -32,12 +26,16 @@ fn restore_counts_shared_leases_and_spilled_keys_and_execution_ids() {
             QuotaPoolDef {
                 id: POOL,
                 capacity: if keyed { 1 } else { N as u32 },
-                keyed_by_target_slot: keyed,
+                keying: if keyed {
+                    QuotaKeying::ByTargetSlot
+                } else {
+                    QuotaKeying::Global
+                },
             },
             QuotaPoolDef {
                 id: PoolId(1),
                 capacity: 1,
-                keyed_by_target_slot: false,
+                keying: QuotaKeying::Global,
             },
         ];
         let actions = [
@@ -130,7 +128,7 @@ fn mass_expiry_compacts_survivors_and_orders_reverse_grants() {
     let pools = [QuotaPoolDef {
         id: POOL,
         capacity: 300,
-        keyed_by_target_slot: false,
+        keying: QuotaKeying::Global,
     }];
     let actions = [ActionDef {
         targeted: true,
@@ -160,10 +158,10 @@ fn mass_expiry_compacts_survivors_and_orders_reverse_grants() {
         k.push_external_proposal(claim(id)).unwrap();
     }
     assert_eq!(tick(&mut k, 1, 0, &EMPTY).quotas_renewed, 30);
-    let mut before = k.alloc_snapshot().unwrap();
-    k.capture_snapshot(&mut before).unwrap();
+    let mut before = k.alloc_snapshot();
+    k.capture_with_digest(&mut before).unwrap();
     let mut peer = Kernel::new_owned(&brain, config).unwrap();
-    peer.restore_snapshot(&before).unwrap();
+    peer.restore(&before).unwrap();
     for id in 1..=150 {
         if id % 10 != 0 {
             k.push_external_proposal(claim(id)).unwrap();
@@ -191,8 +189,8 @@ fn mass_expiry_compacts_survivors_and_orders_reverse_grants() {
             .eq((1..=150).rev().filter(|id| id % 10 != 0))
     );
     assert_eq!(k.canonical_digest(), peer.canonical_digest());
-    k.capture_snapshot(&mut before).unwrap();
-    peer.restore_snapshot(&before).unwrap();
+    k.capture_with_digest(&mut before).unwrap();
+    peer.restore(&before).unwrap();
     assert_eq!(k.canonical_digest(), peer.canonical_digest());
     assert_eq!(tick(&mut k, 6, 0, &EMPTY).event_count, 30);
     assert_eq!(k.live_leases(), 135);
@@ -204,7 +202,7 @@ fn saturated_retries_match_naive_rounds_through_a_fallback_release() {
     let pools = [POOL, PoolId(1)].map(|id| QuotaPoolDef {
         id,
         capacity: 1,
-        keyed_by_target_slot: false,
+        keying: QuotaKeying::Global,
     });
     let actions = [
         action(0, 0, 3, 0, Some(POOL)),
@@ -262,10 +260,8 @@ fn saturated_retries_match_naive_rounds_through_a_fallback_release() {
                 .unwrap();
             }
         }
-        let mut digests = StageDigestBuffer::new(&mut []);
-        let plan = k
-            .plan_tick(&EMPTY, Tick(1), 0, &mut NoopTrace, Some(&mut digests))
-            .unwrap();
+
+        let plan = k.plan_tick(&EMPTY, Tick(1), 0, true).unwrap();
         let reference = k.prepare_commit_naive(&plan, &[]).unwrap();
         let expected: Vec<_> = k.prepared_verdicts(&reference).unwrap().collect();
         let fast = k.prepare_commit(&plan, &[]).unwrap();
@@ -276,7 +272,7 @@ fn saturated_retries_match_naive_rounds_through_a_fallback_release() {
         assert_eq!(fast.quotas_granted, reference.quotas_granted);
         assert_eq!(fast.quotas_renewed, reference.quotas_renewed);
         assert!(fast.prepare_gen - reference.prepare_gen <= 2);
-        let report = k.publish_commit(fast, &[], &mut NoopTrace, None);
+        let report = k.publish_commit(fast, &mut NoopTrace, None);
         // Even at `release_after == 8`, agents 1..=64 keep their last Provisional request
         // because they have no blocked fallback left, so Agent 1 still wins the freed Pool 0.
         assert_eq!(report.quotas_granted, 1);
@@ -309,12 +305,12 @@ fn single_request_agent_beats_duplicate_lower_priority_after_cross_pool_release(
         QuotaPoolDef {
             id: PoolId(0),
             capacity: 1,
-            keyed_by_target_slot: false,
+            keying: QuotaKeying::Global,
         },
         QuotaPoolDef {
             id: PoolId(1),
             capacity: 1,
-            keyed_by_target_slot: false,
+            keying: QuotaKeying::Global,
         },
     ];
     let actions = [
@@ -389,16 +385,14 @@ fn single_request_agent_beats_duplicate_lower_priority_after_cross_pool_release(
                 .unwrap();
             }
         }
-        let mut digests = StageDigestBuffer::new(&mut []);
-        let plan = k
-            .plan_tick(&EMPTY, Tick(1), 0, &mut NoopTrace, Some(&mut digests))
-            .unwrap();
+
+        let plan = k.plan_tick(&EMPTY, Tick(1), 0, true).unwrap();
         let naive = k.prepare_commit_naive(&plan, &[]).unwrap();
         let fast = k.prepare_commit(&plan, &[]).unwrap();
         assert_eq!(fast.stage4_digest, naive.stage4_digest);
         assert_eq!(fast.quotas_granted, naive.quotas_granted);
         assert_eq!(fast.quotas_denied, naive.quotas_denied);
-        let report = k.publish_commit(fast, &[], &mut NoopTrace, None);
+        let report = k.publish_commit(fast, &mut NoopTrace, None);
         assert_eq!(report.quotas_granted, 1);
         assert_eq!(
             k.active_leases()
@@ -424,9 +418,7 @@ fn batch_trace_overflow_counts_only_enabled_events_and_resets() {
     for i in 2..=4 {
         k.spawn_agent(AgentId(i), PhaseSlot(0)).unwrap();
     }
-    let plan = k
-        .plan_tick(&EMPTY, Tick(0), 4, &mut NoopTrace, None)
-        .unwrap();
+    let plan = k.plan_tick(&EMPTY, Tick(0), 4, false).unwrap();
     let mut batch = BatchOutput::new_owned(4, 1, true);
     for (enabled, count, dropped) in [(true, 4, 3), (true, 1, 0), (false, 4, 0)] {
         batch.clear(enabled);
@@ -452,7 +444,7 @@ fn one_contender_cannot_force_a_global_round_per_duplicate() {
     let pools = [QuotaPoolDef {
         id: POOL,
         capacity: 1,
-        keyed_by_target_slot: false,
+        keying: QuotaKeying::Global,
     }];
     let actions = [ActionDef {
         targeted: true,
@@ -488,13 +480,11 @@ fn one_contender_cannot_force_a_global_round_per_duplicate() {
     for id in 0..1024 {
         k.push_external_proposal(claim(AGENT, id)).unwrap();
     }
-    let plan = k
-        .plan_tick(&EMPTY, Tick(1), 0, &mut NoopTrace, None)
-        .unwrap();
+    let plan = k.plan_tick(&EMPTY, Tick(1), 0, false).unwrap();
     let first = k.prepare_commit(&plan, &[]).unwrap();
     let second = k.prepare_commit(&plan, &[]).unwrap();
     assert_eq!(second.prepare_gen, first.prepare_gen + 1);
-    let report = k.publish_commit(second, &[], &mut NoopTrace, None);
+    let report = k.publish_commit(second, &mut NoopTrace, None);
     assert_eq!((report.quotas_denied, report.quotas_granted), (1024, 1));
     assert_eq!(k.active_leases().next().unwrap().owner.agent, AgentId(2));
     assert_eq!(k.agent_waiting_age(AGENT, POOL), Some(1));

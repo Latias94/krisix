@@ -89,12 +89,12 @@ fn quota_denials_unblock_same_channel_fallback_and_sibling_renewal() {
         QuotaPoolDef {
             id: POOL,
             capacity: 1,
-            keyed_by_target_slot: false,
+            keying: QuotaKeying::Global,
         },
         QuotaPoolDef {
             id: PoolId(1),
             capacity: 1,
-            keyed_by_target_slot: false,
+            keying: QuotaKeying::Global,
         },
     ];
     let actions = [
@@ -127,17 +127,15 @@ fn quota_denials_unblock_same_channel_fallback_and_sibling_renewal() {
     for &a in actions.iter().rev() {
         k.push_external_proposal(proposal(a)).unwrap();
     }
-    let plan = k
-        .plan_tick(&EMPTY, Tick(1), 0, &mut NoopTrace, None)
-        .unwrap();
+    let plan = k.plan_tick(&EMPTY, Tick(1), 0, false).unwrap();
     let prep = k.prepare_commit(&plan, &[]).unwrap();
     let verdict = k
         .prepared_verdict(&prep, AGENT, ChannelId(0))
         .unwrap()
         .unwrap();
-    assert!(verdict.accepted);
+    assert!(verdict.is_accepted());
     assert_eq!(verdict.action, ActionId(1));
-    let report = k.publish_commit(prep, &[], &mut NoopTrace, None);
+    let report = k.publish_commit(prep, &mut NoopTrace, None);
     assert_eq!((report.quotas_denied, report.quotas_renewed), (1, 1));
     assert_eq!(k.active_execution(AGENT, ChannelId(1)), Some(sibling));
     assert!(
@@ -153,7 +151,7 @@ fn pool_age_changes_once_per_agent_and_ignores_renewals() {
     let pools = [QuotaPoolDef {
         id: POOL,
         capacity: 1,
-        keyed_by_target_slot: false,
+        keying: QuotaKeying::Global,
     }];
     let actions = [
         action(0, 0, 1, 0, Some(POOL)),
@@ -197,7 +195,7 @@ fn slot_pool_filters_entities_and_cooldown_forbids_retargeting() {
     let pools = [QuotaPoolDef {
         id: POOL,
         capacity: 1,
-        keyed_by_target_slot: true,
+        keying: QuotaKeying::ByTargetSlot,
     }];
     let actions = [ActionDef {
         targeted: true,
@@ -305,7 +303,7 @@ fn sleep_wake_despawn_and_saturating_exit() {
     assert_eq!(k.agent_cooldown(AGENT, ActionId(0)), Some(Tick(u64::MAX)));
     assert!(k.committed_slots().is_empty());
     assert_eq!(
-        k.plan_tick(&EMPTY, Tick(u64::MAX), 1, &mut NoopTrace, None),
+        k.plan_tick(&EMPTY, Tick(u64::MAX), 1, false),
         Err(KrisixError::InvalidInput)
     );
 }
@@ -322,12 +320,12 @@ fn checkpoint_roundtrip_and_config_binding() {
     .unwrap();
     let mut k = kernel(&brain, 2);
     k.push_external_proposal(proposal(actions[0])).unwrap();
-    let mut snap = k.alloc_snapshot().unwrap();
-    k.capture_snapshot(&mut snap).unwrap();
+    let mut snap = k.alloc_snapshot();
+    k.capture_with_digest(&mut snap).unwrap();
     let bytes = encode_core_checkpoint_owned(&snap).unwrap();
     decode_core_checkpoint_into(&bytes, &WireLimits::default(), &mut snap).unwrap();
     let mut peer = kernel(&brain, 2);
-    peer.restore_snapshot(&snap).unwrap();
+    peer.restore(&snap).unwrap();
     assert_eq!(peer.canonical_digest(), k.canonical_digest());
     for change_leases in [false, true] {
         let mut config = k.config();
@@ -355,8 +353,8 @@ fn restore_token_is_kernel_specific() {
     let brain = CompiledBrain::bind(spec(&scopes, &[])).unwrap();
     let k = kernel(&brain, 0);
     let mut peer = kernel(&brain, 0);
-    let mut snap = k.alloc_snapshot().unwrap();
-    k.capture_snapshot(&mut snap).unwrap();
+    let mut snap = k.alloc_snapshot();
+    k.capture_with_digest(&mut snap).unwrap();
     let prepared = k.prepare_restore(&snap).unwrap();
     peer.publish_restore(prepared);
 }
@@ -391,12 +389,8 @@ fn publish_alone_emits_observations_and_filters_foreign_batches() {
         digest: [0; 32],
     }; 7];
     let mut digests = StageDigestBuffer::new(&mut entries);
-    let plan = k
-        .plan_tick(&EMPTY, Tick(0), 1, &mut trace, Some(&mut digests))
-        .unwrap();
-    let other = peer
-        .plan_tick(&EMPTY, Tick(0), 1, &mut trace, Some(&mut digests))
-        .unwrap();
+    let plan = k.plan_tick(&EMPTY, Tick(0), 1, true).unwrap();
+    let other = peer.plan_tick(&EMPTY, Tick(0), 1, true).unwrap();
     let run = |k: &Kernel<'_, '_>, plan: &TickPlan, out: &mut BatchOutput<'_>| {
         k.run_batch(plan, 0..1, &EMPTY, SimdMode::Auto, ScoringMode::Pruned, out)
     };
@@ -431,12 +425,13 @@ fn publish_alone_emits_observations_and_filters_foreign_batches() {
         .prepare_commit(&plan, core::slice::from_ref(&batch))
         .unwrap();
     assert!(trace.0.is_empty() && digests.as_slice().is_empty());
-    k.publish_commit(prepared, &[foreign, batch], &mut trace, Some(&mut digests));
+    batch.clear(false);
+    k.publish_commit(prepared, &mut trace, Some(&mut digests));
     assert_eq!(
         trace.0,
         [
-            StageId::MandatoryInvalidations,
             StageId::ReadOnlyProposals,
+            StageId::ChannelAndResourceArbitration,
             StageId::AtomicCommit
         ]
     );
@@ -588,7 +583,7 @@ fn prepared_verdict_exposes_exact_feedback_key_for_new_and_renewed_winners() {
     let mut trace = NoopTrace;
 
     // Tick 0: fresh execution gets pre-assigned key matching published active_execution.
-    let plan0 = k.plan_tick(&EMPTY, Tick(0), 1, &mut trace, None).unwrap();
+    let plan0 = k.plan_tick(&EMPTY, Tick(0), 1, false).unwrap();
     k.run_batch(
         &plan0,
         0..plan0.work_count,
@@ -603,17 +598,17 @@ fn prepared_verdict_exposes_exact_feedback_key_for_new_and_renewed_winners() {
         .prepared_verdict(&prep0, AGENT, ChannelId(0))
         .unwrap()
         .unwrap();
-    assert!(verdict0.accepted && !verdict0.is_same_pair_renewal);
+    assert!(verdict0.is_accepted() && !verdict0.is_same_pair_renewal);
     let key0 = verdict0
         .feedback_key
         .expect("accepted winner has pre-assigned key");
     let mut batch_holder = k.alloc_batch_output(false);
-    let _ = k.publish_commit(prep0, &[], &mut trace, None);
+    let _ = k.publish_commit(prep0, &mut trace, None);
     let live0 = k.active_execution(AGENT, ChannelId(0)).unwrap();
     assert_eq!(key0, live0.feedback_key(AGENT, ChannelId(0)));
 
     // Tick 1: same-pair renewal exposes the exact incumbent FeedbackKey.
-    let plan1 = k.plan_tick(&EMPTY, Tick(1), 1, &mut trace, None).unwrap();
+    let plan1 = k.plan_tick(&EMPTY, Tick(1), 1, false).unwrap();
     k.run_batch(
         &plan1,
         0..plan1.work_count,
@@ -628,9 +623,9 @@ fn prepared_verdict_exposes_exact_feedback_key_for_new_and_renewed_winners() {
         .prepared_verdict(&prep1, AGENT, ChannelId(0))
         .unwrap()
         .unwrap();
-    assert!(verdict1.accepted && verdict1.is_same_pair_renewal);
+    assert!(verdict1.is_accepted() && verdict1.is_same_pair_renewal);
     assert_eq!(verdict1.feedback_key, Some(key0));
-    let _ = k.publish_commit(prep1, &[], &mut trace, None);
+    let _ = k.publish_commit(prep1, &mut trace, None);
     assert_eq!(
         k.active_execution(AGENT, ChannelId(0))
             .unwrap()
@@ -741,7 +736,7 @@ fn per_agent_arbitration_sort_matches_global_order_across_four_channels_and_reve
             }
         }
         let mut trace = NoopTrace;
-        let plan = k.plan_tick(&EMPTY, Tick(0), 12, &mut trace, None).unwrap();
+        let plan = k.plan_tick(&EMPTY, Tick(0), 12, false).unwrap();
         let mut batches = [
             k.alloc_batch_output(false),
             k.alloc_batch_output(false),
@@ -762,7 +757,7 @@ fn per_agent_arbitration_sort_matches_global_order_across_four_channels_and_reve
             batches.reverse();
         }
         let prepared = k.prepare_commit(&plan, &batches).unwrap();
-        let _ = k.publish_commit(prepared, &batches, &mut trace, None);
+        let _ = k.publish_commit(prepared, &mut trace, None);
         (
             k.canonical_digest(),
             k.committed_slots().to_vec(),
@@ -827,9 +822,12 @@ fn shared_arc_kernel_is_static_and_bit_exact_with_borrowed() {
     assert_eq!(borrowed.committed_slots(), shared.committed_slots());
     assert_eq!(borrowed.committed_events(), shared.committed_events());
 
-    let mut snap = shared.alloc_snapshot().unwrap();
-    shared.capture_snapshot(&mut snap).unwrap();
-    assert_eq!(snap.canonical_digest(), borrowed.canonical_digest());
+    let mut snap = shared.alloc_snapshot();
+    shared.capture_with_digest(&mut snap).unwrap();
+    assert_eq!(
+        snap.canonical_digest().unwrap(),
+        borrowed.canonical_digest()
+    );
 }
 
 #[test]
@@ -950,9 +948,7 @@ fn prepared_exit_reports_stage1_cross_channel_preemption_and_renewal() {
         .feedback_key(AGENT, ChannelId(1));
 
     // 2. Tick 1: same-pair renewal -> `prepared_exit` returns `Ok(None)` for both live keys.
-    let plan1 = k
-        .plan_tick(&SelectiveWorld, Tick(1), 4, &mut trace, None)
-        .unwrap();
+    let plan1 = k.plan_tick(&SelectiveWorld, Tick(1), 4, false).unwrap();
     batch.clear(false);
     k.run_batch(
         &plan1,
@@ -990,7 +986,7 @@ fn prepared_exit_reports_stage1_cross_channel_preemption_and_renewal() {
     let pk1_clean = k
         .prepare_commit(&plan1, core::slice::from_ref(&batch))
         .unwrap();
-    let _ = k.publish_commit(pk1_clean, core::slice::from_ref(&batch), &mut trace, None);
+    let _ = k.publish_commit(pk1_clean, &mut trace, None);
 
     // 4. Tick 2: `ch0_timed` hits Stage 1 `max_duration_ticks` timeout, and `key1` receives
     //    Stage 0 `TaskStatus::Success` feedback — both observed via `prepared_exit` before publish!
@@ -999,9 +995,7 @@ fn prepared_exit_reports_stage1_cross_channel_preemption_and_renewal() {
         status: TaskStatus::Success,
     })
     .unwrap();
-    let plan2 = k
-        .plan_tick(&SelectiveWorld, Tick(2), 0, &mut trace, None)
-        .unwrap();
+    let plan2 = k.plan_tick(&SelectiveWorld, Tick(2), 0, false).unwrap();
     batch.clear(false);
     k.run_batch(
         &plan2,
@@ -1023,7 +1017,7 @@ fn prepared_exit_reports_stage1_cross_channel_preemption_and_renewal() {
         k.prepared_exit(&pk2, key1).unwrap(),
         Some(ExitReason::Success)
     );
-    let _ = k.publish_commit(pk2, core::slice::from_ref(&batch), &mut trace, None);
+    let _ = k.publish_commit(pk2, &mut trace, None);
     assert!(
         k.committed_events()
             .contains(&IntentEvent::Exit(key0, ExitReason::Invalidated))
@@ -1158,8 +1152,8 @@ fn recycled_snapshot_accepts_different_brain_with_matching_capacity() {
     let mut kb = Kernel::new_owned(&brain_b, KernelConfig::for_brain(&brain_b, 4, 2)).unwrap();
     kb.spawn_agent(AGENT, PhaseSlot(0)).unwrap();
     tick(&mut kb, 0, 1, &EMPTY);
-    let mut snap_b = kb.alloc_snapshot().unwrap();
-    kb.capture_snapshot(&mut snap_b).unwrap();
+    let mut snap_b = kb.alloc_snapshot();
+    kb.capture_with_digest(&mut snap_b).unwrap();
     let mut wire = alloc::vec![0u8; 4096];
     let encoded_b = crate::wire_codec::encode_core_checkpoint(&snap_b, &mut wire)
         .unwrap()
@@ -1168,8 +1162,8 @@ fn recycled_snapshot_accepts_different_brain_with_matching_capacity() {
     let mut ka = Kernel::new_owned(&brain_a, KernelConfig::for_brain(&brain_a, 4, 2)).unwrap();
     ka.spawn_agent(AGENT, PhaseSlot(0)).unwrap();
     // Allocate a slot sized for brain B, capture brain A into it, recycle it, then decode brain B into it.
-    let mut shared_slot = kb.alloc_snapshot().unwrap();
-    ka.capture_snapshot(&mut shared_slot).unwrap();
+    let mut shared_slot = kb.alloc_snapshot();
+    ka.capture_with_digest(&mut shared_slot).unwrap();
     shared_slot.mark_recycled();
     let view = crate::wire::EnvelopeView::parse_with_limits(
         &encoded_b,
@@ -1204,7 +1198,7 @@ fn restore_rejects_out_of_scope_future_tick_expired_lease_and_mismatched_committ
     let pools = [QuotaPoolDef {
         id: POOL,
         capacity: 1,
-        keyed_by_target_slot: false,
+        keying: QuotaKeying::Global,
     }];
     let actions = [ActionDef {
         delivery: ActionDeliveryPolicy::DeferredUntilSettlement,
@@ -1227,95 +1221,15 @@ fn restore_rejects_out_of_scope_future_tick_expired_lease_and_mismatched_committ
     .unwrap();
     let mut k = kernel(&brain, 2);
     tick(&mut k, 0, 1, &EMPTY);
-    let mut base = k.alloc_snapshot().unwrap();
-    k.capture_snapshot(&mut base).unwrap();
+    let mut base = k.alloc_snapshot();
+    k.capture_with_digest(&mut base).unwrap();
 
     // Helper: recompute canonical_digest on a tampered snapshot so only semantic checks can reject it.
-    let recompute = |k: &Kernel<'_, '_>, s: &mut crate::snapshot::KrisixSnapshot<'_>| {
-        let mut h = crate::snapshot::CanonicalHasher::new(b"kernel.state.v1");
-        let mut cfg_h = crate::snapshot::CanonicalHasher::new(b"kernel.config.v1");
-        cfg_h.update(&s.max_leases.to_le_bytes());
-        cfg_h.update(&s.mandatory.max_feedback.to_le_bytes());
-        cfg_h.update(&s.mandatory.max_events_and_invalidations.to_le_bytes());
-        cfg_h.update(&s.mandatory.max_due_deadlines.to_le_bytes());
-        cfg_h.update(&s.mandatory.max_expiring_leases.to_le_bytes());
-        cfg_h.update(&s.mandatory.max_extension_mandatory.to_le_bytes());
-        h.update(&s.brain_hash);
-        h.update(&cfg_h.finalize());
-        h.update(&s.min_next_tick.0.to_le_bytes());
-        h.update(&s.next_activation_id.to_le_bytes());
-        h.update(&s.next_execution_id.to_le_bytes());
-        h.update(&s.next_lease_id.to_le_bytes());
-        h.update(&(s.agent_count as u64).to_le_bytes());
-        let a = s.agents[0];
-        h.update(&a.id.0.to_le_bytes());
-        h.update(&a.phase_slot.0.to_le_bytes());
-        h.update(&a.cadence_period.to_le_bytes());
-        h.update(&a.active_scope.0.to_le_bytes());
-        h.update(&a.activation_id.0.to_le_bytes());
-        h.update(&a.last_optional_tick.to_le_bytes());
-        h.update(&[u8::from(a.sleeping)]);
-        let exec = s.channels[0].unwrap();
-        h.update(&[1]);
-        h.update(&exec.execution_id.0.to_le_bytes());
-        h.update(&exec.activation_id.0.to_le_bytes());
-        h.update(&exec.action.0.to_le_bytes());
-        h.update_target_key(exec.target);
-        h.update(&exec.resources.0.to_le_bytes());
-        h.update(&exec.priority.to_le_bytes());
-        h.update(&exec.started_tick.0.to_le_bytes());
-        h.update(&exec.commit_until.0.to_le_bytes());
-        match exec.deadline {
-            None => h.update(&[0]),
-            Some(d) => {
-                h.update(&[1]);
-                h.update(&d.0.to_le_bytes());
-            }
-        }
-        h.update(&exec.lease_id.to_le_bytes());
-        h.update(&s.cooldowns[0].0.to_le_bytes());
-        h.update(&s.waiting_ages[0].to_le_bytes());
-        h.update(&(s.lease_count as u64).to_le_bytes());
-        let lease = s.leases[0];
-        h.update(&lease.lease_id.to_le_bytes());
-        h.update(&lease.key.pool.0.to_le_bytes());
-        h.update(&[0]);
-        h.update(&lease.owner.agent.0.to_le_bytes());
-        h.update(&lease.owner.activation.0.to_le_bytes());
-        h.update(&[lease.owner.channel.0]);
-        h.update(&lease.owner.execution.0.to_le_bytes());
-        h.update(&lease.expires_at.0.to_le_bytes());
-        for _ in 0..5 {
-            h.update(&0u64.to_le_bytes());
-        }
-        h.update(&(s.committed_events_len as u64).to_le_bytes());
-        for ev in &s.committed_events[..s.committed_events_len] {
-            if let IntentEvent::Enter(slot, delivery) = *ev {
-                h.update(&[0]);
-                h.update(&slot.key.agent.0.to_le_bytes());
-                h.update(&slot.key.activation.0.to_le_bytes());
-                h.update(&[slot.key.channel.0]);
-                h.update(&slot.key.execution.0.to_le_bytes());
-                h.update(&slot.action.0.to_le_bytes());
-                h.update_target_key(slot.target);
-                h.update(&slot.resources.0.to_le_bytes());
-                match delivery {
-                    EffectDelivery::Continuous => h.update(&[0]),
-                    EffectDelivery::DeduplicatedEdge { effect_id } => {
-                        h.update(&[1]);
-                        h.update(&effect_id.0.to_le_bytes());
-                    }
-                    EffectDelivery::DeferredUntilSettlement => h.update(&[2]),
-                }
-            }
-        }
-        s.canonical_digest = h.finalize();
-        let _ = k;
+    let recompute = |_: &Kernel<'_, '_>, s: &mut KrisixSnapshot<'_>| {
+        s.canonical_digest = Some(s.compute_canonical_digest());
     };
-
-    // 1. Out-of-scope active execution (active_scope = ScopeId(1) has no actions).
-    let mut bad_scope = k.alloc_snapshot().unwrap();
-    k.capture_snapshot(&mut bad_scope).unwrap();
+    let mut bad_scope = k.alloc_snapshot();
+    k.capture_with_digest(&mut bad_scope).unwrap();
     bad_scope.agents[0].active_scope = ScopeId(1);
     recompute(&k, &mut bad_scope);
     assert_eq!(
@@ -1324,8 +1238,8 @@ fn restore_rejects_out_of_scope_future_tick_expired_lease_and_mismatched_committ
     );
 
     // 2. Future started_tick >= min_next_tick.
-    let mut bad_future = k.alloc_snapshot().unwrap();
-    k.capture_snapshot(&mut bad_future).unwrap();
+    let mut bad_future = k.alloc_snapshot();
+    k.capture_with_digest(&mut bad_future).unwrap();
     if let Some(ref mut e) = bad_future.channels[0] {
         e.started_tick = Tick(100);
         e.commit_until = Tick(100);
@@ -1338,8 +1252,8 @@ fn restore_rejects_out_of_scope_future_tick_expired_lease_and_mismatched_committ
     );
 
     // 3. Lease expires_at beyond legal upper bound (`(min_next_tick - 1) + quota_lease_ticks`).
-    let mut bad_lease = k.alloc_snapshot().unwrap();
-    k.capture_snapshot(&mut bad_lease).unwrap();
+    let mut bad_lease = k.alloc_snapshot();
+    k.capture_with_digest(&mut bad_lease).unwrap();
     bad_lease.leases[0].expires_at = Tick(999);
     recompute(&k, &mut bad_lease);
     assert_eq!(
@@ -1348,8 +1262,8 @@ fn restore_rejects_out_of_scope_future_tick_expired_lease_and_mismatched_committ
     );
 
     // 4. Mismatched committed_events delivery policy.
-    let mut bad_event = k.alloc_snapshot().unwrap();
-    k.capture_snapshot(&mut bad_event).unwrap();
+    let mut bad_event = k.alloc_snapshot();
+    k.capture_with_digest(&mut bad_event).unwrap();
     if let IntentEvent::Enter(slot, _) = bad_event.committed_events[0] {
         bad_event.committed_events[0] = IntentEvent::Enter(slot, EffectDelivery::Continuous);
     }
@@ -1370,7 +1284,7 @@ fn despawn_agents_matches_sequential_despawn_and_preserves_plan_on_error_or_empt
     let pools = [QuotaPoolDef {
         id: POOL,
         capacity: 16,
-        keyed_by_target_slot: false,
+        keying: QuotaKeying::Global,
     }];
     let actions = [ActionDef {
         max_duration_ticks: Some(TickDelta(5)),
@@ -1405,9 +1319,7 @@ fn despawn_agents_matches_sequential_despawn_and_preserves_plan_on_error_or_empt
 
     // Verify empty slice and error inputs keep an active TickPlan & committed state untouched.
     let mut trace = NoopTrace;
-    let plan = batch_k
-        .plan_tick(&EMPTY, Tick(1), 4, &mut trace, None)
-        .unwrap();
+    let plan = batch_k.plan_tick(&EMPTY, Tick(1), 4, false).unwrap();
     let digest_before = batch_k.canonical_digest();
     assert_eq!(batch_k.despawn_agents(&[]), Ok(0));
     assert_eq!(
@@ -1434,7 +1346,7 @@ fn despawn_agents_matches_sequential_despawn_and_preserves_plan_on_error_or_empt
     let prep = batch_k
         .prepare_commit(&plan, core::slice::from_ref(&out))
         .unwrap();
-    let rep = batch_k.publish_commit(prep, core::slice::from_ref(&out), &mut trace, None);
+    let rep = batch_k.publish_commit(prep, &mut trace, None);
     // Renewal-only tick hit the Stage 6 `expected_events == 0` fast path!
     assert_eq!(rep.event_count, 0);
     tick(&mut seq, 1, 4, &EMPTY);
@@ -1553,7 +1465,7 @@ fn cross_action_agent_input_cache_reads_once_per_agent_and_stays_lazy() {
 }
 
 #[test]
-fn intent_digest_matches_snapshot_wire_and_stays_domain_separated() {
+fn intent_digest_matches_snapshot_wire_and_publication_stage() {
     use crate::{
         pipeline::StageDigestBuffer,
         snapshot::{StageDigestEntry, StageId},
@@ -1589,28 +1501,28 @@ fn intent_digest_matches_snapshot_wire_and_stays_domain_separated() {
 
     // 1. Empty kernel and uncaptured / recycled snapshot contracts.
     let mut k_a = Kernel::new_owned(&brain, cfg).unwrap();
-    let mut snap = k_a.alloc_snapshot().unwrap();
+    let mut snap = k_a.alloc_snapshot();
     assert_eq!(snap.intent_digest(), None);
     let empty_intent = k_a.intent_digest();
     assert_ne!(empty_intent, k_a.canonical_digest());
-    k_a.capture_snapshot(&mut snap).unwrap();
+    k_a.capture_with_digest(&mut snap).unwrap();
     assert_eq!(snap.intent_digest(), Some(empty_intent));
     snap.mark_recycled();
     assert_eq!(snap.intent_digest(), None);
 
     // 2. Two kernels with identical logical state but reversed dense `AgentIdx` physical layouts
     //    (swap_remove puts AgentId(20) at dense 0 and AgentId(10) at dense 1 in `k_a`, while
-    //    `restore_snapshot` into `k_b` lays them out in canonical dense order) and TraceOff vs
+    //    `restore` into `k_b` lays them out in canonical dense order) and TraceOff vs
     //    TraceOn produce bit-identical intent digests.
     k_a.spawn_agent(AgentId(99), PhaseSlot(0)).unwrap();
     k_a.spawn_agent(AgentId(10), PhaseSlot(0)).unwrap();
     k_a.spawn_agent(AgentId(20), PhaseSlot(0)).unwrap();
     k_a.despawn_agent(AgentId(99)).unwrap();
 
-    let mut pre_tick_snap = k_a.alloc_snapshot().unwrap();
-    k_a.capture_snapshot(&mut pre_tick_snap).unwrap();
+    let mut pre_tick_snap = k_a.alloc_snapshot();
+    k_a.capture_with_digest(&mut pre_tick_snap).unwrap();
     let mut k_b = Kernel::new_owned(&brain, cfg).unwrap();
-    k_b.restore_snapshot(&pre_tick_snap).unwrap();
+    k_b.restore(&pre_tick_snap).unwrap();
 
     struct CountingTrace(usize);
     impl TraceSink for CountingTrace {
@@ -1666,7 +1578,7 @@ fn intent_digest_matches_snapshot_wire_and_stays_domain_separated() {
         .iter()
         .find(|e| e.stage_id == StageId::IntentPublication)
         .unwrap();
-    assert_ne!(intent_t0, stage6.digest);
+    assert_eq!(intent_t0, stage6.digest);
 
     // 3. Queuing host inputs before the next commit changes `canonical_digest()` but leaves
     //    the already-committed `intent_digest()` untouched.
@@ -1679,16 +1591,16 @@ fn intent_digest_matches_snapshot_wire_and_stays_domain_separated() {
     assert_ne!(k_a.canonical_digest(), full_before_queue);
     assert_eq!(k_a.intent_digest(), intent_t0);
 
-    // 4. Snapshot capture, Wire v1 checkpoint round-trip, and restore preserve `intent_digest()`.
-    k_a.capture_snapshot(&mut snap).unwrap();
+    // 4. Snapshot capture, Wire v2 checkpoint round-trip, and restore preserve `intent_digest()`.
+    k_a.capture_with_digest(&mut snap).unwrap();
     assert_eq!(snap.intent_digest(), Some(intent_t0));
     let wire_bytes = encode_core_checkpoint_owned(&snap).unwrap();
-    let mut decoded_snap = k_a.alloc_snapshot().unwrap();
+    let mut decoded_snap = k_a.alloc_snapshot();
     decode_core_checkpoint_into(&wire_bytes, &WireLimits::default(), &mut decoded_snap).unwrap();
     assert_eq!(decoded_snap.intent_digest(), Some(intent_t0));
 
     let mut peer = Kernel::new_owned(&brain, cfg).unwrap();
-    peer.restore_snapshot(&decoded_snap).unwrap();
+    peer.restore(&decoded_snap).unwrap();
     assert_eq!(peer.intent_digest(), intent_t0);
 
     // 5. Commit an Exit event (invalidation) and verify both slots + events contribute.
@@ -1705,20 +1617,20 @@ fn intent_digest_matches_snapshot_wire_and_stays_domain_separated() {
     );
     let intent_t1 = k_a.intent_digest();
     assert_ne!(intent_t1, intent_t0);
-    k_a.capture_snapshot(&mut snap).unwrap();
+    k_a.capture_with_digest(&mut snap).unwrap();
     assert_eq!(snap.intent_digest(), Some(intent_t1));
 
     // Despawning updates committed_slots while keeping kernel & snapshot bit-identical.
     k_a.despawn_agent(AgentId(20)).unwrap();
     let intent_after_despawn = k_a.intent_digest();
     assert_ne!(intent_after_despawn, intent_t1);
-    k_a.capture_snapshot(&mut snap).unwrap();
+    k_a.capture_with_digest(&mut snap).unwrap();
     assert_eq!(snap.intent_digest(), Some(intent_after_despawn));
 
     // 6. Snapshot tamper detection: mutating an event changes the digest, and unsorted AgentIds
     //    fail closed with `None`.
-    let mut mutated_ev = k_a.alloc_snapshot().unwrap();
-    k_b.capture_snapshot(&mut mutated_ev).unwrap();
+    let mut mutated_ev = k_a.alloc_snapshot();
+    k_b.capture_with_digest(&mut mutated_ev).unwrap();
     let base_b_digest = mutated_ev.intent_digest().unwrap();
     assert_eq!(base_b_digest, intent_t0);
     let edge_idx = mutated_ev.committed_events[..mutated_ev.committed_events_len]
@@ -1748,3 +1660,7 @@ fn intent_digest_matches_snapshot_wire_and_stays_domain_separated() {
 
 mod delta;
 mod quota_scale;
+
+mod diagnostics;
+mod rollback;
+mod upgrade;

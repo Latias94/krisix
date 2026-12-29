@@ -23,6 +23,10 @@ impl<'a> WireWriter<'a> {
         Self { dst: None, pos: 0 }
     }
 
+    pub(crate) fn is_sizing(&self) -> bool {
+        self.dst.is_none()
+    }
+
     /// Encode directly into a borrowed slice.
     pub fn writing(dst: &'a mut [u8]) -> Self {
         Self {

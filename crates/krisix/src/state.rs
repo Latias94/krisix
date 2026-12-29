@@ -4,13 +4,13 @@ use core::cmp::Ordering;
 
 use crate::{
     brain::{
-        CompareOp, CompiledBrain, CompletionMatch, SlotValue, SlotWrite, SlotWriteOp,
+        CompareOp, CompiledBrain, CompletionMatch, SlotKey, SlotValue, SlotWrite, SlotWriteOp,
         TransitionDef, TransitionTrigger,
     },
     error::KrisixError,
     identity::{
-        ActionId, ActivationId, AgentId, AgentIdx, ChannelId, ExecutionId, PhaseSlot, ScopeId,
-        TargetKey,
+        ActionId, ActivationId, AgentId, AgentIdx, ChannelId, ExecutionId, GroupId, PhaseSlot,
+        ScopeId, TargetKey,
     },
     intent::{FeedbackKey, IntentSlot, ResourceMask, TaskStatus},
     tick::Tick,
@@ -114,6 +114,8 @@ impl ActiveExecution {
 pub struct AgentHeader {
     /// Stable external identity.
     pub id: AgentId,
+    /// Current quota partition.
+    pub group: GroupId,
     /// Stable cadence slot preserved across dense `swap_remove`.
     pub phase_slot: PhaseSlot,
     /// Positive optional cadence period (`>= 1`).
@@ -132,6 +134,7 @@ impl Default for AgentHeader {
     fn default() -> Self {
         Self {
             id: AgentId(0),
+            group: GroupId(0),
             phase_slot: PhaseSlot(0),
             cadence_period: 1,
             active_scope: ScopeId(0),
@@ -142,7 +145,7 @@ impl Default for AgentHeader {
     }
 }
 
-/// Entry in the sorted `AgentId -> AgentIdx` lookup table (zero `HashMap`).
+/// Entry in the sorted `AgentId -> AgentIdx` lookup table.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct IdMapEntry {
     /// Stable agent identity.
@@ -306,8 +309,9 @@ pub(crate) fn apply_slot_write(
     agent_persistent: &mut [SlotValue],
     write: SlotWrite,
 ) -> Result<(), KrisixError> {
-    let idx = usize::from(write.slot_index);
-    if write.persistent {
+    let (persistent, slot_index) = write.key.parts();
+    let idx = usize::from(slot_index);
+    if persistent {
         let slot = agent_persistent
             .get_mut(idx)
             .ok_or(KrisixError::InvalidBrain)?;
@@ -322,7 +326,7 @@ pub(crate) fn apply_slot_write(
             }
         }
     } else {
-        let current = read_transient_slot(brain, activation, agent_transient, write.slot_index)
+        let current = read_transient_slot(brain, activation, agent_transient, slot_index)
             .ok_or(KrisixError::InvalidBrain)?;
         let next = match write.op {
             SlotWriteOp::Set(val) => val,
@@ -393,9 +397,9 @@ pub(crate) struct TransitionContext<'a, W: WorldView + ?Sized> {
 pub(crate) fn read_effective_slot<W: WorldView + ?Sized>(
     brain: &CompiledBrain<'_>,
     ctx: &TransitionContext<'_, W>,
-    persistent: bool,
-    slot_index: u16,
+    key: SlotKey,
 ) -> Result<SlotValue, KrisixError> {
+    let (persistent, slot_index) = key.parts();
     let idx = usize::from(slot_index);
     let mut val = if persistent {
         ctx.persistent
@@ -424,7 +428,7 @@ pub(crate) fn read_effective_slot<W: WorldView + ?Sized>(
             continue;
         };
         for &w in writes {
-            if w.persistent == persistent && w.slot_index == slot_index {
+            if w.key == key {
                 match w.op {
                     SlotWriteOp::Set(v) => val = v,
                     SlotWriteOp::AddInt(delta) => {
@@ -441,6 +445,16 @@ pub(crate) fn read_effective_slot<W: WorldView + ?Sized>(
     Ok(val)
 }
 
+impl CompareOp {
+    fn test<T: Ord>(self, a: T, b: T) -> bool {
+        match self {
+            Self::Lt => a < b,
+            Self::Le => a <= b,
+            Self::Gt => a > b,
+            Self::Ge => a >= b,
+        }
+    }
+}
 /// Evaluate whether a single transition trigger is satisfied.
 pub(crate) fn trigger_matches<W: WorldView + ?Sized>(
     brain: &CompiledBrain<'_>,
@@ -481,20 +495,17 @@ pub(crate) fn trigger_matches<W: WorldView + ?Sized>(
             threshold,
         } => {
             let val = ctx.world.read_input(ctx.agent, TargetKey::None, input)?;
-            Ok(match op {
-                CompareOp::Lt => val < threshold,
-                CompareOp::Le => val <= threshold,
-                CompareOp::Gt => val > threshold,
-                CompareOp::Ge => val >= threshold,
-            })
+            Ok(op.test(val, threshold))
         }
-        TransitionTrigger::OnSlotEquals {
-            persistent,
-            slot_index,
-            expected,
-        } => {
-            let actual = read_effective_slot(brain, ctx, persistent, slot_index)?;
-            Ok(actual == expected)
+        TransitionTrigger::OnSlotEquals { key, expected } => {
+            Ok(read_effective_slot(brain, ctx, key)? == expected)
+        }
+        TransitionTrigger::OnSlotCompare { key, op, expected } => {
+            match (read_effective_slot(brain, ctx, key)?, expected) {
+                (SlotValue::Int(a), SlotValue::Int(b)) => Ok(op.test(a, b)),
+                (SlotValue::Score(a), SlotValue::Score(b)) => Ok(op.test(a, b)),
+                _ => Err(KrisixError::InvalidBrain),
+            }
         }
         TransitionTrigger::Always => Ok(true),
     }
@@ -533,6 +544,7 @@ pub(crate) fn select_best_transition<W: WorldView + ?Sized>(
                         tr.trigger,
                         TransitionTrigger::OnInputThreshold { .. }
                             | TransitionTrigger::OnSlotEquals { .. }
+                            | TransitionTrigger::OnSlotCompare { .. }
                             | TransitionTrigger::Always
                     )
                 }

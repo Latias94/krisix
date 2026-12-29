@@ -110,13 +110,49 @@ pub struct SlotDef {
     pub initial: SlotValue,
 }
 
+/// Index and lifetime of a slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SlotKey {
+    /// Reset on activation.
+    Transient(u16),
+    /// Retained across activations.
+    Persistent(u16),
+}
+impl SlotKey {
+    pub(crate) fn parts(self) -> (bool, u16) {
+        match self {
+            Self::Transient(i) => (false, i),
+            Self::Persistent(i) => (true, i),
+        }
+    }
+    fn definition(self, spec: &BrainSpec<'_>) -> Result<SlotDef, KrisixError> {
+        match self {
+            Self::Transient(i) => spec.transient_slots.get(usize::from(i)),
+            Self::Persistent(i) => spec.persistent_slots.get(usize::from(i)),
+        }
+        .copied()
+        .ok_or(KrisixError::InvalidBrain)
+    }
+    fn hash_into(self, h: &mut CanonicalHasher) {
+        let (persistent, index) = self.parts();
+        h.update(&[persistent as u8]);
+        h.update(&index.to_le_bytes());
+    }
+}
+/// One host assignment in an atomic batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SlotUpdate {
+    /// Destination.
+    pub key: SlotKey,
+    /// Value matching the declared kind.
+    pub value: SlotValue,
+}
+
 /// Action-side mutation applied to a slot when a transition fires.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SlotWrite {
-    /// Whether to write a persistent slot (`true`) or transient slot (`false`).
-    pub persistent: bool,
-    /// Slot index in the corresponding table.
-    pub slot_index: u16,
+    /// Destination.
+    pub key: SlotKey,
     /// Mutation to apply.
     pub op: SlotWriteOp,
 }
@@ -142,6 +178,11 @@ pub enum UnavailableProbePolicy {
 /// Observation source read by one IAUS consideration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputSource {
+    /// Boolean or score after Stage 1 writes.
+    Slot {
+        /// Source slot.
+        key: SlotKey,
+    },
     /// Agent-only input queried with `TargetKey::None`.
     Agent(InputKey),
     /// Target-paired input queried with the candidate's concrete `TargetKey`.
@@ -312,8 +353,9 @@ pub struct ActionDef {
     pub delivery: ActionDeliveryPolicy,
 }
 
-/// Comparison operator for input-threshold transitions.
+/// Comparison operator for input and slot thresholds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
 pub enum CompareOp {
     /// Strictly less than threshold.
     Lt,
@@ -361,11 +403,18 @@ pub enum TransitionTrigger {
     },
     /// Fire when a transient or persistent slot equals `expected`.
     OnSlotEquals {
-        /// Whether to inspect a persistent slot (`true`) or transient slot (`false`).
-        persistent: bool,
-        /// Slot index.
-        slot_index: u16,
+        /// Source slot.
+        key: SlotKey,
         /// Expected value.
+        expected: SlotValue,
+    },
+    /// Compare an integer or score using its canonical order.
+    OnSlotCompare {
+        /// Source slot.
+        key: SlotKey,
+        /// Ordered comparison.
+        op: CompareOp,
+        /// Threshold of the same kind as the slot.
         expected: SlotValue,
     },
     /// Fire unconditionally (validated acyclic at bind time).
@@ -410,6 +459,33 @@ pub struct ScopeDef {
     pub failure_target: Option<ScopeId>,
 }
 
+/// Independent capacity partitions within a quota pool.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
+pub enum QuotaKeying {
+    /// One shared capacity.
+    #[default]
+    Global,
+    /// Per concrete slot.
+    ByTargetSlot,
+    /// Per nonempty target.
+    ByTarget,
+    /// Per agent group.
+    ByGroup,
+    /// Per group and nonempty target.
+    ByGroupAndTarget,
+    /// Per group and concrete slot.
+    ByGroupAndSlot,
+}
+impl QuotaKeying {
+    pub(crate) fn admits(self, target: TargetKey) -> bool {
+        match self {
+            Self::Global | Self::ByGroup => true,
+            Self::ByTarget | Self::ByGroupAndTarget => target != TargetKey::None,
+            Self::ByTargetSlot | Self::ByGroupAndSlot => matches!(target, TargetKey::Slot(_)),
+        }
+    }
+}
 /// Static definition of a shared quota pool (ADR-0005).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct QuotaPoolDef {
@@ -417,8 +493,8 @@ pub struct QuotaPoolDef {
     pub id: PoolId,
     /// Maximum simultaneous live leases (`1` for exclusive slots, `N` for shared tokens).
     pub capacity: u32,
-    /// If `true`, each `TargetKey::Slot(slot_id)` maintains its own `capacity` limit.
-    pub keyed_by_target_slot: bool,
+    /// Partition rule.
+    pub keying: QuotaKeying,
 }
 
 /// Borrowed flat blueprint passed to [CompiledBrain::bind].
@@ -748,6 +824,14 @@ fn validate_spec(spec: &BrainSpec<'_>) -> Result<(), KrisixError> {
     // Validate considerations and LUT references.
     for c in spec.considerations {
         c.validate(spec.lut_table.len())?;
+        if let InputSource::Slot { key } = c.source
+            && !matches!(
+                key.definition(spec)?.initial,
+                SlotValue::Bool(_) | SlotValue::Score(_)
+            )
+        {
+            return Err(KrisixError::InvalidBrain);
+        }
     }
 
     // Validate actions.
@@ -765,7 +849,9 @@ fn validate_spec(spec: &BrainSpec<'_>) -> Result<(), KrisixError> {
             let Some(pdef) = spec.quota_pools.get(usize::from(pool.0)) else {
                 return Err(KrisixError::InvalidBrain);
             };
-            if action.quota_lease_ticks.0 == 0 || (pdef.keyed_by_target_slot && !action.targeted) {
+            if action.quota_lease_ticks.0 == 0
+                || (!pdef.keying.admits(TargetKey::None) && !action.targeted)
+            {
                 return Err(KrisixError::InvalidBrain);
             }
         }
@@ -776,14 +862,7 @@ fn validate_spec(spec: &BrainSpec<'_>) -> Result<(), KrisixError> {
 
     // Validate slot writes.
     for write in spec.slot_writes {
-        let slots = if write.persistent {
-            spec.persistent_slots
-        } else {
-            spec.transient_slots
-        };
-        let def = slots
-            .get(usize::from(write.slot_index))
-            .ok_or(KrisixError::InvalidBrain)?;
+        let def = write.key.definition(spec)?;
         match write.op {
             SlotWriteOp::Set(val) => {
                 if !def.initial.same_kind(val) {
@@ -821,19 +900,14 @@ fn validate_spec(spec: &BrainSpec<'_>) -> Result<(), KrisixError> {
                     }
                 }
             }
-            TransitionTrigger::OnSlotEquals {
-                persistent,
-                slot_index,
-                expected,
-            } => {
-                let slots = if persistent {
-                    spec.persistent_slots
-                } else {
-                    spec.transient_slots
-                };
-                let def = slots
-                    .get(usize::from(slot_index))
-                    .ok_or(KrisixError::InvalidBrain)?;
+            TransitionTrigger::OnSlotEquals { key, expected }
+            | TransitionTrigger::OnSlotCompare { key, expected, .. } => {
+                let def = key.definition(spec)?;
+                if matches!(tr.trigger, TransitionTrigger::OnSlotCompare { .. })
+                    && !matches!(expected, SlotValue::Int(_) | SlotValue::Score(_))
+                {
+                    return Err(KrisixError::InvalidBrain);
+                }
                 if !def.initial.same_kind(expected) {
                     return Err(KrisixError::InvalidBrain);
                 }
@@ -1080,6 +1154,10 @@ fn compute_brain_hash(spec: &BrainSpec<'_>) -> [u8; 32] {
     h.update(&(spec.considerations.len() as u64).to_le_bytes());
     for c in spec.considerations {
         match c.source {
+            InputSource::Slot { key } => {
+                h.update(&[3]);
+                key.hash_into(&mut h);
+            }
             InputSource::Agent(k) => {
                 h.update(&[0]);
                 h.update(&k.0.to_le_bytes());
@@ -1197,13 +1275,15 @@ fn compute_brain_hash(spec: &BrainSpec<'_>) -> [u8; 32] {
                 }]);
                 h.update(&threshold.to_bits().to_le_bytes());
             }
-            TransitionTrigger::OnSlotEquals {
-                persistent,
-                slot_index,
-                expected,
-            } => {
-                h.update(&[3, u8::from(persistent)]);
-                h.update(&slot_index.to_le_bytes());
+            TransitionTrigger::OnSlotEquals { key, expected } => {
+                h.update(&[3]);
+                key.hash_into(&mut h);
+                expected.hash_into(&mut h);
+            }
+            TransitionTrigger::OnSlotCompare { key, op, expected } => {
+                h.update(&[5]);
+                key.hash_into(&mut h);
+                h.update(&[op as u8]);
                 expected.hash_into(&mut h);
             }
             TransitionTrigger::Always => h.update(&[4]),
@@ -1214,8 +1294,7 @@ fn compute_brain_hash(spec: &BrainSpec<'_>) -> [u8; 32] {
 
     h.update(&(spec.slot_writes.len() as u64).to_le_bytes());
     for w in spec.slot_writes {
-        h.update(&[u8::from(w.persistent)]);
-        h.update(&w.slot_index.to_le_bytes());
+        w.key.hash_into(&mut h);
         match w.op {
             SlotWriteOp::Set(v) => {
                 h.update(&[0]);
@@ -1242,7 +1321,7 @@ fn compute_brain_hash(spec: &BrainSpec<'_>) -> [u8; 32] {
     for p in spec.quota_pools {
         h.update(&p.id.0.to_le_bytes());
         h.update(&p.capacity.to_le_bytes());
-        h.update(&[u8::from(p.keyed_by_target_slot)]);
+        h.update(&[p.keying as u8]);
     }
 
     h.finalize()

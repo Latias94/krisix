@@ -7,13 +7,16 @@ use crate::{
 };
 
 /// Replay-stable identity for an effect edge.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct EffectId(pub u64);
 
 impl EffectId {
     /// Identify an edge by its logical origin across replays. Assign ordinals
     /// in committed order within the same tick, agent, scope, action and target.
     /// The host branch epoch and callback registration never enter this hash.
+    ///
+    /// Do not precompute this using the committed agent_scope before publish_commit.
+    /// A staged transition may change the scope. Use Kernel::prepared_enters instead.
     pub fn from_edge(
         origin_tick: Tick,
         agent: AgentId,
@@ -27,25 +30,7 @@ impl EffectId {
         h.update(&agent.0.to_le_bytes());
         h.update(&scope.0.to_le_bytes());
         h.update(&action.0.to_le_bytes());
-        match target {
-            TargetKey::None => h.update(&[0]),
-            TargetKey::Entity(id) => {
-                h.update(&[1]);
-                h.update(&id.to_le_bytes());
-            }
-            TargetKey::Cell(cell) => {
-                h.update(&[2]);
-                h.update(&cell.chunk_x.to_le_bytes());
-                h.update(&cell.chunk_y.to_le_bytes());
-                h.update(&cell.floor.to_le_bytes());
-                h.update(&cell.local_x.to_le_bytes());
-                h.update(&cell.local_y.to_le_bytes());
-            }
-            TargetKey::Slot(id) => {
-                h.update(&[3]);
-                h.update(&id.0.to_le_bytes());
-            }
-        }
+        h.update_target_key(target);
         h.update(&edge_ordinal.to_le_bytes());
         let mut prefix = [0; 8];
         prefix.copy_from_slice(&h.finalize()[..8]);
@@ -118,7 +103,7 @@ pub enum EffectDelivery {
 }
 
 /// Simulation identity of a callback destination.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FeedbackKey {
     /// Host identity.
     pub agent: AgentId,
@@ -131,7 +116,7 @@ pub struct FeedbackKey {
 }
 
 /// Current action in one committed channel.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IntentSlot {
     /// Callback destination.
     pub key: FeedbackKey,
@@ -194,4 +179,10 @@ pub enum UnhandledCompletionPolicy {
     FailScope,
     /// Raise an unhandled completion error.
     Fault,
+}
+
+impl From<ActionFeedback> for FeedbackKey {
+    fn from(feedback: ActionFeedback) -> Self {
+        feedback.key
+    }
 }

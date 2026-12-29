@@ -6,8 +6,8 @@ const FLAGS: usize = 3 * 32 + 1 + 4 * 4 + 4 * 8 + 6 * 4;
 const EMPTY_LEN: usize = FLAGS + 1 + 2 * 4;
 
 fn capture(k: &Kernel<'_, 'static>) -> KrisixSnapshot<'static> {
-    let mut snap = k.alloc_snapshot().unwrap();
-    k.capture_snapshot(&mut snap).unwrap();
+    let mut snap = k.alloc_snapshot();
+    k.capture_with_digest(&mut snap).unwrap();
     snap
 }
 
@@ -53,14 +53,17 @@ fn sparse_delta_preserves_all_queues_and_ten_tick_trajectory() {
         initial: SlotValue::Int(0),
     }];
     let writes = [false, true].map(|persistent| SlotWrite {
-        persistent,
-        slot_index: 0,
+        key: if persistent {
+            SlotKey::Persistent(0)
+        } else {
+            SlotKey::Transient(0)
+        },
         op: SlotWriteOp::AddInt(17),
     });
     let pools = [QuotaPoolDef {
         id: POOL,
         capacity: 16,
-        keyed_by_target_slot: false,
+        keying: QuotaKeying::Global,
     }];
     let actions = [action(0, 0, 1, 1, Some(POOL))];
     let brain = CompiledBrain::bind(BrainSpec {
@@ -144,10 +147,10 @@ fn sparse_delta_preserves_all_queues_and_ten_tick_trajectory() {
     assert_eq!(bytes[FLAGS], 0x7f);
     assert_eq!(&bytes[FLAGS + 1..FLAGS + 5], &2u32.to_le_bytes());
     assert_eq!(&bytes[FLAGS + 21..FLAGS + 25], &16u32.to_le_bytes());
-    let mut dst = peer.alloc_snapshot().unwrap();
+    let mut dst = peer.alloc_snapshot();
     apply_core_delta_into(&base, &bytes, &mut dst).unwrap();
     assert_eq!(encode_core_checkpoint_owned(&dst).unwrap(), full);
-    peer.restore_snapshot(&dst).unwrap();
+    peer.restore(&dst).unwrap();
     assert_eq!(peer.canonical_digest(), live.canonical_digest());
     for time in 9..=18 {
         advance(&mut live, time, &mut batch);
@@ -165,8 +168,8 @@ fn sparse_delta_preserves_all_queues_and_ten_tick_trajectory() {
     assert_eq!(zero.len(), EMPTY_LEN);
     apply_core_delta_into(&target, &zero, &mut dst).unwrap();
     assert_eq!(encode_core_checkpoint_owned(&dst).unwrap(), full);
-    peer.restore_snapshot(&dst).unwrap();
-    assert_eq!(peer.canonical_digest(), target.canonical_digest());
+    peer.restore(&dst).unwrap();
+    assert_eq!(peer.canonical_digest(), target.canonical_digest().unwrap());
 }
 
 #[test]
@@ -185,7 +188,7 @@ fn delta_rejects_corruption_and_preserves_spawn_despawn_activation_counters() {
         Err(KrisixError::Wire(WireError::InvalidFlags))
     );
     assert!(!dst.is_valid());
-    // A bit flip in an otherwise legal phase slot passes framing but fails BLAKE3.
+    // A bit flip in an otherwise legal group passes framing but fails BLAKE3.
     bytes[EMPTY_LEN + 8] ^= 1;
     apply_core_delta_into(&base, &bytes, &mut dst).unwrap();
     assert_eq!(
@@ -200,8 +203,8 @@ fn delta_rejects_corruption_and_preserves_spawn_despawn_activation_counters() {
     let gap_bytes = delta(&base, &gap);
     assert_eq!(gap_bytes.len(), EMPTY_LEN);
     apply_core_delta_into(&base, &gap_bytes, &mut dst).unwrap();
-    k.restore_snapshot(&dst).unwrap();
-    assert_eq!(k.canonical_digest(), gap.canonical_digest());
+    k.restore(&dst).unwrap();
+    assert_eq!(k.canonical_digest(), gap.canonical_digest().unwrap());
 }
 
 #[test]
@@ -225,8 +228,8 @@ fn delta_checks_auxiliary_capacity_for_both_inherited_and_replaced_queues() {
     for (base, flags) in [(&empty, 0x04), (&queued, 0)] {
         let bytes = delta(base, &queued);
         assert_eq!(bytes[FLAGS], flags);
-        k.restore_snapshot(&empty).unwrap();
-        k.capture_snapshot(&mut dst).unwrap();
+        k.restore(&empty).unwrap();
+        k.capture_with_digest(&mut dst).unwrap();
         assert_eq!(
             apply_core_delta_into(base, &bytes, &mut dst),
             Err(KrisixError::CapacityExceeded)
@@ -236,8 +239,8 @@ fn delta_checks_auxiliary_capacity_for_both_inherited_and_replaced_queues() {
     let clear = delta(&queued, &empty);
     assert_eq!(clear[FLAGS], 0x04);
     apply_core_delta_into(&queued, &clear, &mut dst).unwrap();
-    k.restore_snapshot(&dst).unwrap();
-    assert_eq!(k.canonical_digest(), empty.canonical_digest());
+    k.restore(&dst).unwrap();
+    assert_eq!(k.canonical_digest(), empty.canonical_digest().unwrap());
 }
 
 #[test]
@@ -246,7 +249,7 @@ fn delta_detects_isolated_row_changes_and_ignores_lease_placement() {
     let pools = [QuotaPoolDef {
         id: POOL,
         capacity: 1,
-        keyed_by_target_slot: false,
+        keying: QuotaKeying::Global,
     }];
     let actions = [action(0, 0, 1, 1, Some(POOL))];
     let slots = [SlotDef {
@@ -265,11 +268,11 @@ fn delta_detects_isolated_row_changes_and_ignores_lease_placement() {
     tick(&mut k, 0, 1, &EMPTY);
     let base = capture(&k);
     let mut target = capture(&k);
-    let mut dst = k.alloc_snapshot().unwrap();
+    let mut dst = k.alloc_snapshot();
     target.channels[0].as_mut().unwrap().lease_slot = 123;
     assert_eq!(delta(&base, &target), delta(&base, &base));
     for edit in 0..6 {
-        k.capture_snapshot(&mut target).unwrap();
+        k.capture_with_digest(&mut target).unwrap();
         match edit {
             0 => target.agents[0].sleeping = true,
             1 => target.channels[0].as_mut().unwrap().started_tick = Tick(1),

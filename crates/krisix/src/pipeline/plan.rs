@@ -4,8 +4,8 @@ impl<'b, 's> Kernel<'b, 's> {
     /// Stage 0 & Stage 1: freeze world observations, validate feedback, admit all five mandatory
     /// classes before optional work, and build a deterministic worker partition list.
     ///
-    /// On any error, committed state, pending queues, trace sink, and stage digests remain
-    /// untouched.
+    /// Set record_stage_digests when publication will receive a digest buffer.
+    /// On error, committed state and pending queues remain untouched.
     ///
     /// # Errors
     ///
@@ -16,13 +16,12 @@ impl<'b, 's> Kernel<'b, 's> {
     /// - [`KrisixError::UnhandledCompletion`]: a scope with `UnhandledCompletionPolicy::Error`
     ///   finished without a matching transition.
     /// - [`KrisixError::CapacityExceeded`]: staged transitions exceed preallocated capacity.
-    pub fn plan_tick<W: WorldView + ?Sized, T: TraceSink + ?Sized>(
+    pub fn plan_tick<W: WorldView + ?Sized>(
         &mut self,
         world: &W,
         tick: Tick,
         optional_budget: u32,
-        _trace: &mut T,
-        digests: Option<&mut StageDigestBuffer<'_>>,
+        record_stage_digests: bool,
     ) -> Result<TickPlan, KrisixError> {
         if tick.0 == u64::MAX || tick < self.min_next_tick {
             return Err(KrisixError::InvalidInput);
@@ -121,6 +120,8 @@ impl<'b, 's> Kernel<'b, 's> {
                 .then_with(|| a.key.execution.cmp(&b.key.execution))
         });
 
+        // Hash the frozen ordering before compacting stale entries into the same scratch.
+        let freeze = record_stage_digests.then(|| self.stage0_hasher(tick, fb_len));
         let ev_len = self.pending_events_len;
         self.event_scratch[..ev_len].copy_from_slice(&self.pending_events[..ev_len]);
         self.event_scratch[..ev_len].sort_unstable_by(|a, b| {
@@ -150,17 +151,17 @@ impl<'b, 's> Kernel<'b, 's> {
         for fi in 0..fb_len {
             let fb = self.feedback_scratch[fi];
             if fb.key.channel.0 >= self.brain.num_channels() {
-                self.staged_stale_feedback += 1;
+                self.stage_stale_feedback(fb);
                 continue;
             }
             let Some(idx) = id_map_find(&self.id_map[..self.live_agents], fb.key.agent) else {
-                self.staged_stale_feedback += 1;
+                self.stage_stale_feedback(fb);
                 continue;
             };
             let dense = idx.0 as usize;
             let flat = self.channel_flat_index(dense, fb.key.channel);
             let Some(exec) = self.channels[flat] else {
-                self.staged_stale_feedback += 1;
+                self.stage_stale_feedback(fb);
                 continue;
             };
             let (eff_scope, eff_act, already_exited) =
@@ -170,7 +171,7 @@ impl<'b, 's> Kernel<'b, 's> {
                 || exec.activation_id != fb.key.activation
                 || exec.execution_id != fb.key.execution
             {
-                self.staged_stale_feedback += 1;
+                self.stage_stale_feedback(fb);
                 continue;
             }
             match fb.status {
@@ -410,12 +411,10 @@ impl<'b, 's> Kernel<'b, 's> {
         self.frozen_ext_mandatory_len = self.pending_ext_mandatory_len;
         self.planned_tick = Some(tick);
 
-        let record_digests = digests.is_some();
-        let (stage0_digest, stage1_digest) = if record_digests {
-            (
-                self.stage0_digest(tick, fb_len),
-                self.stage1_digest(tick, stamp, work_len),
-            )
+        let record_digests = record_stage_digests;
+        let (stage0_digest, stage1_digest) = if let Some(mut h) = freeze {
+            h.update(&self.staged_stale_feedback.to_le_bytes());
+            (h.finalize(), self.stage1_digest(tick, stamp, work_len))
         } else {
             ([0; 32], [0; 32])
         };
@@ -609,6 +608,22 @@ impl<'b, 's> Kernel<'b, 's> {
                     let agent_cooldowns =
                         &kernel.cooldowns[dense * ac_stride..(dense + 1) * ac_stride];
 
+                    let tr = brain.transient_slots().len();
+                    let pe = brain.persistent_slots().len();
+                    let slots = TransitionContext {
+                        agent: wi.agent_id,
+                        activation: kernel
+                            .effective_agent_scope_and_exit(dense, plan.plan_gen, ChannelId(0))
+                            .1,
+                        completion: None,
+                        event_code: None,
+                        transient: &kernel.transient_slots[dense * tr..(dense + 1) * tr],
+                        persistent: &kernel.persistent_slots[dense * pe..(dense + 1) * pe],
+                        staged_transitions_pool: &kernel.staged_transitions,
+                        staged_transitions_head: kernel
+                            .staged_transitions_head(dense, plan.plan_gen),
+                        world: self.world,
+                    };
                     let mut ch_mask = cache.ch_mask;
                     while ch_mask != 0 {
                         let c = ch_mask.trailing_zeros() as u8;
@@ -669,6 +684,7 @@ impl<'b, 's> Kernel<'b, 's> {
                             &mut target_scratch,
                             &mut agent_y_cache,
                             &mut agent_input_cache,
+                            Some(&slots),
                         )?;
 
                         if let Some(cand) = winner {
@@ -685,11 +701,19 @@ impl<'b, 's> Kernel<'b, 's> {
                                 quota_pool: action_def.quota_pool,
                                 quota_lease_ticks: action_def.quota_lease_ticks,
                             })?;
-                            self.out.push_trace(TraceEvent {
-                                tick: plan.tick,
-                                agent: wi.agent_id,
-                                stage_id: StageId::ReadOnlyProposals,
-                            });
+                            if self.out.trace_enabled {
+                                self.out.push_trace(TraceEvent {
+                                    detail: TraceDetail::ProposalWon {
+                                        channel,
+                                        action: cand.action,
+                                        target: cand.target,
+                                        utility: cand.utility,
+                                    },
+                                    tick: plan.tick,
+                                    agent: wi.agent_id,
+                                    stage_id: StageId::ReadOnlyProposals,
+                                });
+                            }
                         }
                     }
                 }
@@ -743,6 +767,7 @@ impl<'b, 's> Kernel<'b, 's> {
             ov.woken_mandatory = false;
             ov.selected_optional = false;
             ov.scope_changed = false;
+            ov.failure_entry = None;
             ov.new_scope = ScopeId(0);
             ov.new_activation = ActivationId(0);
             ov.exited_channel_mask = 0;
@@ -751,6 +776,12 @@ impl<'b, 's> Kernel<'b, 's> {
             ov.applied_transition_len = 0;
         }
         ov
+    }
+
+    fn stage_stale_feedback(&mut self, fb: ActionFeedback) {
+        // The compacted prefix cannot overlap unread feedback.
+        self.feedback_scratch[self.staged_stale_feedback as usize] = fb;
+        self.staged_stale_feedback += 1;
     }
 
     fn mark_mandatory_agent(&mut self, dense: usize, stamp: u64, work_len: &mut usize) {
@@ -863,6 +894,8 @@ impl<'b, 's> Kernel<'b, 's> {
             }
             ov.last_transition = idx_u32;
             ov.applied_transition_len += 1;
+        } else {
+            ov.failure_entry = Some(to_scope);
         }
         Ok(new_act)
     }

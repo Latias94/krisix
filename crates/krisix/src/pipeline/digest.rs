@@ -1,18 +1,17 @@
 use super::*;
 
-impl<'b, 's> Kernel<'b, 's> {
-    pub(super) fn logical_config_hash(&self) -> [u8; 32] {
-        let mut h = CanonicalHasher::new(b"kernel.config.v1");
-        h.update(&(self.config.max_leases as u32).to_le_bytes());
-        let limits = self.config.mandatory;
-        h.update(&limits.max_feedback.to_le_bytes());
-        h.update(&limits.max_events_and_invalidations.to_le_bytes());
-        h.update(&limits.max_due_deadlines.to_le_bytes());
-        h.update(&limits.max_expiring_leases.to_le_bytes());
-        h.update(&limits.max_extension_mandatory.to_le_bytes());
-        h.finalize()
-    }
+pub(crate) fn logical_config_hash(max_leases: u32, limits: MandatoryLimits) -> [u8; 32] {
+    let mut h = CanonicalHasher::new(b"kernel.config.v1");
+    h.update(&max_leases.to_le_bytes());
+    h.update(&limits.max_feedback.to_le_bytes());
+    h.update(&limits.max_events_and_invalidations.to_le_bytes());
+    h.update(&limits.max_due_deadlines.to_le_bytes());
+    h.update(&limits.max_expiring_leases.to_le_bytes());
+    h.update(&limits.max_extension_mandatory.to_le_bytes());
+    h.finalize()
+}
 
+impl<'b, 's> Kernel<'b, 's> {
     /// Compute canonical BLAKE3 digest of ALL authoritative M1 state in `O(N + L)` time (ADR-0008).
     ///
     /// Iterates strictly in canonical `AgentId ASC` and `lease_id ASC` order, completely
@@ -20,7 +19,7 @@ impl<'b, 's> Kernel<'b, 's> {
     pub fn canonical_digest(&self) -> [u8; 32] {
         let mut h = state_digest(
             self.brain.hash(),
-            self.logical_config_hash(),
+            logical_config_hash(self.config.max_leases as u32, self.config.mandatory),
             self.min_next_tick,
             self.next_activation_id,
             self.next_execution_id,
@@ -84,7 +83,7 @@ impl<'b, 's> Kernel<'b, 's> {
         h.finalize()
     }
 
-    pub(super) fn stage0_digest(&self, tick: Tick, fb_len: usize) -> [u8; 32] {
+    pub(super) fn stage0_hasher(&self, tick: Tick, fb_len: usize) -> CanonicalHasher {
         let mut h = CanonicalHasher::new(b"stage.0.freeze.v1");
         h.update(&tick.0.to_le_bytes());
         h.update(&self.canonical_digest());
@@ -96,10 +95,8 @@ impl<'b, 's> Kernel<'b, 's> {
             h.update(&[fb.key.channel.0, fb.status as u8]);
             h.update(&fb.key.execution.0.to_le_bytes());
         }
-        h.update(&self.staged_stale_feedback.to_le_bytes());
-        h.finalize()
+        h
     }
-
     pub(super) fn stage1_digest(&self, tick: Tick, stamp: u64, work_len: usize) -> [u8; 32] {
         let mut h = CanonicalHasher::new(b"stage.1.mandatory.v1");
         h.update(&tick.0.to_le_bytes());
@@ -132,7 +129,7 @@ impl<'b, 's> Kernel<'b, 's> {
         h.finalize()
     }
 
-    pub(super) fn hash_merged_proposals(tick: Tick, proposals: &[ActionProposal]) -> [u8; 32] {
+    pub(crate) fn hash_merged_proposals(tick: Tick, proposals: &[ActionProposal]) -> [u8; 32] {
         let mut h = CanonicalHasher::new(b"stage.2.proposals.v1");
         h.update(&tick.0.to_le_bytes());
         h.update(&(proposals.len() as u64).to_le_bytes());
@@ -142,7 +139,7 @@ impl<'b, 's> Kernel<'b, 's> {
         h.finalize()
     }
 
-    pub(super) fn hash_local_winners(
+    pub(crate) fn hash_local_winners(
         tick: Tick,
         proposals: &[ActionProposal],
         winners: &[LocalWinner],
@@ -159,7 +156,7 @@ impl<'b, 's> Kernel<'b, 's> {
         h.finalize()
     }
 
-    pub(super) fn hash_stage4_verdicts(
+    pub(crate) fn hash_stage4_verdicts(
         tick: Tick,
         proposals: &[ActionProposal],
         winners: &[LocalWinner],
@@ -181,38 +178,31 @@ impl<'b, 's> Kernel<'b, 's> {
     /// ([`Kernel::committed_slots`] and [`Kernel::committed_events`]) in
     /// `O(committed_slots + committed_events)` time with zero allocations.
     ///
-    /// Unlike [`Kernel::canonical_digest`], this digest hashes only the canonical post-commit
-    /// intent stream (prior to any host-side `EffectDelivery` filtering, delivery ledger, or
-    /// confirmation watermark) without requiring a [`StageDigestBuffer`]. It is domain-separated
-    /// from both full state digests and `StageId::IntentPublication`, independent of dense
-    /// [`AgentIdx`] layout and tracing, and bit-identical to [`KrisixSnapshot::intent_digest`]
-    /// for a snapshot captured at the same point.
+    /// Matches StageId::IntentPublication immediately after publish. Compare before
+    /// out-of-tick despawns, which change live slots but preserve the last tick's edges.
     pub fn intent_digest(&self) -> [u8; 32] {
-        let mut h = CanonicalHasher::new(INTENT_DIGEST_DOMAIN);
-        hash_intent_stream(
+        intent_stream_digest(
+            self.brain.hash(),
+            self.min_next_tick,
             self.committed_slots_len,
-            self.committed_slots[..self.committed_slots_len]
-                .iter()
-                .copied(),
-            &self.committed_events[..self.committed_events_len],
-            &mut h,
-        );
-        h.finalize()
+            self.committed_slots().iter().copied(),
+            self.committed_events(),
+        )
     }
+}
 
-    pub(super) fn stage6_digest(&self, tick: Tick) -> [u8; 32] {
-        let mut h = CanonicalHasher::new(b"stage.6.intents.v1");
-        h.update(&tick.0.to_le_bytes());
-        hash_intent_stream(
-            self.committed_slots_len,
-            self.committed_slots[..self.committed_slots_len]
-                .iter()
-                .copied(),
-            &self.committed_events[..self.committed_events_len],
-            &mut h,
-        );
-        h.finalize()
-    }
+pub(crate) fn intent_stream_digest(
+    brain_hash: [u8; 32],
+    min_next_tick: Tick,
+    count: usize,
+    slots: impl Iterator<Item = IntentSlot>,
+    events: &[IntentEvent],
+) -> [u8; 32] {
+    let mut h = CanonicalHasher::new(b"kernel.intent.v1");
+    h.update(&brain_hash);
+    h.update(&min_next_tick.0.to_le_bytes());
+    hash_intent_stream(count, slots, events, &mut h);
+    h.finalize()
 }
 
 fn hash_proposal(p: &ActionProposal, h: &mut CanonicalHasher) {
@@ -232,8 +222,6 @@ fn hash_proposal(p: &ActionProposal, h: &mut CanonicalHasher) {
     }
     h.update(&p.quota_lease_ticks.0.to_le_bytes());
 }
-
-pub(crate) const INTENT_DIGEST_DOMAIN: &[u8] = b"kernel.intent.v1";
 
 pub(crate) fn hash_intent_slot(slot: IntentSlot, h: &mut CanonicalHasher) {
     h.update(&slot.key.agent.0.to_le_bytes());
@@ -269,7 +257,7 @@ pub(crate) fn hash_intent_event(ev: &IntentEvent, h: &mut CanonicalHasher) {
     }
 }
 
-pub(crate) fn hash_intent_stream(
+fn hash_intent_stream(
     slot_count: usize,
     slots: impl Iterator<Item = IntentSlot>,
     events: &[IntentEvent],
@@ -290,7 +278,7 @@ pub(crate) fn hash_intent_stream(
 
 // Live and snapshot state use identical canonical field encodings. The caller
 // supplies the logical order and projects transient slots for each activation.
-pub(super) fn state_digest(
+pub(crate) fn state_digest(
     brain: [u8; 32],
     config: [u8; 32],
     min_next_tick: Tick,
@@ -310,8 +298,9 @@ pub(super) fn state_digest(
     h
 }
 
-pub(super) fn hash_agent(h: &mut CanonicalHasher, a: AgentHeader) {
+pub(crate) fn hash_agent(h: &mut CanonicalHasher, a: AgentHeader) {
     h.update(&a.id.0.to_le_bytes());
+    h.update(&a.group.0.to_le_bytes());
     h.update(&a.phase_slot.0.to_le_bytes());
     h.update(&a.cadence_period.to_le_bytes());
     h.update(&a.active_scope.0.to_le_bytes());
@@ -320,7 +309,7 @@ pub(super) fn hash_agent(h: &mut CanonicalHasher, a: AgentHeader) {
     h.update(&[u8::from(a.sleeping)]);
 }
 
-pub(super) fn hash_execution(h: &mut CanonicalHasher, exec: ActiveExecution) {
+pub(crate) fn hash_execution(h: &mut CanonicalHasher, exec: ActiveExecution) {
     h.update(&[1]);
     h.update(&exec.execution_id.0.to_le_bytes());
     h.update(&exec.activation_id.0.to_le_bytes());
@@ -340,16 +329,17 @@ pub(super) fn hash_execution(h: &mut CanonicalHasher, exec: ActiveExecution) {
     h.update(&exec.lease_id.to_le_bytes());
 }
 
-pub(super) fn hash_lease(h: &mut CanonicalHasher, lease: &LeaseRecord) {
+pub(crate) fn hash_lease(h: &mut CanonicalHasher, lease: &LeaseRecord) {
     h.update(&lease.lease_id.to_le_bytes());
     h.update(&lease.key.pool.0.to_le_bytes());
-    match lease.key.slot {
+    match lease.key.group {
         None => h.update(&[0]),
         Some(s) => {
             h.update(&[1]);
             h.update(&s.0.to_le_bytes());
         }
     }
+    h.update_target_key(lease.key.target);
     h.update(&lease.owner.agent.0.to_le_bytes());
     h.update(&lease.owner.activation.0.to_le_bytes());
     h.update(&[lease.owner.channel.0]);
@@ -357,7 +347,7 @@ pub(super) fn hash_lease(h: &mut CanonicalHasher, lease: &LeaseRecord) {
     h.update(&lease.expires_at.0.to_le_bytes());
 }
 
-pub(super) fn hash_queues(
+pub(crate) fn hash_queues(
     h: &mut CanonicalHasher,
     pending_feedback: &[ActionFeedback],
     pending_events: &[AgentEvent],

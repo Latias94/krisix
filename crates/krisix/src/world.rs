@@ -2,8 +2,11 @@
 
 use crate::{
     error::KrisixError,
-    identity::{ActionId, AgentId, InputKey, ProbeKind, TargetKey},
-    score::NormalizedScore,
+    identity::{
+        ActionId, AgentId, ChannelId, ExecutionId, InputKey, PoolId, ProbeKind, ScopeId, TargetKey,
+    },
+    intent::{ExitReason, ResourceMask},
+    score::{NormalizedScore, UtilityValue},
     snapshot::StageId,
     tick::Tick,
 };
@@ -40,6 +43,14 @@ pub enum ProbeResult {
     Sample(NormalizedScore),
 }
 
+/// Progress in a stable candidate stream.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CandidatePage {
+    /// Number of valid entries at the start of the output buffer.
+    pub written: usize,
+    /// Strictly increasing continuation cursor, or end of stream.
+    pub next: Option<u32>,
+}
 /// Stable for the duration of a tick, including all worker batches.
 pub trait WorldView {
     /// Read one frozen axis or report a missing value. Use [TargetKey::None]
@@ -85,6 +96,33 @@ pub trait WorldView {
         CandidateBatch::default()
     }
 
+    /// Fill a page of target keys. Start at zero and advance on every non-final page.
+    fn gather_candidates_into(
+        &self,
+        agent: AgentId,
+        action: ActionId,
+        cursor: u32,
+        out: &mut [TargetKey],
+    ) -> Result<CandidatePage, KrisixError> {
+        let slice = self.gather_candidates(agent, action).0;
+        let start = cursor as usize;
+        if start >= slice.len() {
+            return Ok(CandidatePage::default());
+        }
+        if out.is_empty() {
+            return Err(KrisixError::CapacityExceeded);
+        }
+        let written = (slice.len() - start).min(out.len());
+        let end = start + written;
+        let next = u32::try_from(end).map_err(|_| KrisixError::CapacityExceeded)?;
+        for (dst, c) in out.iter_mut().zip(&slice[start..end]) {
+            *dst = c.target;
+        }
+        Ok(CandidatePage {
+            written,
+            next: (end < slice.len()).then_some(next),
+        })
+    }
     /// Read an optional spatial observation.
     fn spatial_probe(&self, _probe: SpatialProbe) -> ProbeResult {
         ProbeResult::Unavailable
@@ -127,8 +165,107 @@ pub struct TraceEvent {
     pub agent: AgentId,
     /// Stable pipeline stage.
     pub stage_id: StageId,
+    /// Observed decision.
+    pub detail: TraceDetail,
 }
 
+/// Stage-specific trace data, excluded from simulation hashes.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum TraceDetail {
+    /// Feedback failed live execution validation.
+    StaleFeedback {
+        /// Channel.
+        channel: ChannelId,
+        /// Execution.
+        execution: ExecutionId,
+    },
+    /// Mandatory work admitted.
+    MandatoryScheduled,
+    /// Mandatory execution termination.
+    MandatoryExit {
+        /// Channel.
+        channel: ChannelId,
+        /// Action.
+        action: ActionId,
+        /// Reason.
+        reason: ExitReason,
+    },
+    /// Scope activation changed.
+    ScopeTransition {
+        /// From.
+        from: ScopeId,
+        /// To.
+        to: ScopeId,
+    },
+    /// Highest-ranked pair on this channel.
+    ProposalWon {
+        /// Channel.
+        channel: ChannelId,
+        /// Action.
+        action: ActionId,
+        /// Target.
+        target: TargetKey,
+        /// Utility.
+        utility: UtilityValue,
+    },
+    /// Passed local arbitration.
+    LocalWinner {
+        /// Channel.
+        channel: ChannelId,
+        /// Action.
+        action: ActionId,
+        /// Target.
+        target: TargetKey,
+        /// Utility.
+        utility: UtilityValue,
+    },
+    /// Blocked by local constraints.
+    LocalBlocked {
+        /// Channel.
+        channel: ChannelId,
+        /// Action.
+        action: ActionId,
+        /// Target.
+        target: TargetKey,
+        /// Conflict mask.
+        conflict_mask: ResourceMask,
+    },
+    /// New lease assigned.
+    QuotaGranted {
+        /// Pool.
+        pool: PoolId,
+        /// Channel.
+        channel: ChannelId,
+        /// Action.
+        action: ActionId,
+        /// Lease id.
+        lease_id: u64,
+    },
+    /// Existing lease extended.
+    QuotaRenewed {
+        /// Pool.
+        pool: PoolId,
+        /// Channel.
+        channel: ChannelId,
+        /// Action.
+        action: ActionId,
+        /// Lease id.
+        lease_id: u64,
+    },
+    /// Capacity denied at the recorded waiting age.
+    QuotaDenied {
+        /// Pool.
+        pool: PoolId,
+        /// Channel.
+        channel: ChannelId,
+        /// Action.
+        action: ActionId,
+        /// Waiting age.
+        waiting_age: u32,
+    },
+    /// State published.
+    AtomicCommit,
+}
 /// Observations cannot affect arbitration.
 pub trait TraceSink {
     /// Whether to construct trace events.

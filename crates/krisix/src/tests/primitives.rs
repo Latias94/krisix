@@ -85,11 +85,11 @@ fn byte_primitives_roundtrip_and_reject_noncanonical_or_truncated_data() {
 }
 
 #[test]
-fn directory_borrows_core_v2_but_decoders_still_require_v1() {
+fn directory_borrows_core_v1_but_decoders_require_v2() {
     let mut buf = [0; 64];
     let mut writer = SectionWriter::new(&mut buf, KRISIXCP_MAGIC, 1).unwrap();
     writer
-        .push(SectionKind::CORE, 2, SectionFlags::REQUIRED, b"core")
+        .push(SectionKind::CORE, 1, SectionFlags::REQUIRED, b"core")
         .unwrap();
     let bytes = writer.finish().unwrap();
     let limits = WireLimits::default();
@@ -101,7 +101,7 @@ fn directory_borrows_core_v2_but_decoders_still_require_v1() {
     .unwrap();
     assert_eq!(calls, 1);
     let (entry, payload) = view.section_entry(SectionKind::CORE).unwrap();
-    assert_eq!(entry.schema_version, 2);
+    assert_eq!(entry.schema_version, 1);
     assert!(core::ptr::eq(payload, &bytes[40..]));
     for result in [
         EnvelopeView::parse_with_limits(bytes, &limits),
@@ -1092,7 +1092,7 @@ fn local_winner_layout_and_primitive_ergonomics() {
     let pools = [crate::brain::QuotaPoolDef {
         id: crate::identity::PoolId(0),
         capacity: 2,
-        keyed_by_target_slot: false,
+        keying: QuotaKeying::Global,
     }];
     let brain = CompiledBrain::bind(BrainSpec {
         num_channels: 1,

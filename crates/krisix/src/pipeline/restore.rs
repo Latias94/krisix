@@ -1,4 +1,3 @@
-use super::digest::{hash_agent, hash_execution, hash_lease, hash_queues, state_digest};
 use super::*;
 
 // Reversible mixing spreads consecutive IDs and separates prefix bits from probe bits.
@@ -9,40 +8,70 @@ fn mix_key(mut key: u64, salt: u64) -> u64 {
     key ^ (key >> 31)
 }
 
-// Split only overflowing hash prefixes. After 56 prefix bits a bucket can contain
-// at most 256 distinct keys. Keep pending siblings on a fixed stack.
-fn validate_counts(
-    salt: u64,
-    entries: impl Iterator<Item = (u64, u32)> + Clone,
+// Hashes choose buckets only. Full keys determine identity, including after a collision.
+pub(super) fn lease_hash(key: LeaseKey) -> u64 {
+    let seed = mix_key(
+        key.group.map_or(0, |g| u64::from(g.0) + 1),
+        u64::from(key.pool.0),
+    );
+    match key.target {
+        TargetKey::None => seed,
+        TargetKey::Slot(id) => mix_key(u64::from(id.0), seed ^ 1),
+        TargetKey::Entity(id) => mix_key(id, seed ^ 2),
+        TargetKey::Cell(c) => mix_key(
+            (u64::from(c.chunk_x as u32) << 32) | u64::from(c.chunk_y as u32),
+            mix_key(
+                (u64::from(c.floor) << 32) | (u64::from(c.local_x) << 16) | u64::from(c.local_y),
+                seed ^ 3,
+            ),
+        ),
+    }
+}
+pub(super) fn validate_counts<K: Copy + Eq>(
+    hash_key: impl Fn(K) -> u64,
+    entries: impl Iterator<Item = (K, u32)> + Clone,
 ) -> Result<(), KrisixError> {
+    // Split overflowing prefixes depth-first. At most one sibling per hash bit
+    // plus the current prefix is pending, including a fully colliding bucket.
     const CAP: usize = 512;
     const LIMIT: usize = CAP * 3 / 4;
-    let mut pending = [(0u64, 0u64); 64];
+    let mut pending = [(0u64, 0u64); 65];
     let mut len = 1;
     while len != 0 {
         len -= 1;
         let (prefix, mask) = pending[len];
-        let mut keys = [0u64; CAP];
+        let mut keys = [None::<K>; CAP];
         let mut counts = [0u32; CAP];
         let mut distinct = 0;
         for (key, limit) in entries.clone() {
-            let hash = mix_key(key, salt);
+            let hash = hash_key(key);
             if hash & mask != prefix {
                 continue;
             }
             let mut index = hash as usize & (CAP - 1);
-            while keys[index] != 0 && keys[index] != key {
+            while keys[index].is_some() && keys[index] != Some(key) {
                 index = (index + 1) & (CAP - 1);
             }
-            if keys[index] == 0 {
+            if keys[index].is_none() {
                 if distinct == LIMIT {
+                    // A pathological bucket may exhaust all 64 hash bits.
+                    if mask == u64::MAX {
+                        for (k, max) in entries.clone().filter(|(k, _)| hash_key(*k) == prefix) {
+                            if entries.clone().filter(|(other, _)| *other == k).count()
+                                > max as usize
+                            {
+                                return Err(KrisixError::RestoreFailed);
+                            }
+                        }
+                        break;
+                    }
                     let bit = 1u64 << (63 - mask.count_ones());
                     pending[len] = (prefix | bit, mask | bit);
                     pending[len + 1] = (prefix, mask | bit);
                     len += 2;
                     break;
                 }
-                keys[index] = key;
+                keys[index] = Some(key);
                 distinct += 1;
             }
             if counts[index] == limit {
@@ -56,13 +85,13 @@ fn validate_counts(
 
 impl<'b, 's> Kernel<'b, 's> {
     /// Capture complete authoritative state into a preallocated [`KrisixSnapshot`] without
-    /// allocating.
+    /// allocating or computing BLAKE3. Use [Self::capture_with_digest] for an eager digest.
     ///
     /// # Errors
     ///
     /// Returns [`KrisixError::CapacityExceeded`] if any slice inside `slot` is smaller than the
     /// live agent, lease, queue, or event counts.
-    pub fn capture_snapshot(&self, slot: &mut KrisixSnapshot<'_>) -> Result<(), KrisixError> {
+    pub fn capture(&self, slot: &mut KrisixSnapshot<'_>) -> Result<(), KrisixError> {
         let num_ch = usize::from(self.brain.num_channels());
         let tr_stride = self.brain.transient_slots().len();
         let pe_stride = self.brain.persistent_slots().len();
@@ -162,12 +191,21 @@ impl<'b, 's> Kernel<'b, 's> {
         slot.pending_ext_mandatory_len = self.pending_ext_mandatory_len;
         slot.pending_external_proposals_len = self.pending_external_proposals_len;
         slot.committed_events_len = self.committed_events_len;
-        slot.canonical_digest = self.canonical_digest();
-        slot.capture_gen = slot.capture_gen.wrapping_add(1).max(1);
+        slot.canonical_digest = None;
         slot.valid = true;
         Ok(())
     }
 
+    /// Capture state and compute its canonical BLAKE3 digest. Plain capture skips hashing.
+    pub fn capture_with_digest(&self, slot: &mut KrisixSnapshot<'_>) -> Result<(), KrisixError> {
+        self.capture(slot)?;
+        slot.canonical_digest = Some(self.canonical_digest());
+        Ok(())
+    }
+    /// Validate without changing live state.
+    pub fn validate_snapshot(&self, slot: &KrisixSnapshot<'_>) -> Result<(), KrisixError> {
+        self.prepare_restore(slot).map(|_| ())
+    }
     /// Validate phase of atomic restore (ADR-0007).
     ///
     /// Any error leaves live state and pending queues 100% untouched. The returned token borrows
@@ -230,10 +268,7 @@ impl<'b, 's> Kernel<'b, 's> {
             let Some(pool_def) = self.brain.quota_pools().get(usize::from(l.key.pool.0)) else {
                 return Err(KrisixError::RestoreFailed);
             };
-            if l.key.slot.is_some() != pool_def.keyed_by_target_slot
-                || pool_def.capacity == 0
-                || l.expires_at < slot.min_next_tick
-            {
+            if pool_def.capacity == 0 || l.expires_at < slot.min_next_tick {
                 return Err(KrisixError::RestoreFailed);
             }
         }
@@ -241,23 +276,7 @@ impl<'b, 's> Kernel<'b, 's> {
         let num_ch = usize::from(self.brain.num_channels());
         let tr_defs = self.brain.transient_slots();
         let pe_defs = self.brain.persistent_slots();
-        let ac_stride = self.brain.actions().len();
-        let qp_stride = self.brain.quota_pools().len();
         let mut matched_leases = 0usize;
-
-        // Simultaneously verify all agent/channel/slot invariants AND recompute the exact
-        // canonical BLAKE3 digest with zero allocation.
-        let logical_config_hash = self.logical_config_hash();
-        let mut h = state_digest(
-            slot.brain_hash,
-            logical_config_hash,
-            slot.min_next_tick,
-            slot.next_activation_id,
-            slot.next_execution_id,
-            slot.next_lease_id,
-            slot.agent_count,
-        );
-
         for i in 0..slot.agent_count {
             let a = slot.agents[i];
             if i > 0 && a.id <= slot.agents[i - 1].id {
@@ -276,27 +295,24 @@ impl<'b, 's> Kernel<'b, 's> {
                 .actions
                 .slice(self.brain.scope_actions())
                 .ok_or(KrisixError::RestoreFailed)?;
-            hash_agent(&mut h, a);
 
             for (k, def) in tr_defs.iter().enumerate() {
                 let val = slot.transient_slots[i * tr_defs.len() + k];
                 if !val.same_kind(def.initial) {
                     return Err(KrisixError::RestoreFailed);
                 }
-                val.hash_into(&mut h);
             }
             for (k, def) in pe_defs.iter().enumerate() {
                 let val = slot.persistent_slots[i * pe_defs.len() + k];
                 if !val.same_kind(def.initial) {
                     return Err(KrisixError::RestoreFailed);
                 }
-                val.hash_into(&mut h);
             }
 
             let mut used_resources = 0u32;
             for c in 0..num_ch {
                 match slot.channels[i * num_ch + c] {
-                    None => h.update(&[0]),
+                    None => {}
                     Some(exec) => {
                         let Some(def) = self.brain.actions().get(usize::from(exec.action.0)) else {
                             return Err(KrisixError::RestoreFailed);
@@ -341,11 +357,9 @@ impl<'b, 's> Kernel<'b, 's> {
                                 return Err(KrisixError::RestoreFailed);
                             }
                             let pool_def = &self.brain.quota_pools()[usize::from(pool.0)];
-                            let Some(expected_key) = lease_key_for_proposal(
-                                pool,
-                                pool_def.keyed_by_target_slot,
-                                exec.target,
-                            ) else {
+                            let Some(expected_key) =
+                                lease_key_for_proposal(pool, pool_def.keying, a.group, exec.target)
+                            else {
                                 return Err(KrisixError::RestoreFailed);
                             };
                             let Ok(lpos) = slot.leases[..slot.lease_count]
@@ -367,25 +381,12 @@ impl<'b, 's> Kernel<'b, 's> {
                         } else if exec.lease_id != 0 {
                             return Err(KrisixError::RestoreFailed);
                         }
-
-                        hash_execution(&mut h, exec);
                     }
                 }
-            }
-            for &cd in &slot.cooldowns[i * ac_stride..(i + 1) * ac_stride] {
-                h.update(&cd.0.to_le_bytes());
-            }
-            for &age in &slot.waiting_ages[i * qp_stride..(i + 1) * qp_stride] {
-                h.update(&age.to_le_bytes());
             }
         }
         if matched_leases != slot.lease_count {
             return Err(KrisixError::RestoreFailed);
-        }
-
-        h.update(&(slot.lease_count as u64).to_le_bytes());
-        for lease in &slot.leases[..slot.lease_count] {
-            hash_lease(&mut h, lease);
         }
 
         for inv in &slot.pending_invalidations[..slot.pending_invalidations_len] {
@@ -438,42 +439,22 @@ impl<'b, 's> Kernel<'b, 's> {
                 }
             }
         }
-        hash_queues(
-            &mut h,
-            &slot.pending_feedback[..slot.pending_feedback_len],
-            &slot.pending_events[..slot.pending_events_len],
-            &slot.pending_invalidations[..slot.pending_invalidations_len],
-            &slot.pending_ext_mandatory[..slot.pending_ext_mandatory_len],
-            &slot.pending_external_proposals[..slot.pending_external_proposals_len],
-            &slot.committed_events[..slot.committed_events_len],
-        );
-        if h.finalize() != slot.canonical_digest {
+        if let Some(expected) = slot.canonical_digest
+            && expected != slot.compute_canonical_digest()
+        {
             return Err(KrisixError::RestoreFailed);
         }
-        let salt = u64::from_le_bytes([
-            slot.canonical_digest[0],
-            slot.canonical_digest[1],
-            slot.canonical_digest[2],
-            slot.canonical_digest[3],
-            slot.canonical_digest[4],
-            slot.canonical_digest[5],
-            slot.canonical_digest[6],
-            slot.canonical_digest[7],
-        ]);
         validate_counts(
-            salt,
-            slot.leases[..slot.lease_count].iter().map(|lease| {
-                let key = lease.key;
-                let packed =
-                    (u64::from(key.pool.0) << 33) | key.slot.map_or(0, |s| u64::from(s.0) + 1);
+            lease_hash,
+            slot.leases[..slot.lease_count].iter().map(|l| {
                 (
-                    packed + 1,
-                    self.brain.quota_pools()[usize::from(key.pool.0)].capacity,
+                    l.key,
+                    self.brain.quota_pools()[usize::from(l.key.pool.0)].capacity,
                 )
             }),
         )?;
         validate_counts(
-            salt ^ 0x9e37_79b9_7f4a_7c15,
+            |id| mix_key(id, 0x9e37_79b9_7f4a_7c15),
             slot.channels[..slot.agent_count * num_ch]
                 .iter()
                 .flatten()
@@ -483,13 +464,7 @@ impl<'b, 's> Kernel<'b, 's> {
         Ok(PreparedRestore {
             slot,
             instance_id: self.instance_id,
-            logical_config_hash,
-            capture_gen: slot.capture_gen,
-            brain_hash: slot.brain_hash,
-            min_next_tick: slot.min_next_tick,
-            agent_count: slot.agent_count,
-            lease_count: slot.lease_count,
-            canonical_digest: slot.canonical_digest,
+            mutation_epoch: self.mutation_epoch,
         })
     }
 
@@ -499,22 +474,16 @@ impl<'b, 's> Kernel<'b, 's> {
     ///
     /// # Panics
     ///
-    /// Panics if `prepared` was created for a different [`Kernel`] instance or an incompatible
-    /// snapshot generation.
+    /// Panics if `prepared` was created for a different [`Kernel`] instance or if the kernel has
+    /// changed since preparation.
     pub fn publish_restore(&mut self, prepared: PreparedRestore<'_, '_>) {
         let slot = prepared.slot;
-        assert!(slot.valid, "invalid KrisixSnapshot");
         assert_eq!(prepared.instance_id, self.instance_id);
-        assert_eq!(prepared.brain_hash, self.brain.hash());
-        assert_eq!(prepared.logical_config_hash, self.logical_config_hash());
-        assert_eq!(slot.max_leases as usize, self.config.max_leases);
-        assert_eq!(slot.mandatory, self.config.mandatory);
-        assert_eq!(prepared.capture_gen, slot.capture_gen);
-        assert_eq!(prepared.brain_hash, slot.brain_hash);
-        assert_eq!(prepared.agent_count, slot.agent_count);
-        assert_eq!(prepared.lease_count, slot.lease_count);
-        assert_eq!(prepared.canonical_digest, slot.canonical_digest);
-
+        assert_eq!(
+            prepared.mutation_epoch, self.mutation_epoch,
+            "kernel mutated after prepare_restore"
+        );
+        self.bump_epoch();
         let num_ch = usize::from(self.brain.num_channels());
         let tr_stride = self.brain.transient_slots().len();
         let pe_stride = self.brain.persistent_slots().len();
@@ -643,25 +612,32 @@ impl<'b, 's> Kernel<'b, 's> {
     ///
     /// Forwards [`KrisixError::RestoreFailed`] from [`Kernel::prepare_restore`] without mutating
     /// committed state.
-    pub fn restore_snapshot(&mut self, slot: &KrisixSnapshot<'_>) -> Result<(), KrisixError> {
+    pub fn restore(&mut self, slot: &KrisixSnapshot<'_>) -> Result<(), KrisixError> {
         let prepared = self.prepare_restore(slot)?;
         self.publish_restore(prepared);
         Ok(())
     }
 }
 
-impl<'b, 's> SnapshotContract for Kernel<'b, 's> {
-    type Snapshot = KrisixSnapshot<'s>;
-
-    fn capture(&self, slot: &mut Self::Snapshot) -> Result<(), KrisixError> {
-        self.capture_snapshot(slot)
-    }
-
-    fn restore(&mut self, slot: &Self::Snapshot) -> Result<(), KrisixError> {
-        self.restore_snapshot(slot)
-    }
-
-    fn recycle(&mut self, slot: &mut Self::Snapshot) {
-        slot.mark_recycled();
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn count_table_checks_whole_keys_even_when_hash_prefixes_are_exhausted() {
+        let entries = (0..390).map(|i| {
+            (
+                LeaseKey {
+                    group: Some(GroupId(i)),
+                    target: TargetKey::Entity(u64::MAX),
+                    ..Default::default()
+                },
+                1,
+            )
+        });
+        assert_eq!(validate_counts(|_| 0, entries.clone()), Ok(()));
+        assert_eq!(
+            validate_counts(|_| 0, entries.clone().chain(entries.take(1))),
+            Err(KrisixError::RestoreFailed)
+        );
     }
 }

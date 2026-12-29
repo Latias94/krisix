@@ -1,4 +1,4 @@
-//! Frozen v1 binary codecs for Core `KRISIXBN v1` brains, `KRISIXCP v1` checkpoints and `KRISIXDL v1` deltas.
+//! Wire v2 binary codecs for Core `KRISIXBN` brains, `KRISIXCP` checkpoints and `KRISIXDL` deltas.
 //!
 //! All encoding and snapshot decoding paths are `#![no_std]` and zero-allocation, strictly
 //! little-endian, bounds-checked, and reject unknown tags, non-canonical floats, or trailing bytes.
@@ -18,12 +18,13 @@ use crate::{
 use crate::{
     brain::{
         ActionDeliveryPolicy, Aggregation, CompareOp, CompiledBrain, CompletionMatch, IndexRange,
-        InputSource, ResponseCurve, SlotValue, SlotWriteOp, TransitionTrigger,
+        InputSource, ResponseCurve, SlotKey, SlotValue, SlotWriteOp, TransitionTrigger,
         UnavailableProbePolicy,
     },
     error::KrisixError,
     identity::{
-        ActionId, ActivationId, AgentId, ChannelId, ExecutionId, PhaseSlot, PoolId, ScopeId, SlotId,
+        ActionId, ActivationId, AgentId, ChannelId, ExecutionId, GroupId, PhaseSlot, PoolId,
+        ScopeId,
     },
     intent::{
         ActionFeedback, EffectDelivery, EffectId, ExitReason, FeedbackKey, IntentEvent, IntentSlot,
@@ -42,9 +43,22 @@ use crate::{
 };
 
 /// Frozen Core schema version for brains, checkpoints and deltas.
-pub const CORE_SCHEMA_VERSION: u16 = 1;
+pub const CORE_SCHEMA_VERSION: u16 = 2;
 
 impl WireWriter<'_> {
+    // Size-only passes must not hash a lazy snapshot.
+    fn snapshot_digest(&mut self, s: &KrisixSnapshot<'_>) -> Result<(), WireError> {
+        if self.is_sizing() {
+            self.hash32(&[0; 32])
+        } else {
+            self.hash32(&s.wire_digest())
+        }
+    }
+    fn slot_key(&mut self, key: SlotKey) -> Result<(), WireError> {
+        let (p, i) = key.parts();
+        self.bool(p)?;
+        self.u16(i)
+    }
     fn slot_value(&mut self, v: SlotValue) -> Result<(), WireError> {
         match v {
             SlotValue::Bool(b) => {
@@ -125,6 +139,24 @@ impl WireReader<'_> {
         UtilityValue::try_new(self.score_input()?)
     }
 
+    #[cfg(feature = "alloc")]
+    fn slot_key(&mut self) -> Result<SlotKey, KrisixError> {
+        Ok(if self.bool()? {
+            SlotKey::Persistent(self.u16()?)
+        } else {
+            SlotKey::Transient(self.u16()?)
+        })
+    }
+    #[cfg(feature = "alloc")]
+    fn compare_op(&mut self) -> Result<CompareOp, KrisixError> {
+        match self.u8()? {
+            0 => Ok(CompareOp::Lt),
+            1 => Ok(CompareOp::Le),
+            2 => Ok(CompareOp::Gt),
+            3 => Ok(CompareOp::Ge),
+            _ => Err(WireError::InvalidFlags.into()),
+        }
+    }
     fn slot_value(&mut self) -> Result<SlotValue, KrisixError> {
         match self.u8()? {
             0 => Ok(SlotValue::Bool(self.bool()?)),
@@ -189,7 +221,7 @@ impl WireReader<'_> {
 }
 
 // =========================================================================
-// KRISIXBN v1 — Core CompiledBrain payload codec
+// KRISIXBN — Core CompiledBrain payload codec
 // =========================================================================
 
 fn write_brain(brain: &CompiledBrain<'_>, w: &mut WireWriter<'_>) -> Result<(), WireError> {
@@ -281,6 +313,10 @@ fn write_brain(brain: &CompiledBrain<'_>, w: &mut WireWriter<'_>) -> Result<(), 
     w.u32(u32::try_from(considerations.len()).map_err(|_| WireError::Overflow)?)?;
     for c in considerations {
         match c.source {
+            InputSource::Slot { key } => {
+                w.u8(3)?;
+                w.slot_key(key)?;
+            }
             InputSource::Agent(k) => {
                 w.u8(0)?;
                 w.u16(k.0)?;
@@ -404,14 +440,15 @@ fn write_brain(brain: &CompiledBrain<'_>, w: &mut WireWriter<'_>) -> Result<(), 
                 })?;
                 w.u32(threshold.to_bits())?;
             }
-            TransitionTrigger::OnSlotEquals {
-                persistent,
-                slot_index,
-                expected,
-            } => {
+            TransitionTrigger::OnSlotEquals { key, expected } => {
                 w.u8(3)?;
-                w.bool(persistent)?;
-                w.u16(slot_index)?;
+                w.slot_key(key)?;
+                w.slot_value(expected)?;
+            }
+            TransitionTrigger::OnSlotCompare { key, op, expected } => {
+                w.u8(5)?;
+                w.slot_key(key)?;
+                w.u8(op as u8)?;
                 w.slot_value(expected)?;
             }
             TransitionTrigger::Always => w.u8(4)?,
@@ -423,8 +460,7 @@ fn write_brain(brain: &CompiledBrain<'_>, w: &mut WireWriter<'_>) -> Result<(), 
     let sws = brain.slot_writes();
     w.u32(u32::try_from(sws.len()).map_err(|_| WireError::Overflow)?)?;
     for sw in sws {
-        w.bool(sw.persistent)?;
-        w.u16(sw.slot_index)?;
+        w.slot_key(sw.key)?;
         match sw.op {
             SlotWriteOp::Set(v) => {
                 w.u8(0)?;
@@ -455,7 +491,7 @@ fn write_brain(brain: &CompiledBrain<'_>, w: &mut WireWriter<'_>) -> Result<(), 
     for p in pools {
         w.u16(p.id.0)?;
         w.u32(p.capacity)?;
-        w.bool(p.keyed_by_target_slot)?;
+        w.u8(p.keying as u8)?;
     }
     Ok(())
 }
@@ -603,6 +639,7 @@ pub fn decode_brain_payload_owned(payload: &[u8]) -> Result<CompiledBrain<'stati
     let mut considerations = Vec::with_capacity(cons_count.min(PREALLOC_CAP));
     for _ in 0..cons_count {
         let source = match r.u8()? {
+            3 => InputSource::Slot { key: r.slot_key()? },
             0 => InputSource::Agent(InputKey(r.u16()?)),
             1 => InputSource::TargetPaired(InputKey(r.u16()?)),
             2 => {
@@ -696,13 +733,7 @@ pub fn decode_brain_payload_owned(payload: &[u8]) -> Result<CompiledBrain<'stati
             1 => TransitionTrigger::OnEvent(r.u32()?),
             2 => {
                 let input = InputKey(r.u16()?);
-                let op = match r.u8()? {
-                    0 => CompareOp::Lt,
-                    1 => CompareOp::Le,
-                    2 => CompareOp::Gt,
-                    3 => CompareOp::Ge,
-                    _ => return Err(KrisixError::Wire(WireError::InvalidFlags)),
-                };
+                let op = r.compare_op()?;
                 let threshold = r.normalized_score()?;
                 TransitionTrigger::OnInputThreshold {
                     input,
@@ -711,11 +742,15 @@ pub fn decode_brain_payload_owned(payload: &[u8]) -> Result<CompiledBrain<'stati
                 }
             }
             3 => TransitionTrigger::OnSlotEquals {
-                persistent: r.bool()?,
-                slot_index: r.u16()?,
+                key: r.slot_key()?,
                 expected: r.slot_value()?,
             },
             4 => TransitionTrigger::Always,
+            5 => TransitionTrigger::OnSlotCompare {
+                key: r.slot_key()?,
+                op: r.compare_op()?,
+                expected: r.slot_value()?,
+            },
             _ => return Err(KrisixError::Wire(WireError::InvalidFlags)),
         };
         let slot_writes = r.index_range()?;
@@ -733,18 +768,13 @@ pub fn decode_brain_payload_owned(payload: &[u8]) -> Result<CompiledBrain<'stati
     let sw_count = read_len(&mut r, 5)?;
     let mut slot_writes = Vec::with_capacity(sw_count.min(PREALLOC_CAP));
     for _ in 0..sw_count {
-        let persistent = r.bool()?;
-        let slot_index = r.u16()?;
+        let key = r.slot_key()?;
         let op = match r.u8()? {
             0 => SlotWriteOp::Set(r.slot_value()?),
             1 => SlotWriteOp::AddInt(r.i32()?),
             _ => return Err(KrisixError::Wire(WireError::InvalidFlags)),
         };
-        slot_writes.push(SlotWrite {
-            persistent,
-            slot_index,
-            op,
-        });
+        slot_writes.push(SlotWrite { key, op });
     }
 
     let ts_count = read_len(&mut r, 2)?;
@@ -778,7 +808,18 @@ pub fn decode_brain_payload_owned(payload: &[u8]) -> Result<CompiledBrain<'stati
         quota_pools.push(QuotaPoolDef {
             id: PoolId(r.u16()?),
             capacity: r.u32()?,
-            keyed_by_target_slot: r.bool()?,
+            keying: {
+                use crate::brain::QuotaKeying::*;
+                match r.u8()? {
+                    0 => Global,
+                    1 => ByTargetSlot,
+                    2 => ByTarget,
+                    3 => ByGroup,
+                    4 => ByGroupAndTarget,
+                    5 => ByGroupAndSlot,
+                    _ => return Err(WireError::InvalidFlags.into()),
+                }
+            },
         });
     }
 
@@ -806,7 +847,7 @@ pub fn decode_brain_payload_owned(payload: &[u8]) -> Result<CompiledBrain<'stati
     Ok(brain)
 }
 
-/// Parse a `KRISIXBN v1` envelope and bind its required `SectionKind::CORE` brain section.
+/// Parse a `KRISIXBN` envelope and bind its required `SectionKind::CORE` brain section.
 #[cfg(feature = "alloc")]
 pub fn decode_brain_envelope_owned(
     bytes: &[u8],
@@ -828,7 +869,7 @@ pub fn decode_brain_envelope_owned(
 }
 
 // =========================================================================
-// KRISIXCP v1 — Core KrisixSnapshot portable checkpoint codec (zero-alloc!)
+// KRISIXCP — Core KrisixSnapshot portable checkpoint codec (zero-alloc!)
 // =========================================================================
 
 fn write_limits(snap: &KrisixSnapshot<'_>, w: &mut WireWriter<'_>) -> Result<(), WireError> {
@@ -940,6 +981,7 @@ fn agent_record<'a>(s: &'a KrisixSnapshot<'_>, i: usize) -> AgentRecord<'a> {
 fn write_agent(record: AgentRecord<'_>, w: &mut WireWriter<'_>) -> Result<(), WireError> {
     let a = record.header;
     w.u64(a.id.0)?;
+    w.u32(a.group.0)?;
     w.u32(a.phase_slot.0)?;
     w.u32(a.cadence_period)?;
     w.u16(a.active_scope.0)?;
@@ -993,6 +1035,7 @@ fn read_agent(
 ) -> Result<(), KrisixError> {
     dst.agents[i] = AgentHeader {
         id,
+        group: GroupId(r.u32()?),
         phase_slot: PhaseSlot(r.u32()?),
         cadence_period: r.u32()?,
         active_scope: ScopeId(r.u16()?),
@@ -1108,13 +1151,14 @@ fn write_arrays(
             let l = snap.leases[i];
             w.u64(l.lease_id)?;
             w.u16(l.key.pool.0)?;
-            match l.key.slot {
+            match l.key.group {
                 None => w.u8(0)?,
                 Some(s) => {
                     w.u8(1)?;
                     w.u32(s.0)?;
                 }
             }
+            w.target(l.key.target)?;
             w.feedback_key(l.owner)?;
             w.u64(l.expires_at.0)?;
         }
@@ -1234,16 +1278,21 @@ fn read_arrays(
         |r| {
             let lease_id = r.u64()?;
             let pool = PoolId(r.u16()?);
-            let slot = match r.u8()? {
+            let group = match r.u8()? {
                 0 => None,
-                1 => Some(SlotId(r.u32()?)),
+                1 => Some(GroupId(r.u32()?)),
                 _ => return Err(KrisixError::Wire(WireError::InvalidFlags)),
             };
+            let target = r.target()?;
             let owner = r.feedback_key()?;
             let expires_at = Tick(r.u64()?);
             Ok(LeaseRecord {
                 lease_id,
-                key: LeaseKey { pool, slot },
+                key: LeaseKey {
+                    pool,
+                    group,
+                    target,
+                },
                 owner,
                 expires_at,
                 active: true,
@@ -1354,7 +1403,7 @@ fn write_snapshot(snap: &KrisixSnapshot<'_>, w: &mut WireWriter<'_>) -> Result<(
         return Err(WireError::InvalidFlags);
     }
     w.hash32(&snap.brain_hash)?;
-    w.hash32(&snap.canonical_digest)?;
+    w.snapshot_digest(snap)?;
     write_limits(snap, w)?;
     w.u64(snap.min_next_tick.0)?;
     w.u64(snap.next_activation_id)?;
@@ -1389,7 +1438,7 @@ pub fn encode_snapshot_payload(
     Ok(w.finish())
 }
 
-/// Encode a standalone single-section `KRISIXCP v1` envelope for Core `snap` (zero-alloc).
+/// Encode a standalone single-section `KRISIXCP` envelope for Core `snap` (zero-alloc).
 pub fn encode_core_checkpoint<'a>(
     slot: &KrisixSnapshot<'_>,
     out: &'a mut [u8],
@@ -1413,6 +1462,7 @@ pub fn decode_snapshot_payload_into(
     dst: &mut KrisixSnapshot<'_>,
 ) -> Result<(), KrisixError> {
     dst.valid = false;
+    dst.canonical_digest = None;
     let mut r = WireReader::new(payload);
 
     let brain_hash = r.hash32()?;
@@ -1443,25 +1493,26 @@ pub fn decode_snapshot_payload_into(
     dst.brain_hash = brain_hash;
     dst.max_leases = max_leases;
     dst.mandatory = mandatory;
-    dst.canonical_digest = canonical_digest;
+    dst.canonical_digest = Some(canonical_digest);
     dst.min_next_tick = min_next_tick;
     dst.next_activation_id = next_activation_id;
     dst.next_execution_id = next_execution_id;
     dst.next_lease_id = next_lease_id;
     layout.bind(dst);
     dst.agent_count = agent_count;
-    dst.capture_gen = dst.capture_gen.wrapping_add(1).max(1);
+
     dst.valid = true;
     Ok(())
 }
 
-/// Parse a `KRISIXCP v1` envelope and decode its required `SectionKind::CORE` checkpoint payload.
+/// Parse a `KRISIXCP` envelope and decode its required `SectionKind::CORE` checkpoint payload.
 pub fn decode_core_checkpoint_into(
     bytes: &[u8],
     limits: &WireLimits,
     dst: &mut KrisixSnapshot<'_>,
 ) -> Result<(), KrisixError> {
     dst.valid = false;
+    dst.canonical_digest = None;
     let view = EnvelopeView::parse_with_limits(bytes, limits)?;
     if view.header().magic != KRISIXCP_MAGIC {
         return Err(KrisixError::Wire(WireError::InvalidMagic));
@@ -1487,7 +1538,7 @@ pub fn encode_brain_payload_owned(brain: &CompiledBrain<'_>) -> Result<Vec<u8>, 
     Ok(buf)
 }
 
-/// Encode a single-section `KRISIXBN v1` brain envelope into a freshly allocated `Vec<u8>`.
+/// Encode a single-section `KRISIXBN` brain envelope into a freshly allocated `Vec<u8>`.
 #[cfg(feature = "alloc")]
 pub fn encode_brain_envelope_owned(brain: &CompiledBrain<'_>) -> Result<Vec<u8>, WireError> {
     let payload_len = brain_payload_len(brain)?;
@@ -1505,7 +1556,7 @@ pub fn encode_brain_envelope_owned(brain: &CompiledBrain<'_>) -> Result<Vec<u8>,
     Ok(buf)
 }
 
-/// Encode a single-section `KRISIXCP v1` core checkpoint envelope into a freshly allocated `Vec<u8>`.
+/// Encode a single-section `KRISIXCP` core checkpoint envelope into a freshly allocated `Vec<u8>`.
 #[cfg(feature = "alloc")]
 pub fn encode_core_checkpoint_owned(snap: &KrisixSnapshot<'_>) -> Result<Vec<u8>, KrisixError> {
     let payload_len = snapshot_payload_len(snap)?;
@@ -1526,7 +1577,7 @@ pub fn encode_snapshot_payload_owned(snap: &KrisixSnapshot<'_>) -> Result<Vec<u8
 }
 
 // =========================================================================
-// KRISIXDL v1 — Core incremental checkpoints
+// KRISIXDL — Core incremental checkpoints
 // =========================================================================
 
 fn validate_delta_snapshot(s: &KrisixSnapshot<'_>) -> Result<(), WireError> {
@@ -1564,8 +1615,8 @@ fn write_core_delta(
         return Err(WireError::InvalidFlags);
     }
     w.hash32(&base.brain_hash)?;
-    w.hash32(&base.canonical_digest)?;
-    w.hash32(&target.canonical_digest)?;
+    w.snapshot_digest(base)?;
+    w.snapshot_digest(target)?;
     w.u8(target.num_channels)?;
     w.count(target.cooldown_stride)?;
     w.count(target.transient_stride)?;
@@ -1621,7 +1672,7 @@ pub fn core_delta_len(
     Ok(w.finish())
 }
 
-/// Encode a sparse `KRISIXDL v1` Core payload into caller storage.
+/// Encode a sparse `KRISIXDL` Core payload into caller storage.
 pub fn encode_core_delta(
     base: &KrisixSnapshot<'_>,
     target: &KrisixSnapshot<'_>,
@@ -1731,7 +1782,7 @@ fn read_core_delta(
         waiting_ages: r.count()?,
     };
     if brain_hash != base.brain_hash
-        || base_digest != base.canonical_digest
+        || base_digest != base.wire_digest()
         || layout != AgentLayout::of(base)
     {
         return Err(WireError::InvalidFlags.into());
@@ -1753,8 +1804,8 @@ fn read_core_delta(
     read_arrays(r, dst, Some(base), flags)?;
     r.finish()?;
     dst.brain_hash = brain_hash;
-    dst.canonical_digest = target_digest;
-    dst.capture_gen = dst.capture_gen.wrapping_add(1).max(1);
+    dst.canonical_digest = Some(target_digest);
+
     dst.valid = true;
     Ok(())
 }
@@ -1769,13 +1820,14 @@ pub fn apply_core_delta_into(
     dst: &mut KrisixSnapshot<'_>,
 ) -> Result<(), KrisixError> {
     dst.valid = false;
+    dst.canonical_digest = None;
     read_core_delta(base, &mut WireReader::new(payload), dst).map_err(|error| match error {
         KrisixError::InvalidInput => WireError::InvalidFlags.into(),
         other => other,
     })
 }
 
-/// Encode one required Core section directly into a `KRISIXDL v1` envelope.
+/// Encode one required Core section directly into a `KRISIXDL` envelope.
 pub fn encode_core_delta_envelope(
     base: &KrisixSnapshot<'_>,
     target: &KrisixSnapshot<'_>,
@@ -1791,7 +1843,7 @@ pub fn encode_core_delta_envelope(
     Ok(writer.finish()?.len())
 }
 
-/// Validate a `KRISIXDL v1` envelope and apply its required Core delta into `dst`.
+/// Validate a `KRISIXDL` envelope and apply its required Core delta into `dst`.
 pub fn apply_core_delta_envelope_into(
     base: &KrisixSnapshot<'_>,
     envelope: &[u8],
@@ -1799,13 +1851,17 @@ pub fn apply_core_delta_envelope_into(
     dst: &mut KrisixSnapshot<'_>,
 ) -> Result<(), WireError> {
     dst.valid = false;
+    dst.canonical_digest = None;
     let view = EnvelopeView::parse_with_limits(envelope, limits)?;
     if view.header().magic != KRISIXDL_MAGIC {
         return Err(WireError::InvalidMagic);
     }
-    let payload = view
-        .section(SectionKind::CORE)
+    let (entry, payload) = view
+        .section_entry(SectionKind::CORE)
         .ok_or(WireError::MissingSection(SectionKind::CORE))?;
+    if entry.schema_version != CORE_SCHEMA_VERSION {
+        return Err(WireError::UnknownRequired(SectionKind::CORE));
+    }
     // Preserve the framing helper's WireError API. The payload API distinguishes capacity.
     apply_core_delta_into(base, payload, dst).map_err(|error| match error {
         KrisixError::Wire(e) => e,
@@ -1814,7 +1870,7 @@ pub fn apply_core_delta_envelope_into(
     })
 }
 
-/// Encode a raw `KRISIXDL v1` Core delta section payload into a freshly allocated `Vec<u8>`.
+/// Encode a raw `KRISIXDL` Core delta section payload into a freshly allocated `Vec<u8>`.
 #[cfg(feature = "alloc")]
 pub fn encode_core_delta_owned(
     base: &KrisixSnapshot<'_>,
@@ -1827,7 +1883,7 @@ pub fn encode_core_delta_owned(
     Ok(buf)
 }
 
-/// Encode a single-section `KRISIXDL v1` Core delta envelope into a freshly allocated `Vec<u8>`.
+/// Encode a single-section `KRISIXDL` Core delta envelope into a freshly allocated `Vec<u8>`.
 #[cfg(feature = "alloc")]
 pub fn encode_core_delta_envelope_owned(
     base: &KrisixSnapshot<'_>,

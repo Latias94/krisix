@@ -5,6 +5,8 @@ mod commit;
 pub(crate) mod digest;
 mod lifecycle;
 mod plan;
+#[cfg(feature = "alloc")]
+mod reload;
 mod restore;
 
 pub use crate::{scheduler::MandatoryLimits, snapshot::PreparedRestore};
@@ -16,7 +18,9 @@ use core::{
 use verim::simd::{Simd, SimdDispatch, SimdLevel, SimdMode, dispatch_simd};
 
 use crate::{
-    brain::{ActionDeliveryPolicy, CompiledBrain, SlotValue, TransitionTrigger},
+    brain::{
+        ActionDeliveryPolicy, CompiledBrain, SlotKey, SlotUpdate, SlotValue, TransitionTrigger,
+    },
     buf::MutBuf,
     error::KrisixError,
     iaus::{
@@ -24,8 +28,8 @@ use crate::{
         score_channel_actions_with_simd,
     },
     identity::{
-        ActionId, ActivationId, AgentId, AgentIdx, ChannelId, ExecutionId, PhaseSlot, ScopeId,
-        TargetKey,
+        ActionId, ActivationId, AgentId, AgentIdx, ChannelId, ExecutionId, GroupId, PhaseSlot,
+        ScopeId, TargetKey,
     },
     intent::{
         ActionFeedback, EffectDelivery, EffectId, ExitReason, FeedbackKey, IntentEvent, IntentSlot,
@@ -36,10 +40,7 @@ use crate::{
         AgentEvent, AgentInvalidation, DeadlineEntry, ExtensionMandatoryItem, IndexedDeadlineHeap,
         NOT_IN_HEAP, WorkItem, phase_matches,
     },
-    snapshot::{
-        CanonicalHasher, KrisixSnapshot, SnapshotContract, SnapshotRequirements, StageDigestEntry,
-        StageId,
-    },
+    snapshot::{CanonicalHasher, KrisixSnapshot, SnapshotRequirements, StageDigestEntry, StageId},
     state::{
         ActiveExecution, AgentHeader, IdMapEntry, NO_LEASE_SLOT, TransientSlotEntry,
         TransitionContext, TransitionFilter, apply_slot_write, bitset_get, bitset_set, id_map_find,
@@ -47,7 +48,7 @@ use crate::{
         select_best_transition, sleep_bitset_words,
     },
     tick::Tick,
-    world::{TraceEvent, TraceSink, WorldView},
+    world::{TraceDetail, TraceEvent, TraceSink, WorldView},
 };
 
 // Process-local identity only. Zero denotes an unbound batch buffer.
@@ -246,7 +247,8 @@ impl KernelRequirements {
                     TransitionTrigger::OnCompletion { .. } => has_completion = true,
                     TransitionTrigger::OnEvent(_) => has_event = true,
                     TransitionTrigger::OnInputThreshold { .. }
-                    | TransitionTrigger::OnSlotEquals { .. } => has_cond = true,
+                    | TransitionTrigger::OnSlotEquals { .. }
+                    | TransitionTrigger::OnSlotCompare { .. } => has_cond = true,
                 }
             }
             let always_chain = if has_always {
@@ -528,6 +530,7 @@ impl BatchOutput<'static> {
     pub fn new_owned(max_proposals: usize, max_traces: usize, trace_enabled: bool) -> Self {
         let dummy_trace = (
             TraceEvent {
+                detail: TraceDetail::AtomicCommit,
                 tick: Tick(0),
                 agent: AgentId(0),
                 stage_id: StageId::ReadOnlyProposals,
@@ -588,6 +591,28 @@ impl TickPlan {
     }
 }
 
+/// Initial agent state. Absent overrides use brain defaults.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct SpawnOptions {
+    /// Stable cadence phase.
+    pub phase_slot: PhaseSlot,
+    /// Optional positive period.
+    pub cadence_period: Option<u32>,
+    /// Optional initial scope.
+    pub initial_scope: Option<ScopeId>,
+    /// Quota partition.
+    pub group: GroupId,
+}
+/// Final outcome of a staged proposal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerdictOutcome {
+    /// Will commit.
+    Accepted,
+    /// Blocked by local arbitration.
+    DeniedLocal,
+    /// Lost quota arbitration.
+    DeniedQuota,
+}
 /// Read-only Stage 3/4 arbitration verdict for one contested or winning proposal before publish.
 ///
 /// Hosts coordinating extensions such as `krisix-htn` can inspect verdicts after
@@ -603,20 +628,31 @@ pub struct PreparedProposalVerdict {
     pub action: ActionId,
     /// Arbitrated target.
     pub target: TargetKey,
-    /// Whether this proposal passed Stage 3 and Stage 4 arbitration and will commit on publish.
-    pub accepted: bool,
+    /// Scope after Stage 1.
+    pub scope: ScopeId,
+    /// Effective utility.
+    pub utility: crate::score::UtilityValue,
+    /// Arbitration outcome.
+    pub outcome: VerdictOutcome,
     /// Whether this proposal renews the live `(action, target)` execution on `channel`.
     pub is_same_pair_renewal: bool,
     /// Bitmask of channels preempted on this agent if accepted.
     pub preempted_mask: u32,
-    /// Exact execution feedback key bound to this winner when `accepted == true` (the incumbent
+    /// Exact execution feedback key bound to this winner when accepted (the incumbent
     /// key for same-pair renewals, or the pre-assigned key installed by [Kernel::publish_commit]).
     pub feedback_key: Option<FeedbackKey>,
 }
 
+impl PreparedProposalVerdict {
+    /// Whether this proposal will commit.
+    pub const fn is_accepted(&self) -> bool {
+        matches!(self.outcome, VerdictOutcome::Accepted)
+    }
+}
 /// Validated, fully prepared Stage 3–5 commit payload ready for infallible Stage 5–6 publication.
 #[derive(Debug)]
 pub struct PreparedCommit {
+    staged_trace_len: usize,
     instance_id: u64,
     pub(crate) tick: Tick,
     pub(crate) plan_gen: u64,
@@ -673,9 +709,6 @@ pub struct TickCommitReport {
     pub canonical_digest: Option<[u8; 32]>,
 }
 
-/// Short name for the report returned by a successful tick.
-pub type CommitReport = TickCommitReport;
-
 /// Opaque per-agent Stage 1 scratch entry for caller-owned `#![no_std]` [KernelBuffers].
 #[derive(Debug, Clone, Copy)]
 pub struct StagedAgentOverride {
@@ -683,6 +716,8 @@ pub struct StagedAgentOverride {
     woken_mandatory: bool,
     selected_optional: bool,
     scope_changed: bool,
+    // An unhandled completion can enter a failure scope before any authored hops.
+    failure_entry: Option<ScopeId>,
     new_scope: ScopeId,
     new_activation: ActivationId,
     /// Bitmask of channels exited in Stage 1 (`1 << channel`).
@@ -704,6 +739,7 @@ impl Default for StagedAgentOverride {
             woken_mandatory: false,
             selected_optional: false,
             scope_changed: false,
+            failure_entry: None,
             new_scope: ScopeId(0),
             new_activation: ActivationId(0),
             exited_channel_mask: 0,
@@ -754,6 +790,7 @@ impl LocalWinner {
 /// Opaque Stage 3 local arbitration scratch entry for caller-owned `#![no_std]` [KernelBuffers].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct LocalWinner {
+    conflict_mask: u32,
     /// Pre-assigned execution ID for accepted winners (`ExecutionId(0)` when denied/blocked).
     assigned_execution: ExecutionId,
     /// Assigned lease ID (for newly granted or renewed leases).
@@ -873,6 +910,8 @@ pub struct Kernel<'b, 's> {
     plan_gen: u64,
     prepare_gen: u64,
     planned_tick: Option<Tick>,
+    mutation_epoch: u64,
+    snapshot_req: SnapshotRequirements,
     staged_next_activation_id: u64,
     staged_mandatory_count: u32,
     staged_optional_count: u32,
@@ -977,6 +1016,7 @@ impl<'b> Kernel<'b, 'static> {
         };
         let dummy_trace = (
             TraceEvent {
+                detail: TraceDetail::AtomicCommit,
                 tick: Tick(0),
                 agent: AgentId(0),
                 stage_id: StageId::FreezeValidate,
@@ -996,6 +1036,8 @@ impl<'b> Kernel<'b, 'static> {
             plan_gen: 0,
             prepare_gen: 0,
             planned_tick: None,
+            mutation_epoch: 0,
+            snapshot_req: req.snapshot,
             staged_next_activation_id: 1,
             staged_mandatory_count: 0,
             staged_optional_count: 0,
@@ -1103,14 +1145,14 @@ impl<'b> Kernel<'b, 'static> {
             trace_scratch: MutBuf::owned_filled(req.trace_scratch, dummy_trace),
         })
     }
-
-    /// Allocate a matching reusable owned [KrisixSnapshot] for this kernel.
-    pub fn alloc_snapshot(&self) -> Result<KrisixSnapshot<'static>, KrisixError> {
-        let req = KernelRequirements::compute(&self.brain, self.config)?;
-        Ok(KrisixSnapshot::new_owned(req.snapshot))
+}
+#[cfg(feature = "alloc")]
+impl Kernel<'_, '_> {
+    /// Allocate a matching reusable snapshot.
+    pub fn alloc_snapshot(&self) -> KrisixSnapshot<'static> {
+        KrisixSnapshot::new_owned(self.snapshot_req)
     }
 }
-
 #[cfg(feature = "alloc")]
 impl Kernel<'static, 'static> {
     /// Preallocate a `'static` [`Kernel`] backed by a shared `Arc<CompiledBrain<'static>>`.
@@ -1131,6 +1173,14 @@ impl Kernel<'static, 'static> {
 }
 
 impl<'b, 's> Kernel<'b, 's> {
+    // Host-side restore token invalidation. Asynchronous queue pushes keep the current plan.
+    fn bump_epoch(&mut self) {
+        self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
+    }
+    /// Precomputed snapshot buffer sizes.
+    pub const fn snapshot_requirements(&self) -> SnapshotRequirements {
+        self.snapshot_req
+    }
     /// Bound compiled brain.
     #[inline]
     pub fn brain(&self) -> &CompiledBrain<'_> {
@@ -1157,12 +1207,14 @@ impl<'b, 's> Kernel<'b, 's> {
         self.min_next_tick
     }
 
-    /// Pure-data intent events published by the most recent committed tick.
+    /// Edges of the last committed tick, retained across out-of-tick despawns.
+    /// Compare with live slots immediately after commit, before despawning.
     pub fn committed_events(&self) -> &[IntentEvent] {
         &self.committed_events[..self.committed_events_len]
     }
 
-    /// Pure-data active intent slots published by the most recent committed tick.
+    /// Currently live executions. Capture after commit before out-of-tick despawns
+    /// to compare these slots with the last tick's edges.
     pub fn committed_slots(&self) -> &[IntentSlot] {
         &self.committed_slots[..self.committed_slots_len]
     }
@@ -1354,13 +1406,73 @@ impl<'b, 's> Kernel<'b, 's> {
             channel: prop.channel,
             action: prop.action,
             target: prop.target,
-            accepted,
+            scope: self
+                .effective_agent_scope_and_exit(w.agent_idx.0 as usize, stamp, prop.channel)
+                .0,
+            utility: prop.utility,
+            outcome: match w.decision {
+                Decision::Accepted => VerdictOutcome::Accepted,
+                Decision::Blocked => VerdictOutcome::DeniedLocal,
+                _ => VerdictOutcome::DeniedQuota,
+            },
             is_same_pair_renewal: w.is_same_pair_renewal,
             preempted_mask: w.preempted_mask,
             feedback_key,
         }
     }
 
+    /// Scope that will be active at publication.
+    pub fn prepared_scope(
+        &self,
+        prepared: &PreparedCommit,
+        agent: AgentId,
+    ) -> Result<Option<ScopeId>, KrisixError> {
+        self.validate_prepared_commit(prepared)?;
+        Ok(
+            id_map_find(&self.id_map[..self.live_agents], agent).map(|idx| {
+                self.effective_agent_scope_and_exit(idx.0 as usize, prepared.plan_gen, ChannelId(0))
+                    .0
+            }),
+        )
+    }
+    /// Preview new executions in publication order with their exact delivery identities.
+    pub fn prepared_enters(
+        &self,
+        prepared: &PreparedCommit,
+    ) -> Result<impl Iterator<Item = (IntentSlot, EffectDelivery)> + '_, KrisixError> {
+        let tick = prepared.tick;
+        Ok(self.prepared_verdicts(prepared)?.filter_map(move |v| {
+            if v.is_same_pair_renewal {
+                return None;
+            }
+            let slot = IntentSlot {
+                key: v.feedback_key?,
+                action: v.action,
+                target: v.target,
+                resources: self.brain.actions()[usize::from(v.action.0)].resources,
+            };
+            Some((slot, self.delivery_for(tick, v.scope, slot)))
+        }))
+    }
+    // Each action belongs to one channel. At most one matching pair enters per tick.
+    fn delivery_for(&self, tick: Tick, scope: ScopeId, slot: IntentSlot) -> EffectDelivery {
+        match self.brain.actions()[usize::from(slot.action.0)].delivery {
+            ActionDeliveryPolicy::Continuous => EffectDelivery::Continuous,
+            ActionDeliveryPolicy::DeferredUntilSettlement => {
+                EffectDelivery::DeferredUntilSettlement
+            }
+            ActionDeliveryPolicy::DeduplicatedEdge => EffectDelivery::DeduplicatedEdge {
+                effect_id: EffectId::from_edge(
+                    tick,
+                    slot.key.agent,
+                    scope,
+                    slot.action,
+                    slot.target,
+                    0,
+                ),
+            },
+        }
+    }
     /// Inspect all Stage 3/4 arbitration verdicts staged in `prepared` before calling
     /// [Kernel::publish_commit].
     pub fn prepared_verdicts<'a>(
@@ -1550,6 +1662,8 @@ impl<'b, 's> Kernel<'b, 's> {
             plan_gen: 0,
             prepare_gen: 0,
             planned_tick: None,
+            mutation_epoch: 0,
+            snapshot_req: req.snapshot,
             staged_next_activation_id: 1,
             staged_mandatory_count: 0,
             staged_optional_count: 0,

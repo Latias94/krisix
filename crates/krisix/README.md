@@ -1,6 +1,6 @@
 # `krisix`
 
-**Deterministic, `#![no_std]`, `#![forbid(unsafe_code)]` game AI decision microkernel and Wire v1 contracts.**
+**Deterministic, `#![no_std]`, `#![forbid(unsafe_code)]` game AI decision microkernel and Wire v2 contracts.**
 
 `krisix` is the depth-0 core of the [Krisix](https://github.com/Latias94/krisix) workspace. It decouples **decision arbitration** from the host game loop: the host owns world state, ECS storage, thread pools, rollback rings, and side-effect execution, while `krisix` deterministically scores target-paired IAUS actions across mandatory `verim 0.4` SIMD (`Scalar4`, `Sse2`, `Avx2`, `Neon`, `Wasm128`), resolves per-agent channels and indivisible `ResourceMask` conflicts, arbitrates global `QuotaPool` leases, and publishes committed intents through one atomic commit barrier.
 
@@ -102,8 +102,8 @@ fn main() -> Result<(), KrisixError> {
     let mut kernel = Kernel::new_owned(&brain, KernelConfig::for_brain(&brain, 16, 4))?;
     kernel.spawn_agent(AgentId(1), PhaseSlot(0))?;
 
-    let mut snap = kernel.alloc_snapshot()?;
-    kernel.capture(&mut snap)?;
+    let mut snap = kernel.alloc_snapshot();
+    kernel.capture_with_digest(&mut snap)?;
     let mut batch = kernel.alloc_batch_output(false);
     let mut trace = NoopTrace;
     let report = kernel.tick_all(
@@ -125,7 +125,7 @@ fn main() -> Result<(), KrisixError> {
     // Atomic prepare-then-publish rollback restores exact canonical BLAKE3 digest.
     let prepared = kernel.prepare_restore(&snap)?;
     kernel.publish_restore(prepared);
-    assert_eq!(kernel.canonical_digest(), snap.canonical_digest());
+    assert_eq!(kernel.canonical_digest(), snap.canonical_digest().unwrap());
     Ok(())
 }
 ```
@@ -140,14 +140,14 @@ cargo run -p krisix --features alloc --example hello_kernel
 
 - **5/5 cross-ISA bit-exact SIMD**: mandatory `verim 0.4` arithmetic (`DeterministicFpGuard` scoped per thread) plus reusable stateless SIMD IAUS primitives in `krisix::iaus`.
 - **Single-commit 7-stage pipeline**: `plan_tick -> run_batch -> prepare_commit / publish_commit` guarantees worker-count and merge-order invariance across `1..=16` workers, mandatory-before-optional admission, atomic `despawn_agents`, and `TraceOff == TraceOn`.
-- **Host-owned snapshots & Wire v1**: zero-alloc hot snapshots (`KrisixSnapshot`), portable `KRISIXBN v1` brains, `KRISIXCP v1` checkpoints, and `KRISIXDL v1` sparse deltas with canonical BLAKE3 digests independent of physical memory layout.
+- **Host-owned snapshots & Wire v2**: zero-alloc hot snapshots (`KrisixSnapshot`), portable `KRISIXBN` brains, `KRISIXCP` checkpoints, and `KRISIXDL` sparse deltas with canonical BLAKE3 digests independent of physical memory layout.
 - **Companion extensions**: pair with [`krisix-spatial`](https://crates.io/crates/krisix-spatial), [`krisix-htn`](https://crates.io/crates/krisix-htn), [`krisix-crowd`](https://crates.io/crates/krisix-crowd), and [`krisix-cook`](https://crates.io/crates/krisix-cook).
 
 ## Cargo Features
 
 | Feature | Default | Effect |
 | --- | --- | --- |
-| `alloc` | off | Enables `Kernel::new_owned`, `Kernel::new_shared`, `alloc_batch_output`, `alloc_snapshot`, and owned Wire v1 helpers. |
+| `alloc` | off | Enables `Kernel::new_owned`, `Kernel::new_shared`, `alloc_batch_output`, `alloc_snapshot`, and owned Wire v2 helpers. |
 | `std` | off | Implies `alloc` and forwards `verim/std` (runtime remains `#![no_std]`). |
 
 ## License

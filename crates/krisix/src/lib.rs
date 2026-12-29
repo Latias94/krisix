@@ -1,4 +1,4 @@
-//! Deterministic game AI decision kernel and Wire v1 framing contracts.
+//! Deterministic game AI decision kernel and Wire v2 framing contracts.
 //!
 //! `krisix` is the depth-0 microkernel of the Krisix workspace. It separates **decision
 //! arbitration** from the host game loop: the host owns world state, ECS storage, thread pools,
@@ -26,7 +26,7 @@
 //! - Companion crates: `krisix-spatial` (2.5D influence grids, sliced reverse-Dijkstra flow fields,
 //!   tactical graphs, EQS), `krisix-htn` (bounded total-order HTN planner), `krisix-crowd`
 //!   (10k–50k full-width SIMD crowd AI), and `krisix-cook` (offline builders, multi-diagnostics,
-//!   `KRISIXBN v1` bundling, and structural checkpoint diffing).
+//!   `KRISIXBN` bundling, and structural checkpoint diffing).
 //!
 //! # Feature Flags
 //!
@@ -127,8 +127,8 @@
 //! kernel.spawn_agent(AgentId(1), PhaseSlot(0))?;
 //!
 //! // Capture a pre-tick hot snapshot, advance one tick, and verify winner + canonical digest.
-//! let mut snap = kernel.alloc_snapshot()?;
-//! kernel.capture(&mut snap)?;
+//! let mut snap = kernel.alloc_snapshot();
+//! kernel.capture_with_digest(&mut snap)?;
 //! let mut batch = kernel.alloc_batch_output(false);
 //! let mut trace = NoopTrace;
 //! let report = kernel.tick_all(
@@ -146,7 +146,7 @@
 //! assert_eq!(exec.target, TargetKey::Slot(SlotId(1)));
 //!
 //! // Joint prepare-then-publish rollback restores exact pre-tick canonical digest.
-//! let digest_before = snap.canonical_digest();
+//! let digest_before = snap.canonical_digest().unwrap();
 //! let prepared = kernel.prepare_restore(&snap)?;
 //! kernel.publish_restore(prepared);
 //! assert_eq!(kernel.canonical_digest(), digest_before);
@@ -170,11 +170,13 @@ mod tests;
 
 pub mod brain;
 pub mod error;
+pub mod explain;
 pub mod iaus;
 pub mod identity;
 pub mod intent;
 pub mod pipeline;
 pub mod quota;
+pub mod reconcile;
 pub mod scheduler;
 pub mod score;
 pub mod snapshot;
@@ -189,14 +191,15 @@ pub mod prelude {
     pub use crate::{
         brain::{
             ActionDef, ActionDeliveryPolicy, Aggregation, CompareOp, CompiledBrain,
-            CompletionMatch, InputSource, ResponseCurve, SlotValue, SlotWrite, SlotWriteOp,
-            TransitionTrigger, UnavailableProbePolicy,
+            CompletionMatch, InputSource, QuotaKeying, ResponseCurve, SlotKey, SlotUpdate,
+            SlotValue, SlotWrite, SlotWriteOp, TransitionTrigger, UnavailableProbePolicy,
         },
         error::KrisixError,
+        explain::*,
         iaus::ScoringMode,
         identity::{
-            ActionId, ActivationId, AgentId, CellKey, ChannelId, ExecutionId, InputKey, PhaseSlot,
-            PoolId, ProbeKind, ScopeId, SlotId, TargetKey,
+            ActionId, ActivationId, AgentId, CellKey, ChannelId, ExecutionId, GroupId, InputKey,
+            PhaseSlot, PoolId, ProbeKind, ScopeId, SlotId, TargetKey,
         },
         intent::{
             ActionFeedback, EffectDelivery, EffectId, ExitReason, FeedbackKey, IntentEvent,
@@ -204,14 +207,16 @@ pub mod prelude {
         },
         pipeline::{
             BatchOutput, Kernel, KernelBuffers, KernelConfig, KernelRequirements, PreparedCommit,
-            PreparedProposalVerdict, StageDigestBuffer, TickCommitReport, TickPlan,
+            PreparedProposalVerdict, SpawnOptions, StageDigestBuffer, TickCommitReport, TickPlan,
+            VerdictOutcome,
         },
         quota::{ActionProposal, LeaseKey, LeaseRecord},
+        reconcile::*,
         scheduler::{AgentEvent, AgentInvalidation, ExtensionMandatoryItem, MandatoryLimits},
         score::{NormalizedScore, UtilityValue},
         snapshot::{
-            KrisixSnapshot, PreparedRestore, SnapshotBuffers, SnapshotContract,
-            SnapshotRequirements, StageDigestEntry, StageId,
+            KrisixSnapshot, PreparedRestore, SnapshotBuffers, SnapshotRequirements,
+            StageDigestEntry, StageId,
         },
         state::ActiveExecution,
         tick::{Tick, TickDelta},
@@ -220,8 +225,8 @@ pub mod prelude {
             SectionKind, SectionWriter, WireError, WireLimits, WireReader, WireWriter,
         },
         world::{
-            Candidate, CandidateBatch, NoopTrace, ProbeResult, SpatialProbe, TraceEvent, TraceSink,
-            WorldView,
+            Candidate, CandidateBatch, CandidatePage, NoopTrace, ProbeResult, SpatialProbe,
+            TraceDetail, TraceEvent, TraceSink, WorldView,
         },
     };
     pub use verim::{fp_guard::DeterministicFpGuard, simd::SimdMode};

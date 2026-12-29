@@ -127,7 +127,15 @@ impl<'b, 's> Kernel<'b, 's> {
         // transition removing the action) cleanly declines that proposal in arbitration so one
         // agent's cooldown or scope switch never aborts the entire simulation tick.
         let mut merged_len = 0usize;
+        let mut staged_trace_len = 0;
         for batch in batches {
+            // Validated disjoint ranges emit at most one record per channel.
+            if batch.trace_len != 0 {
+                let end = staged_trace_len + batch.trace_len;
+                self.trace_scratch[staged_trace_len..end]
+                    .copy_from_slice(&batch.traces[..batch.trace_len]);
+                staged_trace_len = end;
+            }
             for i in 0..batch.proposal_len {
                 let p = batch.proposals[i];
                 self.validate_proposal_static(&p)?;
@@ -171,7 +179,7 @@ impl<'b, 's> Kernel<'b, 's> {
         };
 
         // Keep a scratch row at the same index as each sorted proposal until the
-        // final verdicts are compacted. Each retry permanently excludes at least
+        // final verdicts are sorted. Each retry permanently excludes at least
         // one denied proposal, bounding retries by the number of proposals.
         let mut cursor = 0;
         let mut id_cursor = 0;
@@ -219,16 +227,8 @@ impl<'b, 's> Kernel<'b, 's> {
                     self.advance_prepare_generation();
                 }
             };
-        let mut winners_len = 0;
-        for i in 0..merged_len {
-            if self.local_winners[i].decision != Decision::Blocked {
-                if winners_len != i {
-                    self.local_winners[winners_len] = self.local_winners[i];
-                }
-                winners_len += 1;
-            }
-        }
-
+        // Keep blocked rows for the public verdict stream, including losing channels.
+        let winners_len = merged_len;
         // Validate execution ID overflow, deadline arithmetic, and exact upper bound on events (`O(W)`).
         let mut new_exec_count = 0u64;
         let mut expected_events = self.staged_exited_channels_count;
@@ -246,7 +246,7 @@ impl<'b, 's> Kernel<'b, 's> {
         }
         // Sort winners in canonical commit order now so we can compute exact per-agent union of
         // preempted channels without double counting and prepare Stage 4 digest deterministically.
-        // Because `merged_proposals` is sorted by `agent ASC` and compaction preserves order,
+        // Because `merged_proposals` is sorted by `agent ASC`,
         // `local_winners[..winners_len]` is already grouped by `agent_idx`: sort per-agent slices only.
         {
             let proposals = &self.merged_proposals[..merged_len];
@@ -323,7 +323,12 @@ impl<'b, 's> Kernel<'b, 's> {
         self.staged_local_winners_len = winners_len;
         self.frozen_external_proposals_len = ext_prop_len;
 
+        if staged_trace_len > 1 {
+            self.trace_scratch[..staged_trace_len]
+                .sort_unstable_by_key(|(e, seq)| (e.agent, e.stage_id, *seq));
+        }
         Ok(PreparedCommit {
+            staged_trace_len,
             tick,
             plan_gen: stamp,
             prepare_gen: self.prepare_gen,
@@ -392,8 +397,14 @@ impl<'b, 's> Kernel<'b, 's> {
             if self.local_winners[i].decision == Decision::Denied {
                 continue;
             }
-            self.local_winners[i].decision = Decision::Blocked;
             let p = self.merged_proposals[i];
+            self.local_winners[i] = LocalWinner {
+                proposal_index: i as u32,
+                agent_idx: idx,
+                decision: Decision::Blocked,
+                conflict_mask: resources & p.resources.0,
+                ..Default::default()
+            };
             let bit = 1u32 << p.channel.0;
             if decided & bit != 0 || resources & p.resources.0 != 0 {
                 continue;
@@ -429,6 +440,8 @@ impl<'b, 's> Kernel<'b, 's> {
                             && exec.resources.0 & p.resources.0 != 0
                         {
                             if p.priority <= exec.priority {
+                                self.local_winners[i].conflict_mask =
+                                    exec.resources.0 & p.resources.0;
                                 continue 'proposal;
                             }
                             mask |= other;
@@ -445,6 +458,7 @@ impl<'b, 's> Kernel<'b, 's> {
                 Decision::Accepted
             };
             self.local_winners[i] = LocalWinner {
+                conflict_mask: 0,
                 assigned_execution: ExecutionId(0),
                 assigned_lease_id: renewal.map_or(0, |e| e.lease_id),
                 assigned_lease_expires: Tick(0),
@@ -547,7 +561,8 @@ impl<'b, 's> Kernel<'b, 's> {
                         || candidate.preempted_mask != prev_preempted
                         || lease_key_for_proposal(
                             pool,
-                            self.brain.quota_pools()[usize::from(pool.0)].keyed_by_target_slot,
+                            self.brain.quota_pools()[usize::from(pool.0)].keying,
+                            self.agents[req.agent_idx.0 as usize].group,
                             p.target,
                         ) != Some(req.key)
                     {
@@ -623,9 +638,13 @@ impl<'b, 's> Kernel<'b, 's> {
             };
             let dense = w.agent_idx.0 as usize;
             let pool_index = usize::from(pool.0);
-            let key =
-                lease_key_for_proposal(pool, pools[pool_index].keyed_by_target_slot, p.target)
-                    .ok_or(KrisixError::InvalidInput)?;
+            let key = lease_key_for_proposal(
+                pool,
+                pools[pool_index].keying,
+                self.agents[dense].group,
+                p.target,
+            )
+            .ok_or(KrisixError::InvalidInput)?;
             w.decision = Decision::Provisional;
             let renew_slot = if w.is_same_pair_renewal {
                 let slot = w.assigned_lease_slot as usize;
@@ -856,7 +875,13 @@ impl<'b, 's> Kernel<'b, 's> {
     }
 
     pub(super) fn validate_proposal_static(&self, p: &ActionProposal) -> Result<(), KrisixError> {
-        let Some(def) = self.brain.actions().get(usize::from(p.action.0)) else {
+        Self::validate_proposal_for(&self.brain, p)
+    }
+    pub(super) fn validate_proposal_for(
+        brain: &CompiledBrain<'_>,
+        p: &ActionProposal,
+    ) -> Result<(), KrisixError> {
+        let Some(def) = brain.actions().get(usize::from(p.action.0)) else {
             return Err(KrisixError::InvalidInput);
         };
         if p.channel != def.channel
@@ -870,10 +895,10 @@ impl<'b, 's> Kernel<'b, 's> {
             return Err(KrisixError::InvalidInput);
         }
         if let Some(pool_id) = p.quota_pool {
-            let Some(pool_def) = self.brain.quota_pools().get(usize::from(pool_id.0)) else {
+            let Some(pool_def) = brain.quota_pools().get(usize::from(pool_id.0)) else {
                 return Err(KrisixError::InvalidInput);
             };
-            if lease_key_for_proposal(pool_id, pool_def.keyed_by_target_slot, p.target).is_none() {
+            if !pool_def.keying.admits(p.target) {
                 return Err(KrisixError::InvalidInput);
             }
         }

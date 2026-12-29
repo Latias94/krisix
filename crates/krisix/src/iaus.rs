@@ -18,6 +18,32 @@ use crate::{
     world::{ProbeResult, SpatialProbe, WorldView},
 };
 
+pub(crate) fn slot_score(value: crate::brain::SlotValue) -> Result<NormalizedScore, KrisixError> {
+    use crate::brain::SlotValue;
+    match value {
+        SlotValue::Bool(true) => Ok(NormalizedScore::ONE),
+        SlotValue::Bool(false) => Ok(NormalizedScore::ZERO),
+        SlotValue::Score(s) => Ok(s),
+        _ => Err(KrisixError::InvalidBrain),
+    }
+}
+pub(crate) fn candidate_page(
+    world: &(impl WorldView + ?Sized),
+    agent: AgentId,
+    action: ActionId,
+    start: u32,
+    out: &mut [TargetKey],
+) -> Result<crate::world::CandidatePage, KrisixError> {
+    let page = world.gather_candidates_into(agent, action, start, out)?;
+    if page.written > out.len()
+        || page
+            .next
+            .is_some_and(|next| next <= start || page.written == 0)
+    {
+        return Err(KrisixError::InvalidInput);
+    }
+    Ok(page)
+}
 /// Toggle between provably conservative upper-bound pruning and full exhaustive evaluation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ScoringMode {
@@ -144,7 +170,7 @@ fn lerp_endpoints_simd<S: Simd>(
 
 /// Map `x in [0, 1]` into normalized domain `[domain_min, domain_max] -> [0, 1]`.
 #[inline(always)]
-fn normalize_domain_simd<S: Simd>(
+pub(crate) fn normalize_domain_simd<S: Simd>(
     s: S,
     x: S::F32s,
     domain_min: NormalizedScore,
@@ -210,7 +236,7 @@ fn eval_baked_lut_lanes(
 
 /// Evaluate one [ResponseCurve] lane-wise across `S::LANES` normalized inputs.
 #[inline(always)]
-fn eval_curve_simd<S: Simd>(
+pub(crate) fn eval_curve_simd<S: Simd>(
     s: S,
     t: S::F32s,
     curve: ResponseCurve,
@@ -625,6 +651,7 @@ fn score_action_targets_simd<const PRUNED: bool, S: Simd, W: WorldView + ?Sized>
     mut best: Option<ScoredCandidate>,
     agent_y_cache: &mut [f32; AGENT_CACHE_LEN],
     agent_input_cache: &mut AgentInputCache,
+    slots: Option<&crate::state::TransitionContext<'_, W>>,
 ) -> Result<Option<ScoredCandidate>, KrisixError> {
     let considerations = action
         .considerations
@@ -753,6 +780,12 @@ fn score_action_targets_simd<const PRUNED: bool, S: Simd, W: WorldView + ?Sized>
             let mut is_agent_miss = false;
             let y = 'eval_y: {
                 let x = match cons.source {
+                    InputSource::Slot { key } => {
+                        let ctx = slots.ok_or(KrisixError::InvalidInput)?;
+                        s.splat_f32(
+                            slot_score(crate::state::read_effective_slot(brain, ctx, key)?)?.get(),
+                        )
+                    }
                     InputSource::Agent(key) => {
                         if multi_chunk
                             && c_idx < AGENT_CACHE_LEN
@@ -984,6 +1017,7 @@ impl<W: WorldView + ?Sized> SimdDispatch for ActionBatchScorer<'_, '_, W> {
                 self.best,
                 &mut agent_y_cache,
                 &mut agent_input_cache,
+                None,
             ),
             ScoringMode::Exhaustive => score_action_targets_simd::<false, _, _>(
                 s,
@@ -996,12 +1030,16 @@ impl<W: WorldView + ?Sized> SimdDispatch for ActionBatchScorer<'_, '_, W> {
                 self.best,
                 &mut agent_y_cache,
                 &mut agent_input_cache,
+                None,
             ),
         }
     }
 }
 
 /// Score all eligible targets for one action on one agent using the requested `verim` SIMD mode.
+///
+/// Stateless scoring returns KrisixError::InvalidInput if it reaches a slot axis.
+/// Use Kernel::run_batch to supply effective agent slots.
 ///
 /// Updates `best` in place if a higher-ranked `(ActionId, TargetKey)` pair is found.
 #[allow(clippy::too_many_arguments)]
@@ -1072,6 +1110,7 @@ pub(crate) fn score_channel_actions_with_simd<
     target_scratch: &mut [TargetKey],
     agent_y_cache: &mut [f32; AGENT_CACHE_LEN],
     agent_input_cache: &mut AgentInputCache,
+    slots: Option<&crate::state::TransitionContext<'_, W>>,
 ) -> Result<Option<ScoredCandidate>, KrisixError> {
     let mut best: Option<ScoredCandidate> = None;
     if channel.0 >= brain.num_channels() {
@@ -1118,15 +1157,9 @@ pub(crate) fn score_channel_actions_with_simd<
                 best,
                 agent_y_cache,
                 agent_input_cache,
+                slots,
             )?;
         } else {
-            let batch = world.gather_candidates(agent, aid);
-            if batch.0.is_empty() {
-                continue;
-            }
-            if target_scratch.is_empty() {
-                return Err(KrisixError::CapacityExceeded);
-            }
             let required_target = commit_lock
                 .filter(|lock| action.priority <= lock.priority)
                 .map(|lock| lock.target)
@@ -1144,41 +1177,23 @@ pub(crate) fn score_channel_actions_with_simd<
                         .ok_or(KrisixError::InvalidBrain)
                 })
                 .transpose()?;
-            let src = batch.0;
-            let mut offset = 0usize;
-            while offset < src.len() {
-                let mut filled = 0usize;
-                if required_target.is_none() && pool.is_none() {
-                    while offset < src.len() && filled < target_scratch.len() {
-                        let target = src[offset].target;
-                        offset += 1;
-                        if target != TargetKey::None {
-                            target_scratch[filled] = target;
-                            filled += 1;
-                        }
-                    }
-                } else {
-                    while offset < src.len() && filled < target_scratch.len() {
-                        let target = src[offset].target;
-                        offset += 1;
-                        if target != TargetKey::None
-                            && required_target.is_none_or(|required| required == target)
-                            && pool.is_none_or(|pool| {
-                                crate::quota::lease_key_for_proposal(
-                                    pool.id,
-                                    pool.keyed_by_target_slot,
-                                    target,
-                                )
-                                .is_some()
-                            })
-                        {
-                            target_scratch[filled] = target;
-                            filled += 1;
-                        }
+            let mut cursor = Some(0);
+            while let Some(start) = cursor {
+                let page = candidate_page(world, agent, aid, start, target_scratch)?;
+                cursor = page.next;
+                let mut filled = 0;
+                for i in 0..page.written {
+                    let target = target_scratch[i];
+                    if target != TargetKey::None
+                        && required_target.is_none_or(|r| r == target)
+                        && pool.is_none_or(|p| p.keying.admits(target))
+                    {
+                        target_scratch[filled] = target;
+                        filled += 1;
                     }
                 }
                 if filled == 0 {
-                    break;
+                    continue;
                 }
                 let targets = target_scratch
                     .get(..filled)
@@ -1194,6 +1209,7 @@ pub(crate) fn score_channel_actions_with_simd<
                     best,
                     agent_y_cache,
                     agent_input_cache,
+                    slots,
                 )?;
             }
         }
@@ -1204,8 +1220,11 @@ pub(crate) fn score_channel_actions_with_simd<
 
 /// Evaluate all eligible actions for an agent on a single channel and return the best pair.
 ///
+/// Stateless scoring returns KrisixError::InvalidInput if it reaches a slot axis.
+/// Use Kernel::run_batch to supply effective agent slots.
+///
 /// `target_scratch` is a caller-provided buffer used to extract `TargetKey`s from
-/// `WorldView::gather_candidates` without allocating; if a batch exceeds `target_scratch.len()`,
+/// `WorldView::gather_candidates_into` without allocating; if a batch exceeds `target_scratch.len()`,
 /// candidates are processed in deterministic chunks of `target_scratch.len()`.
 #[allow(clippy::too_many_arguments)]
 pub fn score_channel_actions<W: WorldView + ?Sized>(
@@ -1253,6 +1272,7 @@ pub fn score_channel_actions<W: WorldView + ?Sized>(
                     self.target_scratch,
                     &mut agent_y_cache,
                     &mut agent_input_cache,
+                    None,
                 ),
                 ScoringMode::Exhaustive => score_channel_actions_with_simd::<false, _, _>(
                     s,
@@ -1267,6 +1287,7 @@ pub fn score_channel_actions<W: WorldView + ?Sized>(
                     self.target_scratch,
                     &mut agent_y_cache,
                     &mut agent_input_cache,
+                    None,
                 ),
             }
         }

@@ -50,10 +50,10 @@ pub struct ChannelId(pub u8);
 #[repr(transparent)]
 pub struct ScopeId(pub u16);
 
-/// Node in the bound brain.
+/// Stable host group for partitioning quotas.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(transparent)]
-pub struct NodeId(pub u16);
+pub struct GroupId(pub u32);
 
 /// Exclusive reservation slot.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]

@@ -5,14 +5,15 @@ impl<'b, 's> Kernel<'b, 's> {
     /// updates deadline heaps, consumes frozen pending prefixes, flushes ordered traces, and
     /// exposes pure-data intents and canonical digest.
     ///
+    /// TraceSink MUST NOT panic during joint multi-participant publication.
+    ///
     /// # Panics
     ///
     /// Panics if `prepared` is stale (does not match the latest `plan_tick` and `prepare_commit`)
-    /// or if `digests` is `Some(_)` when `plan_tick` was invoked with `digests: None`.
+    /// or if `digests` is `Some(_)` when `plan_tick` was invoked without stage recording.
     pub fn publish_commit<T: TraceSink + ?Sized>(
         &mut self,
         prepared: PreparedCommit,
-        batches: &[BatchOutput<'_>],
         trace: &mut T,
         mut digests: Option<&mut StageDigestBuffer<'_>>,
     ) -> TickCommitReport {
@@ -27,7 +28,7 @@ impl<'b, 's> Kernel<'b, 's> {
         if let Some(ref mut db) = digests {
             assert!(
                 prepared.has_stage_digests,
-                "pass Some(&mut StageDigestBuffer) to plan_tick before requesting stage digests in publish_commit"
+                "enable recording in plan_tick before requesting stage digests in publish_commit"
             );
             db.push(StageDigestEntry {
                 step_index: tick.0,
@@ -56,6 +57,10 @@ impl<'b, 's> Kernel<'b, 's> {
             });
         }
 
+        let tracing = trace.is_enabled();
+        if tracing {
+            self.trace_decisions(&prepared, trace);
+        }
         self.committed_events_len = 0;
 
         // 1. Release leases expired/invalidated in Stage 1 or released in Stage 3/4.
@@ -159,7 +164,6 @@ impl<'b, 's> Kernel<'b, 's> {
             while agent_end < win_len && self.local_winners[agent_end].agent_idx == agent_idx {
                 agent_end += 1;
             }
-            let agent_events_start = self.committed_events_len;
 
             // Phase 3A: Exit the union of preempted old channels once in `ChannelId ASC` order.
             let mut preempt_union = 0u32;
@@ -266,9 +270,13 @@ impl<'b, 's> Kernel<'b, 's> {
                         .quota_pool
                         .expect("granted lease slot belongs to validated quota pool");
                     let pool_def = &self.brain.quota_pools()[usize::from(pool_id.0)];
-                    let key =
-                        lease_key_for_proposal(pool_id, pool_def.keyed_by_target_slot, prop.target)
-                            .expect("granted lease slot has validated quota key");
+                    let key = lease_key_for_proposal(
+                        pool_id,
+                        pool_def.keying,
+                        self.agents[dense].group,
+                        prop.target,
+                    )
+                    .expect("granted lease slot has validated quota key");
                     self.install_lease_slot(
                         w.assigned_lease_slot,
                         LeaseRecord {
@@ -284,34 +292,10 @@ impl<'b, 's> Kernel<'b, 's> {
                     }
                 }
 
-                // Compute deterministic `EffectDelivery` scanning only this agent's events (`O(1)`).
-                let delivery = match action_def.delivery {
-                    ActionDeliveryPolicy::Continuous => EffectDelivery::Continuous,
-                    ActionDeliveryPolicy::DeferredUntilSettlement => {
-                        EffectDelivery::DeferredUntilSettlement
-                    }
-                    ActionDeliveryPolicy::DeduplicatedEdge => {
-                        let ordinal = self.count_prior_matching_enter_edges(
-                            agent_events_start,
-                            prop.agent,
-                            prop.action,
-                            prop.target,
-                        );
-                        EffectDelivery::DeduplicatedEdge {
-                            effect_id: EffectId::from_edge(
-                                tick,
-                                prop.agent,
-                                agent_hdr.active_scope,
-                                prop.action,
-                                prop.target,
-                                ordinal,
-                            ),
-                        }
-                    }
-                };
+                let slot = new_exec.intent_slot(prop.agent, prop.channel);
                 self.push_committed_event(IntentEvent::Enter(
-                    new_exec.intent_slot(prop.agent, prop.channel),
-                    delivery,
+                    slot,
+                    self.delivery_for(tick, agent_hdr.active_scope, slot),
                 ));
             }
             wi = agent_end;
@@ -363,6 +347,7 @@ impl<'b, 's> Kernel<'b, 's> {
         self.frozen_invalidations_len = 0;
         self.frozen_ext_mandatory_len = 0;
         self.frozen_external_proposals_len = 0;
+        self.bump_epoch();
         self.planned_tick = None;
         self.min_next_tick = Tick(tick.0 + 1);
 
@@ -476,48 +461,16 @@ impl<'b, 's> Kernel<'b, 's> {
             debug_assert_eq!(idx, self.committed_slots_len);
         }
 
-        // 6. Flush observational worker traces in canonical order ONLY when enabled (`TraceOff == On`).
-        if trace.is_enabled() {
+        if tracing {
             for wi in &self.work_list[..self.staged_work_len] {
                 trace.record(TraceEvent {
-                    tick,
                     agent: wi.agent_id,
-                    stage_id: StageId::MandatoryInvalidations,
-                });
-            }
-            let mut tlen = 0usize;
-            for batch in batches {
-                if !batch.completed
-                    || batch.instance_id != self.instance_id
-                    || batch.plan_gen != stamp
-                {
-                    continue;
-                }
-                for i in 0..batch.trace_len {
-                    if tlen < self.trace_scratch.len() {
-                        self.trace_scratch[tlen] = batch.traces[i];
-                        tlen += 1;
-                    }
-                }
-            }
-            self.trace_scratch[..tlen].sort_unstable_by(|a, b| {
-                a.0.agent
-                    .cmp(&b.0.agent)
-                    .then_with(|| a.0.stage_id.cmp(&b.0.stage_id))
-                    .then_with(|| a.1.cmp(&b.1))
-            });
-            for i in 0..tlen {
-                trace.record(self.trace_scratch[i].0);
-            }
-            for i in 0..self.staged_work_len {
-                trace.record(TraceEvent {
                     tick,
-                    agent: self.work_list[i].agent_id,
                     stage_id: StageId::AtomicCommit,
+                    detail: TraceDetail::AtomicCommit,
                 });
             }
         }
-
         let final_digest = if let Some(ref mut db) = digests {
             let d = self.canonical_digest();
             db.push(StageDigestEntry {
@@ -528,7 +481,7 @@ impl<'b, 's> Kernel<'b, 's> {
             db.push(StageDigestEntry {
                 step_index: tick.0,
                 stage_id: StageId::IntentPublication,
-                digest: self.stage6_digest(tick),
+                digest: self.intent_digest(),
             });
             Some(d)
         } else {
@@ -566,7 +519,7 @@ impl<'b, 's> Kernel<'b, 's> {
             return Err(KrisixError::InvalidInput);
         }
         let prepared = self.prepare_commit(plan, batches)?;
-        Ok(self.publish_commit(prepared, batches, trace, digests))
+        Ok(self.publish_commit(prepared, trace, digests))
     }
 
     /// Convenience serial tick ([`Kernel::plan_tick`] -> single [`Kernel::run_batch`] ->
@@ -586,9 +539,9 @@ impl<'b, 's> Kernel<'b, 's> {
         scoring_mode: ScoringMode,
         batch_out: &mut BatchOutput<'_>,
         trace: &mut T,
-        mut digests: Option<&mut StageDigestBuffer<'_>>,
+        digests: Option<&mut StageDigestBuffer<'_>>,
     ) -> Result<TickCommitReport, KrisixError> {
-        let plan = self.plan_tick(world, tick, optional_budget, trace, digests.as_deref_mut())?;
+        let plan = self.plan_tick(world, tick, optional_budget, digests.is_some())?;
         batch_out.clear(trace.is_enabled());
         self.run_batch(
             &plan,
@@ -599,7 +552,7 @@ impl<'b, 's> Kernel<'b, 's> {
             batch_out,
         )?;
         let prepared = self.prepare_commit(&plan, core::slice::from_ref(batch_out))?;
-        Ok(self.publish_commit(prepared, core::slice::from_ref(batch_out), trace, digests))
+        Ok(self.publish_commit(prepared, trace, digests))
     }
 
     fn start_cooldown(&mut self, dense: usize, action: ActionId, tick: Tick) {
@@ -621,11 +574,17 @@ impl<'b, 's> Kernel<'b, 's> {
         const DENIAL: u32 = 2;
         let mut len = 0;
         for w in &self.local_winners[range] {
+            if w.decision == Decision::Blocked {
+                continue;
+            }
             if let Some(pool) = self.merged_proposals[w.proposal_index as usize].quota_pool
                 && !w.is_same_pair_renewal
             {
                 self.lease_occupancy_scratch[len] = (
-                    LeaseKey { pool, slot: None },
+                    LeaseKey {
+                        pool,
+                        ..Default::default()
+                    },
                     if w.accepted() { GRANT } else { DENIAL },
                 );
                 len += 1;
@@ -703,23 +662,138 @@ impl<'b, 's> Kernel<'b, 's> {
         }
     }
 
-    fn count_prior_matching_enter_edges(
-        &self,
-        agent_events_start: usize,
-        agent: AgentId,
-        action: ActionId,
-        target: TargetKey,
-    ) -> u32 {
-        let mut count = 0u32;
-        for i in agent_events_start..self.committed_events_len {
-            if let IntentEvent::Enter(slot, _) = self.committed_events[i]
-                && slot.key.agent == agent
-                && slot.action == action
-                && slot.target == target
-            {
-                count += 1;
+    fn trace_decisions(&self, prepared: &PreparedCommit, trace: &mut (impl TraceSink + ?Sized)) {
+        let tick = prepared.tick;
+        let mut emit = |agent, stage_id, detail| {
+            trace.record(TraceEvent {
+                agent,
+                tick,
+                stage_id,
+                detail,
+            })
+        };
+        for fb in &self.feedback_scratch[..prepared.stale_feedback_count as usize] {
+            emit(
+                fb.key.agent,
+                StageId::FreezeValidate,
+                TraceDetail::StaleFeedback {
+                    channel: fb.key.channel,
+                    execution: fb.key.execution,
+                },
+            );
+        }
+        for wi in &self.work_list[..self.staged_work_len] {
+            let agent = wi.agent_id;
+            let dense = wi.agent_idx.0 as usize;
+            let ov = self.staged_overrides[dense];
+            let mut stage = |detail| emit(agent, StageId::MandatoryInvalidations, detail);
+            if wi.is_mandatory {
+                stage(TraceDetail::MandatoryScheduled);
+            }
+            if ov.stamp != prepared.plan_gen {
+                continue;
+            }
+            let mut mask = ov.exited_channel_mask;
+            while mask != 0 {
+                let channel = ChannelId(mask.trailing_zeros() as u8);
+                mask &= mask - 1;
+                if let Some(exec) = self.channels[self.channel_flat_index(dense, channel)] {
+                    stage(TraceDetail::MandatoryExit {
+                        channel,
+                        action: exec.action,
+                        reason: ov.exit_reasons[usize::from(channel.0)],
+                    });
+                }
+            }
+            if ov.scope_changed {
+                let mut from = self.agents[dense].active_scope;
+                if let Some(to) = ov.failure_entry {
+                    stage(TraceDetail::ScopeTransition { from, to });
+                    from = to;
+                }
+                let mut node = ov.first_transition;
+                while node != NO_STAGED_TRANSITION {
+                    let tr = self.staged_transitions[node as usize];
+                    let to = self.brain.transitions()[tr.tr_idx as usize].to;
+                    stage(TraceDetail::ScopeTransition { from, to });
+                    from = to;
+                    node = tr.next;
+                }
             }
         }
-        count
+        for &(event, _) in &self.trace_scratch[..prepared.staged_trace_len] {
+            emit(event.agent, event.stage_id, event.detail);
+        }
+        let winners = &self.local_winners[..self.staged_local_winners_len];
+        for w in winners {
+            let ActionProposal {
+                agent,
+                channel,
+                action,
+                target,
+                utility,
+                ..
+            } = self.merged_proposals[w.proposal_index as usize];
+            emit(
+                agent,
+                StageId::ChannelAndResourceArbitration,
+                if w.decision == Decision::Blocked {
+                    TraceDetail::LocalBlocked {
+                        channel,
+                        action,
+                        target,
+                        conflict_mask: crate::intent::ResourceMask(w.conflict_mask),
+                    }
+                } else {
+                    TraceDetail::LocalWinner {
+                        channel,
+                        action,
+                        target,
+                        utility,
+                    }
+                },
+            );
+        }
+        for w in winners {
+            let ActionProposal {
+                agent,
+                channel,
+                action,
+                quota_pool,
+                ..
+            } = self.merged_proposals[w.proposal_index as usize];
+            let Some(pool) = quota_pool else {
+                continue;
+            };
+            if w.decision == Decision::Blocked {
+                continue;
+            }
+            let lease_id = w.assigned_lease_id;
+            let detail = if !w.accepted() {
+                TraceDetail::QuotaDenied {
+                    pool,
+                    channel,
+                    action,
+                    waiting_age: self.waiting_ages[w.agent_idx.0 as usize
+                        * self.brain.quota_pools().len()
+                        + usize::from(pool.0)],
+                }
+            } else if w.is_same_pair_renewal {
+                TraceDetail::QuotaRenewed {
+                    pool,
+                    channel,
+                    action,
+                    lease_id,
+                }
+            } else {
+                TraceDetail::QuotaGranted {
+                    pool,
+                    channel,
+                    action,
+                    lease_id,
+                }
+            };
+            emit(agent, StageId::GlobalQuotaArbitration, detail);
+        }
     }
 }

@@ -4,7 +4,7 @@ use crate::{state::AgentHeader, wire::KRISIXDL_MAGIC, wire_codec::*};
 
 const FLAGS: usize = 169;
 const EMPTY_LEN: usize = 178;
-const RECORD: usize = 35 + 1 + 5; // Header, empty channel, score slot.
+const RECORD: usize = 39 + 1 + 5; // Header, empty channel, score slot.
 
 struct Storage<const N: usize> {
     agents: [AgentHeader; N],
@@ -95,7 +95,10 @@ fn unaligned_delta_envelope_and_zero_diff_layout() {
     assert_eq!(&payload[FLAGS..], &[0; 9]);
     apply_core_delta_envelope_into(&base, out, &limits, &mut dst).unwrap();
     assert_eq!(&*base.agents, &*dst.agents);
-    assert_eq!(dst.capture_gen, 1);
+    assert_eq!(
+        dst.canonical_digest(),
+        Some(base.compute_canonical_digest())
+    );
     assert_eq!(
         apply_core_delta_envelope_into(
             &base,
@@ -175,8 +178,8 @@ fn delta_merge_rejects_malformed_lists_tags_floats_and_lengths() {
         (FIRST_UPSERT + RECORD, 2),        // Duplicate upsert.
         (FIRST_UPSERT + RECORD, 0),        // Descending upserts.
         (FIRST_UPSERT + RECORD, 5),        // Redundant unchanged upsert.
-        (FIRST_UPSERT + 35, 2),            // Unknown channel tag.
-        (FIRST_UPSERT + 36, 4),            // Unknown slot tag.
+        (FIRST_UPSERT + 39, 2),            // Unknown channel tag.
+        (FIRST_UPSERT + 40, 4),            // Unknown slot tag.
         (FIRST_UPSERT + RECORD - 1, 0x80), // Negative zero.
         (FIRST_UPSERT + RECORD - 4, 1),    // Subnormal.
     ] {

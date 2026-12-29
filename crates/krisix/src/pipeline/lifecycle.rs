@@ -5,6 +5,7 @@ impl<'b, 's> Kernel<'b, 's> {
     pub fn clear_pending_external_proposals(&mut self) {
         self.pending_external_proposals_len = 0;
         self.frozen_external_proposals_len = 0;
+        self.bump_epoch();
         self.prepare_gen = self.prepare_gen.wrapping_add(1);
     }
 
@@ -32,7 +33,43 @@ impl<'b, 's> Kernel<'b, 's> {
         phase_slot: PhaseSlot,
         cadence_period: u32,
     ) -> Result<(), KrisixError> {
-        if cadence_period == 0 {
+        self.spawn_agent_with_options(
+            id,
+            SpawnOptions {
+                phase_slot,
+                cadence_period: Some(cadence_period),
+                ..Default::default()
+            },
+        )
+    }
+    /// Spawn in a specific scope with default cadence.
+    pub fn spawn_agent_in_scope(
+        &mut self,
+        id: AgentId,
+        phase_slot: PhaseSlot,
+        scope: ScopeId,
+    ) -> Result<(), KrisixError> {
+        self.spawn_agent_with_options(
+            id,
+            SpawnOptions {
+                phase_slot,
+                initial_scope: Some(scope),
+                ..Default::default()
+            },
+        )
+    }
+    /// Spawn after validating the requested initial state.
+    pub fn spawn_agent_with_options(
+        &mut self,
+        id: AgentId,
+        opts: SpawnOptions,
+    ) -> Result<(), KrisixError> {
+        let phase_slot = opts.phase_slot;
+        let cadence_period = opts
+            .cadence_period
+            .unwrap_or(self.brain.default_cadence_period());
+        let active_scope = opts.initial_scope.unwrap_or(self.brain.root_scope());
+        if usize::from(active_scope.0) >= self.brain.scopes().len() || cadence_period == 0 {
             return Err(KrisixError::InvalidInput);
         }
         if self.live_agents >= self.config.max_agents {
@@ -57,7 +94,8 @@ impl<'b, 's> Kernel<'b, 's> {
             id,
             phase_slot,
             cadence_period,
-            active_scope: self.brain.root_scope(),
+            active_scope,
+            group: opts.group,
             activation_id: activation,
             last_optional_tick: u64::MAX,
             sleeping: false,
@@ -94,6 +132,7 @@ impl<'b, 's> Kernel<'b, 's> {
         let qp = self.brain.quota_pools().len();
         self.waiting_ages[dense * qp..(dense + 1) * qp].fill(0);
 
+        self.bump_epoch();
         self.planned_tick = None;
         Ok(())
     }
@@ -214,6 +253,7 @@ impl<'b, 's> Kernel<'b, 's> {
             |item| item.agent != id,
         );
 
+        self.bump_epoch();
         self.planned_tick = None;
         Ok(())
     }
@@ -427,6 +467,7 @@ impl<'b, 's> Kernel<'b, 's> {
             |item| keep_agent(item.agent),
         );
 
+        self.bump_epoch();
         self.planned_tick = None;
         Ok(k)
     }
@@ -442,6 +483,7 @@ impl<'b, 's> Kernel<'b, 's> {
         let dense = idx.0 as usize;
         self.agents[dense].sleeping = sleeping;
         bitset_set(&mut self.sleep_bits, dense, sleeping);
+        self.bump_epoch();
         self.planned_tick = None;
         Ok(())
     }
@@ -462,20 +504,22 @@ impl<'b, 's> Kernel<'b, 's> {
             return Err(KrisixError::InvalidInput);
         };
         self.agents[idx.0 as usize].cadence_period = cadence_period;
+        self.bump_epoch();
         self.planned_tick = None;
         Ok(())
     }
 
     /// Validate whether `feedback` matches a currently live execution (ADR-0002, ADR-0006).
-    pub fn validate_feedback(&self, feedback: ActionFeedback) -> Result<(), KrisixError> {
-        let Some(exec) = self.active_execution(feedback.key.agent, feedback.key.channel) else {
+    pub fn validate_feedback(&self, feedback: impl Into<FeedbackKey>) -> Result<(), KrisixError> {
+        let key = feedback.into();
+        let Some(exec) = self.active_execution(key.agent, key.channel) else {
             return Err(KrisixError::StaleFeedback);
         };
-        let idx = id_map_find(&self.id_map[..self.live_agents], feedback.key.agent)
+        let idx = id_map_find(&self.id_map[..self.live_agents], key.agent)
             .ok_or(KrisixError::StaleFeedback)?;
-        if self.agents[idx.0 as usize].activation_id != feedback.key.activation
-            || exec.activation_id != feedback.key.activation
-            || exec.execution_id != feedback.key.execution
+        if self.agents[idx.0 as usize].activation_id != key.activation
+            || exec.activation_id != key.activation
+            || exec.execution_id != key.execution
         {
             return Err(KrisixError::StaleFeedback);
         }
@@ -493,6 +537,7 @@ impl<'b, 's> Kernel<'b, 's> {
         }
         self.pending_feedback[self.pending_feedback_len] = feedback;
         self.pending_feedback_len += 1;
+        self.bump_epoch();
         Ok(())
     }
 
@@ -512,6 +557,7 @@ impl<'b, 's> Kernel<'b, 's> {
         }
         self.pending_events[self.pending_events_len] = event;
         self.pending_events_len += 1;
+        self.bump_epoch();
         Ok(())
     }
 
@@ -542,6 +588,7 @@ impl<'b, 's> Kernel<'b, 's> {
         }
         self.pending_invalidations[self.pending_invalidations_len] = inv;
         self.pending_invalidations_len += 1;
+        self.bump_epoch();
         Ok(())
     }
 
@@ -559,6 +606,7 @@ impl<'b, 's> Kernel<'b, 's> {
         }
         self.pending_ext_mandatory[self.pending_ext_mandatory_len] = item;
         self.pending_ext_mandatory_len += 1;
+        self.bump_epoch();
         Ok(())
     }
 
@@ -572,13 +620,105 @@ impl<'b, 's> Kernel<'b, 's> {
     /// Returns [`KrisixError::InvalidInput`] if `proposal` violates action/channel/target/quota
     /// invariants, or [`KrisixError::CapacityExceeded`] if `max_external_proposals` is reached.
     pub fn push_external_proposal(&mut self, proposal: ActionProposal) -> Result<(), KrisixError> {
-        self.validate_proposal_static(&proposal)?;
-        if self.pending_external_proposals_len >= self.pending_external_proposals.len() {
+        self.push_external_proposals(core::slice::from_ref(&proposal))
+    }
+    /// Validate the entire batch before appending to the pending queue.
+    pub fn push_external_proposals(
+        &mut self,
+        proposals: &[ActionProposal],
+    ) -> Result<(), KrisixError> {
+        let start = self.pending_external_proposals_len;
+        if proposals.len() > self.pending_external_proposals.len() - start {
             return Err(KrisixError::CapacityExceeded);
         }
-        self.pending_external_proposals[self.pending_external_proposals_len] = proposal;
-        self.pending_external_proposals_len += 1;
+        for p in proposals {
+            self.validate_proposal_static(p)?;
+        }
+        self.pending_external_proposals_len += proposals.len();
+        self.pending_external_proposals[start..self.pending_external_proposals_len]
+            .copy_from_slice(proposals);
+        self.bump_epoch();
         Ok(())
+    }
+    /// Current quota group.
+    pub fn agent_group(&self, id: AgentId) -> Option<GroupId> {
+        Some(self.agents[id_map_find(&self.id_map[..self.live_agents], id)?.0 as usize].group)
+    }
+    /// Reject group changes while any group-scoped lease is held.
+    pub fn set_agent_group(&mut self, id: AgentId, group: GroupId) -> Result<(), KrisixError> {
+        let idx = id_map_find(&self.id_map[..self.live_agents], id)
+            .ok_or(KrisixError::InvalidInput)?
+            .0 as usize;
+        if self
+            .active_leases()
+            .any(|l| l.owner.agent == id && l.key.group.is_some())
+        {
+            return Err(KrisixError::InvalidInput);
+        }
+        self.agents[idx].group = group;
+        self.bump_epoch();
+        self.planned_tick = None;
+        Ok(())
+    }
+    /// Read a committed slot with activation resets applied.
+    pub fn read_slot(&self, agent: AgentId, key: SlotKey) -> Option<SlotValue> {
+        match key {
+            SlotKey::Persistent(i) => self.agent_persistent_slot(agent, i),
+            SlotKey::Transient(i) => self.agent_transient_slot(agent, i),
+        }
+    }
+    /// Atomically assign slots. Later assignments to the same key take precedence.
+    pub fn set_agent_slots(
+        &mut self,
+        agent: AgentId,
+        updates: &[SlotUpdate],
+    ) -> Result<(), KrisixError> {
+        let idx = id_map_find(&self.id_map[..self.live_agents], agent)
+            .ok_or(KrisixError::InvalidInput)?
+            .0 as usize;
+        for u in updates {
+            let def = match u.key {
+                SlotKey::Transient(i) => self.brain.transient_slots().get(usize::from(i)),
+                SlotKey::Persistent(i) => self.brain.persistent_slots().get(usize::from(i)),
+            };
+            if !def.is_some_and(|d| d.initial.same_kind(u.value)) {
+                return Err(KrisixError::InvalidInput);
+            }
+        }
+        for &SlotUpdate { key, value } in updates {
+            match key {
+                SlotKey::Transient(i) => {
+                    self.transient_slots
+                        [idx * self.brain.transient_slots().len() + usize::from(i)] =
+                        TransientSlotEntry {
+                            stamp: self.agents[idx].activation_id,
+                            value,
+                        }
+                }
+                SlotKey::Persistent(i) => {
+                    self.persistent_slots
+                        [idx * self.brain.persistent_slots().len() + usize::from(i)] = value
+                }
+            }
+        }
+        self.planned_tick = None;
+        self.bump_epoch();
+        Ok(())
+    }
+    /// Find an active lease in logarithmic time.
+    pub fn lease_by_id(&self, lease_id: u64) -> Option<LeaseRecord> {
+        let slots = &self.active_lease_slots[..self.live_leases];
+        let i = slots
+            .binary_search_by_key(&lease_id, |&s| self.leases[s as usize].lease_id)
+            .ok()?;
+        Some(self.leases[slots[i] as usize])
+    }
+    /// Live slots whose delivery requires continuous reconciliation.
+    pub fn committed_continuous_slots(&self) -> impl Iterator<Item = IntentSlot> + '_ {
+        self.committed_slots().iter().copied().filter(|slot| {
+            self.brain.actions()[usize::from(slot.action.0)].delivery
+                == ActionDeliveryPolicy::Continuous
+        })
     }
 }
 

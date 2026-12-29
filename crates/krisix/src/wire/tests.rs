@@ -2,7 +2,7 @@ use super::*;
 
 fn example(buf: &mut [u8], magic: [u8; 8]) -> &[u8] {
     let mut w = SectionWriter::new(buf, magic, 2).unwrap();
-    w.push(SectionKind::CORE, 1, SectionFlags::REQUIRED, b"abc")
+    w.push(SectionKind::CORE, 2, SectionFlags::REQUIRED, b"abc")
         .unwrap();
     w.push(SectionKind(99), 2, SectionFlags::OPTIONAL, b"de")
         .unwrap();
@@ -40,11 +40,11 @@ fn core_must_be_required_on_write_and_read() {
         let mut buf = [0; HEADER + ENTRY];
         let mut writer = SectionWriter::new(&mut buf, magic, 1).unwrap();
         assert_eq!(
-            writer.push(SectionKind::CORE, 1, SectionFlags::OPTIONAL, &[]),
+            writer.push(SectionKind::CORE, 2, SectionFlags::OPTIONAL, &[]),
             Err(WireError::InvalidFlags)
         );
         writer
-            .push(SectionKind::CORE, 1, SectionFlags::REQUIRED, &[])
+            .push(SectionKind::CORE, 2, SectionFlags::REQUIRED, &[])
             .unwrap();
         writer.finish().unwrap();
         buf[HEADER + 6] = 0;
@@ -73,7 +73,7 @@ fn reject_bad_directory() {
         (56, 3, WireError::OutOfBounds),
         (46, 2, WireError::InvalidFlags),
         (46, 1, WireError::UnknownRequired(SectionKind(99))),
-        (20, 2, WireError::UnknownRequired(SectionKind::CORE)),
+        (20, 1, WireError::UnknownRequired(SectionKind::CORE)),
     ] {
         let mut bad = data;
         bad[index] = value;
@@ -149,7 +149,7 @@ fn failed_write_is_retryable() {
         w.push(SectionKind(101), 1, SectionFlags::OPTIONAL, b"xx"),
         Err(WireError::OutOfBounds)
     );
-    w.push(SectionKind::CORE, 1, SectionFlags::REQUIRED, b"a")
+    w.push(SectionKind::CORE, 2, SectionFlags::REQUIRED, b"a")
         .unwrap();
     assert_eq!(w.finish().unwrap()[40], b'a');
 }
@@ -168,10 +168,10 @@ fn empty_directory_and_zero_length_payloads() {
     assert_eq!(view.section(SectionKind::CORE), None);
 
     let mut w = SectionWriter::new(&mut buf, KRISIXCP_MAGIC, 2).unwrap();
-    w.push(SectionKind::CORE, 1, SectionFlags::REQUIRED, &[])
+    w.push(SectionKind::CORE, 2, SectionFlags::REQUIRED, &[])
         .unwrap();
     assert_eq!(
-        w.push(SectionKind::CORE, 1, SectionFlags::REQUIRED, &[]),
+        w.push(SectionKind::CORE, 2, SectionFlags::REQUIRED, &[]),
         Err(WireError::DuplicateKind)
     );
     w.push(SectionKind(101), 1, SectionFlags::OPTIONAL, &[])

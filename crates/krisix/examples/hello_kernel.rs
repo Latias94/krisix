@@ -1,4 +1,4 @@
-//! Minimal deterministic decision tick, multi-worker parity, and snapshot rollback
+//! Minimal deterministic decision tick, scoring diagnostics, and snapshot rollback
 //! using `krisix` directly (depth-0 kernel without `krisix-cook`).
 //!
 //! Run with:
@@ -57,7 +57,7 @@ fn main() -> Result<(), Box<dyn core::error::Error>> {
     // Every thread evaluating scoring, snapshots, or wire digests must enter the FP guard.
     let _fp = DeterministicFpGuard::enter();
 
-    // Action 0 claims a cover slot from a capacity-1 global QuotaPool.
+    // Action 0 claims a cover slot with capacity one per target slot.
     let considerations = [ConsiderationDef {
         source: InputSource::TargetPaired(InputKey(0)),
         domain_min: NormalizedScore::ZERO,
@@ -95,7 +95,7 @@ fn main() -> Result<(), Box<dyn core::error::Error>> {
     let quota_pools = [QuotaPoolDef {
         id: PoolId(0),
         capacity: 1,
-        keyed_by_target_slot: true,
+        keying: QuotaKeying::ByTargetSlot,
     }];
 
     let brain = CompiledBrain::bind(BrainSpec {
@@ -125,9 +125,19 @@ fn main() -> Result<(), Box<dyn core::error::Error>> {
         threat_at_slot2: 0.45,
     };
 
+    // Inspect pre-arbitration scoring without advancing the kernel.
+    let explanation = kernel.explain_agent_scoring(AgentId(1), &world, Tick(0))?;
+    let selected = explanation
+        .candidates
+        .iter()
+        .find(|c| c.disposition == DecisionDisposition::Selected)
+        .expect("one eligible target wins");
+    assert_eq!(selected.target, TargetKey::Slot(SlotId(1)));
+
     // Capture a preallocated hot snapshot before advancing.
-    let mut anchor = kernel.alloc_snapshot()?;
+    let mut anchor = kernel.alloc_snapshot();
     kernel.capture(&mut anchor)?;
+    assert_eq!(anchor.canonical_digest(), None);
     let anchor_digest = kernel.canonical_digest();
 
     let report = kernel.tick_all(

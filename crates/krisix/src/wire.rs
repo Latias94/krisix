@@ -1,4 +1,4 @@
-//! Frozen v1 wire framing (`KRISIXBN v1`, `KRISIXCP v1`, and `KRISIXDL v1`).
+//! Wire v2 uses the version 1 envelope framing with Core schema 2.
 //! Payload validation belongs to each section owner.
 //! All integers are little-endian and offsets start at the envelope magic.
 
@@ -18,7 +18,7 @@ const ENTRY: usize = 24;
 
 /// Stable section identifier.
 ///
-/// Numbering reservations for forward-compatible Wire v1 evolution:
+/// Numbering reservations for forward-compatible wire evolution:
 /// - `1..=99`: official Krisix authoritative sections (`SectionFlags::REQUIRED`).
 /// - `100..=199`: official Krisix optional metadata sections (`SectionFlags::OPTIONAL`).
 /// - `0x8000_0000..=u32::MAX`: host-defined custom extension sections.
@@ -109,7 +109,7 @@ pub struct EnvelopeHeader {
 }
 
 /// Resource limits applied before traversing payloads.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct WireLimits {
     /// Maximum total bytes including framing.
     pub max_bytes: u64,
@@ -119,13 +119,21 @@ pub struct WireLimits {
     pub max_section_bytes: u64,
 }
 
+impl WireLimits {
+    /// Standard envelope limits.
+    pub const DEFAULT: Self = Self::new(64 << 20, 1024, 32 << 20);
+    /// Configure independent envelope, directory and section bounds.
+    pub const fn new(max_bytes: u64, max_sections: u32, max_section_bytes: u64) -> Self {
+        Self {
+            max_bytes,
+            max_sections,
+            max_section_bytes,
+        }
+    }
+}
 impl Default for WireLimits {
     fn default() -> Self {
-        Self {
-            max_bytes: 64 << 20,
-            max_sections: 1024,
-            max_section_bytes: 32 << 20,
-        }
+        Self::DEFAULT
     }
 }
 
@@ -226,7 +234,7 @@ pub struct EnvelopeView<'a> {
 }
 
 impl<'a> EnvelopeView<'a> {
-    /// Parse with core schema 1 support. Unknown optional sections remain accessible.
+    /// Parse with core schema 2 support. Unknown optional sections remain accessible.
     pub fn parse_with_limits(bytes: &'a [u8], limits: &WireLimits) -> Result<Self, WireError> {
         Self::parse_with_support(bytes, limits, |_, _| false)
     }
@@ -239,7 +247,7 @@ impl<'a> EnvelopeView<'a> {
     ) -> Result<Self, WireError> {
         Self::parse_directory(bytes, limits, |kind, version| {
             if kind == SectionKind::CORE {
-                version == 1
+                version == crate::wire_codec::CORE_SCHEMA_VERSION
             } else {
                 supports(kind, version)
             }

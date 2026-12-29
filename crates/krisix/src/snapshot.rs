@@ -5,27 +5,12 @@ use crate::{
     buf::MutBuf,
     error::KrisixError,
     identity::{CellKey, SlotId, TargetKey},
-    intent::{ActionFeedback, IntentEvent},
+    intent::{ActionFeedback, IntentEvent, IntentSlot},
     quota::{ActionProposal, LeaseRecord},
     scheduler::{AgentEvent, AgentInvalidation, ExtensionMandatoryItem, MandatoryLimits},
     state::{ActiveExecution, AgentHeader},
     tick::Tick,
 };
-
-/// Reusable storage for one history slot. The host owns the ring.
-pub trait SnapshotContract {
-    /// Preallocated snapshot including extension state.
-    type Snapshot;
-
-    /// Capture into a recycled slot.
-    fn capture(&self, slot: &mut Self::Snapshot) -> Result<(), KrisixError>;
-
-    /// Validate and prepare every component before publishing any changes.
-    fn restore(&mut self, slot: &Self::Snapshot) -> Result<(), KrisixError>;
-
-    /// Release retained pages for reuse.
-    fn recycle(&mut self, slot: &mut Self::Snapshot);
-}
 
 /// Stable stage codes shared by tracing and replay digests (ADR-0003).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -267,7 +252,6 @@ pub struct SnapshotBuffers<'s> {
 #[derive(Debug)]
 pub struct KrisixSnapshot<'s> {
     pub(crate) valid: bool,
-    pub(crate) capture_gen: u64,
     pub(crate) brain_hash: [u8; 32],
     pub(crate) max_leases: u32,
     pub(crate) mandatory: MandatoryLimits,
@@ -288,7 +272,7 @@ pub struct KrisixSnapshot<'s> {
     pub(crate) pending_ext_mandatory_len: usize,
     pub(crate) pending_external_proposals_len: usize,
     pub(crate) committed_events_len: usize,
-    pub(crate) canonical_digest: [u8; 32],
+    pub(crate) canonical_digest: Option<[u8; 32]>,
     pub(crate) agents: MutBuf<'s, AgentHeader>,
     pub(crate) channels: MutBuf<'s, Option<ActiveExecution>>,
     pub(crate) transient_slots: MutBuf<'s, SlotValue>,
@@ -329,7 +313,6 @@ impl<'s> KrisixSnapshot<'s> {
         }
         Ok(Self {
             valid: false,
-            capture_gen: 0,
             brain_hash: [0; 32],
             max_leases: 0,
             mandatory: MandatoryLimits::default(),
@@ -350,7 +333,7 @@ impl<'s> KrisixSnapshot<'s> {
             pending_ext_mandatory_len: 0,
             pending_external_proposals_len: 0,
             committed_events_len: 0,
-            canonical_digest: [0; 32],
+            canonical_digest: None,
             agents: MutBuf::borrowed(&mut buffers.agents[..req.max_agents]),
             channels: MutBuf::borrowed(&mut buffers.channels[..req.channel_slots]),
             transient_slots: MutBuf::borrowed(&mut buffers.transient_slots[..req.transient_slots]),
@@ -394,66 +377,130 @@ impl<'s> KrisixSnapshot<'s> {
         self.brain_hash
     }
 
-    /// Return the canonical BLAKE3 digest captured with this snapshot.
-    pub const fn canonical_digest(&self) -> [u8; 32] {
+    /// Return the stored BLAKE3 digest. Lazy captures have no stored digest.
+    /// Validate a wire digest with Kernel::validate_snapshot before trusting it.
+    pub const fn canonical_digest(&self) -> Option<[u8; 32]> {
         self.canonical_digest
     }
 
-    /// Compute the canonical pre-filter BLAKE3 digest of committed intents recorded in this
-    /// snapshot (live channel intent slots in `(AgentId ASC, ChannelId ASC)` order plus
-    /// `committed_events`) with zero allocations.
-    ///
-    /// Returns `None` if this slot is uncaptured/recycled (`!self.is_valid()`) or fails internal
-    /// bounds or canonical `AgentId ASC` ordering checks. For any valid snapshot captured from a
-    /// [`crate::pipeline::Kernel`] or decoded from a valid `KRISIXCP v1` / `KRISIXDL v1` payload,
-    /// the returned digest is bit-identical to [`crate::pipeline::Kernel::intent_digest`] and
-    /// excludes host-local delivery ledgers, confirmation watermarks, and physical layouts.
-    pub fn intent_digest(&self) -> Option<[u8; 32]> {
+    /// Number of live agents.
+    pub const fn agent_count(&self) -> usize {
+        self.agent_count
+    }
+    /// Number of active leases.
+    pub const fn lease_count(&self) -> usize {
+        self.lease_count
+    }
+    /// Edges from the last published tick. Validate wire data before use.
+    pub fn committed_events(&self) -> Option<&[IntentEvent]> {
         if !self.valid {
             return None;
         }
-        let num_ch = usize::from(self.num_channels);
-        let channel_len = self.agent_count.checked_mul(num_ch)?;
-        if self.agent_count > self.agents.len()
-            || channel_len > self.channels.len()
-            || self.committed_events_len > self.committed_events.len()
+        self.committed_events.get(..self.committed_events_len)
+    }
+    /// Live executions at capture in agent and channel order. Validate wire data before use.
+    pub fn committed_slots(&self) -> Option<impl Iterator<Item = IntentSlot> + '_> {
+        let n = usize::from(self.num_channels);
+        if !self.valid
+            || n == 0
+            || !self
+                .agents
+                .get(..self.agent_count)?
+                .windows(2)
+                .all(|p| p[0].id < p[1].id)
         {
             return None;
         }
-        let mut slot_count = 0usize;
+        Some(
+            self.channels
+                .get(..self.agent_count.checked_mul(n)?)?
+                .iter()
+                .enumerate()
+                .filter_map(move |(i, e)| {
+                    e.map(|exec| {
+                        exec.intent_slot(
+                            self.agents[i / n].id,
+                            crate::identity::ChannelId((i % n) as u8),
+                        )
+                    })
+                }),
+        )
+    }
+    /// Matches Kernel::intent_digest at the same capture boundary. Wire-decoded
+    /// snapshots are unauthenticated until Kernel::prepare_restore or validate_snapshot.
+    pub fn intent_digest(&self) -> Option<[u8; 32]> {
+        let slots = self.committed_slots()?;
+        let count = self.channels[..self.agent_count * usize::from(self.num_channels)]
+            .iter()
+            .flatten()
+            .count();
+        Some(crate::pipeline::digest::intent_stream_digest(
+            self.brain_hash,
+            self.min_next_tick,
+            count,
+            slots,
+            self.committed_events()?,
+        ))
+    }
+    pub(crate) fn wire_digest(&self) -> [u8; 32] {
+        self.canonical_digest
+            .unwrap_or_else(|| self.compute_canonical_digest())
+    }
+    pub(crate) fn compute_canonical_digest(&self) -> [u8; 32] {
+        use crate::pipeline::digest::*;
+        let mut h = state_digest(
+            self.brain_hash,
+            logical_config_hash(self.max_leases, self.mandatory),
+            self.min_next_tick,
+            self.next_activation_id,
+            self.next_execution_id,
+            self.next_lease_id,
+            self.agent_count,
+        );
         for i in 0..self.agent_count {
-            let agent = self.agents[i];
-            if i > 0 && agent.id <= self.agents[i - 1].id {
-                return None;
+            let row = |n: usize| i * n..(i + 1) * n;
+            hash_agent(&mut h, self.agents[i]);
+            for v in self.transient_slots[row(self.transient_stride)]
+                .iter()
+                .chain(&self.persistent_slots[row(self.persistent_stride)])
+            {
+                v.hash_into(&mut h);
             }
-            let base = i * num_ch;
-            for c in 0..num_ch {
-                if self.channels[base + c].is_some() {
-                    slot_count += 1;
+            for &e in &self.channels[row(usize::from(self.num_channels))] {
+                match e {
+                    None => h.update(&[0]),
+                    Some(exec) => hash_execution(&mut h, exec),
                 }
             }
+            for cd in &self.cooldowns[row(self.cooldown_stride)] {
+                h.update(&cd.0.to_le_bytes());
+            }
+            for age in &self.waiting_ages[row(self.waiting_age_stride)] {
+                h.update(&age.to_le_bytes());
+            }
         }
-        let mut h = CanonicalHasher::new(crate::pipeline::digest::INTENT_DIGEST_DOMAIN);
-        let slots = (0..self.agent_count).flat_map(|i| {
-            let agent_id = self.agents[i].id;
-            let base = i * num_ch;
-            (0..num_ch).filter_map(move |c| {
-                self.channels[base + c]
-                    .map(|exec| exec.intent_slot(agent_id, crate::identity::ChannelId(c as u8)))
-            })
-        });
-        crate::pipeline::digest::hash_intent_stream(
-            slot_count,
-            slots,
-            &self.committed_events[..self.committed_events_len],
+        h.update(&(self.lease_count as u64).to_le_bytes());
+        for lease in &self.leases[..self.lease_count] {
+            hash_lease(&mut h, lease);
+        }
+        hash_queues(
             &mut h,
+            &self.pending_feedback[..self.pending_feedback_len],
+            &self.pending_events[..self.pending_events_len],
+            &self.pending_invalidations[..self.pending_invalidations_len],
+            &self.pending_ext_mandatory[..self.pending_ext_mandatory_len],
+            &self.pending_external_proposals[..self.pending_external_proposals_len],
+            &self.committed_events[..self.committed_events_len],
         );
-        Some(h.finalize())
+        h.finalize()
     }
 
     /// Mark this snapshot slot empty and ready for reuse.
     pub fn mark_recycled(&mut self) {
         self.valid = false;
+        self.canonical_digest = None;
+        self.brain_hash = [0; 32];
+        self.min_next_tick = Tick(0);
         self.num_channels = 0;
         self.transient_stride = 0;
         self.persistent_stride = 0;
@@ -486,7 +533,6 @@ impl KrisixSnapshot<'static> {
         let default_ev = IntentEvent::Exit(default_fb.key, crate::intent::ExitReason::Invalidated);
         Self {
             valid: false,
-            capture_gen: 0,
             brain_hash: [0; 32],
             max_leases: 0,
             mandatory: MandatoryLimits::default(),
@@ -507,7 +553,7 @@ impl KrisixSnapshot<'static> {
             pending_ext_mandatory_len: 0,
             pending_external_proposals_len: 0,
             committed_events_len: 0,
-            canonical_digest: [0; 32],
+            canonical_digest: None,
             agents: MutBuf::owned_filled(req.max_agents, AgentHeader::default()),
             channels: MutBuf::owned_filled(req.channel_slots, None),
             transient_slots: MutBuf::owned_filled(req.transient_slots, SlotValue::Bool(false)),
@@ -545,24 +591,18 @@ impl KrisixSnapshot<'static> {
 pub struct PreparedRestore<'a, 'snap> {
     pub(crate) slot: &'a KrisixSnapshot<'snap>,
     pub(crate) instance_id: u64,
-    pub(crate) logical_config_hash: [u8; 32],
-    pub(crate) capture_gen: u64,
-    pub(crate) brain_hash: [u8; 32],
-    pub(crate) min_next_tick: Tick,
-    pub(crate) agent_count: usize,
-    pub(crate) lease_count: usize,
-    pub(crate) canonical_digest: [u8; 32],
+    pub(crate) mutation_epoch: u64,
 }
 
 impl PreparedRestore<'_, '_> {
     /// Target minimum next tick validated by this restore token.
     pub const fn min_next_tick(&self) -> Tick {
-        self.min_next_tick
+        self.slot.min_next_tick
     }
 
     /// Canonical digest recorded inside the validated snapshot.
-    pub const fn canonical_digest(&self) -> [u8; 32] {
-        self.canonical_digest
+    pub const fn canonical_digest(&self) -> Option<[u8; 32]> {
+        self.slot.canonical_digest
     }
 }
 
