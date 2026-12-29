@@ -579,7 +579,7 @@ fn planner_set_rejects_noncanonical_order_and_invalidates_every_slot() {
         assert!(htn_planner_set_len(&snaps).is_err());
         assert!(encode_htn_planner_set(&snaps, &mut bad).is_err());
         // Build otherwise intact entries with a matching digest for the invalid order.
-        let mut h = CanonicalHasher::new(b"krisix.htn.planner_set.v2");
+        let mut h = CanonicalHasher::new(b"krisix.htn.planner_set.v1");
         h.update(&3u64.to_le_bytes());
         for (entry, snap) in bad[36..].chunks_exact_mut(stride).zip(snaps) {
             entry[..4].copy_from_slice(&((stride - 4) as u32).to_le_bytes());

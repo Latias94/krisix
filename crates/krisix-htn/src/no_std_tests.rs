@@ -83,24 +83,21 @@ macro_rules! stack_htn_snap {
     };
 }
 
-#[test]
-fn pure_no_std_htn_planner_and_planner_set_roundtrip() {
-    let _guard = DeterministicFpGuard::enter();
-
-    let facts = [FactDef {
+fn monitored_domain() -> CompiledDomain<'static> {
+    const FACTS: [FactDef; 1] = [FactDef {
         kind: FactKind::Integer,
         default: FactValue::Integer(0),
     }];
-    let conditions = [FactCondition::IntGte {
+    const CONDITIONS: [FactCondition; 1] = [FactCondition::IntGte {
         key: FactKey(0),
         min: 0,
     }];
-    let effects = [FactEffect {
+    const EFFECTS: [FactEffect; 1] = [FactEffect {
         key: FactKey(0),
         op: FactEffectOp::AddInt(1),
         effect_type: EffectType::PlanAndExecute,
     }];
-    let methods = [MethodDef {
+    const METHODS: [MethodDef; 1] = [MethodDef {
         method_index: 0,
         precond_start: 0,
         precond_len: 1,
@@ -109,8 +106,7 @@ fn pure_no_std_htn_planner_and_planner_set_roundtrip() {
         subtask_start: 0,
         subtask_len: 1,
     }];
-    let subtasks = [TaskId(1)];
-    let tasks = [
+    const TASKS: [TaskDef; 2] = [
         TaskDef::Compound {
             method_start: 0,
             method_len: 1,
@@ -127,15 +123,67 @@ fn pure_no_std_htn_planner_and_planner_set_roundtrip() {
             effect_len: 1,
         },
     ];
-    let domain = CompiledDomain::bind(DomainSpec {
-        facts: &facts,
-        tasks: &tasks,
-        methods: &methods,
-        subtasks: &subtasks,
-        conditions: &conditions,
-        effects: &effects,
+    CompiledDomain::bind(DomainSpec {
+        facts: &FACTS,
+        tasks: &TASKS,
+        methods: &METHODS,
+        subtasks: &[TaskId(1)],
+        conditions: &CONDITIONS,
+        effects: &EFFECTS,
     })
-    .unwrap();
+    .unwrap()
+}
+
+#[test]
+fn borrowed_storage_clears_only_the_required_monitor_slots() {
+    let domain = monitored_domain();
+    let req = PlannerRequirements::compute(&domain, LIMITS).unwrap();
+    for snapshot in [false, true] {
+        let mut dirty = [[42; 11]; 3];
+        let [working, staged, active] = &mut dirty;
+        stack_buffers!(buffers);
+        let buffers = PlannerBuffers {
+            working_monitors: working,
+            staged_monitors: staged,
+            active_monitors: active,
+            ..buffers
+        };
+        if snapshot {
+            HtnSnapshot::from_buffers(&domain, LIMITS, buffers).unwrap();
+        } else {
+            HtnPlanner::from_buffers(&domain, LIMITS, AgentId(1), buffers).unwrap();
+        }
+        for slots in dirty {
+            let (used, spare) = slots.split_at(req.monitor_slots);
+            assert!(used.iter().all(|&m| m == crate::planner::NO_MONITOR));
+            assert_eq!(spare, &[42]);
+        }
+    }
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn owned_snapshot_outlives_borrowed_planner_buffers() {
+    let domain = monitored_domain();
+    let slot = {
+        stack_planner!(planner, &domain, AgentId(1));
+        planner
+            .begin_plan(TaskId(0), Tick(0), TickDelta(8), ReplanMode::Replace)
+            .unwrap();
+        assert_eq!(planner.step_plan(Tick(0), 8).0, PlanOutcome::Ready);
+        let mut slot = planner.alloc_snapshot();
+        planner.capture(&mut slot).unwrap();
+        slot
+    };
+    stack_planner!(restored, &domain, AgentId(1));
+    restored.restore(&slot).unwrap();
+    assert_eq!(Some(restored.canonical_digest()), slot.canonical_digest());
+}
+
+#[test]
+fn pure_no_std_htn_planner_and_planner_set_roundtrip() {
+    let _guard = DeterministicFpGuard::enter();
+    let domain = monitored_domain();
 
     let req = PlannerRequirements::compute(&domain, LIMITS).unwrap();
     assert_eq!(req.monitor_slots, 10);

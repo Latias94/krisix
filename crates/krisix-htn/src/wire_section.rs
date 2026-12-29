@@ -1,5 +1,5 @@
-//! Frozen v2 wire section codecs for HTN domains (`KRISIXBN v2`) and planner checkpoints
-//! including multi-agent sets (`KRISIXCP v2` and `KRISIXDL v2`, ADR-0007 and ADR-0008).
+//! Frozen v1 wire section codecs for HTN domains (`KRISIXBN v1`) and planner checkpoints
+//! including multi-agent sets (`KRISIXCP v1` and `KRISIXDL v1`, ADR-0007 and ADR-0008).
 //!
 //! All encoding and checkpoint decoding paths are `#![no_std]` and zero-allocation.
 
@@ -32,7 +32,7 @@ use crate::{
 };
 
 /// Frozen HTN wire schema version for `HTN_DOMAIN`, `HTN_PLANNER` and `HTN_PLANNER_SET`.
-pub const HTN_SCHEMA_VERSION: u16 = 2;
+pub const HTN_SCHEMA_VERSION: u16 = 1;
 
 fn write_fact_value(w: &mut WireWriter<'_>, v: FactValue) -> Result<(), WireError> {
     match v {
@@ -155,7 +155,7 @@ fn read_stack_task(r: &mut WireReader<'_>) -> Result<StackTask, HtnError> {
 }
 
 // =========================================================================
-// KRISIXBN v2 — CompiledDomain payload codec
+// KRISIXBN v1 — CompiledDomain payload codec
 // =========================================================================
 
 fn write_domain(domain: &CompiledDomain<'_>, w: &mut WireWriter<'_>) -> Result<(), HtnError> {
@@ -504,7 +504,7 @@ pub fn decode_domain_payload_owned(payload: &[u8]) -> Result<CompiledDomain<'sta
 }
 
 // =========================================================================
-// KRISIXCP v2 — HtnPlanner portable checkpoint codec (via HtnSnapshot, zero-alloc!)
+// KRISIXCP v1 — HtnPlanner portable checkpoint codec (via HtnSnapshot, zero-alloc!)
 // =========================================================================
 
 fn write_monitors(
@@ -1069,7 +1069,7 @@ fn planner_set_count(count: usize) -> Result<u16, HtnError> {
 }
 
 fn planner_set_hasher(count: usize) -> CanonicalHasher {
-    let mut h = CanonicalHasher::new(b"krisix.htn.planner_set.v2");
+    let mut h = CanonicalHasher::new(b"krisix.htn.planner_set.v1");
     h.update(&(count as u64).to_le_bytes());
     h
 }
@@ -1160,7 +1160,7 @@ pub struct HtnPlannerSetEntry<'a> {
     pub agent: AgentId,
     /// Domain hash bound to this planner record.
     pub domain_hash: [u8; 32],
-    /// Complete `HTN_PLANNER` v2 payload slice for [decode_htn_checkpoint_into].
+    /// Complete `HTN_PLANNER` v1 payload slice for [decode_htn_checkpoint_into].
     pub payload: &'a [u8],
 }
 
@@ -1178,7 +1178,7 @@ fn read_entry<'a>(r: &mut WireReader<'a>) -> Result<(HtnPlannerSetEntry<'a>, [u8
     ))
 }
 
-/// Validated zero-allocation view over an `HTN_PLANNER_SET` v2 payload.
+/// Validated zero-allocation view over an `HTN_PLANNER_SET` v1 payload.
 #[derive(Debug, Clone, Copy)]
 pub struct HtnPlannerSetView<'a> {
     entries: &'a [u8],

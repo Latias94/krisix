@@ -1,6 +1,6 @@
 [package]
 name = "krisix-htn"
-description = "Bounded #![no_std] deterministic total-order HTN planner for Krisix"
+description = "Bounded, deterministic no_std total-order HTN planner for Krisix with Wire v1 support"
 readme = "README.md"
 documentation = "https://docs.rs/krisix-htn"
 keywords = ["game-ai", "htn", "planning", "deterministic", "no-std"]

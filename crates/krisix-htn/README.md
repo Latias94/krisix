@@ -100,7 +100,9 @@ Use `ReplanMode::Replace` to switch roots. With an incumbent, `StrictlyBetter` r
 
 ### Prepare both runtimes before publishing
 
-Retain the exact `PlanStep` submitted to Core for a new execution. Pass `None` to check an existing execution or an idle planner. Only a matching accepted action and target can start the step. Completion applies committed effects. Failure, invalidation and preemption cancel the execution.
+Retain the exact `PlanStep` submitted to Core for a new execution. Its task, action and target must match the planner's current step. Only a matching accepted action and target can start the step. Completion applies committed effects. Failure, invalidation and preemption cancel the execution.
+
+Pass `None` to check an existing execution or an idle planner. An execution with no prepared exit must still be live in Core. An idle planner requires a valid `PreparedCommit` even when its agent has no verdict.
 
 ```rust
 use krisix::prelude::{Kernel, PreparedCommit, Tick};
@@ -126,17 +128,17 @@ Publish only after all participants prepare successfully. `PreparedHtnCommit::wi
 
 Set `MethodDef::exec_cond_start` and `exec_cond_len` to the condition range that all descendant steps must maintain, including steps after a pause. Use zero for both fields to disable monitoring. For caller-owned storage, supply `working_monitors`, `staged_monitors` and `active_monitors` in every `PlannerBuffers`. Each requires `PlannerRequirements::monitor_slots` entries of type `u32`. The count is zero without monitors and `(max_plan_steps + 1) * max_depth` otherwise.
 
-### Diagnostics and Wire v2
+### Diagnostics and Wire v1
 
 `step_plan_traced` sends events to a host-owned `HtnTraceSink`. Use a fixed-capacity sink to keep the hot path allocation-free. Method IDs index the domain table. Failed condition indices are relative to the method's preconditions. The reported value is the left operand. `step_plan` uses `NoopHtnTrace`. Tracing leaves canonical digests and wire bytes unchanged.
 
-Use section schema version 2 for `HTN_DOMAIN`, `HTN_PLANNER` and `HTN_PLANNER_SET`. Regenerate v1 payloads from their source data. Checkpoints retain inherited monitors, dirty state, in-flight identity and sliced search progress. Sort set entries by ascending `AgentId`. A snapshot's `canonical_digest()` returns `None` before capture, after failed decoding or after `mark_recycled()`.
+Use section schema version 1 for `HTN_DOMAIN`, `HTN_PLANNER` and `HTN_PLANNER_SET`. Checkpoints retain inherited monitors, dirty state, in-flight identity and sliced search progress. Sort set entries by ascending `AgentId`. A snapshot's `canonical_digest()` returns `None` before capture, after failed decoding or after `mark_recycled()`.
 
 ## Cargo Features
 
 | Feature | Default | Effect |
 | --- | --- | --- |
-| `alloc` | off | Enables `new_owned` / `new_shared` constructors, owned snapshots, and owned Wire v2 decode helpers. |
+| `alloc` | off | Enables `new_owned` / `new_shared` constructors, `alloc_snapshot()` for both owned and borrowed planners, and owned Wire v1 decode helpers. |
 | `std` | off | Implies `alloc` and forwards `verim/std` (runtime remains `#![no_std]`). |
 
 ## License

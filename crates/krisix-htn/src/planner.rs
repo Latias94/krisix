@@ -69,7 +69,7 @@ pub struct UndoEntry {
     pub prev: FactValue,
 }
 
-// Stable tags in the active-search portion of HTN_PLANNER v2.
+// Stable tags in the active-search portion of HTN_PLANNER v1.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub(crate) enum SearchPhase {
@@ -113,7 +113,8 @@ pub enum StepCommitOutcome {
 }
 
 /// Resolve the current HTN proposal or in-flight execution against Core's prepared transaction.
-/// Pass the exact step submitted this tick, or None to inspect an existing execution.
+/// Pass the exact current step submitted this tick, or `None` to inspect an existing execution
+/// or validate the prepared transaction for an idle planner.
 pub fn resolve_step_commit_outcome(
     kernel: &Kernel<'_, '_>,
     prepared: &PreparedCommit,
@@ -121,7 +122,7 @@ pub fn resolve_step_commit_outcome(
     proposed_step: Option<PlanStep>,
 ) -> Result<StepCommitOutcome, HtnError> {
     if let Some(step) = proposed_step {
-        if planner.is_active_step_in_flight() {
+        if planner.current_step() != Some(step) || planner.is_active_step_in_flight() {
             return Err(HtnError::InvalidSettlement);
         }
         let action = kernel
@@ -140,6 +141,8 @@ pub fn resolve_step_commit_outcome(
         return Ok(StepCommitOutcome::Rejected);
     }
     let Some(key) = planner.active_step_key() else {
+        // Validate the token without requiring this agent to have a verdict.
+        let _ = kernel.prepared_verdicts(prepared)?;
         return Ok(StepCommitOutcome::None);
     };
     Ok(match kernel.prepared_exit(prepared, key)? {
@@ -147,7 +150,12 @@ pub fn resolve_step_commit_outcome(
         Some(ExitReason::Failure | ExitReason::Invalidated | ExitReason::Preempted) => {
             StepCommitOutcome::Cancelled(key)
         }
-        None => StepCommitOutcome::None,
+        None => {
+            kernel
+                .validate_feedback(key)
+                .map_err(|_| HtnError::InvalidSettlement)?;
+            StepCommitOutcome::None
+        }
     })
 }
 
@@ -303,7 +311,7 @@ pub(crate) fn planner_hasher(
     agent: AgentId,
     limits: PlannerLimits,
 ) -> CanonicalHasher {
-    let mut h = CanonicalHasher::new(b"htn.planner.v2");
+    let mut h = CanonicalHasher::new(b"htn.planner.v1");
     h.update(domain_hash);
     h.update(&agent.0.to_le_bytes());
     h.update(&limits.max_depth.to_le_bytes());
@@ -351,6 +359,12 @@ impl<'s> MonitorPaths<'s> {
     fn new(slots: MutBuf<'s, u32>, req: PlannerRequirements) -> Self {
         let width = slots.len() / (req.plan_steps + 1);
         Self { slots, width }
+    }
+
+    fn from_slice(slots: &'s mut [u32], req: PlannerRequirements) -> Self {
+        let slots = &mut slots[..req.monitor_slots];
+        slots.fill(NO_MONITOR);
+        Self::new(MutBuf::borrowed(slots), req)
     }
 
     fn row(&self, i: usize) -> &[u32] {
@@ -579,7 +593,7 @@ pub struct HtnSnapshot<'s> {
 
 impl<'s> HtnSnapshot<'s> {
     pub(crate) fn validate_digest(&self) -> Result<(), HtnError> {
-        // Recompute exact streaming `htn.planner.v2` canonical BLAKE3 digest with zero allocation!
+        // Recompute exact streaming `htn.planner.v1` canonical BLAKE3 digest with zero allocation!
         let mut h = planner_hasher(&self.domain_hash, self.agent, self.limits);
 
         for &v in &self.committed_facts[..] {
@@ -984,23 +998,14 @@ impl<'s> HtnSnapshot<'s> {
             frame_task_pool: MutBuf::borrowed(fp),
             task_stack: MutBuf::borrowed(ts),
             working_plan: MutBuf::borrowed(wp),
-            working_monitors: MonitorPaths::new(
-                MutBuf::borrowed(&mut buffers.working_monitors[..req.monitor_slots]),
-                req,
-            ),
+            working_monitors: MonitorPaths::from_slice(buffers.working_monitors, req),
             working_mtr: MutBuf::borrowed(wm),
             staged_plan: MutBuf::borrowed(sp),
-            staged_monitors: MonitorPaths::new(
-                MutBuf::borrowed(&mut buffers.staged_monitors[..req.monitor_slots]),
-                req,
-            ),
+            staged_monitors: MonitorPaths::from_slice(buffers.staged_monitors, req),
             staged_mtr: MutBuf::borrowed(sm),
             staged_pause_tail: MutBuf::borrowed(spt),
             active_plan: MutBuf::borrowed(ap),
-            active_monitors: MonitorPaths::new(
-                MutBuf::borrowed(&mut buffers.active_monitors[..req.monitor_slots]),
-                req,
-            ),
+            active_monitors: MonitorPaths::from_slice(buffers.active_monitors, req),
             active_mtr: MutBuf::borrowed(am),
             active_pause_tail: MutBuf::borrowed(apt),
         })
@@ -1352,11 +1357,6 @@ impl<'d> HtnPlanner<'d, 'static> {
             active_pause_tail: MutBuf::owned_filled(req.task_stack, StackTask::default()),
         })
     }
-
-    /// Allocate a matching reusable [HtnSnapshot].
-    pub fn alloc_snapshot(&self) -> HtnSnapshot<'static> {
-        HtnSnapshot::with_requirements(&self.domain, self.limits, self.req)
-    }
 }
 
 #[cfg(feature = "alloc")]
@@ -1380,6 +1380,12 @@ impl HtnPlanner<'static, 'static> {
 }
 
 impl<'d, 's> HtnPlanner<'d, 's> {
+    #[cfg(feature = "alloc")]
+    /// Allocate a matching reusable [HtnSnapshot].
+    pub fn alloc_snapshot(&self) -> HtnSnapshot<'static> {
+        HtnSnapshot::with_requirements(&self.domain, self.limits, self.req)
+    }
+
     /// Construct a pure `#![no_std]` zero-`alloc` [`HtnPlanner`] from caller-owned slices.
     ///
     /// # Errors
@@ -1489,23 +1495,14 @@ impl<'d, 's> HtnPlanner<'d, 's> {
             frame_task_pool: MutBuf::borrowed(fp),
             task_stack: MutBuf::borrowed(ts),
             working_plan: MutBuf::borrowed(wp),
-            working_monitors: MonitorPaths::new(
-                MutBuf::borrowed(&mut buffers.working_monitors[..req.monitor_slots]),
-                req,
-            ),
+            working_monitors: MonitorPaths::from_slice(buffers.working_monitors, req),
             working_mtr: MutBuf::borrowed(wm),
             staged_plan: MutBuf::borrowed(sp),
-            staged_monitors: MonitorPaths::new(
-                MutBuf::borrowed(&mut buffers.staged_monitors[..req.monitor_slots]),
-                req,
-            ),
+            staged_monitors: MonitorPaths::from_slice(buffers.staged_monitors, req),
             staged_mtr: MutBuf::borrowed(sm),
             staged_pause_tail: MutBuf::borrowed(spt),
             active_plan: MutBuf::borrowed(ap),
-            active_monitors: MonitorPaths::new(
-                MutBuf::borrowed(&mut buffers.active_monitors[..req.monitor_slots]),
-                req,
-            ),
+            active_monitors: MonitorPaths::from_slice(buffers.active_monitors, req),
             active_mtr: MutBuf::borrowed(am),
             active_pause_tail: MutBuf::borrowed(apt),
         })
@@ -3010,6 +3007,8 @@ impl<'d, 's> HtnPlanner<'d, 's> {
         let base = fi * self.req.task_stack;
         self.task_stack[..tail_len].copy_from_slice(&self.frame_task_pool[base..base + tail_len]);
         self.task_stack_len = tail_len;
+        // A later sibling may have overwritten an ancestor at the same depth.
+        self.rebuild_monitor_path();
         self.search_phase = SearchPhase::TryMethod;
     }
 

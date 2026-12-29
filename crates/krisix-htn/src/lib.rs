@@ -17,7 +17,7 @@
 //!   Only completion or cancellation with that same key can settle the in-flight step.
 //! - **Rejection isolation**: When Core rejects a proposed step (`StepCommitOutcome::Rejected`),
 //!   the active cursor does not advance and `PlanAndExecute` effects are never applied.
-//! - **Wire v2**: [`wire_section`] supports `HTN_DOMAIN`, `HTN_PLANNER`, and `HTN_PLANNER_SET`,
+//! - **Wire v1**: [`wire_section`] supports `HTN_DOMAIN`, `HTN_PLANNER`, and `HTN_PLANNER_SET`,
 //!   with zero-alloc `#![no_std]` codecs and `alloc` `encode_*_owned` / `decode_*_owned` helpers.
 //!
 //! # Feature Flags

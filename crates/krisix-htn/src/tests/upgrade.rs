@@ -2,42 +2,42 @@ use super::*;
 use alloc::vec::Vec;
 use krisix::prelude::*;
 
-#[test]
-fn handshake_matches_the_pair_and_tracks_the_exact_execution() {
-    use core::error::Error;
+struct World;
+impl WorldView for World {
+    fn read_input(
+        &self,
+        _: AgentId,
+        _: TargetKey,
+        _: InputKey,
+    ) -> Result<NormalizedScore, KrisixError> {
+        Ok(NormalizedScore::ONE)
+    }
+}
+
+fn settlement_brain() -> CompiledBrain<'static> {
     use krisix::brain::{BrainSpec, ScopeDef};
-    let _guard = DeterministicFpGuard::enter();
-    struct World;
-    impl WorldView for World {
-        fn read_input(
-            &self,
-            _: AgentId,
-            _: TargetKey,
-            _: InputKey,
-        ) -> Result<NormalizedScore, KrisixError> {
-            Ok(NormalizedScore::ONE)
+    const fn action(id: u16, priority: u16) -> ActionDef {
+        ActionDef {
+            id: ActionId(id),
+            channel: ChannelId(0),
+            priority,
+            resources: ResourceMask::NONE,
+            targeted: false,
+            aggregation: Aggregation::Product,
+            weight: UtilityValue::ONE,
+            hysteresis_multiplier: UtilityValue::ONE,
+            hysteresis_additive: UtilityValue::ZERO,
+            considerations: IndexRange::new(0, 0),
+            min_commit_ticks: TickDelta(0),
+            cooldown_ticks: TickDelta(0),
+            max_duration_ticks: None,
+            quota_pool: None,
+            quota_lease_ticks: TickDelta(0),
+            delivery: ActionDeliveryPolicy::Continuous,
         }
     }
-    let action = |id, priority| ActionDef {
-        id: ActionId(id),
-        channel: ChannelId(0),
-        priority,
-        resources: ResourceMask::NONE,
-        targeted: false,
-        aggregation: Aggregation::Product,
-        weight: UtilityValue::ONE,
-        hysteresis_multiplier: UtilityValue::ONE,
-        hysteresis_additive: UtilityValue::ZERO,
-        considerations: IndexRange::new(0, 0),
-        min_commit_ticks: TickDelta(0),
-        cooldown_ticks: TickDelta(0),
-        max_duration_ticks: None,
-        quota_pool: None,
-        quota_lease_ticks: TickDelta(0),
-        delivery: ActionDeliveryPolicy::Continuous,
-    };
-    let actions = [action(0, 1), action(1, 2)];
-    let scopes = [ScopeDef {
+    const ACTIONS: [ActionDef; 2] = [action(0, 1), action(1, 2)];
+    const SCOPES: [ScopeDef; 1] = [ScopeDef {
         id: ScopeId(0),
         parent: None,
         depth: 0,
@@ -46,13 +46,13 @@ fn handshake_matches_the_pair_and_tracks_the_exact_execution() {
         unhandled_completion: UnhandledCompletionPolicy::Stay,
         failure_target: None,
     }];
-    let brain = CompiledBrain::bind(BrainSpec {
+    CompiledBrain::bind(BrainSpec {
         num_channels: 1,
         root_scope: ScopeId(0),
         default_cadence_period: 1,
-        scopes: &scopes,
+        scopes: &SCOPES,
         scope_actions: &[ActionId(0), ActionId(1)],
-        actions: &actions,
+        actions: &ACTIONS,
         considerations: &[],
         lut_table: &[],
         transitions: &[],
@@ -61,16 +61,89 @@ fn handshake_matches_the_pair_and_tracks_the_exact_execution() {
         persistent_slots: &[],
         quota_pools: &[],
     })
+    .unwrap()
+}
+
+#[test]
+fn idle_settlement_validates_the_token_without_requiring_a_live_agent() {
+    let _guard = DeterministicFpGuard::enter();
+    let brain = settlement_brain();
+    let d = domain(&[TaskId(1)]);
+    let p = HtnPlanner::new_owned(&d, LIMITS, KEY.agent).unwrap();
+    let mut k = Kernel::new_owned(&brain, KernelConfig::for_brain(&brain, 1, 1)).unwrap();
+    let plan = k.plan_tick(&World, Tick(0), 0, false).unwrap();
+    let stale = k.prepare_commit(&plan, &[]).unwrap();
+    let valid = k.prepare_commit(&plan, &[]).unwrap();
+    assert_eq!(
+        p.resolve_step_commit_outcome(&k, &valid, None),
+        Ok(StepCommitOutcome::None)
+    );
+    assert_eq!(
+        p.resolve_step_commit_outcome(&k, &stale, None),
+        Err(HtnError::Core(KrisixError::InvalidInput))
+    );
+    let foreign = Kernel::new_owned(&brain, KernelConfig::for_brain(&brain, 1, 1)).unwrap();
+    assert_eq!(
+        p.resolve_step_commit_outcome(&foreign, &valid, None),
+        Err(HtnError::Core(KrisixError::InvalidInput))
+    );
+}
+
+#[test]
+fn despawned_execution_cannot_continue_without_a_prepared_exit() {
+    let _guard = DeterministicFpGuard::enter();
+    let brain = settlement_brain();
+    let d = domain(&[TaskId(1)]);
+    let mut p = published(&d);
+    let mut k = Kernel::new_owned(&brain, KernelConfig::for_brain(&brain, 1, 1)).unwrap();
+    k.spawn_agent(p.agent(), PhaseSlot(0)).unwrap();
+    let mut batch = k.alloc_batch_output(false);
+    k.tick_all(
+        &World,
+        Tick(0),
+        1,
+        SimdMode::Auto,
+        ScoringMode::Pruned,
+        &mut batch,
+        &mut NoopTrace,
+        None,
+    )
     .unwrap();
-    let d = CompiledDomain::bind_owned(DomainSpec {
-        facts: FACTS,
-        tasks: &[primitive(0, 0, 0, 0)],
-        methods: &[],
-        subtasks: &[],
-        conditions: &[],
-        effects: &[],
-    })
-    .unwrap();
+    let exec = k.active_execution(p.agent(), ChannelId(0)).unwrap();
+    assert_eq!(exec.action, p.current_step().unwrap().action);
+    let key = exec.feedback_key(p.agent(), ChannelId(0));
+    p.commit(Tick(2), AcceptedInFlight(key)).unwrap();
+    k.despawn_agent(p.agent()).unwrap();
+    let plan = k.plan_tick(&World, Tick(1), 0, false).unwrap();
+    let prepared = k.prepare_commit(&plan, &[]).unwrap();
+    assert_eq!(k.prepared_exit(&prepared, key), Ok(None));
+    assert_eq!(
+        p.resolve_step_commit_outcome(&k, &prepared, None),
+        Err(HtnError::InvalidSettlement)
+    );
+}
+
+#[test]
+fn handshake_matches_the_pair_and_tracks_the_exact_execution() {
+    use core::error::Error;
+    let _guard = DeterministicFpGuard::enter();
+    let brain = settlement_brain();
+    let single_step = |id, target| {
+        let mut task = primitive(id, 0, 0, 0);
+        if let TaskDef::Primitive { default_target, .. } = &mut task {
+            *default_target = target;
+        }
+        CompiledDomain::bind_owned(DomainSpec {
+            facts: FACTS,
+            tasks: &[task],
+            methods: &[],
+            subtasks: &[],
+            conditions: &[],
+            effects: &[],
+        })
+        .unwrap()
+    };
+    let d = single_step(0, TargetKey::None);
     let mut p = published(&d);
     let mut k = Kernel::new_owned(&brain, KernelConfig::for_brain(&brain, 1, 1)).unwrap();
     k.spawn_agent(p.agent(), PhaseSlot(0)).unwrap();
@@ -87,7 +160,7 @@ fn handshake_matches_the_pair_and_tracks_the_exact_execution() {
     .unwrap();
     let proposed = p.current_step().unwrap();
     let proposal = p
-        .propose_current_step(&actions[0], UtilityValue::ONE, false)
+        .propose_current_step(&brain.actions()[0], UtilityValue::ONE, false)
         .unwrap()
         .unwrap();
     k.push_external_proposal(proposal).unwrap();
@@ -98,32 +171,28 @@ fn handshake_matches_the_pair_and_tracks_the_exact_execution() {
         p.resolve_step_commit_outcome(&k, &prep, None),
         Ok(StepCommitOutcome::None)
     );
-    for wrong in [
-        PlanStep {
-            target: TargetKey::Entity(1),
-            ..proposed
-        },
-        PlanStep {
-            action: ActionId(1),
-            ..proposed
-        },
-    ] {
-        assert_eq!(
-            p.resolve_step_commit_outcome(&k, &prep, Some(wrong)),
-            Ok(Rejected)
-        );
-    }
+    let wrong_task = PlanStep {
+        task: TaskId(1),
+        ..proposed
+    };
     assert_eq!(
-        p.resolve_step_commit_outcome(
-            &k,
-            &prep,
-            Some(PlanStep {
-                action: ActionId(99),
-                ..proposed
-            })
-        ),
-        Err(HtnError::InvalidDomain)
+        p.resolve_step_commit_outcome(&k, &prep, Some(wrong_task)),
+        Err(HtnError::InvalidSettlement)
     );
+    for (id, target, expected) in [
+        (0, TargetKey::Entity(1), Ok(Rejected)),
+        (1, TargetKey::None, Ok(Rejected)),
+        (99, TargetKey::None, Err(HtnError::InvalidDomain)),
+    ] {
+        let other_domain = single_step(id, target);
+        let other = published(&other_domain);
+        let step = other.current_step();
+        assert_eq!(
+            p.resolve_step_commit_outcome(&k, &prep, step),
+            Err(HtnError::InvalidSettlement)
+        );
+        assert_eq!(other.resolve_step_commit_outcome(&k, &prep, step), expected);
+    }
     let result = resolve_step_commit_outcome(&k, &prep, &p, Some(proposed)).unwrap();
     let AcceptedInFlight(key) = result else {
         panic!("expected accepted step")
@@ -264,7 +333,7 @@ fn comparison_matrix_and_effect_bind_errors() {
     use FactCompareOp::*;
     use FactValue::*;
     let _guard = DeterministicFpGuard::enter();
-    assert_eq!(HTN_SCHEMA_VERSION, 2);
+    assert_eq!(HTN_SCHEMA_VERSION, 1);
     let values = [
         (Bool(false), Bool(true)),
         (Integer(-9), Integer(5)),
@@ -845,6 +914,121 @@ fn trace_distinguishes_storage_depth_and_mtr_pruning() {
             method: 0
         }
     );
+}
+
+#[test]
+fn retrying_a_descendant_after_a_sibling_failure_restores_ancestor_monitors() {
+    use crate::planner::{NO_MONITOR, SearchPhase};
+    use FactValue::Bool;
+
+    let [a, b, x, p0, p1, q, pause] = [1, 2, 3, 4, 5, 6, 7].map(TaskId);
+    let (enabled, ready) = (FactKey(0), FactKey(1));
+    let compound = |method_start, method_len| TaskDef::Compound {
+        method_start,
+        method_len,
+    };
+    // B overwrites A's depth before Q fails. On resume, A is inherited from
+    // the pause continuation and has no frame in the new search.
+    for paused in [false, true] {
+        let d = roundtrip_domain(DomainSpec {
+            facts: &[fact(Bool(true)), fact(Bool(false))],
+            tasks: &[
+                compound(0, 1), // Root -> A, B
+                compound(1, 1), // A -> [PausePlan,] X
+                compound(2, 1), // B -> Q
+                compound(3, 2), // X -> P0 or P1
+                primitive(p0.0, 0, 0, 0),
+                primitive(p1.0, 0, 0, 1),
+                primitive(q.0, 1, 0, 0),
+                TaskDef::PausePlan,
+            ],
+            methods: &[
+                method(2),
+                MethodDef {
+                    exec_cond_start: 1,
+                    exec_cond_len: 1,
+                    subtask_start: if paused { 2 } else { 3 },
+                    ..method(if paused { 2 } else { 1 })
+                },
+                MethodDef {
+                    subtask_start: 4,
+                    ..method(1)
+                },
+                MethodDef {
+                    subtask_start: 5,
+                    ..method(1)
+                },
+                MethodDef {
+                    method_index: 1,
+                    subtask_start: 6,
+                    ..method(1)
+                },
+            ],
+            subtasks: &[a, b, pause, x, q, p0, p1],
+            conditions: &[
+                FactCondition::Eq {
+                    key: ready,
+                    value: Bool(true),
+                },
+                FactCondition::Eq {
+                    key: enabled,
+                    value: Bool(true),
+                },
+            ],
+            effects: &[effect(ready.0, FactEffectOp::Set(Bool(true)))],
+        });
+        let limits = PlannerLimits {
+            max_facts: 2,
+            ..LIMITS
+        };
+        let run = |budget, restore| {
+            let mut p = search(&d, limits);
+            let mut slot = p.alloc_snapshot();
+            let tick = if paused {
+                while p.step_plan(Tick(0), budget).0 == PlanOutcome::BudgetExhausted {}
+                assert_eq!(p.last_outcome(), Some(PlanOutcome::Pending));
+                p.commit(Tick(1), StepCommitOutcome::None).unwrap();
+                p.begin_resume_pause(Tick(2), TickDelta(10)).unwrap();
+                Tick(2)
+            } else {
+                Tick(0)
+            };
+            let mut restored = false;
+            while p.step_plan(tick, budget).0 == PlanOutcome::BudgetExhausted {
+                if restore && !restored {
+                    p.capture(&mut slot).unwrap();
+                    if slot.search_phase == SearchPhase::TryMethod {
+                        let frame = slot.frames[slot.frame_len - 1];
+                        assert_eq!((frame.compound_task, frame.next_method_offset), (x, 1));
+                        p = HtnPlanner::new_owned(&d, limits, KEY.agent).unwrap();
+                        p.restore(&slot).unwrap();
+                        restored = true;
+                    }
+                }
+            }
+            assert_eq!(restored, restore);
+            assert_eq!(p.last_outcome(), Some(PlanOutcome::Ready));
+            p.commit(Tick(tick.0 + 1), StepCommitOutcome::None).unwrap();
+            assert!(p.active_plan().iter().map(|s| s.task).eq([p1, q]));
+            p.capture(&mut slot).unwrap();
+            assert_eq!(slot.active_monitors.path(0), &[NO_MONITOR, 1]);
+            assert!(slot.active_monitors.path(1).is_empty());
+            let result = (
+                p.canonical_digest(),
+                encode_htn_checkpoint_owned(&slot).unwrap(),
+            );
+            assert!(p.executing_conditions_hold());
+            p.set_fact(enabled, Bool(false)).unwrap();
+            assert!(!p.is_step_valid(0));
+            assert!(p.is_step_valid(1));
+            p.commit(Tick(tick.0 + 2), StepCommitOutcome::None).unwrap();
+            assert_eq!(p.last_outcome(), Some(PlanOutcome::Invalidated));
+            result
+        };
+        let full = run(u32::MAX, false);
+        assert_eq!(run(1, false), full);
+        assert_eq!(run(1, true), full);
+    }
 }
 
 #[test]

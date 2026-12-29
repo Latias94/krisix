@@ -619,7 +619,7 @@ pub(crate) fn hash_fact_value(v: FactValue, h: &mut CanonicalHasher) {
 }
 
 fn compute_domain_hash(spec: &DomainSpec<'_>) -> [u8; 32] {
-    let mut h = CanonicalHasher::new(b"htn.domain.v2");
+    let mut h = CanonicalHasher::new(b"htn.domain.v1");
     h.update(&(spec.facts.len() as u64).to_le_bytes());
     for f in spec.facts {
         h.update(&[f.kind as u8]);
