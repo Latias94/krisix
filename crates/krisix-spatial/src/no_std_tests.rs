@@ -40,6 +40,7 @@ fn pure_no_std_grid_graph_eqs_and_grid_delta_roundtrip() {
         update_policy: UpdatePolicy::EveryTick,
         diffusion: 0.5,
         decay: 0.05,
+        layer_params: [None; 16],
         layout_skew: FieldLayoutSkew(0),
         max_portals: 2,
         tile_pool_pages: 10,
@@ -136,26 +137,37 @@ fn pure_no_std_grid_graph_eqs_and_grid_delta_roundtrip() {
     publish_grid_delta_restore(&mut grid, p_delta);
     assert_eq!(grid.canonical_digest(), target_grid_digest);
     assert_eq!(grid.retained_snapshot_pages(), 1);
-    grid.recycle(&mut g_base);
+    grid.recycle(&mut g_base).unwrap();
     assert_eq!(g_base.canonical_digest(), None);
     assert_eq!(grid.free_pages(), initial_free);
     assert_eq!(grid.retained_snapshot_pages(), 0);
     grid.capture_with_digest(&mut g_base).unwrap();
     grid.set_cell(0, c0, UtilityValue::ONE).unwrap();
     assert_eq!(grid.free_pages(), initial_free - 1);
-    grid.try_recycle(&mut g_base).unwrap();
+    grid.recycle(&mut g_base).unwrap();
     assert_eq!(g_base.canonical_digest(), None);
     assert!(!g_base.is_valid());
-    grid.try_recycle(&mut g_base).unwrap();
+    grid.recycle(&mut g_base).unwrap();
     assert_eq!(grid.free_pages(), initial_free);
     assert_eq!(grid.retained_snapshot_pages(), 0);
 
+    grid.set_cells_batch(0, &[(c0, 5.0)]).unwrap();
+    let region = crate::grid::GridRegion::Disk {
+        center: c0,
+        radius: 1,
+    };
+    assert_eq!(
+        grid.arg_max_in_region(region, true, |c| grid.sample(0, c).map(|s| s.value.get()))
+            .unwrap(),
+        Some((c0, 5.0))
+    );
     // 2. TacticalGraphField on stack slices + wire checkpoint roundtrip.
     let grcfg = GraphConfig {
         layers: 1,
         update_policy: UpdatePolicy::EveryTick,
         diffusion: 0.4,
         decay: 0.05,
+        layer_params: [None; 16],
     };
     let nodes = [TargetKey::Slot(SlotId(1)), TargetKey::Slot(SlotId(2))];
     let roff = [0u32, 1, 2];
@@ -196,22 +208,27 @@ fn pure_no_std_grid_graph_eqs_and_grid_delta_roundtrip() {
     let mut sfv = [0.0_f32; 2];
     let mut sbv = [0.0_f32; 2];
     let mut son = [0u8; 2];
+    let mut snapshot_weights = [NormalizedScore::ZERO; 2];
     let mut gr_snap = GraphSnapshot::from_buffers(
         grcfg,
         2,
         GraphSnapshotBuffers {
+            edge_weights: &mut snapshot_weights,
             front_values: &mut sfv,
             back_values: &mut sbv,
             open_nodes: &mut son,
         },
     )
     .unwrap();
+    graph.set_edge_weight(1, 0, NormalizedScore::ZERO).unwrap();
     graph.capture(&mut gr_snap).unwrap();
     let mut gr_wire = [0u8; 512];
     let gr_n = encode_graph_checkpoint(&gr_snap, &mut gr_wire).unwrap();
     decode_graph_checkpoint_into(&gr_wire[..gr_n], &mut gr_snap).unwrap();
     let gr_rp = graph.prepare_restore(&gr_snap).unwrap();
+    assert_eq!(gr_rp.canonical_digest(), Some(graph.canonical_digest()));
     graph.publish_restore(gr_rp);
+    gr_snap.mark_recycled();
 
     // 3. EqsPool on stack slices + SourceStamp + wire checkpoint roundtrip.
     let ereq = EqsRequirements::compute(2, 2).unwrap();
@@ -232,6 +249,11 @@ fn pure_no_std_grid_graph_eqs_and_grid_delta_roundtrip() {
     let qid = eqs
         .submit(
             EqsRequest {
+                query_tag: 9,
+                generator: crate::eqs::EqsGenerator::GraphHops {
+                    root_node: 0,
+                    max_hops: 1,
+                },
                 agent: AgentId(1),
                 top_k: 2,
                 restart_policy: EqsRestartPolicy::FailOnChange,
@@ -245,11 +267,14 @@ fn pure_no_std_grid_graph_eqs_and_grid_delta_roundtrip() {
         agent: AgentId(0),
         tag: 0,
     }; 2];
-    eqs.step_queries(
+    eqs.step_queries_on_graph(
         Tick(0),
         4,
         &graph,
-        |_, t| graph.sample_target(0, t).map(|s| s.value),
+        |ctx, t| {
+            assert_eq!(ctx.query_tag, 9);
+            graph.sample_target(0, t).map(|s| s.value)
+        },
         &mut wakes,
     )
     .unwrap();
@@ -281,6 +306,8 @@ fn pure_no_std_grid_graph_eqs_and_grid_delta_roundtrip() {
     decode_eqs_checkpoint_into(&eq_wire[..eq_n], &mut eqs_snap).unwrap();
     let eq_rp = eqs.prepare_restore(&eqs_snap).unwrap();
     eqs.publish_restore(eq_rp);
+    eqs_snap.mark_recycled();
+    assert!(!eqs_snap.is_valid());
 }
 
 #[test]
@@ -315,6 +342,8 @@ fn large_eqs_restore_rejects_duplicate_targets_across_score_runs() {
     .unwrap();
     pool.submit(
         EqsRequest {
+            query_tag: 0,
+            generator: Default::default(),
             agent: AgentId(1),
             top_k: K as u16,
             timeout: TickDelta(5),
@@ -401,7 +430,7 @@ fn borrowed_flow_resumes_snapshot_and_wire_mid_portal_group() {
     let mut positions = [0; 8];
     let mut terrain = [0; 8];
     let mut states = [255; 8];
-    let mut goals = [0; 1];
+    let mut goals = [crate::flow::FlowGoal::default(); 1];
     let mut f = FlowField::from_buffers(
         config,
         FlowFieldBuffers {
@@ -422,7 +451,7 @@ fn borrowed_flow_resumes_snapshot_and_wire_mid_portal_group() {
     let mut sb = [0; 2];
     let mut st = [0; 8];
     let mut ss = [0; 8];
-    let mut sg = [0; 1];
+    let mut sg = [crate::flow::FlowGoal::default(); 1];
     let mut slot = FlowFieldSnapshot::from_buffers(
         config,
         FlowFieldSnapshotBuffers {
@@ -437,7 +466,7 @@ fn borrowed_flow_resumes_snapshot_and_wire_mid_portal_group() {
     .unwrap();
     let goal = f.local_to_cell(1, 1, 1).unwrap();
     let start = f.local_to_cell(0, 0, 1).unwrap();
-    f.set_goal(goal).unwrap();
+    f.set_weighted_goal(goal, 7).unwrap();
     for x in [1, 0] {
         f.add_portal(FlowPortal {
             from: f.local_to_cell(0, 0, x).unwrap(),
@@ -462,7 +491,7 @@ fn borrowed_flow_resumes_snapshot_and_wire_mid_portal_group() {
     let prepared = f.prepare_restore(&slot).unwrap();
     f.publish_restore(prepared);
     assert_eq!(f.canonical_digest(), digest);
-    f.recycle(&mut slot);
+    f.recycle(&mut slot).unwrap();
     f.step_slice(Tick(1), 1).unwrap();
     assert_eq!(f.canonical_digest(), continued);
     assert_eq!(
@@ -470,6 +499,8 @@ fn borrowed_flow_resumes_snapshot_and_wire_mid_portal_group() {
         FlowStatus::StagedForNextTick
     );
     let token = f.prepare_commit(Tick(3)).unwrap();
+    assert!(token.will_publish());
     assert!(f.publish_commit(token));
+    assert_eq!(f.sample_flow(start).unwrap().cost, 8);
     assert_eq!(f.sample_flow(start).unwrap().next, FlowNext::Portal(goal));
 }

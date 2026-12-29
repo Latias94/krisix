@@ -1,7 +1,8 @@
-//! Frozen v1 wire section codecs for Spatial configs (`KRISIXBN v1`) and portable checkpoints
-//! (`KRISIXCP v1`) across `FlowField`, `ChunkedGridField`, `TacticalGraphField`, and `EqsPool`, plus incremental
-//! grid checkpoints (`KRISIXDL v1`).
+//! Wire v2 section codecs for Spatial configs (`KRISIXBN`) and portable checkpoints
+//! (`KRISIXCP`) across `FlowField`, `ChunkedGridField`, `TacticalGraphField`, and `EqsPool`, plus incremental
+//! grid checkpoints (`KRISIXDL`).
 //!
+//! Hosts use version 1 envelope framing and check section schema 2 before decoding.
 //! Pure `#![no_std]` and zero-allocation. Strictly excludes `FieldLayoutSkew`, physical Tile-CoW
 //! page indices, `pool_id`, and `cow_copy_count` so checkpoints restore bit-exact across arbitrary
 //! memory layouts and ISAs.
@@ -20,14 +21,16 @@ use krisix::{
 use crate::{
     EqsQueryId, EqsStatus, FieldLayoutSkew, FieldRevision, FieldSourceId, SpatialError,
     UpdatePolicy,
-    eqs::{EqsQuerySlot, EqsRestartPolicy, EqsResult, EqsSnapshot, validate_finalists},
+    eqs::{
+        EqsGenerator, EqsQuerySlot, EqsRestartPolicy, EqsResult, EqsSnapshot, validate_finalists,
+    },
     flow::{self, FlowCell, FlowField, FlowLink, FlowMeta, FlowStatus, FlowView},
     graph::{GraphSnapshot, canon_nonneg_f64, validate_edge_state},
     grid::{self, ChunkedGridField, FloorPortal, GridConfig, GridMetadata, GridSnapshot},
 };
 
 /// Frozen schema version shared by the spatial wire sections.
-pub const SPATIAL_SCHEMA_VERSION: u16 = 1;
+pub const SPATIAL_SCHEMA_VERSION: u16 = 2;
 
 fn write_cell(w: &mut WireWriter<'_>, c: CellKey) -> Result<(), WireError> {
     w.i32(c.chunk_x)?;
@@ -63,8 +66,32 @@ fn read_utility(r: &mut WireReader<'_>) -> Result<UtilityValue, SpatialError> {
 }
 
 // =========================================================================
-// KRISIXBN v1 — Portable GridConfig (excludes FieldLayoutSkew & tile_pool_pages!)
+// KRISIXBN — Portable GridConfig (excludes FieldLayoutSkew & tile_pool_pages!)
 // =========================================================================
+
+fn write_layers(params: crate::LayerParams, w: &mut WireWriter<'_>) -> Result<(), SpatialError> {
+    for entry in crate::canonical_layers(params) {
+        w.bool(entry.is_some())?;
+        if let Some(p) = entry {
+            w.u32(p.diffusion.to_bits())?;
+            w.u32(p.decay.to_bits())?;
+        }
+    }
+    Ok(())
+}
+
+fn read_layers(r: &mut WireReader<'_>) -> Result<crate::LayerParams, SpatialError> {
+    let mut params = [None; crate::MAX_LAYERS];
+    for entry in &mut params {
+        if r.bool()? {
+            *entry = Some(crate::LayerDiffusion {
+                diffusion: read_score(r)?.get(),
+                decay: read_score(r)?.get(),
+            });
+        }
+    }
+    Ok(params)
+}
 
 fn write_grid_config(cfg: &GridConfig, w: &mut WireWriter<'_>) -> Result<(), SpatialError> {
     cfg.validate_logical()?;
@@ -88,6 +115,7 @@ fn write_grid_config(cfg: &GridConfig, w: &mut WireWriter<'_>) -> Result<(), Spa
     w.u32(diff.to_bits())?;
     w.u32(dec.to_bits())?;
     w.count(cfg.max_portals)?;
+    write_layers(cfg.layer_params, w)?;
     Ok(())
 }
 
@@ -98,14 +126,14 @@ pub fn grid_config_payload_len(cfg: &GridConfig) -> Result<usize, SpatialError> 
     Ok(w.finish())
 }
 
-/// Encode logical [GridConfig] into a `KRISIXBN v1` section payload (excludes `FieldLayoutSkew`).
+/// Encode logical [GridConfig] into a `KRISIXBN` section payload (excludes `FieldLayoutSkew`).
 pub fn encode_grid_config(cfg: &GridConfig, dst: &mut [u8]) -> Result<usize, SpatialError> {
     let mut w = WireWriter::writing(dst);
     write_grid_config(cfg, &mut w)?;
     Ok(w.finish())
 }
 
-/// Decode a `KRISIXBN v1` grid config payload and bind caller's local `layout_skew` & `tile_pool_pages`.
+/// Decode a `KRISIXBN` grid config payload and bind caller's local `layout_skew` & `tile_pool_pages`.
 pub fn decode_grid_config(
     payload: &[u8],
     layout_skew: FieldLayoutSkew,
@@ -128,6 +156,7 @@ pub fn decode_grid_config(
     let diffusion = read_score(&mut r)?.get();
     let decay = read_score(&mut r)?.get();
     let max_portals = r.count()?;
+    let layer_params = read_layers(&mut r)?;
     r.finish()?;
 
     let cfg = GridConfig {
@@ -141,6 +170,7 @@ pub fn decode_grid_config(
         update_policy,
         diffusion,
         decay,
+        layer_params,
         layout_skew,
         max_portals,
         tile_pool_pages,
@@ -150,10 +180,10 @@ pub fn decode_grid_config(
 }
 
 // =========================================================================
-// KRISIXCP v1 — ChunkedGridField portable checkpoint (layout-skew independent!)
+// KRISIXCP — ChunkedGridField portable checkpoint (layout-skew independent!)
 // =========================================================================
 
-// In both v1 payloads a full in-progress back prefix uniquely identifies the
+// In both v2 payloads a full in-progress back prefix uniquely identifies the
 // portal pass. Only that state adds two little-endian words after back_count.
 fn write_portal_progress(
     w: &mut WireWriter<'_>,
@@ -537,7 +567,7 @@ pub fn publish_grid_wire_restore(
 }
 
 // =========================================================================
-// KRISIXCP v1 — TacticalGraphField checkpoint codec (via GraphSnapshot)
+// KRISIXCP — TacticalGraphField checkpoint codec (via GraphSnapshot)
 // =========================================================================
 
 fn write_graph_checkpoint(
@@ -548,7 +578,7 @@ fn write_graph_checkpoint(
         return Err(SpatialError::InvalidField);
     }
     w.hash32(&snap.topology_hash)?;
-    w.hash32(&snap.canonical_digest)?;
+    w.hash32(&snap.canonical_digest.ok_or(SpatialError::InvalidField)?)?;
     w.u64(snap.revision.0)?;
     w.bool(snap.dirty)?;
     w.bool(snap.slice_in_progress)?;
@@ -566,6 +596,11 @@ fn write_graph_checkpoint(
 
     w.count(snap.open_nodes.len())?;
     w.bytes(&snap.open_nodes)?;
+    write_layers(snap.layer_params, w)?;
+    w.count(snap.edge_weights.len())?;
+    for wgt in snap.edge_weights.iter() {
+        w.u32(wgt.to_bits())?;
+    }
     let val_count = snap.front_values.len();
     let back_count = if snap.has_staged_commit {
         val_count
@@ -609,7 +644,7 @@ pub fn decode_graph_checkpoint_into(
     payload: &[u8],
     dst: &mut GraphSnapshot<'_>,
 ) -> Result<(), SpatialError> {
-    dst.valid = false;
+    dst.mark_recycled();
     let mut r = WireReader::new(payload);
     let topology_hash = r.hash32()?;
     let canonical_digest = r.hash32()?;
@@ -648,6 +683,13 @@ pub fn decode_graph_checkpoint_into(
             return Err(SpatialError::Wire(WireError::InvalidFlags));
         }
     }
+    let layer_params = read_layers(&mut r)?;
+    if r.count()? != dst.edge_weights.len() {
+        return Err(SpatialError::CapacityExceeded);
+    }
+    for weight in dst.edge_weights.iter_mut() {
+        *weight = read_score(&mut r)?;
+    }
     let val_count = r.count()?;
     let back_count = r.count()?;
     if val_count != dst.front_values.len() || val_count != dst.back_values.len() {
@@ -683,8 +725,9 @@ pub fn decode_graph_checkpoint_into(
     dst.back_values[back_count..].fill(0.0);
     r.finish()?;
 
+    dst.layer_params = layer_params;
     dst.topology_hash = topology_hash;
-    dst.canonical_digest = canonical_digest;
+    dst.canonical_digest = Some(canonical_digest);
     dst.revision = revision;
     dst.dirty = dirty;
     dst.slice_in_progress = slice_in_progress;
@@ -700,7 +743,7 @@ pub fn decode_graph_checkpoint_into(
 }
 
 // =========================================================================
-// KRISIXCP v1 — EqsPool checkpoint codec (via EqsSnapshot)
+// KRISIXCP — EqsPool checkpoint codec (via EqsSnapshot)
 // =========================================================================
 
 fn write_eqs_checkpoint(
@@ -710,7 +753,7 @@ fn write_eqs_checkpoint(
     if !snap.valid {
         return Err(SpatialError::InvalidField);
     }
-    w.hash32(&snap.canonical_digest)?;
+    w.hash32(&snap.canonical_digest.ok_or(SpatialError::InvalidField)?)?;
     w.count(snap.max_queries)?;
     w.count(snap.max_top_k)?;
     w.u64(snap.next_query_id)?;
@@ -721,6 +764,28 @@ fn write_eqs_checkpoint(
         let s = &snap.slots[idx];
         w.u64(s.id.0)?;
         w.u64(s.agent.0)?;
+        w.u32(s.query_tag)?;
+        match s.generator {
+            EqsGenerator::FullSource => w.u8(0)?,
+            EqsGenerator::GridRadius {
+                center,
+                radius,
+                open_only,
+            } => {
+                w.u8(1)?;
+                write_cell(w, center)?;
+                w.u16(radius)?;
+                w.bool(open_only)?;
+            }
+            EqsGenerator::GraphHops {
+                root_node,
+                max_hops,
+            } => {
+                w.u8(2)?;
+                w.u32(root_node)?;
+                w.u16(max_hops)?;
+            }
+        }
         w.u8(s.status as u8)?;
         w.u64(s.source_id.0)?;
         w.u64(s.source_revision.0)?;
@@ -771,7 +836,7 @@ pub fn decode_eqs_checkpoint_into(
     payload: &[u8],
     dst: &mut EqsSnapshot<'_>,
 ) -> Result<(), SpatialError> {
-    dst.valid = false;
+    dst.mark_recycled();
     let mut r = WireReader::new(payload);
     let canonical_digest = r.hash32()?;
     let max_queries = r.count()?;
@@ -800,6 +865,20 @@ pub fn decode_eqs_checkpoint_into(
         }
         prev_id = id.0;
         let agent = AgentId(r.u64()?);
+        let query_tag = r.u32()?;
+        let generator = match r.u8()? {
+            0 => EqsGenerator::FullSource,
+            1 => EqsGenerator::GridRadius {
+                center: read_cell(&mut r)?,
+                radius: r.u16()?,
+                open_only: r.bool()?,
+            },
+            2 => EqsGenerator::GraphHops {
+                root_node: r.u32()?,
+                max_hops: r.u16()?,
+            },
+            _ => return Err(WireError::InvalidFlags.into()),
+        };
         let status = match r.u8()? {
             0 => EqsStatus::InProgress,
             1 => EqsStatus::Ready,
@@ -825,6 +904,8 @@ pub fn decode_eqs_checkpoint_into(
         let completed_at_tick = Tick(r.u64()?);
         dst.slots[slot_idx] = EqsQuerySlot {
             active: true,
+            query_tag,
+            generator,
             id,
             agent,
             status,
@@ -854,13 +935,13 @@ pub fn decode_eqs_checkpoint_into(
 
     dst.next_query_id = next_query_id;
     dst.round_robin_after_id = round_robin_after_id;
-    dst.canonical_digest = canonical_digest;
+    dst.canonical_digest = Some(canonical_digest);
     dst.valid = true;
     Ok(())
 }
 
 // =========================================================================
-// KRISIXDL v1 — logical grid tiles, independent of physical page placement
+// KRISIXDL — logical grid tiles, independent of physical page placement
 // =========================================================================
 
 const MASK_CHANGED: u8 = 1;
@@ -998,7 +1079,7 @@ pub fn grid_delta_len(
     write_grid_delta(base, target, None)
 }
 
-/// Encode a portable KRISIXDL v1 grid payload. A cached snapshot digest avoids rehashing the base.
+/// Encode a portable KRISIXDL grid payload. A cached snapshot digest avoids rehashing the base.
 pub fn encode_grid_delta(
     base: &GridSnapshot<'_>,
     target: &ChunkedGridField<'_>,
@@ -1291,7 +1372,7 @@ fn spatial_floats_distinguish_invalid_values_from_truncation() {
     );
 }
 
-// KRISIXCP v1 — SPATIAL_FLOW_FIELD. Counts are bounded by the logical
+// KRISIXCP — SPATIAL_FLOW_FIELD. Counts are bounded by the logical
 // configuration. No back cells or frontier bytes exist for an inactive pass.
 
 /// Envelope kind for the flow checkpoint payload, with [SPATIAL_SCHEMA_VERSION].
@@ -1303,7 +1384,7 @@ pub fn flow_checkpoint_len(field: &FlowField<'_>) -> Result<usize, SpatialError>
     let m = field.view().meta();
     // Two hashes, three revisions, status, completion tick, active cell,
     // incoming cursor and two table counts, then the logical arrays.
-    let header = 64 + 24 + 1 + 8 + 4 + 2 + 4 + 4 * m.goals as usize + 10 * m.portals as usize;
+    let header = 64 + 24 + 1 + 8 + 4 + 2 + 4 + 8 + 8 * m.goals as usize + 10 * m.portals as usize;
     field
         .config()
         .total_cells()?
@@ -1330,7 +1411,7 @@ pub fn encode_flow_checkpoint(
 #[derive(Debug)]
 struct WireFlow<'a> {
     meta: FlowMeta,
-    goals: &'a [[u8; 4]],
+    goals: &'a [[u8; 8]],
     portals: &'a [[u8; 10]],
     terrain: &'a [u8],
     search: &'a [u8],
@@ -1347,8 +1428,12 @@ impl FlowView for WireFlow<'_> {
     fn search(&self) -> &[u8] {
         self.search
     }
-    fn goal(&self, i: usize) -> u32 {
-        u32::from_le_bytes(self.goals[i])
+    fn goal(&self, i: usize) -> (u32, u32) {
+        let g = self.goals[i];
+        (
+            u32::from_le_bytes(g[..4].try_into().unwrap()),
+            u32::from_le_bytes(g[4..].try_into().unwrap()),
+        )
     }
     fn portal(&self, i: usize) -> FlowLink {
         let p = &self.portals[i];
@@ -1406,6 +1491,8 @@ pub fn prepare_flow_wire_restore<'a>(
         cursor: r.u16()?,
         goals: r.u16()?,
         portals: r.u16()?,
+        origin_chunk_x: r.i32()?,
+        origin_chunk_y: r.i32()?,
     };
     let c = field.config();
     let n = c.total_cells()?;
@@ -1415,7 +1502,7 @@ pub fn prepare_flow_wire_restore<'a>(
     let values = n.checked_mul(13).ok_or(WireError::Overflow)?;
     let view = WireFlow {
         meta,
-        goals: r.take_slice(meta.goals as usize * 4)?.as_chunks().0,
+        goals: r.take_slice(meta.goals as usize * 8)?.as_chunks().0,
         portals: r.take_slice(meta.portals as usize * 10)?.as_chunks().0,
         terrain: r.take_slice(n)?,
         search: r.take_slice(if meta.status.has_back() { n } else { 0 })?,
@@ -1450,7 +1537,7 @@ pub fn restore_grid_wire(
     Ok(())
 }
 
-/// Single-runtime `KRISIXDL v1` grid delta restore convenience (`prepare_grid_delta_restore` then
+/// Single-runtime `KRISIXDL` grid delta restore convenience (`prepare_grid_delta_restore` then
 /// `publish_grid_delta_restore`).
 pub fn restore_grid_delta(
     field: &mut ChunkedGridField<'_>,
@@ -1489,7 +1576,7 @@ pub fn encode_grid_checkpoint_owned(field: &ChunkedGridField<'_>) -> Result<Vec<
     Ok(buf)
 }
 
-/// Encode a `KRISIXDL v1` `SPATIAL_GRID` delta payload into a freshly allocated `Vec<u8>`.
+/// Encode a `KRISIXDL` `SPATIAL_GRID` delta payload into a freshly allocated `Vec<u8>`.
 #[cfg(feature = "alloc")]
 pub fn encode_grid_delta_owned(
     base: &GridSnapshot<'_>,

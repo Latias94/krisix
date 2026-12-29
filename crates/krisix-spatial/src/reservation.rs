@@ -1,36 +1,12 @@
-//! Cover and engagement mutual-exclusion proposals bridged into Core's single-commit `QuotaPool`.
-
+//! Bridge ranked EQS results to the core quota pool.
+use crate::{EqsQueryId, SourceStamp, SpatialError, eqs::EqsPool};
 use krisix::{
-    brain::ActionDef,
-    identity::{AgentId, CellKey, SlotId, TargetKey},
+    brain::{ActionDef, QuotaKeying},
+    identity::{AgentId, SlotId, TargetKey},
     quota::ActionProposal,
-    score::{NormalizedScore, UtilityValue},
+    score::UtilityValue,
     tick::Tick,
 };
-
-use crate::{EqsQueryId, SourceStamp, SpatialError, eqs::EqsPool};
-
-/// Tactical cover position backed by a core exclusive reservation `SlotId`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CoverSlot {
-    /// Core exclusive reservation key (`capacity = 1` per slot in a `keyed_by_target_slot` pool).
-    pub slot_id: SlotId,
-    /// Authoritative logical grid cell where this cover resides.
-    pub cell: CellKey,
-    /// Intrinsic cover quality in `[0, 1]`.
-    pub protection: NormalizedScore,
-}
-
-/// Tactical melee or ranged engagement sector slot around a target entity.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct EngagementSlot {
-    /// Core exclusive reservation key.
-    pub slot_id: SlotId,
-    /// Stable world entity being engaged.
-    pub target_entity: u64,
-    /// Discrete angular sector index around the target.
-    pub sector: u16,
-}
 
 fn validate_reservation_action(action: &ActionDef) -> Result<(), SpatialError> {
     if !action.targeted || action.quota_pool.is_none() || action.quota_lease_ticks.0 == 0 {
@@ -39,11 +15,7 @@ fn validate_reservation_action(action: &ActionDef) -> Result<(), SpatialError> {
     Ok(())
 }
 
-/// Build an ordinary core [ActionProposal] claiming an exclusive reservation `SlotId`.
-///
-/// The proposal enters `krisix::Kernel::push_external_proposal` so Core's single-commit
-/// `QuotaPool` (`capacity = 1`, `keyed_by_target_slot = true`) guarantees strict mutual exclusion
-/// without any extension-side split-brain lock table (ADR-0005, ADR-0007).
+/// Build a reservation for a concrete slot.
 pub fn build_slot_reservation_proposal(
     agent: AgentId,
     action_def: &ActionDef,
@@ -55,26 +27,38 @@ pub fn build_slot_reservation_proposal(
     if utility == UtilityValue::ZERO {
         return Err(SpatialError::InvalidField);
     }
-    Ok(ActionProposal {
+    Ok(build_proposal(
+        agent,
+        action_def,
+        TargetKey::Slot(slot_id),
+        utility,
+        is_incumbent,
+    ))
+}
+
+fn build_proposal(
+    agent: AgentId,
+    action_def: &ActionDef,
+    target: TargetKey,
+    utility: UtilityValue,
+    is_incumbent: bool,
+) -> ActionProposal {
+    ActionProposal {
         agent,
         channel: action_def.channel,
         action: action_def.id,
-        target: TargetKey::Slot(slot_id),
+        target,
         priority: action_def.priority,
         resources: action_def.resources,
         utility,
         is_incumbent,
         quota_pool: action_def.quota_pool,
         quota_lease_ticks: action_def.quota_lease_ticks,
-    })
+    }
 }
 
-/// Revalidate a visible, unexpired, source-matched `Ready` EQS query's Top-K finalists and convert
-/// the highest-ranked still-valid `TargetKey::Slot` finalist into a core reservation [ActionProposal].
-///
-/// Enforces ADR-0009:
-/// - A `Stale`, `InProgress`, `Failed`, expired, or revision-superseded query NEVER grants a reservation.
-/// - Query ownership (`state.agent == agent`) is strictly verified.
+/// Convert the best eligible finalist into a reservation for the action's quota pool.
+/// Pass that pool's keying and check live target eligibility in the callback.
 #[allow(clippy::too_many_arguments)]
 pub fn propose_reservation_from_eqs(
     pool: &EqsPool<'_>,
@@ -83,30 +67,85 @@ pub fn propose_reservation_from_eqs(
     source_stamp: SourceStamp,
     agent: AgentId,
     action_def: &ActionDef,
-    is_incumbent: impl Fn(SlotId) -> bool,
-    mut is_still_valid: impl FnMut(TargetKey) -> bool,
+    keying: QuotaKeying,
+    is_incumbent: impl Fn(TargetKey) -> bool,
+    is_still_valid: impl FnMut(TargetKey) -> bool,
 ) -> Result<Option<ActionProposal>, SpatialError> {
+    let mut out = [ActionProposal::default()];
+    let n = reservation_proposals_into(
+        pool,
+        query_id,
+        now,
+        source_stamp,
+        agent,
+        action_def,
+        keying,
+        is_incumbent,
+        is_still_valid,
+        1,
+        &mut out,
+    )?;
+    Ok((n != 0).then_some(out[0]))
+}
+
+/// Write ranked, distinct fallback proposals for one targeted action and agent.
+/// Submit the returned prefix together via the kernel's external proposal batch.
+/// The output must fit the requested maximum. Expired or superseded queries yield zero.
+#[allow(clippy::too_many_arguments)]
+pub fn reservation_proposals_into(
+    pool: &EqsPool<'_>,
+    query_id: EqsQueryId,
+    now: Tick,
+    source_stamp: SourceStamp,
+    agent: AgentId,
+    action_def: &ActionDef,
+    keying: QuotaKeying,
+    is_incumbent: impl Fn(TargetKey) -> bool,
+    mut is_still_valid: impl FnMut(TargetKey) -> bool,
+    max_proposals: usize,
+    out: &mut [ActionProposal],
+) -> Result<usize, SpatialError> {
     validate_reservation_action(action_def)?;
+    if out.len() < max_proposals {
+        return Err(SpatialError::CapacityExceeded);
+    }
     let Some(state) = pool.query_state(query_id) else {
-        return Ok(None);
+        return Ok(0);
     };
     if state.agent != agent {
         return Err(SpatialError::InvalidField);
     }
-    let Some(best) = pool.revalidate_best(query_id, now, source_stamp, |t| {
-        matches!(t, TargetKey::Slot(_)) && is_still_valid(t)
-    }) else {
-        return Ok(None);
+    if state.source_stamp() != source_stamp {
+        return Ok(0);
+    }
+    let Some(results) = pool.ready_results(query_id, now) else {
+        return Ok(0);
     };
-    let TargetKey::Slot(slot_id) = best.target else {
-        return Err(SpatialError::InvalidField);
-    };
-    build_slot_reservation_proposal(
-        agent,
-        action_def,
-        slot_id,
-        best.score,
-        is_incumbent(slot_id),
-    )
-    .map(Some)
+    let slots_only = matches!(
+        keying,
+        QuotaKeying::ByTargetSlot | QuotaKeying::ByGroupAndSlot
+    );
+    let mut written = 0;
+    for result in results {
+        if written == max_proposals {
+            break;
+        }
+        let target = result.target;
+        if target == TargetKey::None
+            || (slots_only && !matches!(target, TargetKey::Slot(_)))
+            || out[..written].iter().any(|p| p.target == target)
+            || !is_still_valid(target)
+        {
+            continue;
+        }
+        out[written] = build_proposal(
+            agent,
+            action_def,
+            target,
+            result.score,
+            is_incumbent(target),
+        );
+        written += 1;
+    }
+    Ok(written)
 }

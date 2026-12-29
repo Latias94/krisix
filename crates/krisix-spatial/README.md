@@ -47,7 +47,7 @@ fn main() -> Result<(), SpatialError> {
     for y in 0..8 {
         flow.set_traversal_cost(cell(4, y, 0), 0)?;
     }
-    flow.set_goal(cell(6, 4, 1))?;
+    flow.set_weighted_goal(cell(6, 4, 1), 5)?;
     flow.add_portal(FlowPortal {
         from: cell(2, 2, 0),
         to: cell(2, 2, 1),
@@ -58,20 +58,22 @@ fn main() -> Result<(), SpatialError> {
     let rep = flow.step_slice(Tick(0), 256)?;
     assert_eq!(rep.status, FlowStatus::StagedForNextTick);
     let prepared = flow.prepare_commit(Tick(1))?;
+    assert!(prepared.will_publish());
     assert!(flow.publish_commit(prepared));
 
     let sample = flow.sample_flow(cell(1, 4, 0)).unwrap();
     assert_ne!(sample.cost, FLOW_UNREACHABLE);
 
-    // Lazy-digest Tile-CoW snapshot restores in microseconds without re-hashing cold tiles.
-    let mut snap = flow.alloc_snapshot()?;
+    // Lazy Tile-CoW restore skips hashing cold tiles.
+    let mut snap = flow.alloc_snapshot();
     flow.capture(&mut snap)?;
     let digest = flow.canonical_digest();
     flow.set_traversal_cost(cell(4, 4, 0), 1)?;
     let restore = flow.prepare_restore(&snap)?;
+    assert_eq!(restore.canonical_digest(), None);
     flow.publish_restore(restore);
     assert_eq!(flow.canonical_digest(), digest);
-    flow.try_recycle(&mut snap)?;
+    flow.recycle(&mut snap)?;
     Ok(())
 }
 ```
@@ -82,19 +84,99 @@ Run the combined Grid + FlowField breach/rollback example from a checkout:
 cargo run -p krisix-spatial --features alloc --example spatial_flow_field
 ```
 
-## Components & Contracts
+## Influence and navigation
 
-- **`ChunkedGridField`**: Masked 2.5D chunked influence grids with chunk-direct SIMD Neumann diffusion over `verim 0.4`, multi-floor portals, `sample_gradient` (signed east-minus-west and south-minus-north differences clamping walls/edges to center), `sample_batch`, atomic `splat_stamps_batch`, and refcounted Tile-CoW snapshots (`capture()` for microsecond local rollback; `capture_with_digest()` for audited BLAKE3 snapshots).
-- **`FlowField`**: Deterministic 2.5D sliced reverse-Dijkstra navigation with exact integer weights (`10`/`14` × destination weight for cardinal/diagonal steps with corner-cut prevention), positive directed `FlowPortal`s, deterministic tie-breaking by lowest row-major successor index across floors, strict F+1 publication, resumable Tile-CoW frontier snapshots, and `SPATIAL_FLOW_FIELD` (kind 8, schema 1) Wire v1 codecs.
-- **`TacticalGraphField`**: Sparse CSR tactical graphs with wall/closed-node masking, bounded slicing, F+1 visibility, and rollback snapshots.
-- **`EqsPool`**: Bounded sliced F+1 environment query pool bound to logical `SourceStamp` (`FieldSourceId` + `FieldRevision`) with canonical `EqsQueryId` ordering and restart/revalidation policies.
-- **Wire v1**: Portable `SPATIAL_GRID`, `SPATIAL_GRAPH`, `SPATIAL_EQS`, `SPATIAL_FLOW_FIELD` checkpoints and sparse `KRISIXDL v1` grid deltas, excluding `FieldLayoutSkew` and local pool sizes from digests.
+Initialize `GridConfig::layer_params` and `GraphConfig::layer_params` with
+`[None; MAX_LAYERS]`. Each layer inherits the global rates unless overridden
+with `with_layer_diffusion(layer, diffusion, decay)`. Both rates must be finite
+and in the inclusive unit interval. Grid portals use the same rates as the stencil.
+
+`visit_region` traverses one floor in ascending `CellKey` order. Rectangle corners
+must be in bounds. Manhattan and disk radii clip to the current window. Use
+`top_k_into` for utility rankings or `arg_max_in_region` and `arg_min_in_region`
+for signed expressions. All three use the smallest key to resolve ties.
+
+```rust
+use krisix_spatial::prelude::*;
+use verim::fp_guard::DeterministicFpGuard;
+
+fn main() -> Result<(), SpatialError> {
+    let _fp = DeterministicFpGuard::enter();
+    let cfg = GridConfig { layers: 2, chunk_size: 8, tile_pool_pages: 8,
+        diffusion: 0.25, ..GridConfig::default() }.with_layer_diffusion(1, 0.0, 0.0);
+    let mut grid = ChunkedGridField::new_owned(cfg)?;
+    let center = grid.local_to_cell(0, 3, 3).unwrap();
+    let cover = grid.local_to_cell(0, 3, 5).unwrap();
+    grid.set_cells_batch(1, &[(cover, 4.0)])?;
+    grid.splat_stamp_ex(StampSpec {
+        layer: 0, center, radius: 2, strength: 1.0, shape: StampShape::Disk,
+        falloff: StampFalloff::Quadratic, blend: StampBlend::Add,
+    })?;
+    let area = GridRegion::Disk { center, radius: 3 };
+    let best = grid.arg_max_in_region(area, true, |c| {
+        Some(grid.sample(1, c)?.value.get() - 2.0 * grid.sample(0, c)?.value.get())
+    })?;
+    assert_eq!(best.unwrap().0, cover);
+    Ok(())
+}
+```
+
+`set_walls_batch`, `set_cells_batch` and `splat_stamps_ex_batch` validate the entire
+batch and check shared tile capacity before writing. Edits run in input order.
+Stamps support Manhattan, disk, square and cone footprints, constant, linear
+and quadratic falloff, and add, maximum, replacement and subtraction blends.
+
+`FlowField` integrates reverse Dijkstra with cardinal and diagonal costs of 10
+and 14 times the destination weight. Walls prevent corner cutting. A weighted
+goal adds its base cost to the route. `replace_goals` rejects duplicate locations.
+`sample_direction_smooth` normalizes the downhill gradient over legal grid steps.
+Use `sample_flow` to identify directed portal exits. `FlowField::shift_origin`
+takes absolute chunk coordinates, keeps overlapping terrain, goals and links,
+and opens new cells at cost one. Paths become unreachable until the new solve
+publishes. `ChunkedGridField::shift_origin` takes relative chunk offsets.
+
+## Local queries and reservations
+
+`TacticalGraphField::neighbors` borrows a CSR row and its current weights.
+`set_edge_weight` uses a row-relative offset. `set_directed_edge_weight` takes
+two node indices. Setting a weight to zero closes the edge and invalidates
+staged diffusion. The graph's source ID remains stable across weight edits.
+
+`EqsRequest::default()` selects `FullSource` with tag zero. Use `GridRadius` with
+`step_queries_on_grid` for a clipped disk, or `GraphHops` with `step_queries_on_graph`
+for breadth-first traversal over open nodes and positive edges. Scorers receive
+`EqsScoreContext` with the query ID, agent, current source stamp and host tag.
+`step_queries_budgeted` charges one candidate per call and one probe only for
+`Score` or `ProbeDenied`. Scoring stops when either budget runs out. Mandatory
+timeouts still run with zero budget. The inline BFS queue holds 1,024 reached
+nodes. For larger neighborhoods pass a preallocated `u32` slice with one entry
+per graph node to `step_queries_budgeted_with_scratch`.
+
+Results become visible on the following tick. Pass the action's pool keying
+and a live eligibility callback to `reservation_proposals_into`. Submit the returned
+prefix to `Kernel::push_external_proposals` as one ranked batch. The kernel owns
+quota arbitration.
+
+## Snapshots and Wire v2
+
+With `alloc`, each runtime's `alloc_snapshot()` returns a reusable slot directly.
+Grid and Flow retain shared pages. Release them with `recycle(&mut slot)?` on the
+owning field. Lazy captures have no cached digest. `capture_with_digest` enables
+independent verification during restore. Graph and EQS copy into fixed buffers
+and support `mark_recycled()`. Always publish prepared restores before mutating
+the runtime again.
+
+Use section schema 2 for `SPATIAL_GRID` (including deltas), `SPATIAL_GRAPH`,
+`SPATIAL_EQS` and `SPATIAL_FLOW_FIELD`. The host checks each section schema inside the v1 envelope.
+Borrowed graph snapshots require one `NormalizedScore` per CSR edge. Flow runtime
+and snapshot goal buffers hold `FlowGoal` entries. Physical page handles, layout
+skew, scratch queues and mutation epochs stay outside logical digests.
 
 ## Cargo Features
 
 | Feature | Default | Effect |
 | --- | --- | --- |
-| `alloc` | off | Enables `new_owned` field/pool/snapshot constructors and owned Wire v1 decode helpers. |
+| `alloc` | off | Enables `new_owned` field/pool/snapshot constructors and owned Wire v2 encoding helpers. |
 | `std` | off | Implies `alloc` and forwards `verim/std` (runtime remains `#![no_std]`). |
 
 ## License

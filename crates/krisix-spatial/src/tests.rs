@@ -9,7 +9,9 @@ use krisix::{
 };
 use verim::{fp_guard::DeterministicFpGuard, simd::SimdMode};
 
-fn config() -> GridConfig {
+mod wave2;
+
+pub(crate) fn config() -> GridConfig {
     GridConfig {
         chunk_size: 16,
         chunks_x: 1,
@@ -21,6 +23,7 @@ fn config() -> GridConfig {
         update_policy: UpdatePolicy::EveryTick,
         diffusion: 1.0,
         decay: 0.0,
+        layer_params: [None; 16],
         layout_skew: FieldLayoutSkew(0),
         max_portals: 2,
         tile_pool_pages: 2,
@@ -39,13 +42,13 @@ fn logical_config_omits_page_pool_but_bounds_and_hashes_portals() {
         field.source_id(),
         expected_source_id(b"spatial.source.grid.v1", &field.config_hash())
     );
-    let mut bytes = [0; 30];
-    assert_eq!(encode_grid_config(&cfg, &mut bytes).unwrap(), 30);
+    let mut bytes = [0; 46];
+    assert_eq!(encode_grid_config(&cfg, &mut bytes).unwrap(), 46);
     assert_eq!(
         decode_grid_config(&bytes, FieldLayoutSkew(0), 2).unwrap(),
         config()
     );
-    bytes[26..].copy_from_slice(&u32::MAX.to_le_bytes());
+    bytes[26..30].copy_from_slice(&u32::MAX.to_le_bytes());
     assert!(decode_grid_config(&bytes, FieldLayoutSkew(0), 2).is_err());
     cfg.max_portals = u32::MAX as usize;
     cfg.chunks_x = 512; // More than u32::MAX directed pairs, still too many bytes.
@@ -73,13 +76,13 @@ fn wire_restore_reserves_only_the_shared_back_tiles_in_the_slice() {
     let mut bytes = vec![0; grid_checkpoint_len(&src).unwrap()];
     encode_grid_checkpoint(&src, &mut bytes).unwrap();
     let mut dst = ChunkedGridField::new_owned(cfg).unwrap();
-    let mut old = dst.alloc_snapshot().unwrap();
+    let mut old = dst.alloc_snapshot();
     dst.capture(&mut old).unwrap();
     let token = prepare_grid_wire_restore(&dst, &bytes).unwrap();
     publish_grid_wire_restore(&mut dst, token);
     assert_eq!(dst.cow_copy_count(), 3);
     assert_eq!(src.canonical_digest(), dst.canonical_digest());
-    dst.recycle(&mut old);
+    dst.recycle(&mut old).unwrap();
 }
 
 fn expected_source_id(domain: &[u8], hash: &[u8; 32]) -> FieldSourceId {
@@ -177,6 +180,7 @@ fn graph() -> TacticalGraphField<'static> {
             update_policy: UpdatePolicy::EveryTick,
             diffusion: 1.0,
             decay: 0.5,
+            layer_params: [None; 16],
         },
         &[TargetKey::Entity(1), TargetKey::Entity(2)],
         &[0, 1, 1],
@@ -220,6 +224,7 @@ fn hub() -> TacticalGraphField<'static> {
             update_policy: UpdatePolicy::EveryTick,
             diffusion: 1.0,
             decay: 0.0,
+            layer_params: [None; 16],
         },
         &[0, 1, 2, 3].map(TargetKey::Entity),
         &[0, 3, 4, 4, 4],
@@ -287,6 +292,7 @@ fn graph_reflects_blocked_neighbors_and_blends_before_decay() {
             update_policy: UpdatePolicy::EveryTick,
             diffusion: 0.25,
             decay: 0.5,
+            layer_params: [None; 16],
         },
         &[0, 1, 2].map(TargetKey::Entity),
         &[0, 2, 3, 3],
@@ -310,8 +316,11 @@ fn graph_reflects_blocked_neighbors_and_blends_before_decay() {
 // Recompute the test digest so a mismatch cannot mask missing cursor validation.
 fn rehash_unstaged_graph(s: &mut GraphSnapshot<'_>) {
     assert!(!s.has_staged_commit);
-    let mut h = CanonicalHasher::new(b"spatial.graph.v1");
+    let mut h = CanonicalHasher::new(b"spatial.graph.v2");
     h.update(&s.topology_hash);
+    for w in s.edge_weights.iter() {
+        h.update(&w.to_bits().to_le_bytes());
+    }
     h.update(&s.revision.0.to_le_bytes());
     h.update(&[u8::from(s.dirty), u8::from(s.slice_in_progress), 0]);
     if s.slice_in_progress {
@@ -329,7 +338,7 @@ fn rehash_unstaged_graph(s: &mut GraphSnapshot<'_>) {
     {
         h.update(&v.to_le_bytes());
     }
-    s.canonical_digest = h.finalize();
+    s.canonical_digest = Some(h.finalize());
 }
 
 #[test]
@@ -409,7 +418,7 @@ fn revision_overflow_leaves_front_and_staged_state_unchanged() {
     grid.install_wire_metadata(meta, None, 1);
     grid.set_cell(0, from, UtilityValue::ONE).unwrap();
     grid.step_slice(Tick(0), u32::MAX, SimdMode::Auto).unwrap();
-    let mut pinned = grid.alloc_snapshot().unwrap();
+    let mut pinned = grid.alloc_snapshot();
     grid.capture(&mut pinned).unwrap();
     let before = grid.canonical_digest();
     let copies = grid.cow_copy_count();
@@ -435,7 +444,7 @@ fn revision_overflow_leaves_front_and_staged_state_unchanged() {
     assert_eq!(grid.shift_origin(1, 0), Err(overflow));
     assert_eq!(grid.cow_copy_count(), copies);
     assert_eq!(grid.canonical_digest(), before);
-    grid.recycle(&mut pinned);
+    grid.recycle(&mut pinned).unwrap();
 
     let mut g = graph();
     let mut snap = g.alloc_snapshot();
@@ -478,6 +487,8 @@ impl CandidateSource for Source {
 fn submit(pool: &mut EqsPool<'_>, agent: u64) -> EqsQueryId {
     pool.submit(
         EqsRequest {
+            query_tag: 0,
+            generator: Default::default(),
             agent: AgentId(agent),
             top_k: 1,
             timeout: TickDelta(10),
@@ -519,6 +530,8 @@ fn equal_revisions_do_not_splice_rankings_or_expire_other_sources() {
     let sb = b.source_stamp();
     let mut pool = EqsPool::new_owned(2, 2).unwrap();
     let request = EqsRequest {
+        query_tag: 0,
+        generator: Default::default(),
         agent: AgentId(1),
         top_k: 2,
         timeout: TickDelta(5),
@@ -600,7 +613,7 @@ fn single_candidate_budget_rotates_across_restore_and_agent_removal() {
             1,
             &Source,
             |agent, _| {
-                assert_eq!(agent, AgentId(tick % 3 + 1));
+                assert_eq!(agent.agent, AgentId(tick % 3 + 1));
                 Some(UtilityValue::ONE)
             },
             &mut [],
@@ -656,7 +669,7 @@ fn failed_and_ready_scores_share_visibility_and_deadline_checks() {
         Tick(9),
         8,
         &Source,
-        |a, _| (a.0 == 1).then_some(UtilityValue::ONE),
+        |a, _| (a.agent.0 == 1).then_some(UtilityValue::ONE),
         &mut [],
     )
     .unwrap();
@@ -710,7 +723,7 @@ fn graph_restore_publishes_the_prepared_snapshot_at_the_same_revision() {
     assert_eq!(a.revision, b.revision);
     assert_ne!(a.canonical_digest(), b.canonical_digest());
     g.publish_restore(token);
-    assert_eq!(g.canonical_digest(), a.canonical_digest());
+    assert_eq!(Some(g.canonical_digest()), a.canonical_digest());
 }
 
 #[test]
@@ -739,6 +752,8 @@ fn revision_changes_are_stale_only_after_restart_allowance_is_spent() {
     let id = pool
         .submit(
             EqsRequest {
+                query_tag: 0,
+                generator: Default::default(),
                 agent: AgentId(0),
                 top_k: 1,
                 timeout: TickDelta(10),
@@ -790,7 +805,7 @@ fn apply_delta(dst: &mut ChunkedGridField<'_>, bytes: &[u8], src: &ChunkedGridFi
 fn grid_delta_two_tiles_cross_layout_and_exact_cow_reservation() {
     let _guard = DeterministicFpGuard::enter();
     let mut src = ChunkedGridField::new_owned(delta_cfg()).unwrap();
-    let mut base = src.alloc_snapshot().unwrap();
+    let mut base = src.alloc_snapshot();
     assert_eq!(grid_delta_len(&base, &src), Err(SpatialError::InvalidField));
     src.capture_with_digest(&mut base).unwrap();
     for xy in [1, 25] {
@@ -813,7 +828,7 @@ fn grid_delta_two_tiles_cross_layout_and_exact_cow_reservation() {
     };
     let mut dst = receiver(2);
     assert_eq!(grid_delta_len(&base, &dst), Err(SpatialError::InvalidField));
-    let mut old = dst.alloc_snapshot().unwrap();
+    let mut old = dst.alloc_snapshot();
     dst.capture(&mut old).unwrap();
     apply_delta(&mut dst, &bytes, &src);
     assert_eq!(dst.cow_copy_count(), 2);
@@ -822,8 +837,8 @@ fn grid_delta_two_tiles_cross_layout_and_exact_cow_reservation() {
         prepare_grid_delta_restore(&dst, &bytes),
         Err(SpatialError::InvalidField)
     ));
-    dst.recycle(&mut old);
-    src.recycle(&mut base);
+    dst.recycle(&mut old).unwrap();
+    src.recycle(&mut base).unwrap();
     for tick in 1..=3 {
         src.step_slice(Tick(tick), u32::MAX, SimdMode::Auto)
             .unwrap();
@@ -846,7 +861,7 @@ fn grid_delta_two_tiles_cross_layout_and_exact_cow_reservation() {
     assert_eq!(tight.canonical_digest(), before);
     assert_eq!(tight.pool_epoch(), epoch);
     assert_eq!(tight.cow_copy_count(), 0);
-    tight.recycle(&mut old);
+    tight.recycle(&mut old).unwrap();
     let token = prepare_grid_delta_restore(&tight, &bytes).unwrap();
     publish_grid_delta_restore(&mut tight, token);
     assert_eq!(&tight.canonical_digest(), &bytes[64..96]);
@@ -868,7 +883,7 @@ fn grid_delta_partial_rows_multiple_layers_and_staged_commit() {
         ..cfg
     })
     .unwrap();
-    let mut base = src.alloc_snapshot().unwrap();
+    let mut base = src.alloc_snapshot();
     for field in [&mut src, &mut dst] {
         field.fill_open_layer(0, value(2.0)).unwrap();
         field.fill_open_layer(1, value(4.0)).unwrap();
@@ -914,7 +929,7 @@ fn grid_delta_partial_rows_multiple_layers_and_staged_commit() {
 fn grid_delta_mask_portals_and_origin_rebase() {
     let mut src = ChunkedGridField::new_owned(delta_cfg()).unwrap();
     let mut dst = ChunkedGridField::new_owned(delta_cfg()).unwrap();
-    let mut base = src.alloc_snapshot().unwrap();
+    let mut base = src.alloc_snapshot();
     let wall = src.local_to_cell(0, 2, 10).unwrap();
     for field in [&mut src, &mut dst] {
         field.set_cell(0, wall, UtilityValue::ONE).unwrap();
@@ -972,7 +987,7 @@ fn grid_delta_mask_portals_and_origin_rebase() {
 fn grid_delta_rejects_malformed_header_tiles_and_trailing_bytes() {
     let mut src = ChunkedGridField::new_owned(delta_cfg()).unwrap();
     let dst = ChunkedGridField::new_owned(delta_cfg()).unwrap();
-    let mut base = src.alloc_snapshot().unwrap();
+    let mut base = src.alloc_snapshot();
     src.capture(&mut base).unwrap();
     for x in [4, 8] {
         src.set_cell(0, src.local_to_cell(0, 0, x).unwrap(), UtilityValue::ONE)
@@ -1016,8 +1031,8 @@ fn grid_delta_new_back_cells_must_be_explicit_even_when_zero() {
         ..delta_cfg()
     })
     .unwrap();
-    let mut base = src.alloc_snapshot().unwrap();
-    let mut old = dst.alloc_snapshot().unwrap();
+    let mut base = src.alloc_snapshot();
+    let mut old = dst.alloc_snapshot();
     src.capture(&mut base).unwrap();
     dst.capture(&mut old).unwrap();
     src.step_slice(Tick(0), 5, SimdMode::Auto).unwrap();
@@ -1043,7 +1058,7 @@ fn grid_delta_new_back_cells_must_be_explicit_even_when_zero() {
 #[should_panic(expected = "stale grid delta token")]
 fn grid_delta_token_expires_on_metadata_change() {
     let mut field = ChunkedGridField::new_owned(delta_cfg()).unwrap();
-    let mut base = field.alloc_snapshot().unwrap();
+    let mut base = field.alloc_snapshot();
     field.capture(&mut base).unwrap();
     let bytes = delta_bytes(&base, &field);
     let token = prepare_grid_delta_restore(&field, &bytes).unwrap();
@@ -1090,7 +1105,7 @@ fn grid_single_unit_portal_resume_snapshot_checkpoint_and_delta() {
     let mut full = portal_grid(0);
     assert_eq!(full.step_slice(tick, u32::MAX, SimdMode::Auto), Ok(134));
     let mut sliced = portal_grid(16);
-    let mut base = sliced.alloc_snapshot().unwrap();
+    let mut base = sliced.alloc_snapshot();
     sliced.capture(&mut base).unwrap();
     for _ in 0..128 {
         assert_eq!(sliced.step_slice(tick, 1, SimdMode::Auto), Ok(1));
@@ -1103,16 +1118,16 @@ fn grid_single_unit_portal_resume_snapshot_checkpoint_and_delta() {
     assert_eq!(sliced.metadata().portal_net, -1.0);
     let middle = sliced.canonical_digest();
     assert_ne!(before, middle);
-    let mut snap = sliced.alloc_snapshot().unwrap();
+    let mut snap = sliced.alloc_snapshot();
     sliced.capture_with_digest(&mut snap).unwrap();
     let delta = delta_bytes(&base, &sliced);
     let mut peer = portal_grid(8);
-    let mut pinned = peer.alloc_snapshot().unwrap();
+    let mut pinned = peer.alloc_snapshot();
     peer.capture(&mut pinned).unwrap();
     apply_delta(&mut peer, &delta, &sliced);
     assert_eq!(peer.free_pages(), 0);
     assert_eq!(peer.retained_snapshot_pages(), 8);
-    peer.recycle(&mut pinned);
+    peer.recycle(&mut pinned).unwrap();
     assert_eq!(peer.free_pages(), 8);
     let mut bytes = vec![0; grid_checkpoint_len(&sliced).unwrap()];
     encode_grid_checkpoint(&sliced, &mut bytes).unwrap();
@@ -1126,7 +1141,7 @@ fn grid_single_unit_portal_resume_snapshot_checkpoint_and_delta() {
     publish_grid_wire_restore(&mut wire, token);
     assert_eq!(wire.free_pages(), 0);
     assert_eq!(wire.retained_snapshot_pages(), 16);
-    wire.try_recycle(&mut pinned).unwrap();
+    wire.recycle(&mut pinned).unwrap();
     assert_eq!(wire.free_pages(), 16);
     assert_eq!(wire.canonical_digest(), middle);
 
@@ -1134,8 +1149,8 @@ fn grid_single_unit_portal_resume_snapshot_checkpoint_and_delta() {
     assert_eq!(sliced.canonical_digest(), full.canonical_digest());
     sliced.restore(&snap).unwrap();
     assert_eq!(sliced.canonical_digest(), middle);
-    sliced.recycle(&mut snap);
-    sliced.recycle(&mut base);
+    sliced.recycle(&mut snap).unwrap();
+    sliced.recycle(&mut base).unwrap();
     for cursor in 1..=5 {
         for field in [&mut sliced, &mut wire, &mut peer] {
             assert!(field.is_slice_in_progress());
@@ -1163,7 +1178,7 @@ fn grid_single_unit_portal_resume_snapshot_checkpoint_and_delta() {
 fn portal_cow_preflight_only_counts_completed_destinations_in_budget() {
     let _guard = DeterministicFpGuard::enter();
     let mut field = portal_grid(1);
-    let mut snap = field.alloc_snapshot().unwrap();
+    let mut snap = field.alloc_snapshot();
     assert_eq!(field.step_slice(Tick(0), 129, SimdMode::Auto), Ok(129));
     field.capture_with_digest(&mut snap).unwrap();
     assert_eq!(
@@ -1179,7 +1194,7 @@ fn portal_cow_preflight_only_counts_completed_destinations_in_budget() {
         field.step_slice(Tick(0), 1, SimdMode::Auto),
         Err(SpatialError::CapacityExceeded)
     );
-    field.recycle(&mut snap);
+    field.recycle(&mut snap).unwrap();
     assert_eq!(field.step_slice(Tick(0), 4, SimdMode::Auto), Ok(4));
     assert!(field.has_staged_commit());
 }
@@ -1193,7 +1208,7 @@ fn grid_delta_rejects_redundant_front_and_partial_back_on_full_pool() {
     .unwrap();
     field.fill_open_layer(0, UtilityValue::ONE).unwrap();
     field.step_slice(Tick(0), 3, SimdMode::Auto).unwrap();
-    let mut snap = field.alloc_snapshot().unwrap();
+    let mut snap = field.alloc_snapshot();
     field.capture_with_digest(&mut snap).unwrap();
     assert_eq!(field.free_pages(), 0);
     let clean = delta_bytes(&snap, &field);
@@ -1214,7 +1229,7 @@ fn grid_delta_rejects_redundant_front_and_partial_back_on_full_pool() {
         ));
         assert_eq!(Some(field.canonical_digest()), snap.canonical_digest());
     }
-    field.recycle(&mut snap);
+    field.recycle(&mut snap).unwrap();
 }
 
 #[test]
@@ -1264,12 +1279,12 @@ fn grid_cow_reserves_exact_wrapped_rows_and_portal_overlap() {
             })
             .unwrap();
     }
-    let mut snap = field.alloc_snapshot().unwrap();
+    let mut snap = field.alloc_snapshot();
     assert_eq!(field.step_slice(Tick(0), 9, SimdMode::Auto), Ok(9));
     field.capture(&mut snap).unwrap();
     assert_eq!(field.step_slice(Tick(0), 2, SimdMode::Auto), Ok(2));
     assert_eq!(field.retained_snapshot_pages(), 2);
-    field.recycle(&mut snap);
+    field.recycle(&mut snap).unwrap();
     assert_eq!(field.step_slice(Tick(0), 8, SimdMode::Auto), Ok(8));
     field.capture(&mut snap).unwrap();
     assert_eq!(field.step_slice(Tick(0), 4, SimdMode::Auto), Ok(4));
@@ -1277,13 +1292,13 @@ fn grid_cow_reserves_exact_wrapped_rows_and_portal_overlap() {
     assert_eq!(field.retained_snapshot_pages(), 2);
     field.restore(&snap).unwrap();
     assert_eq!(field.free_pages(), 2);
-    field.recycle(&mut snap);
+    field.recycle(&mut snap).unwrap();
 }
 
 #[test]
 fn grid_rejects_impossible_portal_progress_even_with_matching_digests() {
     let mut field = portal_grid(8);
-    let mut base = field.alloc_snapshot().unwrap();
+    let mut base = field.alloc_snapshot();
     field.capture(&mut base).unwrap();
     field.step_slice(Tick(1), 129, SimdMode::Auto).unwrap();
     let mut meta = field.metadata();
@@ -1311,7 +1326,7 @@ fn grid_rejects_impossible_portal_progress_even_with_matching_digests() {
             Err(SpatialError::InvalidField)
         ));
     }
-    field.recycle(&mut base);
+    field.recycle(&mut base).unwrap();
 }
 
 #[test]
@@ -1339,6 +1354,8 @@ fn eqs_multi_source_and_odd_budget_fairness_avoid_starvation() {
     // Case 1: Two sources sharing one pool with budget=1 per source per tick must NOT starve Q2.
     let mut pool = EqsPool::new_owned(4, 2).unwrap();
     let req = |agent| EqsRequest {
+        query_tag: 0,
+        generator: Default::default(),
         agent: AgentId(agent),
         top_k: 2,
         restart_policy: EqsRestartPolicy::FailOnChange,
@@ -1399,6 +1416,7 @@ fn eqs_and_graph_restore_reject_inconsistent_counts_and_partial_accumulators() {
         update_policy: UpdatePolicy::EveryTick,
         diffusion: 0.5,
         decay: 0.1,
+        layer_params: [None; 16],
     };
     let nodes = [
         TargetKey::Slot(SlotId(1)),
@@ -1515,7 +1533,7 @@ fn stamp_batch_preflights_union_and_preserves_sequential_values() {
     let wall = g.local_to_cell(0, 1, 2).unwrap();
     g.set_wall(wall, true).unwrap();
     let bad = krisix::identity::CellKey { floor: 1, ..b };
-    let mut snap = g.alloc_snapshot().unwrap();
+    let mut snap = g.alloc_snapshot();
     g.capture(&mut snap).unwrap();
     let original = g.canonical_digest();
     let rev = g.revision();
@@ -1566,7 +1584,7 @@ fn stamp_batch_preflights_union_and_preserves_sequential_values() {
     for (c, r, s) in stamps {
         reference.splat_stamp(0, c, r, s).unwrap();
     }
-    g.recycle(&mut snap);
+    g.recycle(&mut snap).unwrap();
     let more = [
         (a, u16::MAX, value(0.9)),
         (b, 3, value(1e-30)),
@@ -1784,7 +1802,7 @@ mod flow_tests {
     fn rollback_after_wall_breach_restores_active_portals_and_heap() {
         for budget in [1, 12, 31, 57, 100] {
             let mut g = scene(0);
-            let mut slot = g.alloc_snapshot().unwrap();
+            let mut slot = g.alloc_snapshot();
             let mut reference = scene(64);
             let r = g.step_slice(Tick(7), budget).unwrap();
             assert_eq!(r.status, FlowStatus::Searching);
@@ -1795,7 +1813,7 @@ mod flow_tests {
             finish(&mut g, 17);
             publish(&mut g);
             assert!(reference.prepare_restore(&slot).is_err());
-            assert!(reference.try_recycle(&mut slot).is_err());
+            assert!(reference.recycle(&mut slot).is_err());
             let restore = g.prepare_restore(&slot).unwrap();
             g.publish_restore(restore);
             assert_eq!(g.traversal_cost(key(2, 2, 0)), Some(0));
@@ -1804,7 +1822,7 @@ mod flow_tests {
             publish(&mut g);
             publish(&mut reference);
             assert_eq!(g.canonical_digest(), reference.canonical_digest());
-            g.recycle(&mut slot);
+            g.recycle(&mut slot).unwrap();
             assert_eq!(g.free_pages(), 16);
             assert!(!slot.is_valid());
         }
@@ -1813,7 +1831,7 @@ mod flow_tests {
     #[test]
     fn wire_roundtrip_at_every_frontier_and_publication_state() {
         assert_eq!(FLOW_CHECKPOINT_KIND.0, 8);
-        assert_eq!(SPATIAL_SCHEMA_VERSION, 1);
+        assert_eq!(SPATIAL_SCHEMA_VERSION, 2);
         let mut src = scene(0);
         let mut dst = FlowField::new_owned(FlowConfig {
             tile_pool_pages: 16,
@@ -1848,7 +1866,7 @@ mod flow_tests {
         src.step_slice(Tick(7), 6).unwrap();
         let mut payload = bytes(&src);
         let mut dst = scene(64);
-        let mut slot = dst.alloc_snapshot().unwrap();
+        let mut slot = dst.alloc_snapshot();
         dst.capture(&mut slot).unwrap();
         let before = bytes(&dst);
         for i in 0..payload.len() {
@@ -1870,7 +1888,7 @@ mod flow_tests {
         let restore = dst.prepare_restore(&slot).unwrap();
         dst.publish_restore(restore);
         assert_eq!(bytes(&dst), before);
-        dst.recycle(&mut slot);
+        dst.recycle(&mut slot).unwrap();
     }
 
     #[test]
@@ -1959,7 +1977,7 @@ mod flow_tests {
         })
         .unwrap();
         g.set_goal(key(1, 1, 0)).unwrap();
-        let mut slot = g.alloc_snapshot().unwrap();
+        let mut slot = g.alloc_snapshot();
         for _ in 0..2 {
             g.capture(&mut slot).unwrap();
             let digest = g.canonical_digest();
@@ -1972,7 +1990,7 @@ mod flow_tests {
                 Err(SpatialError::CapacityExceeded)
             ));
             assert_eq!(digest, g.canonical_digest());
-            g.recycle(&mut slot);
+            g.recycle(&mut slot).unwrap();
             g.step_slice(Tick(2), 1).unwrap();
         }
     }
@@ -1991,7 +2009,7 @@ mod flow_tests {
     #[should_panic(expected = "stale flow token")]
     fn stale_snapshot_token_rejected_before_publication() {
         let mut g = scene(0);
-        let mut slot = g.alloc_snapshot().unwrap();
+        let mut slot = g.alloc_snapshot();
         g.capture(&mut slot).unwrap();
         let token = g.prepare_restore(&slot).unwrap();
         g.clear_goals().unwrap();
@@ -2010,7 +2028,7 @@ mod flow_tests {
     fn continuing_after_capture_detaches_only_improved_tiles() {
         let mut g = scene(0);
         g.step_slice(Tick(0), 1).unwrap();
-        let mut slot = g.alloc_snapshot().unwrap();
+        let mut slot = g.alloc_snapshot();
         g.capture(&mut slot).unwrap();
         let before = g.free_pages();
         for _ in 0..3 {
@@ -2022,7 +2040,7 @@ mod flow_tests {
         let restore = g.prepare_restore(&slot).unwrap();
         g.publish_restore(restore);
         assert_eq!(g.free_pages(), before);
-        g.recycle(&mut slot);
+        g.recycle(&mut slot).unwrap();
     }
 
     #[test]
@@ -2031,9 +2049,9 @@ mod flow_tests {
         let mut src = scene(0);
         src.step_slice(Tick(7), 6).unwrap();
         let dst = scene(64);
-        // The v1 header is followed by a single goal and thirty directed links.
-        let goal = 107;
-        let links = goal + 4;
+        // The v2 header is followed by a single goal and thirty directed links.
+        let goal = 115;
+        let links = goal + 8;
         let terrain = links + 30 * 10;
         let states = terrain + 72;
         let back = states + 72 + 72 * 13;
@@ -2051,7 +2069,7 @@ mod flow_tests {
             let mut payload = bytes(&src);
             assert_ne!(payload[offset], value);
             payload[offset] = value;
-            let mut h = CanonicalHasher::new(b"spatial.flow.v1");
+            let mut h = CanonicalHasher::new(b"spatial.flow.v2");
             h.update(&payload[..32]);
             let mut start = 64;
             emit_body(&src.view(), |field| {

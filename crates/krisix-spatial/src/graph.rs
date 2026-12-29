@@ -10,8 +10,8 @@ use krisix::{
 use verim::math::canonicalize_zero_f32;
 
 use crate::{
-    CandidateSource, FieldRevision, FieldSample, FieldSourceId, SourceStamp, SpatialError,
-    UpdatePolicy, buf::MutBuf,
+    CandidateSource, FieldRevision, FieldSample, FieldSourceId, LayerDiffusion, MAX_LAYERS,
+    SourceStamp, SpatialError, UpdatePolicy, buf::MutBuf,
 };
 
 #[inline(always)]
@@ -73,6 +73,8 @@ pub struct GraphConfig {
     pub diffusion: f32,
     /// Per-step decay rate in `[0.0, 1.0]`.
     pub decay: f32,
+    /// Optional overrides indexed by layer. Initialize with [None; MAX_LAYERS].
+    pub layer_params: [Option<LayerDiffusion>; MAX_LAYERS],
 }
 
 /// Exact buffer lengths for pure `#![no_std]` [TacticalGraphField::from_buffers].
@@ -112,6 +114,8 @@ pub struct GraphBuffers<'s> {
 /// Caller-supplied mutable slices for `#![no_std]` [GraphSnapshot::from_buffers].
 #[derive(Debug)]
 pub struct GraphSnapshotBuffers<'s> {
+    /// One weight per CSR edge, in row order.
+    pub edge_weights: &'s mut [NormalizedScore],
     /// Front layer values (`requirements.values`).
     pub front_values: &'s mut [f32],
     /// Back layer values (`requirements.values`).
@@ -120,16 +124,69 @@ pub struct GraphSnapshotBuffers<'s> {
     pub open_nodes: &'s mut [u8],
 }
 
+impl Default for GraphConfig {
+    fn default() -> Self {
+        Self {
+            layers: 1,
+            update_policy: UpdatePolicy::EveryTick,
+            diffusion: 0.0,
+            decay: 0.0,
+            layer_params: [None; MAX_LAYERS],
+        }
+    }
+}
+
 impl GraphConfig {
+    /// Set an override. An out-of-range layer makes validation fail.
+    #[must_use]
+    pub fn with_layer_diffusion(mut self, layer: u8, diffusion: f32, decay: f32) -> Self {
+        if let Some(entry) = self.layer_params.get_mut(usize::from(layer)) {
+            *entry = Some(LayerDiffusion { diffusion, decay });
+        } else {
+            self.layers = 0;
+        }
+        self
+    }
+
+    /// Resolve the rates for a layer, falling back to the field defaults.
+    pub fn layer_diffusion(&self, layer: u8) -> LayerDiffusion {
+        self.layer_params
+            .get(usize::from(layer))
+            .copied()
+            .flatten()
+            .unwrap_or(LayerDiffusion {
+                diffusion: self.diffusion,
+                decay: self.decay,
+            })
+    }
+
+    /// Hash canonical layer parameters and cadence independently of topology and weights.
+    pub fn logical_config_hash(&self) -> Result<[u8; 32], SpatialError> {
+        self.validate()?;
+        let mut h = CanonicalHasher::new(b"spatial.graph.cfg.v2");
+        h.update(&[self.layers]);
+        match self.update_policy {
+            UpdatePolicy::EveryTick => h.update(&[0]),
+            UpdatePolicy::Periodic { period } => {
+                h.update(&[1]);
+                h.update(&period.to_le_bytes());
+            }
+            UpdatePolicy::DirtyEvent => h.update(&[2]),
+        }
+        h.update(&canon_nonneg_f32(self.diffusion).to_bits().to_le_bytes());
+        h.update(&canon_nonneg_f32(self.decay).to_bits().to_le_bytes());
+        crate::hash_layers(self.layer_params, &mut h);
+        Ok(h.finalize())
+    }
+
     /// Validate numerical parameters and cadence.
     pub fn validate(&self) -> Result<(), SpatialError> {
-        if self.layers == 0 || self.layers > 16 {
+        if self.layers == 0 || usize::from(self.layers) > MAX_LAYERS {
             return Err(SpatialError::InvalidField);
         }
-        if !self.diffusion.is_finite()
-            || !(0.0..=1.0).contains(&self.diffusion)
-            || !self.decay.is_finite()
-            || !(0.0..=1.0).contains(&self.decay)
+        crate::validate_layers(self.layers, &self.layer_params)?;
+        if NormalizedScore::try_new(self.diffusion).is_err()
+            || NormalizedScore::try_new(self.decay).is_err()
         {
             return Err(SpatialError::InvalidField);
         }
@@ -144,6 +201,7 @@ impl GraphConfig {
     fn canonicalized(mut self) -> Self {
         self.diffusion = canon_nonneg_f32(self.diffusion);
         self.decay = canon_nonneg_f32(self.decay);
+        self.layer_params = crate::canonical_layers(self.layer_params);
         self
     }
 
@@ -182,6 +240,8 @@ impl GraphConfig {
 /// Reusable snapshot slot for [TacticalGraphField].
 #[derive(Debug)]
 pub struct GraphSnapshot<'s> {
+    pub(crate) edge_weights: MutBuf<'s, NormalizedScore>,
+    pub(crate) layer_params: crate::LayerParams,
     pub(crate) valid: bool,
     pub(crate) topology_hash: [u8; 32],
     pub(crate) revision: FieldRevision,
@@ -194,7 +254,7 @@ pub struct GraphSnapshot<'s> {
     pub(crate) slice_any_diff: bool,
     pub(crate) has_staged_commit: bool,
     pub(crate) staged_completed_tick: u64,
-    pub(crate) canonical_digest: [u8; 32],
+    pub(crate) canonical_digest: Option<[u8; 32]>,
     pub(crate) front_values: MutBuf<'s, f32>,
     pub(crate) back_values: MutBuf<'s, f32>,
     pub(crate) open_nodes: MutBuf<'s, u8>,
@@ -207,7 +267,7 @@ impl<'s> GraphSnapshot<'s> {
         node_count: usize,
         buffers: GraphSnapshotBuffers<'s>,
     ) -> Result<Self, SpatialError> {
-        let req = config.requirements(node_count, 0)?;
+        let req = config.requirements(node_count, buffers.edge_weights.len())?;
         if buffers.front_values.len() < req.values
             || buffers.back_values.len() < req.values
             || buffers.open_nodes.len() < req.nodes
@@ -222,6 +282,8 @@ impl<'s> GraphSnapshot<'s> {
         on.fill(1u8);
         Ok(Self {
             valid: false,
+            layer_params: crate::canonical_layers(config.layer_params),
+            edge_weights: MutBuf::borrowed(buffers.edge_weights),
             topology_hash: [0; 32],
             revision: FieldRevision(0),
             dirty: false,
@@ -233,7 +295,7 @@ impl<'s> GraphSnapshot<'s> {
             slice_any_diff: false,
             has_staged_commit: false,
             staged_completed_tick: u64::MAX,
-            canonical_digest: [0; 32],
+            canonical_digest: None,
             front_values: MutBuf::borrowed(fv),
             back_values: MutBuf::borrowed(bv),
             open_nodes: MutBuf::borrowed(on),
@@ -246,18 +308,46 @@ impl<'s> GraphSnapshot<'s> {
     }
 
     /// Captured canonical digest.
-    pub const fn canonical_digest(&self) -> [u8; 32] {
-        self.canonical_digest
+    pub const fn canonical_digest(&self) -> Option<[u8; 32]> {
+        if self.valid {
+            self.canonical_digest
+        } else {
+            None
+        }
+    }
+
+    /// Invalidate the capture while preserving its reusable storage.
+    pub fn mark_recycled(&mut self) {
+        self.valid = false;
+        self.canonical_digest = None;
+        self.topology_hash = [0; 32];
+        self.revision = FieldRevision(0);
+        self.layer_params = [None; MAX_LAYERS];
+        self.dirty = false;
+        self.slice_in_progress = false;
+        self.slice_cursor = 0;
+        self.slice_edge_cursor = 0;
+        self.slice_w_sum = 0.0;
+        self.slice_val_sum = 0.0;
+        self.slice_any_diff = false;
+        self.has_staged_commit = false;
+        self.staged_completed_tick = u64::MAX;
     }
 }
 
 #[cfg(feature = "alloc")]
 impl GraphSnapshot<'static> {
-    /// Allocate a fixed-capacity owned [GraphSnapshot] for `config` and `node_count`.
-    pub fn new_owned(config: GraphConfig, node_count: usize) -> Result<Self, SpatialError> {
-        let req = config.requirements(node_count, 0)?;
+    /// Allocate a fixed-capacity owned [GraphSnapshot] for the given node and edge counts.
+    pub fn new_owned(
+        config: GraphConfig,
+        node_count: usize,
+        edge_count: usize,
+    ) -> Result<Self, SpatialError> {
+        let req = config.requirements(node_count, edge_count)?;
         Ok(Self {
             valid: false,
+            layer_params: crate::canonical_layers(config.layer_params),
+            edge_weights: MutBuf::owned_filled(req.edges, NormalizedScore::ZERO),
             topology_hash: [0; 32],
             revision: FieldRevision(0),
             dirty: false,
@@ -269,7 +359,7 @@ impl GraphSnapshot<'static> {
             slice_any_diff: false,
             has_staged_commit: false,
             staged_completed_tick: u64::MAX,
-            canonical_digest: [0; 32],
+            canonical_digest: None,
             front_values: MutBuf::owned_filled(req.values, 0.0_f32),
             back_values: MutBuf::owned_filled(req.values, 0.0_f32),
             open_nodes: MutBuf::owned_filled(req.nodes, 1u8),
@@ -290,12 +380,28 @@ pub struct PreparedGraphCommit {
 #[derive(Debug)]
 pub struct PreparedGraphRestore<'a, 'snap> {
     instance_id: u64,
+    mutation_epoch: u64,
     slot: &'a GraphSnapshot<'snap>,
+}
+
+impl PreparedGraphRestore<'_, '_> {
+    /// Digest of the validated snapshot, absent for a lazy capture.
+    pub const fn canonical_digest(&self) -> Option<[u8; 32]> {
+        self.slot.canonical_digest()
+    }
+}
+
+impl PreparedGraphCommit {
+    /// Whether publication will make a staged result visible.
+    pub const fn will_publish(&self) -> bool {
+        self.publish_staged
+    }
 }
 
 /// Sparse CSR tactical influence graph for nav-nodes, rooms, lanes, and chokepoints.
 #[derive(Debug)]
 pub struct TacticalGraphField<'s> {
+    mutation_epoch: u64,
     instance_id: u64,
     config: GraphConfig,
     topology_hash: [u8; 32],
@@ -390,8 +496,7 @@ impl TacticalGraphField<'static> {
             &mut node_order,
         )?;
 
-        let topology_hash =
-            compute_topology_hash(&config, nodes, row_offsets, col_indices, edge_weights);
+        let topology_hash = compute_topology_hash(&config, nodes, row_offsets, col_indices);
 
         let mut nodes_buf = MutBuf::owned_filled(req.nodes, TargetKey::None);
         nodes_buf.copy_from_slice(nodes);
@@ -418,6 +523,7 @@ impl TacticalGraphField<'static> {
             has_staged_commit: false,
             staged_completed_tick: u64::MAX,
             instance_id: crate::next_instance_id(),
+            mutation_epoch: 1,
             commit_epoch: 1,
             nodes: nodes_buf,
             node_order,
@@ -432,28 +538,16 @@ impl TacticalGraphField<'static> {
 
     /// Allocate a matching reusable [GraphSnapshot].
     pub fn alloc_snapshot(&self) -> GraphSnapshot<'static> {
-        GraphSnapshot {
-            valid: false,
-            topology_hash: [0; 32],
-            revision: FieldRevision(0),
-            dirty: false,
-            slice_in_progress: false,
-            slice_cursor: 0,
-            slice_edge_cursor: 0,
-            slice_w_sum: 0.0,
-            slice_val_sum: 0.0,
-            slice_any_diff: false,
-            has_staged_commit: false,
-            staged_completed_tick: u64::MAX,
-            canonical_digest: [0; 32],
-            front_values: MutBuf::owned_filled(self.front_values.len(), 0.0_f32),
-            back_values: MutBuf::owned_filled(self.back_values.len(), 0.0_f32),
-            open_nodes: MutBuf::owned_filled(self.node_count, 1u8),
-        }
+        GraphSnapshot::new_owned(self.config, self.node_count, self.edge_weights.len())
+            .expect("validated graph dimensions")
     }
 }
 
 impl<'s> TacticalGraphField<'s> {
+    fn changed(&mut self) {
+        self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
+    }
+
     /// Construct a pure `#![no_std]` zero-`alloc` [TacticalGraphField] from caller-owned slices.
     pub fn from_buffers(
         config: GraphConfig,
@@ -480,8 +574,7 @@ impl<'s> TacticalGraphField<'s> {
         let no_s = &mut buffers.node_order[..req.nodes];
         validate_and_index_nodes(nodes, row_offsets, col_indices, edge_weights, no_s)?;
 
-        let topology_hash =
-            compute_topology_hash(&config, nodes, row_offsets, col_indices, edge_weights);
+        let topology_hash = compute_topology_hash(&config, nodes, row_offsets, col_indices);
 
         let nodes_s = &mut buffers.nodes[..req.nodes];
         nodes_s.copy_from_slice(nodes);
@@ -514,6 +607,7 @@ impl<'s> TacticalGraphField<'s> {
             has_staged_commit: false,
             staged_completed_tick: u64::MAX,
             instance_id: crate::next_instance_id(),
+            mutation_epoch: 1,
             commit_epoch: 1,
             nodes: MutBuf::borrowed(nodes_s),
             node_order: MutBuf::borrowed(no_s),
@@ -547,6 +641,7 @@ impl<'s> TacticalGraphField<'s> {
     /// Bind a stable host ID before submitting queries. Use distinct IDs for independent
     /// fields with identical defaults and repeat this binding when loading a checkpoint.
     pub fn with_source_id(mut self, id: FieldSourceId) -> Self {
+        self.changed();
         self.source_id = id;
         self
     }
@@ -558,6 +653,7 @@ impl<'s> TacticalGraphField<'s> {
 
     /// Mark dirty for [UpdatePolicy::DirtyEvent].
     pub fn mark_dirty(&mut self) {
+        self.changed();
         self.dirty = true;
     }
 
@@ -618,13 +714,66 @@ impl<'s> TacticalGraphField<'s> {
         })
     }
 
-    /// Sample a node by its stable [TargetKey] in `O(log N)` time.
-    pub fn sample_target(&self, layer: u8, target: TargetKey) -> Option<FieldSample> {
+    /// Resolve a stable target to its CSR row.
+    pub fn target_to_node_index(&self, target: TargetKey) -> Option<usize> {
         let pos = self
             .node_order
-            .binary_search_by(|&idx| self.nodes[idx as usize].cmp(&target))
+            .binary_search_by_key(&target, |&i| self.nodes[i as usize])
             .ok()?;
-        let idx = self.node_order[pos] as usize;
+        Some(self.node_order[pos] as usize)
+    }
+
+    /// Look up the stable target for a CSR row.
+    pub fn node_key(&self, index: usize) -> Option<TargetKey> {
+        self.nodes.get(index).copied()
+    }
+
+    /// Borrow parallel neighbor indices and weights, including closed edges.
+    pub fn neighbors(&self, index: usize) -> Option<(&[u32], &[NormalizedScore])> {
+        let start = *self.row_offsets.get(index)? as usize;
+        let end = *self.row_offsets.get(index + 1)? as usize;
+        Some((
+            &self.col_indices[start..end],
+            &self.edge_weights[start..end],
+        ))
+    }
+
+    /// Set a row-relative edge weight. Zero closes the edge.
+    pub fn set_edge_weight(
+        &mut self,
+        node_index: usize,
+        edge_offset: usize,
+        weight: NormalizedScore,
+    ) -> Result<(), SpatialError> {
+        let (_, weights) = self
+            .neighbors(node_index)
+            .ok_or(SpatialError::InvalidField)?;
+        if edge_offset >= weights.len() {
+            return Err(SpatialError::InvalidField);
+        }
+        let next = self.revision.checked_next()?;
+        self.edge_weights[self.row_offsets[node_index] as usize + edge_offset] = weight;
+        self.on_front_mutated(next);
+        Ok(())
+    }
+
+    /// Update the first edge from one node to another in CSR order.
+    pub fn set_directed_edge_weight(
+        &mut self,
+        from: usize,
+        to: usize,
+        weight: NormalizedScore,
+    ) -> Result<(), SpatialError> {
+        let offset = self
+            .neighbors(from)
+            .and_then(|(nodes, _)| nodes.iter().position(|&v| v as usize == to))
+            .ok_or(SpatialError::InvalidField)?;
+        self.set_edge_weight(from, offset, weight)
+    }
+
+    /// Sample a node by its stable [TargetKey] in `O(log N)` time.
+    pub fn sample_target(&self, layer: u8, target: TargetKey) -> Option<FieldSample> {
+        let idx = self.target_to_node_index(target)?;
         self.sample_node(layer, idx)
     }
 
@@ -645,6 +794,7 @@ impl<'s> TacticalGraphField<'s> {
         if !should_run {
             return Ok(0);
         }
+        self.changed();
         if !self.slice_in_progress {
             self.slice_in_progress = true;
             self.slice_cursor = 0;
@@ -656,11 +806,14 @@ impl<'s> TacticalGraphField<'s> {
         let total_nodes = layers * self.node_count;
         let mut budget_left = max_edge_visits;
         let mut spent = 0u32;
-        let diff = self.config.diffusion;
-        let retain = 1.0_f32 - self.config.decay;
 
         while self.slice_cursor < total_nodes && budget_left > 0 {
             let layer = self.slice_cursor / self.node_count;
+            let LayerDiffusion {
+                diffusion: diff,
+                decay,
+            } = self.config.layer_diffusion(layer as u8);
+            let retain = 1.0 - decay;
             let u = self.slice_cursor % self.node_count;
             let start = self.row_offsets[u] as usize;
             let end = self.row_offsets[u + 1] as usize;
@@ -687,7 +840,7 @@ impl<'s> TacticalGraphField<'s> {
                 // a full CSR row of maximum finite influences fits without saturation.
                 let eff_nb = if self.open_nodes[nb] != 0 {
                     let nb_val = self.front_values[base + nb];
-                    self.slice_any_diff |= nb_val.to_bits() != c.to_bits();
+                    self.slice_any_diff |= w > 0.0 && nb_val.to_bits() != c.to_bits();
                     nb_val
                 } else {
                     c
@@ -766,6 +919,7 @@ impl<'s> TacticalGraphField<'s> {
             "stale PreparedGraphCommit token"
         );
         if prepared.publish_staged {
+            self.changed();
             assert!(self.has_staged_commit, "staged graph commit missing");
             core::mem::swap(&mut self.front_values, &mut self.back_values);
             self.revision = prepared.next_revision;
@@ -805,6 +959,7 @@ impl<'s> TacticalGraphField<'s> {
         if slot.front_values.len() != self.front_values.len()
             || slot.back_values.len() != self.back_values.len()
             || slot.open_nodes.len() != self.node_count
+            || slot.edge_weights.len() != self.edge_weights.len()
         {
             return Err(SpatialError::CapacityExceeded);
         }
@@ -812,6 +967,8 @@ impl<'s> TacticalGraphField<'s> {
         slot.back_values.copy_from_slice(&self.back_values);
         slot.open_nodes.copy_from_slice(&self.open_nodes);
         slot.topology_hash = self.topology_hash;
+        slot.layer_params = self.config.layer_params;
+        slot.edge_weights.copy_from_slice(&self.edge_weights);
         slot.revision = self.revision;
         slot.dirty = self.dirty;
         slot.slice_in_progress = self.slice_in_progress;
@@ -822,7 +979,7 @@ impl<'s> TacticalGraphField<'s> {
         slot.slice_any_diff = self.slice_any_diff;
         slot.has_staged_commit = self.has_staged_commit;
         slot.staged_completed_tick = self.staged_completed_tick;
-        slot.canonical_digest = self.canonical_digest();
+        slot.canonical_digest = Some(self.canonical_digest());
         slot.valid = true;
         Ok(())
     }
@@ -835,9 +992,11 @@ impl<'s> TacticalGraphField<'s> {
         let total_nodes = usize::from(self.config.layers) * self.node_count;
         if !slot.valid
             || slot.topology_hash != self.topology_hash
+            || slot.layer_params != self.config.layer_params
             || slot.front_values.len() != self.front_values.len()
             || slot.back_values.len() != self.back_values.len()
             || slot.open_nodes.len() != self.node_count
+            || slot.edge_weights.len() != self.edge_weights.len()
             || (slot.slice_in_progress && slot.has_staged_commit)
             || (!slot.has_staged_commit && slot.staged_completed_tick != u64::MAX)
         {
@@ -876,10 +1035,10 @@ impl<'s> TacticalGraphField<'s> {
                 for k in 0..slot.slice_edge_cursor {
                     let e = start + k;
                     let nb = self.col_indices[e] as usize;
-                    let w = f64::from(self.edge_weights[e].get());
+                    let w = f64::from(slot.edge_weights[e].get());
                     let eff_nb = if slot.open_nodes[nb] != 0 {
                         let nb_val = slot.front_values[base + nb];
-                        exp_diff |= nb_val.to_bits() != c.to_bits();
+                        exp_diff |= w > 0.0 && nb_val.to_bits() != c.to_bits();
                         nb_val
                     } else {
                         c
@@ -900,8 +1059,11 @@ impl<'s> TacticalGraphField<'s> {
 
         // Validate every cell float bit pattern + zero-on-blocked invariant AND recompute
         // canonical BLAKE3 digest with zero allocation!
-        let mut h = CanonicalHasher::new(b"spatial.graph.v1");
+        let mut h = CanonicalHasher::new(b"spatial.graph.v2");
         h.update(&slot.topology_hash);
+        for w in slot.edge_weights.iter() {
+            h.update(&w.to_bits().to_le_bytes());
+        }
         h.update(&slot.revision.0.to_le_bytes());
         h.update(&[
             u8::from(slot.dirty),
@@ -950,22 +1112,28 @@ impl<'s> TacticalGraphField<'s> {
             }
             h.update(&cv.to_bits().to_le_bytes());
         }
-        if h.finalize() != slot.canonical_digest {
+        if Some(h.finalize()) != slot.canonical_digest {
             return Err(SpatialError::InvalidField);
         }
 
         Ok(PreparedGraphRestore {
             instance_id: self.instance_id,
+            mutation_epoch: self.mutation_epoch,
             slot,
         })
     }
 
-    /// Publish the validated snapshot. Panics if prepared for another instance.
+    /// Publish the validated snapshot. Panics after an intervening mutation or if prepared for another instance.
     pub fn publish_restore(&mut self, prepared: PreparedGraphRestore<'_, '_>) {
         assert_eq!(
             prepared.instance_id, self.instance_id,
             "foreign graph token"
         );
+        assert_eq!(
+            prepared.mutation_epoch, self.mutation_epoch,
+            "stale PreparedGraphRestore"
+        );
+        self.changed();
         let slot = prepared.slot;
         let front_len = self.front_values.len();
         let back_len = self.back_values.len();
@@ -975,6 +1143,7 @@ impl<'s> TacticalGraphField<'s> {
             .copy_from_slice(&slot.back_values[..back_len]);
         self.open_nodes
             .copy_from_slice(&slot.open_nodes[..self.node_count]);
+        self.edge_weights.copy_from_slice(&slot.edge_weights);
         self.revision = slot.revision;
         self.dirty = slot.dirty;
         self.slice_in_progress = slot.slice_in_progress;
@@ -990,8 +1159,11 @@ impl<'s> TacticalGraphField<'s> {
 
     /// Canonical BLAKE3 digest of all authoritative CSR graph state.
     pub fn canonical_digest(&self) -> [u8; 32] {
-        let mut h = CanonicalHasher::new(b"spatial.graph.v1");
+        let mut h = CanonicalHasher::new(b"spatial.graph.v2");
         h.update(&self.topology_hash);
+        for w in self.edge_weights.iter() {
+            h.update(&w.to_bits().to_le_bytes());
+        }
         h.update(&self.revision.0.to_le_bytes());
         h.update(&[
             u8::from(self.dirty),
@@ -1036,6 +1208,7 @@ impl<'s> TacticalGraphField<'s> {
 
     #[inline]
     fn on_front_mutated(&mut self, next_revision: FieldRevision) {
+        self.changed();
         self.slice_in_progress = false;
         self.slice_cursor = 0;
         self.reset_edges();
@@ -1048,6 +1221,9 @@ impl<'s> TacticalGraphField<'s> {
 }
 
 impl CandidateSource for TacticalGraphField<'_> {
+    fn as_graph(&self) -> Option<&TacticalGraphField<'_>> {
+        Some(self)
+    }
     fn candidates(&self) -> (SourceStamp, &[TargetKey]) {
         (self.source_stamp(), &self.nodes)
     }
@@ -1058,20 +1234,9 @@ fn compute_topology_hash(
     nodes: &[TargetKey],
     row_offsets: &[u32],
     col_indices: &[u32],
-    edge_weights: &[NormalizedScore],
 ) -> [u8; 32] {
-    let mut h = CanonicalHasher::new(b"spatial.graph.topo.v1");
-    h.update(&[cfg.layers]);
-    match cfg.update_policy {
-        UpdatePolicy::EveryTick => h.update(&[0]),
-        UpdatePolicy::Periodic { period } => {
-            h.update(&[1]);
-            h.update(&period.to_le_bytes());
-        }
-        UpdatePolicy::DirtyEvent => h.update(&[2]),
-    }
-    h.update(&canon_nonneg_f32(cfg.diffusion).to_bits().to_le_bytes());
-    h.update(&canon_nonneg_f32(cfg.decay).to_bits().to_le_bytes());
+    let mut h = CanonicalHasher::new(b"spatial.graph.topo.v2");
+    h.update(&cfg.logical_config_hash().expect("validated configuration"));
     h.update(&(nodes.len() as u64).to_le_bytes());
     for &tk in nodes {
         crate::hash_target_key(tk, &mut h);
@@ -1081,9 +1246,6 @@ fn compute_topology_hash(
     }
     for &ci in col_indices {
         h.update(&ci.to_le_bytes());
-    }
-    for &w in edge_weights {
-        h.update(&w.to_bits().to_le_bytes());
     }
     h.finalize()
 }

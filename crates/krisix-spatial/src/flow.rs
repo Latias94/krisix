@@ -82,6 +82,30 @@ pub enum FlowNext {
     Portal(CellKey),
 }
 
+/// Destination with an initial cost in the same units as the integration field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FlowGoal {
+    /// Stable logical location.
+    pub cell: CellKey,
+    /// Cost of stopping here. A cheaper route to another goal can win.
+    pub base_cost: u32,
+}
+
+impl Default for FlowGoal {
+    fn default() -> Self {
+        Self {
+            cell: CellKey {
+                chunk_x: 0,
+                chunk_y: 0,
+                floor: 0,
+                local_x: 0,
+                local_y: 0,
+            },
+            base_cost: 0,
+        }
+    }
+}
+
 /// Directed link with a fixed, strictly positive traversal cost.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FlowPortal {
@@ -165,6 +189,14 @@ pub struct FlowConfig {
 }
 
 impl FlowConfig {
+    const fn at(self, meta: FlowMeta) -> Self {
+        Self {
+            origin_chunk_x: meta.origin_chunk_x,
+            origin_chunk_y: meta.origin_chunk_y,
+            ..self
+        }
+    }
+
     /// Logical width in cells.
     pub const fn width(self) -> usize {
         self.chunks_x as usize * self.chunk_size as usize
@@ -229,13 +261,11 @@ impl FlowConfig {
     /// Logical identity shared by all physical layouts of this field.
     pub fn logical_config_hash(self) -> Result<[u8; 32], SpatialError> {
         self.validate_logical()?;
-        let mut h = CanonicalHasher::new(b"spatial.flow.config.v1");
+        let mut h = CanonicalHasher::new(b"spatial.flow.config.v2");
         h.update(&self.chunk_size.to_le_bytes());
         h.update(&self.chunks_x.to_le_bytes());
         h.update(&self.chunks_y.to_le_bytes());
         h.update(&[self.floors]);
-        h.update(&self.origin_chunk_x.to_le_bytes());
-        h.update(&self.origin_chunk_y.to_le_bytes());
         h.update(&self.max_goals.to_le_bytes());
         h.update(&self.max_portals.to_le_bytes());
         Ok(h.finalize())
@@ -257,7 +287,7 @@ impl FlowConfig {
         check_layout::<FlowCell>(page_data)?;
         check_layout::<u32>(self.tile_pool_pages)?;
         check_layout::<u32>(cells)?;
-        check_layout::<u32>(self.max_goals as usize)?;
+        check_layout::<FlowGoal>(self.max_goals as usize)?;
         check_layout::<FlowLink>(self.max_portals as usize)?;
         Ok(FlowFieldRequirements {
             page_data,
@@ -415,8 +445,8 @@ pub struct FlowFieldBuffers<'s> {
     pub terrain_cost: &'s mut [u8],
     /// Logical frontier states (length `cells`).
     pub search_state: &'s mut [u8],
-    /// Sorted goal indices (length `goals`).
-    pub goals: &'s mut [u32],
+    /// Sorted weighted goals (length `goals`).
+    pub goals: &'s mut [FlowGoal],
     /// Reverse portal table (length `portals`).
     pub portals: &'s mut [FlowLink],
 }
@@ -432,14 +462,16 @@ pub struct FlowFieldSnapshotBuffers<'s> {
     pub terrain_cost: &'s mut [u8],
     /// Logical frontier states (length `cells`).
     pub search_state: &'s mut [u8],
-    /// Sorted goal indices (length `goals`).
-    pub goals: &'s mut [u32],
+    /// Sorted weighted goals (length `goals`).
+    pub goals: &'s mut [FlowGoal],
     /// Reverse portal table (length `portals`).
     pub portals: &'s mut [FlowLink],
 }
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct FlowMeta {
+    pub(crate) origin_chunk_x: i32,
+    pub(crate) origin_chunk_y: i32,
     pub(crate) topology: FieldRevision,
     pub(crate) published: FieldRevision,
     pub(crate) revision: FieldRevision,
@@ -455,6 +487,8 @@ pub(crate) struct FlowMeta {
 impl Default for FlowMeta {
     fn default() -> Self {
         Self {
+            origin_chunk_x: 0,
+            origin_chunk_y: 0,
             topology: FieldRevision(0),
             published: FieldRevision(0),
             revision: FieldRevision(0),
@@ -475,7 +509,7 @@ struct State<'s> {
     back_pages: MutBuf<'s, u32>,
     terrain_cost: MutBuf<'s, u8>,
     search_state: MutBuf<'s, u8>,
-    goals: MutBuf<'s, u32>,
+    goals: MutBuf<'s, FlowGoal>,
     portals: MutBuf<'s, FlowLink>,
 }
 
@@ -509,12 +543,12 @@ impl<'s> State<'s> {
             back_pages: MutBuf::owned_filled(r.tile_tables, u32::default()),
             terrain_cost: MutBuf::owned_filled(r.cells, u8::default()),
             search_state: MutBuf::owned_filled(r.cells, u8::default()),
-            goals: MutBuf::owned_filled(r.goals, u32::default()),
+            goals: MutBuf::owned_filled(r.goals, FlowGoal::default()),
             portals: MutBuf::owned_filled(r.portals, FlowLink::default()),
         }
     }
 
-    fn goals(&self) -> &[u32] {
+    fn goals(&self) -> &[FlowGoal] {
         &self.goals[..self.meta.goals as usize]
     }
 
@@ -541,7 +575,7 @@ impl<'s> State<'s> {
 }
 
 /// Reusable snapshot sharing immutable pages with its originating field.
-#[must_use = "recycle a captured slot before dropping it to release retained pages"]
+#[must_use = "call FlowField::recycle and check its result before dropping a captured slot"]
 #[derive(Debug)]
 pub struct FlowFieldSnapshot<'s> {
     owner: Option<u64>,
@@ -575,7 +609,7 @@ impl<'s> FlowFieldSnapshot<'s> {
 
     /// Logical digest saved by the last live capture.
     pub const fn canonical_digest(&self) -> Option<[u8; 32]> {
-        self.digest
+        if self.is_valid() { self.digest } else { None }
     }
 
     /// Publication revision at capture.
@@ -607,6 +641,20 @@ pub struct PreparedFlowRestore<'a, 'snap> {
     pool_id: u64,
     pool_epoch: u64,
     slot: &'a FlowFieldSnapshot<'snap>,
+}
+
+impl PreparedFlowRestore<'_, '_> {
+    /// Digest of the validated snapshot, absent for a lazy capture.
+    pub const fn canonical_digest(&self) -> Option<[u8; 32]> {
+        self.slot.canonical_digest()
+    }
+}
+
+impl PreparedFlowCommit {
+    /// Whether publication will make a staged result visible.
+    pub const fn will_publish(&self) -> bool {
+        self.will_publish
+    }
 }
 
 /// Double-buffered reverse shortest paths with bounded, resumable portal groups.
@@ -681,6 +729,8 @@ impl<'s> FlowField<'s> {
             &mut state.front_pages,
             &mut state.back_pages,
         );
+        state.meta.origin_chunk_x = config.origin_chunk_x;
+        state.meta.origin_chunk_y = config.origin_chunk_y;
         page_data.fill(FlowCell::default());
         state.terrain_cost.fill(1);
         state.search_state.fill(UNSEEN);
@@ -704,13 +754,21 @@ impl<'s> FlowField<'s> {
 
     /// Allocate a matching history slot.
     #[cfg(feature = "alloc")]
-    pub fn alloc_snapshot(&self) -> Result<FlowFieldSnapshot<'static>, SpatialError> {
-        FlowFieldSnapshot::new_owned(self.config)
+    pub fn alloc_snapshot(&self) -> FlowFieldSnapshot<'static> {
+        FlowFieldSnapshot::new_owned(self.config).expect("validated field configuration")
     }
 
-    /// Geometry and storage configuration.
+    /// Current westernmost and northernmost chunks.
+    pub const fn origin_chunk(&self) -> (i32, i32) {
+        (
+            self.state.meta.origin_chunk_x,
+            self.state.meta.origin_chunk_y,
+        )
+    }
+
+    /// Geometry and storage configuration with the current origin.
     pub const fn config(&self) -> FlowConfig {
-        self.config
+        self.config.at(self.state.meta)
     }
 
     /// Current integration status.
@@ -745,19 +803,19 @@ impl<'s> FlowField<'s> {
 
     /// Map a logical cell to (floor, row, column).
     pub fn cell_to_local(&self, cell: CellKey) -> Option<(usize, usize, usize)> {
-        Some(self.config.coords(self.config.index(cell).ok()?))
+        Some(self.config.coords(self.config().index(cell).ok()?))
     }
 
     /// Map a local (floor, row, column) to a stable cell key.
     pub fn local_to_cell(&self, floor: usize, gy: usize, gx: usize) -> Option<CellKey> {
-        let c = self.config;
+        let c = self.config();
         (floor < c.floors as usize && gy < c.height() && gx < c.width())
             .then(|| c.key(((floor * c.height() + gy) * c.width() + gx) as u32))
     }
 
     /// Current traversal weight, including zero for walls.
     pub fn traversal_cost(&self, cell: CellKey) -> Option<u8> {
-        Some(self.state.terrain_cost[self.config.index(cell).ok()? as usize])
+        Some(self.state.terrain_cost[self.config().index(cell).ok()? as usize])
     }
 
     /// Whether `cell` is in bounds and passable (`traversal_cost > 0`).
@@ -766,14 +824,13 @@ impl<'s> FlowField<'s> {
     }
 
     /// Current logical goals in ascending row-major cell order.
-    pub fn goals(&self) -> impl ExactSizeIterator<Item = CellKey> + '_ {
-        let cfg = self.config;
-        self.state.goals().iter().map(move |&idx| cfg.key(idx))
+    pub fn goals(&self) -> &[FlowGoal] {
+        self.state.goals()
     }
 
     /// Current directed portals in deterministic reverse-search order.
     pub fn portals(&self) -> impl ExactSizeIterator<Item = FlowPortal> + '_ {
-        let cfg = self.config;
+        let cfg = self.config();
         self.state.portals().iter().map(move |link| FlowPortal {
             from: cfg.key(link.from),
             to: cfg.key(link.to),
@@ -799,7 +856,7 @@ impl<'s> FlowField<'s> {
 
     /// Set a destination weight (zero blocks the cell) and invalidate obsolete work.
     pub fn set_traversal_cost(&mut self, cell: CellKey, cost: u8) -> Result<(), SpatialError> {
-        let i = self.config.index(cell)? as usize;
+        let i = self.config().index(cell)? as usize;
         if self.state.terrain_cost[i] != cost {
             self.invalidate()?;
             self.state.terrain_cost[i] = cost;
@@ -807,27 +864,114 @@ impl<'s> FlowField<'s> {
         Ok(())
     }
 
-    /// Insert a goal once. Blocked goals become active when opened.
+    /// Apply terrain edits atomically, with later entries winning duplicate cells.
+    pub fn set_traversal_costs_batch(
+        &mut self,
+        updates: &[(CellKey, u8)],
+    ) -> Result<(), SpatialError> {
+        let c = self.config();
+        let mut changed = false;
+        for &(cell, cost) in updates {
+            changed |= self.state.terrain_cost[c.index(cell)? as usize] != cost;
+        }
+        if changed {
+            self.invalidate()?;
+            for &(cell, cost) in updates {
+                self.state.terrain_cost[c.index(cell)? as usize] = cost;
+            }
+        }
+        Ok(())
+    }
+
+    /// Insert or reset a goal to zero base cost. Blocked goals activate when opened.
     pub fn set_goal(&mut self, cell: CellKey) -> Result<(), SpatialError> {
-        let i = self.config.index(cell)?;
-        let Err(pos) = self.state.goals().binary_search(&i) else {
-            return Ok(());
-        };
-        let n = self.state.goals().len();
-        if n == self.state.goals.len() {
+        self.set_weighted_goal(cell, 0)
+    }
+
+    /// Insert a goal or update its base cost without occupying a second slot.
+    pub fn set_weighted_goal(&mut self, cell: CellKey, base_cost: u32) -> Result<(), SpatialError> {
+        let c = self.config();
+        let i = c.index(cell)?;
+        match self
+            .goals()
+            .binary_search_by_key(&i, |g| c.index(g.cell).unwrap())
+        {
+            Ok(pos) => {
+                if self.state.goals[pos].base_cost != base_cost {
+                    self.invalidate()?;
+                    self.state.goals[pos].base_cost = base_cost;
+                }
+            }
+            Err(pos) => {
+                let n = self.goals().len();
+                if n == self.state.goals.len() {
+                    return Err(CapacityExceeded);
+                }
+                self.invalidate()?;
+                self.state.goals.copy_within(pos..n, pos + 1);
+                self.state.goals[pos] = FlowGoal { cell, base_cost };
+                self.state.meta.goals += 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// Atomically replace the destination set. Duplicate cells are invalid.
+    pub fn replace_goals(&mut self, goals: &[FlowGoal]) -> Result<(), SpatialError> {
+        let c = self.config();
+        if goals.len() > self.state.goals.len() {
             return Err(CapacityExceeded);
         }
+        if goals.len() > self.state.terrain_cost.len() {
+            return Err(InvalidField);
+        }
+        for g in goals {
+            c.index(g.cell)?;
+        }
+        // Frontier tags occupy only the low bits. Mark touched indices transiently,
+        // preserving an in-flight search even when a duplicate invalidates the batch.
+        const SEEN: u8 = 1 << 7;
+        let index = |g: &FlowGoal| c.index(g.cell).expect("validated goal") as usize;
+        if !self.status().has_back() {
+            for g in goals {
+                self.state.search_state[index(g)] = UNSEEN;
+            }
+        }
+        let mut duplicate = false;
+        for g in goals {
+            let tag = &mut self.state.search_state[index(g)];
+            duplicate |= *tag & SEEN != 0;
+            *tag |= SEEN;
+        }
+        for g in goals {
+            self.state.search_state[index(g)] &= !SEEN;
+        }
+        if duplicate {
+            return Err(InvalidField);
+        }
+        if self.goals().len() == goals.len()
+            && goals.iter().all(|g| {
+                self.goals()
+                    .binary_search_by_key(&index(g), index)
+                    .is_ok_and(|pos| self.goals()[pos] == *g)
+            })
+        {
+            return Ok(());
+        }
         self.invalidate()?;
-        self.state.goals.copy_within(pos..n, pos + 1);
-        self.state.goals[pos] = i;
-        self.state.meta.goals += 1;
+        self.state.goals[..goals.len()].copy_from_slice(goals);
+        self.state.goals[..goals.len()].sort_unstable_by_key(index);
+        self.state.meta.goals = goals.len() as u16;
         Ok(())
     }
 
     /// Remove a goal and report whether it existed.
     pub fn remove_goal(&mut self, cell: CellKey) -> Result<bool, SpatialError> {
-        let i = self.config.index(cell)?;
-        let Ok(pos) = self.state.goals().binary_search(&i) else {
+        let i = self.config().index(cell)?;
+        let Ok(pos) = self
+            .goals()
+            .binary_search_by_key(&i, |g| self.config().index(g.cell).unwrap())
+        else {
             return Ok(false);
         };
         self.invalidate()?;
@@ -849,8 +993,8 @@ impl<'s> FlowField<'s> {
     /// Insert one distinct directed portal in reverse adjacency order.
     pub fn add_portal(&mut self, portal: FlowPortal) -> Result<(), SpatialError> {
         let p = FlowLink {
-            from: self.config.index(portal.from)?,
-            to: self.config.index(portal.to)?,
+            from: self.config().index(portal.from)?,
+            to: self.config().index(portal.to)?,
             cost: portal.cost.get(),
         };
         if p.from == p.to {
@@ -870,6 +1014,84 @@ impl<'s> FlowField<'s> {
         self.state.portals.copy_within(pos..n, pos + 1);
         self.state.portals[pos] = p;
         self.state.meta.portals += 1;
+        Ok(())
+    }
+
+    /// Remove a directed portal, invalidating a solve only on success.
+    pub fn remove_portal(&mut self, from: CellKey, to: CellKey) -> Result<bool, SpatialError> {
+        let from = self.config().index(from)?;
+        let to = self.config().index(to)?;
+        if from == to {
+            return Err(InvalidField);
+        }
+        let Ok(i) = self
+            .state
+            .portals()
+            .binary_search_by_key(&(to, from), |p| p.key())
+        else {
+            return Ok(false);
+        };
+        self.invalidate()?;
+        self.state
+            .portals
+            .copy_within(i + 1..self.state.meta.portals as usize, i);
+        self.state.meta.portals -= 1;
+        Ok(true)
+    }
+
+    /// Move to an absolute chunk origin. Preserve overlapping topology, open new terrain
+    /// at cost one and clear obsolete paths until the next publication.
+    pub fn shift_origin(
+        &mut self,
+        new_origin_x: i32,
+        new_origin_y: i32,
+    ) -> Result<(), SpatialError> {
+        let old = self.config();
+        let new = FlowConfig {
+            origin_chunk_x: new_origin_x,
+            origin_chunk_y: new_origin_y,
+            ..old
+        };
+        if old == new {
+            return Ok(());
+        }
+        new.validate_logical()?;
+        if self.shared(&self.state.front_pages) > self.free_count {
+            return Err(CapacityExceeded);
+        }
+        self.invalidate()?;
+        // Invalidation releases the search scratch. Remap by stable key without aliasing rows.
+        for (i, v) in self.state.search_state.iter_mut().enumerate() {
+            *v = old
+                .index(new.key(i as u32))
+                .map_or(1, |j| self.state.terrain_cost[j as usize]);
+        }
+        core::mem::swap(&mut self.state.terrain_cost, &mut self.state.search_state);
+        let mut kept = 0;
+        for i in 0..self.state.meta.goals as usize {
+            let g = self.state.goals[i];
+            if new.index(g.cell).is_ok() {
+                self.state.goals[kept] = g;
+                kept += 1;
+            }
+        }
+        self.state.meta.goals = kept as u16;
+        kept = 0;
+        for i in 0..self.state.meta.portals as usize {
+            let p = self.state.portals[i];
+            if let (Ok(from), Ok(to)) = (new.index(old.key(p.from)), new.index(old.key(p.to))) {
+                self.state.portals[kept] = FlowLink { from, to, ..p };
+                kept += 1;
+            }
+        }
+        self.state.meta.portals = kept as u16;
+        self.state.meta.origin_chunk_x = new_origin_x;
+        self.state.meta.origin_chunk_y = new_origin_y;
+        self.detach_for_overwrite(false);
+        for &page in self.state.front_pages.iter() {
+            let start = page as usize * new.stride();
+            self.page_data[start..start + new.tile_cells()].fill(FlowCell::default());
+        }
         Ok(())
     }
 
@@ -1014,7 +1236,7 @@ impl<'s> FlowField<'s> {
     }
 
     fn start(&mut self) {
-        let c = self.config;
+        let c = self.config();
         for &page in self.state.back_pages.iter() {
             let start = page as usize * c.stride();
             self.page_data[start..start + c.tile_cells()].fill(FlowCell::default());
@@ -1024,11 +1246,15 @@ impl<'s> FlowField<'s> {
         self.heap_len = 0;
         self.state.meta.status = FlowStatus::Searching;
         for g in 0..self.state.meta.goals as usize {
-            let i = self.state.goals[g];
+            let goal = self.state.goals[g];
+            let i = c.index(goal.cell).unwrap();
             if self.state.terrain_cost[i as usize] == 0 {
                 continue;
             }
-            self.page_data[c.offset(&self.state.back_pages, i)] = FlowCell::TARGET;
+            self.page_data[c.offset(&self.state.back_pages, i)] = FlowCell {
+                cost: u64::from(goal.base_cost),
+                ..FlowCell::TARGET
+            };
             self.state.search_state[i as usize] = OPEN;
             self.upsert(i);
         }
@@ -1211,12 +1437,12 @@ impl<'s> FlowField<'s> {
 
     /// Read only the published front, even after topology changes.
     pub fn sample_flow(&self, cell: CellKey) -> Option<FlowSample> {
-        let i = self.config.index(cell).ok()?;
+        let i = self.config().index(cell).ok()?;
         let v = self.page_data[self.config.offset(&self.state.front_pages, i)];
         let next = match v.kind {
             UNREACHABLE => FlowNext::Unreachable,
             GOAL => FlowNext::Goal,
-            PORTAL => FlowNext::Portal(self.config.key(v.succ)),
+            PORTAL => FlowNext::Portal(self.config().key(v.succ)),
             k => FlowNext::Step(FlowDir::ALL[k as usize]),
         };
         Some(FlowSample {
@@ -1225,6 +1451,48 @@ impl<'s> FlowField<'s> {
             topology_revision: self.published_topology_revision(),
             field_revision: self.revision(),
         })
+    }
+
+    /// Normalize the downhill cost gradient over legal, cheaper grid neighbors.
+    /// Returns None at walls, goals, unreachable cells and portal-only exits.
+    pub fn sample_direction_smooth(&self, cell: CellKey) -> Option<(f32, f32)> {
+        let c = self.config();
+        let i = c.index(cell).ok()?;
+        let sample = self.sample_flow(cell)?;
+        if !self.is_open(cell) || matches!(sample.next, FlowNext::Goal | FlowNext::Unreachable) {
+            return None;
+        }
+        let mut x = 0.0;
+        let mut y = 0.0;
+        let mut fallback = None;
+        for dir in FlowDir::ALL {
+            let Some((j, _)) = grid_edge(c, &self.state.terrain_cost, i, 0, dir) else {
+                continue;
+            };
+            let cost = self.page_data[c.offset(&self.state.front_pages, j)].cost;
+            if cost >= sample.cost {
+                continue;
+            }
+            let (dx, dy) = dir.delta();
+            // A predecessor lies opposite to the reverse edge. On cancellation,
+            // fall back to a legal downhill neighbor, breaking ties by index.
+            if fallback.is_none_or(|(best, _, _)| (cost, j) < best) {
+                fallback = Some(((cost, j), -dx, -dy));
+            }
+            let weight = (sample.cost - cost) as f64 / if dx != 0 && dy != 0 { 2.0 } else { 1.0 };
+            x -= f64::from(dx) * weight;
+            y -= f64::from(dy) * weight;
+        }
+        if x == 0.0 && y == 0.0 {
+            let (_, dx, dy) = fallback?;
+            x = f64::from(dx);
+            y = f64::from(dy);
+        }
+        let norm = verim::math::sqrt_f64(x * x + y * y);
+        Some((
+            verim::math::canonicalize_zero_f32((x / norm) as f32),
+            verim::math::canonicalize_zero_f32((y / norm) as f32),
+        ))
     }
 
     /// Read in request order. A short output fails before the first write.
@@ -1269,7 +1537,7 @@ impl<'s> FlowField<'s> {
             return Err(InvalidField);
         }
         self.check_pages(&self.state)?;
-        self.try_recycle(slot)?;
+        self.recycle(slot)?;
         for p in self.state.pages() {
             self.page_refs[p as usize] += 1;
         }
@@ -1300,7 +1568,7 @@ impl<'s> FlowField<'s> {
     /// # Errors
     ///
     /// Returns [`SpatialError::InvalidField`] if `slot` belongs to another [`FlowField`] pool.
-    pub fn try_recycle(&mut self, slot: &mut FlowFieldSnapshot<'_>) -> Result<(), SpatialError> {
+    pub fn recycle(&mut self, slot: &mut FlowFieldSnapshot<'_>) -> Result<(), SpatialError> {
         let Some(id) = slot.owner else {
             return Ok(());
         };
@@ -1314,15 +1582,6 @@ impl<'s> FlowField<'s> {
         slot.digest = None;
         self.changed();
         Ok(())
-    }
-
-    /// Release a slot, releasing retained Tile-CoW page references back to this field.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `slot` belongs to a different [`FlowField`] instance.
-    pub fn recycle(&mut self, slot: &mut FlowFieldSnapshot<'_>) {
-        self.try_recycle(slot).expect("foreign flow snapshot");
     }
 
     /// Validate a live snapshot and bind publication to the current pool epoch.
@@ -1345,6 +1604,7 @@ impl<'s> FlowField<'s> {
         }
         self.check_pages(&slot.state)?;
         let m = slot.state.meta;
+        self.config.at(m).validate_logical()?;
         if m.goals > self.config.max_goals
             || m.portals > self.config.max_portals
             || m.revision > m.published
@@ -1430,7 +1690,11 @@ impl<'s> FlowField<'s> {
         self.state.meta = m;
         self.state.terrain_cost.copy_from_slice(view.terrain());
         for i in 0..m.goals as usize {
-            self.state.goals[i] = view.goal(i);
+            let (index, base_cost) = view.goal(i);
+            self.state.goals[i] = FlowGoal {
+                cell: self.config().key(index),
+                base_cost,
+            };
         }
         for i in 0..m.portals as usize {
             self.state.portals[i] = view.portal(i);
@@ -1504,7 +1768,7 @@ pub(crate) trait FlowView {
     fn meta(&self) -> FlowMeta;
     fn terrain(&self) -> &[u8];
     fn search(&self) -> &[u8];
-    fn goal(&self, i: usize) -> u32;
+    fn goal(&self, i: usize) -> (u32, u32);
     fn portal(&self, i: usize) -> FlowLink;
     fn cell(&self, i: u32, back: bool) -> FlowCell;
 }
@@ -1527,8 +1791,12 @@ impl FlowView for LiveView<'_, '_> {
         &self.state.search_state
     }
 
-    fn goal(&self, i: usize) -> u32 {
-        self.state.goals[i]
+    fn goal(&self, i: usize) -> (u32, u32) {
+        let g = self.state.goals[i];
+        (
+            self.field.config.at(self.state.meta).index(g.cell).unwrap(),
+            g.base_cost,
+        )
     }
 
     fn portal(&self, i: usize) -> FlowLink {
@@ -1560,8 +1828,12 @@ pub(crate) fn emit_body<E>(
     emit(&m.cursor.to_le_bytes())?;
     emit(&m.goals.to_le_bytes())?;
     emit(&m.portals.to_le_bytes())?;
+    emit(&m.origin_chunk_x.to_le_bytes())?;
+    emit(&m.origin_chunk_y.to_le_bytes())?;
     for i in 0..m.goals as usize {
-        emit(&view.goal(i).to_le_bytes())?;
+        let (index, cost) = view.goal(i);
+        emit(&index.to_le_bytes())?;
+        emit(&cost.to_le_bytes())?;
     }
     for i in 0..m.portals as usize {
         let p = view.portal(i);
@@ -1588,7 +1860,7 @@ pub(crate) fn emit_body<E>(
 }
 
 pub(crate) fn digest(config_hash: &[u8; 32], view: &impl FlowView) -> [u8; 32] {
-    let mut h = CanonicalHasher::new(b"spatial.flow.v1");
+    let mut h = CanonicalHasher::new(b"spatial.flow.v2");
     h.update(config_hash);
     let Ok(()) = emit_body(view, |bytes| {
         h.update(bytes);
@@ -1607,7 +1879,7 @@ fn validate_front(c: FlowConfig, view: &impl FlowView, i: u32) -> Result<(), Spa
     if view.meta().revision.0 == 0 {
         return Err(InvalidField);
     }
-    if cell == FlowCell::TARGET {
+    if cell.kind == GOAL && cell.succ == NONE && cell.cost <= u64::from(u32::MAX) {
         return Ok(());
     }
     if cell.cost == FLOW_UNREACHABLE || cell.succ as usize >= view.terrain().len() {
@@ -1635,6 +1907,8 @@ fn validate_front(c: FlowConfig, view: &impl FlowView, i: u32) -> Result<(), Spa
 
 fn validate(c: FlowConfig, view: &impl FlowView) -> Result<(), SpatialError> {
     let m = view.meta();
+    let c = c.at(m);
+    c.validate_logical()?;
     let n = c.total_cells()? as u32;
     let back = m.status.has_back();
     if m.goals > c.max_goals
@@ -1654,7 +1928,7 @@ fn validate(c: FlowConfig, view: &impl FlowView) -> Result<(), SpatialError> {
         return Err(InvalidField);
     }
     for g in 0..m.goals as usize {
-        if view.goal(g) >= n || (g > 0 && view.goal(g - 1) >= view.goal(g)) {
+        if view.goal(g).0 >= n || (g > 0 && view.goal(g - 1).0 >= view.goal(g).0) {
             return Err(InvalidField);
         }
     }
@@ -1680,14 +1954,23 @@ fn validate(c: FlowConfig, view: &impl FlowView) -> Result<(), SpatialError> {
         }
         let cell = view.cell(i, back);
         let passable = view.terrain()[i as usize] != 0;
-        let is_goal = goal < m.goals as usize && view.goal(goal) == i;
-        goal += usize::from(is_goal);
-        if (cell == FlowCell::TARGET) != (is_goal && passable)
+        let seed = if goal < m.goals as usize && view.goal(goal).0 == i {
+            let cost = u64::from(view.goal(goal).1);
+            goal += 1;
+            passable.then_some(FlowCell {
+                cost,
+                ..FlowCell::TARGET
+            })
+        } else {
+            None
+        };
+        if (cell.kind == GOAL && Some(cell) != seed)
+            || seed.is_some_and(|g| g.key() < cell.key())
             || (!passable && cell != FlowCell::default())
         {
             return Err(InvalidField);
         }
-        if cell != FlowCell::default() && cell != FlowCell::TARGET {
+        if cell != FlowCell::default() && cell.kind != GOAL {
             paths += 1usize;
         }
         if back {

@@ -20,7 +20,7 @@
 //! - [`eqs::EqsPool`]: Bounded sliced environment query pool with revision/deadline tracking,
 //!   deterministic Top-K revalidation, and [`eqs::EqsSnapshot`] capture/restore.
 //! - [`reservation`]: Helpers that turn spatial slots or EQS results into core [`krisix::quota::ActionProposal`]s.
-//! - [`wire_section`]: Frozen Wire v1 `SPATIAL_GRID`, `SPATIAL_GRAPH`, `SPATIAL_EQS`, and
+//! - [`wire_section`]: Frozen Wire v2 `SPATIAL_GRID`, `SPATIAL_GRAPH`, `SPATIAL_EQS`, and
 //!   `SPATIAL_FLOW_FIELD` codecs, including single-runtime [`wire_section::restore_grid_wire`],
 //!   [`wire_section::restore_grid_delta`], and [`wire_section::restore_flow_wire`].
 //!
@@ -55,6 +55,7 @@
 //!     update_policy: UpdatePolicy::DirtyEvent,
 //!     diffusion: 0.25,
 //!     decay: 0.05,
+//!     layer_params: [None; MAX_LAYERS],
 //!     layout_skew: FieldLayoutSkew(0),
 //!     tile_pool_pages: 1,
 //!     max_portals: 4,
@@ -71,6 +72,9 @@
 //! };
 //! grid.set_cell(0, center, UtilityValue::ONE)?;
 //! grid.mark_dirty();
+//! let region = GridRegion::Disk { center, radius: 2 };
+//! let best = grid.arg_max_in_region(region, true, |cell| Some(grid.sample(0, cell)?.value.get()))?;
+//! assert_eq!(best, Some((center, 1.0)));
 //!
 //! // Heavy diffusion work sliced on frame 0 becomes visible on frame 1 commit (F+1).
 //! let work = grid.step_slice(Tick(0), 256, SimdMode::Auto)?;
@@ -79,8 +83,8 @@
 //! assert!(rev_f1.0 >= 1);
 //!
 //! // Refcounted Tile-CoW snapshot shares cold tiles and restores bit-exactly.
-//! let mut snap = grid.alloc_snapshot()?;
-//! grid.capture(&mut snap)?;
+//! let mut snap = grid.alloc_snapshot();
+//! grid.capture_with_digest(&mut snap)?;
 //! let digest_f1 = grid.canonical_digest();
 //!
 //! grid.mark_dirty();
@@ -88,9 +92,11 @@
 //! grid.commit(Tick(2))?;
 //! assert_ne!(grid.canonical_digest(), digest_f1);
 //!
-//! grid.restore(&snap)?;
+//! let restore = grid.prepare_restore(&snap)?;
+//! assert_eq!(restore.canonical_digest(), Some(digest_f1));
+//! grid.publish_restore(restore);
 //! assert_eq!(grid.canonical_digest(), digest_f1);
-//! grid.recycle(&mut snap);
+//! grid.recycle(&mut snap)?;
 //! Ok(())
 //! # }
 //! # #[cfg(not(feature = "alloc"))]
@@ -107,11 +113,57 @@ extern crate alloc;
 mod buf;
 
 use krisix::{
+    error::KrisixError,
     identity::{CellKey, TargetKey},
-    score::UtilityValue,
+    score::{NormalizedScore, UtilityValue},
     snapshot::CanonicalHasher,
     wire::WireError,
 };
+
+/// Maximum number of independently simulated influence layers.
+pub const MAX_LAYERS: usize = 16;
+
+/// Per-layer override for the field's global rates.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LayerDiffusion {
+    /// Coupling in the inclusive unit interval.
+    pub diffusion: f32,
+    /// Fraction lost per step in the inclusive unit interval.
+    pub decay: f32,
+}
+
+type LayerParams = [Option<LayerDiffusion>; MAX_LAYERS];
+
+fn validate_layers(layers: u8, params: &LayerParams) -> Result<(), SpatialError> {
+    for (i, entry) in params.iter().enumerate() {
+        if let Some(p) = entry
+            && (i >= usize::from(layers)
+                || NormalizedScore::try_new(p.diffusion).is_err()
+                || NormalizedScore::try_new(p.decay).is_err())
+        {
+            return Err(SpatialError::InvalidField);
+        }
+    }
+    Ok(())
+}
+
+fn canonical_layers(mut params: LayerParams) -> LayerParams {
+    for p in params.iter_mut().flatten() {
+        p.diffusion = grid::canon_nonneg_f32(p.diffusion);
+        p.decay = grid::canon_nonneg_f32(p.decay);
+    }
+    params
+}
+
+fn hash_layers(params: LayerParams, h: &mut CanonicalHasher) {
+    for entry in canonical_layers(params) {
+        h.update(&[u8::from(entry.is_some())]);
+        if let Some(p) = entry {
+            h.update(&p.diffusion.to_le_bytes());
+            h.update(&p.decay.to_le_bytes());
+        }
+    }
+}
 
 /// Logical version of the committed field.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -162,6 +214,14 @@ pub struct FieldSample {
 pub trait CandidateSource {
     /// Borrow targets from a single field revision in canonical order.
     fn candidates(&self) -> (SourceStamp, &[TargetKey]);
+    /// Optional grid geometry for local radius queries.
+    fn as_grid(&self) -> Option<&grid::ChunkedGridField<'_>> {
+        None
+    }
+    /// Optional CSR topology for hop-limited queries.
+    fn as_graph(&self) -> Option<&graph::TacticalGraphField<'_>> {
+        None
+    }
 }
 
 /// When the field requests an update.
@@ -203,6 +263,8 @@ pub enum EqsStatus {
 /// Fallible spatial operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpatialError {
+    /// Error reported by the core runtime.
+    Core(KrisixError),
     /// Query pool or field storage is full.
     CapacityExceeded,
     /// Geometry or cadence failed validation.
@@ -211,6 +273,12 @@ pub enum SpatialError {
     RevisionOverflow,
     /// Section failed validation.
     Wire(WireError),
+}
+
+impl From<KrisixError> for SpatialError {
+    fn from(e: KrisixError) -> Self {
+        Self::Core(e)
+    }
 }
 
 impl From<WireError> for SpatialError {
@@ -222,6 +290,7 @@ impl From<WireError> for SpatialError {
 impl core::fmt::Display for SpatialError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
+            Self::Core(e) => write!(f, "krisix-spatial core error: {e}"),
             Self::CapacityExceeded => f.write_str("krisix-spatial preallocated capacity exceeded"),
             Self::InvalidField => f.write_str("krisix-spatial invalid field or geometry"),
             Self::RevisionOverflow => f.write_str("krisix-spatial field revision overflow"),
@@ -234,6 +303,7 @@ impl core::error::Error for SpatialError {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Wire(e) => Some(e),
+            Self::Core(e) => Some(e),
             _ => None,
         }
     }
@@ -250,15 +320,16 @@ pub mod wire_section;
 pub mod prelude {
     pub use crate::{
         CandidateSource, EqsQueryId, EqsStatus, FieldLayoutSkew, FieldRevision, FieldSample,
-        FieldSourceId, SourceStamp, SpatialError, UpdatePolicy,
+        FieldSourceId, LayerDiffusion, MAX_LAYERS, SourceStamp, SpatialError, UpdatePolicy,
         eqs::{
-            EqsBuffers, EqsPool, EqsQuerySlot, EqsRequest, EqsRequirements, EqsRestartPolicy,
-            EqsResult, EqsSnapshot, EqsSnapshotBuffers, PreparedEqsRestore,
+            EqsBuffers, EqsCandidateVerdict, EqsGenerator, EqsPool, EqsQuerySlot, EqsRequest,
+            EqsRequirements, EqsRestartPolicy, EqsResult, EqsScoreContext, EqsSnapshot,
+            EqsSnapshotBuffers, PreparedEqsRestore,
         },
         flow::{
             FLOW_PORTAL_NONE, FLOW_UNREACHABLE, FlowCell, FlowConfig, FlowDir, FlowField,
             FlowFieldBuffers, FlowFieldRequirements, FlowFieldSnapshot, FlowFieldSnapshotBuffers,
-            FlowLink, FlowNext, FlowPortal, FlowSample, FlowStatus, FlowStepReport,
+            FlowGoal, FlowLink, FlowNext, FlowPortal, FlowSample, FlowStatus, FlowStepReport,
             PreparedFlowCommit, PreparedFlowRestore,
         },
         graph::{
@@ -266,10 +337,14 @@ pub mod prelude {
             PreparedGraphCommit, PreparedGraphRestore, TacticalGraphField,
         },
         grid::{
-            ChunkedGridField, FloorPortal, GridBuffers, GridConfig, GridRequirements, GridSnapshot,
-            GridSnapshotBuffers, PreparedGridCommit, PreparedGridRestore,
+            ChunkedGridField, FloorPortal, GridBuffers, GridConfig, GridRegion, GridRequirements,
+            GridSnapshot, GridSnapshotBuffers, PreparedGridCommit, PreparedGridRestore, StampBlend,
+            StampFalloff, StampShape, StampSpec,
         },
-        reservation::{build_slot_reservation_proposal, propose_reservation_from_eqs},
+        reservation::{
+            build_slot_reservation_proposal, propose_reservation_from_eqs,
+            reservation_proposals_into,
+        },
     };
 }
 
