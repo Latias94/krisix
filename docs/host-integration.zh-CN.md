@@ -74,7 +74,7 @@ Krisix 是纯 Rust 的**决策微内核（Decision Microkernel）**，而不是�
 
 ### 高吞吐 `WorldView` 批量读与离线动作重排
 
-在大规模群体场景（如 RTS / MMO 万人级单位）中，可通过两项可选且零破坏的优化大幅降低宿主回调开销，同时严格维持跨指令集逐位一致：
+在大规模群体场景（如 RTS / MMO 万人级单位）中，可通过三项可选且零破坏的优化大幅降低宿主回调开销，同时严格维持跨指令集逐位一致：
 
 1. **覆写 `WorldView::read_input_batch` 与 `WorldView::spatial_probe_batch`。**
    - `read_input_batch(&self, agent, targets, input, out: &mut [f32]) -> Result<(), KrisixError>` 可将按 `AgentId` 查 ECS/黑表的开销摊销到每个 SIMD chunk 仅一次（4-lane 后端为 4 个目标，AVX2 为 8 个目标），并允许无早退 `?` 分支的直线循环被 LLVM 自动向量化。两个批量接口在 `out.len() < targets.len()` 时均须返回 `Err(KrisixError::CapacityExceeded)`。返回后内核会在 SIMD 寄存器内一次性完成 `[0.0, 1.0]` 有穷校验（拒绝 NaN、±Inf 与负次正规数）及 `-0.0`/次正规数归零。
@@ -154,7 +154,21 @@ let decoded = decode_bundle(
 
 - **声明式 `serde` 编排（`krisix-cook` 的 `serde` 特性）**：将 JSON/RON/TOML 反序列化为 `authoring::BundleDocument` 并调用 `doc.compile()`，复用完全一致的构建器、`diagnose_bundle` 与 `cook_bundle` 流水线。全部引用均按名称解析（支持作用域与子任务前向引用），数值 ID 完全由编译器自动分配，同时 4 个运行时 crate 保持零 `serde` 依赖。
 - **跨资产 HTN 校验**：`cook_bundle` 和 `decode_bundle` 都会校验每个 HTN 原子任务的 `ActionId` 必须存在于 `BuiltBrain` 中，且 `targeted` 动作必须提供合法的 `TargetKey` 或 `FactKind::Target` 事实槽位。对于按目标槽位分区的配额池（`QuotaKeying::ByTargetSlot` / `ByGroupAndSlot`），动态目标事实的默认值和所有 `Set` 写入只能是 `TargetKey::Slot(_)` 或 `TargetKey::None`；宿主应在规划前填入槽位，目标为空时 `propose_current_step` 会拒绝提案。
-- **在线参数热重载**：先调用 `classify_brain_compatibility`（或资产包级 `classify_bundle_compatibility`）判定变更级别（`Unchanged`、`SymbolsOnly`、`ParametersOnly`、`RebuildRequired`）。当结果为 `ParametersOnly`（如调整响应曲线、权重、迟滞、冷却、优先级或配额容量）时，可在帧间调用 `kernel.try_hot_reload_brain(Arc::new(new_brain))?`；当前槽位值完整保留，若在线执行或租约占用与新配置冲突则原子拒绝、状态零损。
+- **在线参数热重载**：先调用 `classify_brain_compatibility`（或资产包级 `classify_bundle_compatibility`）判定变更级别（`Unchanged`、`SymbolsOnly`、`ParametersOnly`、`RebuildRequired`）。当结果为 `ParametersOnly`（如调整响应曲线、权重、迟滞、冷却、优先级或配额容量）时，可在帧间调用 `kernel.try_hot_reload_brain(Arc::new(new_brain))?`；当前槽位值完整保留，若在线执行、配额容量或存量租约超出收缩后的 `quota_lease_ticks` 上界，则会返回 `KrisixError::InvalidBrain` 且保证原状态零变化：
+
+  ```rust
+  match classify_brain_compatibility(kernel.brain(), &new_brain) {
+      AssetCompatibility::Unchanged | AssetCompatibility::SymbolsOnly => {
+          // 无需改动内核；按需替换宿主侧 DebugSymbolTable 即可。
+      }
+      AssetCompatibility::ParametersOnly => {
+          kernel.try_hot_reload_brain(Arc::new(new_brain))?;
+      }
+      AssetCompatibility::RebuildRequired => {
+          // 在干净边界按新 CompiledBrain 重建 Kernel。
+      }
+  }
+  ```
 - **资产解码**需要为 `krisix::wire_codec::decode_brain_*_owned` 和 `krisix_cook::decode_bundle(bytes, limits, options)` 启用 `alloc`。仅加载 Core 资产时可直接调用 `decode_brain_envelope_owned`，无需依赖烘焙器。上例需为 `krisix-cook` 启用 `alloc`、`spatial` 和 `htn`。`DecodeOptions` 指定本地布局偏移和页池容量，两者均不进入摘要。编译态运行时资产（`CompiledBrain`、`CompiledDomain`、`CompiledCrowdConfig`）均以 `Arc<[T]>` 持有不可变表，支持 `O(1)` 零拷贝 `Clone`（注意 `DecodedBundle::clone` 在携带 `DebugSymbolTable` 时会克隆其中的符号映射，跨线程共享请用 `Arc` 包装）；进程内构建完成后可直接经由 `BuiltHtnDomain::into_domain()` / `BuiltCrowdConfig::into_config()` 移交所有权给 `Arc::new(...)` 与 `new_shared`。
 - **检查点零分配加载**可在 `#![no_std]` 下使用调用方提供的缓冲区。`EnvelopeView::parse_with_limits` 支持必需的 Core schema 1（`CORE_SCHEMA_VERSION`）。若还有必需的扩展段，用 `EnvelopeView::parse_with_support` 明确声明宿主支持的段类型和 Wire v1 版本。各段解码见第 8 节。
 - **调试符号水合（14 张符号表）**：开发与测试构建保留 `DEBUG_SYMBOLS`，配合 `DebugSymbolTable::{hydrate_trace, hydrate_intent_slot, hydrate_intent_event}` 可将纯数值 ID 还原为可读名称，便于日志排障、可视化叠加与不同步对比。
@@ -195,8 +209,8 @@ cfg.tile_pool_pages = cfg.min_tile_pool_pages()? * (rollback_ring_slots + 1);
 
 ### `#![no_std]` 外部切片模式 vs. `alloc` 托管模式
 
-- **启用 `features = ["alloc"]`**：直接使用 `Kernel::new_owned` / `Kernel::new_shared(Arc<CompiledBrain<'static>>, ...)`（支持 `'static` ECS `Resource` 零 `Box::leak` 所有权）、`kernel.alloc_snapshot()`、`kernel.alloc_batch_output(...)`、`ChunkedGridField::new_owned`、`FlowField::new_owned`、`grid.alloc_snapshot()`、`HtnPlanner::new_owned` / `HtnPlanner::new_shared(Arc<CompiledDomain<'static>>, ...)`、`HtnSnapshot::new_owned`，以及 `CrowdWorld::new_owned` / `CrowdWorld::new_shared(Arc<CompiledCrowdConfig<'static>>, ...)`。
-- **调用方提供缓冲区**时可使用空默认特性。用 `KernelRequirements::compute(&brain, kernel_cfg)?`、`grid_cfg.requirements()?` 和 `krisix_htn::planner::PlannerRequirements::compute(&domain, limits)?` 计算切片容量，再用 `Kernel::from_buffers`、`ChunkedGridField::from_buffers` 和 `HtnPlanner::from_buffers` 绑定。
+- **启用 `features = ["alloc"]`**：直接使用 `Kernel::new_owned` / `Kernel::new_shared(Arc<CompiledBrain<'static>>, ...)`（支持 `'static` ECS `Resource` 零 `Box::leak` 所有权）、`kernel.alloc_snapshot()`、`kernel.alloc_batch_output(...)`、`ChunkedGridField::new_owned`、`FlowField::new_owned`、`grid.alloc_snapshot()`、`HtnPlanner::new_owned` / `HtnPlanner::new_shared(Arc<CompiledDomain<'static>>, ...)`、`HtnSnapshot::new_owned`，以及 `CrowdWorld::new_owned` / `CrowdWorld::new_shared(Arc<CompiledCrowdConfig<'static>>, ...)`。开启 `alloc` 时，全部 7 个运行时的借用实例（`from_buffers`）也同样支持不可失败的 `alloc_snapshot()`。
+- **调用方提供缓冲区**时可使用空默认特性。用 `KernelRequirements::compute(&brain, kernel_cfg)?`、`grid_cfg.requirements()?`、`krisix_htn::planner::PlannerRequirements::compute(&domain, limits)?`（含 `working_monitors`/`staged_monitors`/`active_monitors` 所需的 `monitor_slots`）以及 `CrowdWorldConfig::{scratch_len, cadence_capacity}` 计算切片容量，再用 `Kernel::from_buffers`、`ChunkedGridField::from_buffers`、`HtnPlanner::from_buffers` 和 `CrowdWorld::from_buffers` 绑定。
 
 ---
 
@@ -216,7 +230,28 @@ cfg.tile_pool_pages = cfg.min_tile_pool_pages()? * (rollback_ring_slots + 1);
    ```
 
 2. **按序修改并冻结观测。** 先按原顺序执行本帧用户操作，再写入自主产生的热源（推荐使用 `set_walls_batch`、`set_cells_batch`、`splat_stamps_ex_batch` 做原子批量写入）。通过 `grid.sample(layer, cell)`、`grid.top_k_into(region, ...)`、`graph.sample_node(layer, index)` 或 `graph.sample_target(layer, target)` 构建只读世界视图，用 `planner.set_facts(&updates)?` 原子批量更新事实（查看 `FactChangeReport` 的执行监视器失效标记及 `facts_dirty_since_plan()`），并将反馈、事件和失效信号入队。
-3. **推进 EQS 与 HTN。** 调用 `eqs.step_queries_on_grid(...)` / `eqs.step_queries_on_graph(...)`（或带双预算的 `step_queries_budgeted`）及 `planner.step_plan(tick, expansion_budget)`（排障时可用 `step_plan_traced` 挂接有界 `HtnTraceSink`）。按返回数量取出唤醒数组有效前缀，连同规划器可选唤醒项在规划前交给 `kernel.push_extension_mandatory`。EQS 通过读取接口保证 F+1 可见性，使用 `eqs.status_at_stamp(query_id, tick, graph.source_stamp())` 确认 `Some(EqsStatus::Ready)`。如需单帧有序预留降级（如首推掩体被抢时同帧自动退选次优掩体），使用 `reservation_proposals_into` 生成候选批次并通过 `kernel.push_external_proposals` 提交。
+3. **推进 EQS 与 HTN。** 调用 `eqs.step_queries_on_grid(...)` / `eqs.step_queries_on_graph(...)`（或带双预算的 `step_queries_budgeted`）及 `planner.step_plan(tick, expansion_budget)`（排障时可用 `step_plan_traced` 挂接有界 `HtnTraceSink`）。按返回数量取出唤醒数组有效前缀，连同规划器可选唤醒项在规划前交给 `kernel.push_extension_mandatory`。EQS 通过读取接口保证 F+1 可见性，使用 `eqs.status_at_stamp(query_id, tick, graph.source_stamp())` 确认 `Some(EqsStatus::Ready)`。如需单帧有序预留降级（如首推掩体被抢时同帧自动退选次优掩体），使用 `reservation_proposals_into` 生成候选批次并通过 `kernel.push_external_proposals` 提交：
+
+   ```rust
+   let mut proposals = [ActionProposal::default(); 3];
+   let action_def = brain.action(cover_action).unwrap();
+   let pool_def = brain.quota_pool(action_def.quota_pool.unwrap()).unwrap();
+   let incumbent = kernel.active_execution(agent, action_def.channel);
+   let n = reservation_proposals_into(
+       &eqs,
+       query_id,
+       tick,
+       graph.source_stamp(),
+       agent,
+       action_def,
+       pool_def.keying,
+       |t| incumbent.is_some_and(|e| e.action == cover_action && e.target == t),
+       |t| world.is_cover_still_unblocked(t),
+       proposals.len(),
+       &mut proposals,
+   )?;
+   kernel.push_external_proposals(&proposals[..n])?;
+   ```
 4. **记录本帧实际提交的 HTN 步骤。** 仅在提案成功进入 Core 队列后记录。
 
    ```rust
@@ -290,7 +325,20 @@ reconciler.on_rollback(restore_tick);
 
 ### 三种 `EffectDelivery` 策略处理规范
 
-推荐使用 `EffectDeliveryReconciler`（或直接匹配 `IntentEvent::Enter(slot, delivery)`）：每帧发布后将 `kernel.committed_events()` 喂入 `reconciler.ingest_tick(tick, events, |slot, effect_id| { ... })`，确认水位推进时调用 `reconciler.advance_settlement(settled_tick, |tick, slot| { ... })?` 释放已结算副作用：
+推荐使用 `EffectDeliveryReconciler`（或直接匹配 `IntentEvent::Enter(slot, delivery)`）：每帧发布后将 `kernel.committed_events()` 喂入 `reconciler.ingest_tick(...)`，确认水位推进时调用 `reconciler.advance_settlement(...)` 释放已结算副作用：
+
+```rust
+let rec_report = reconciler.ingest_tick(tick, kernel.committed_events(), |slot, effect_id| {
+    host.play_one_shot_vfx_and_audio(slot, effect_id);
+});
+debug_assert_eq!(rec_report.overflowed_deferred, 0);
+
+if let Some(confirmed_tick) = netcode.confirmed_tick() {
+    reconciler.advance_settlement(confirmed_tick, |origin_tick, slot| {
+        host.apply_authoritative_settled_effect(origin_tick, slot);
+    })?;
+}
+```
 
 | `EffectDelivery` | 宿主推荐处理方式 | 典型场景 |
 | --- | --- | --- |
@@ -341,7 +389,7 @@ pub struct AiRuntime {
 
 > **提示**：在调用 `spawn_agent`、`despawn_agent`、`push_event`、`push_feedback` 或构造 `CandidateBatch` 前，请务必按 `AgentId` / `TargetKey` 排序，避免 ECS Archetype 物理遍历顺序泄漏到确定性输入中。
 
-移除 Agent 时，在推进查询或复用 ID 前配对调用 `kernel.despawn_agent(id)?` 和 `eqs.cancel_agent_queries(id)`。`EqsPool::cancel_agent_queries` 会释放该 Agent 的全部查询槽位，避免过期唤醒。构建 Bevy 只读视图之前先发布上帧空间结果，移动之后再暂存下一轮扩散。
+移除 Agent 时，在推进查询或复用 `AgentId` 前须将 `kernel.despawn_agent(id)?`（或原子批量 `despawn_agents`）与 `eqs.cancel_agent_queries(id)` 配对调用，并同步退役/销毁该 Agent 对应的 `HtnPlanner`（如有）。`EqsPool::cancel_agent_queries` 会释放该 Agent 的全部查询槽位避免过期唤醒，而同步退役规划器可防止残留悬空的在途 `FeedbackKey`（否则后续 `resolve_step_commit_outcome` 会返回 `HtnError::InvalidSettlement`）。构建 Bevy 只读视图之前先发布上帧空间结果，移动之后再暂存下一轮扩散。
 
 ### 大规模战场 / 《全面战争》级万人架构（`Kernel` + `FlowField` + `CrowdWorld`，10,000–50,000+ 单位）
 
@@ -493,7 +541,19 @@ cargo run --manifest-path sandbox/Cargo.toml --bin krisix_diff -- left.krisixcp 
 ```
 
 1. 每帧结束比对 `kernel.canonical_digest()`（以及 `grid.canonical_digest()`、`planner.canonical_digest()`）。若只需在不分配 `StageDigestBuffer` 的前提下单独校验已提交的前过滤意图流（`committed_slots` + `committed_events`，剥离待处理宿主队列与投递账本），可直接调用 `kernel.intent_digest()`（或对任意已捕获/解码的 `KrisixSnapshot` 调用 `snap.intent_digest()`）。
-2. 如需按需排查「为什么 Agent X 选了动作 A 而不是 B」且不拖慢热路径评分，在同一冻结 `WorldView` 与 `Tick` 上调用实例方法 `kernel.explain_agent_scoring_into(...)`（`alloc` 下可用 `kernel.explain_agent_scoring(...)`）对**已提交状态**执行 Stage 2 评分诊断（获取逐候选 `DecisionDisposition` 与逐轴 `ConsiderationBreakdown`；同帧 Stage 1 尚未提交的作用域切换或槽位写入将在提交后体现）；HTN 回溯诊断则通过 `planner.step_plan_traced` 挂接有界 `HtnTraceSink`。
+2. 如需按需排查「为什么 Agent X 选了动作 A 而不是 B」且不拖慢热路径评分，在同一冻结 `WorldView` 与 `Tick` 上调用实例方法 `kernel.explain_agent_scoring_into(...)`（`alloc` 下可用 `kernel.explain_agent_scoring(...)`）对**已提交状态**执行 Stage 2 评分诊断（获取逐候选 `DecisionDisposition` 与逐轴 `ConsiderationBreakdown`；同帧 Stage 1 尚未提交的作用域切换或槽位写入将在提交后体现）；HTN 回溯诊断则通过 `planner.step_plan_traced` 挂接有界 `HtnTraceSink`：
+
+   ```rust
+   let explanation = kernel.explain_agent_scoring(agent_id, &world, tick)?;
+   for row in &explanation.candidates {
+       let axes = &explanation.considerations
+           [row.consideration_start..row.consideration_start + row.consideration_len];
+       log::debug!(
+           "scope={:?} action={:?} target={:?} util={:.3} disposition={:?} axes={}",
+           explanation.scope, row.action, row.target, row.final_utility.get(), row.disposition, axes.len()
+       );
+   }
+   ```
 3. 一旦发现某帧分叉，在问题窗口内传入 `StageDigestBuffer`（向 `plan_tick` 传 `record_stage_digests = true`，每帧容量 `StageDigestBuffer::STAGES_PER_TICK`，通过 `!buf.is_truncated()` 确认无截断）重放：
    - 对比 7 个阶段的逐阶段哈希（`StageId::FreezeValidate` .. `StageId::IntentPublication`），秒级锁定**首个分叉阶段**。
    - 启用 `TraceSink`。结构化 `TraceEvent { detail: TraceDetail, .. }` 直接记录 Stage 0–5 上下文，调用 `symbols.hydrate_trace(event)` 一行还原可读符号；已提交的意图边沿另用 `hydrate_intent_event` 解析。

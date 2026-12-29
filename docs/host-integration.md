@@ -74,7 +74,7 @@ Cross-ISA bit-exact parity (`Scalar4`, `Sse2`, `Avx2`, `Neon`, `Wasm128`) depend
 
 ### High-Throughput `WorldView` Batching & Offline Action Ordering
 
-For high agent counts (e.g. RTS or MMO crowds), two optional, zero-breaking optimizations eliminate per-lane host overhead while preserving bit-exact cross-ISA parity:
+For high agent counts (e.g. RTS or MMO crowds), three optional, zero-breaking optimizations eliminate per-lane host overhead while preserving bit-exact cross-ISA parity:
 
 1. **Override `WorldView::read_input_batch` and `WorldView::spatial_probe_batch`.**
    - `read_input_batch(&self, agent, targets, input, out: &mut [f32]) -> Result<(), KrisixError>` amortizes per-agent ECS/table lookups once per SIMD chunk (`4` lanes on `Scalar4`/`Sse2`/`Neon`/`Wasm128`, `8` lanes on `Avx2`) and lets straight-line loops auto-vectorize without per-lane `?` early returns. Both batch methods must return `Err(KrisixError::CapacityExceeded)` when `out.len() < targets.len()`. Krisix validates `[0.0, 1.0]` finiteness (rejecting NaN, ±Inf, and negative subnormals) and flushes `-0.0`/subnormals to `+0.0` in SIMD after `read_input_batch`.
@@ -154,7 +154,21 @@ let decoded = decode_bundle(
 
 - **Declarative `serde` authoring (`krisix-cook` `serde` feature)**: Deserialize `authoring::BundleDocument` from JSON/RON/TOML and call `doc.compile()` to run the exact same builders, `diagnose_bundle`, and `cook_bundle` pipeline. References resolve by name (including forward scope/subtask links), keeping numeric IDs purely compiler-assigned while runtime crates remain `serde`-free.
 - **Cross-asset HTN validation**: `cook_bundle` and `decode_bundle` verify that every HTN primitive `ActionId` exists in `BuiltBrain`, that targeted actions supply a valid `TargetKey` or `FactKind::Target` slot, and that untargeted actions do not pass stray targets. For slot-keyed quota pools (`QuotaKeying::ByTargetSlot` / `ByGroupAndSlot`), the dynamic target fact must default to `TargetKey::Slot(_)` or `TargetKey::None` (and all `Set` effects obey the same rule). Supply a slot before planning because `propose_current_step` rejects an unset target.
-- **Live parameter hot-reload**: Call `classify_brain_compatibility` (or `classify_bundle_compatibility` for bundles) to distinguish `Unchanged`, `SymbolsOnly`, `ParametersOnly`, and `RebuildRequired`. For `ParametersOnly` changes (curves, weights, hysteresis, cooldowns, priorities, quota capacities), call `kernel.try_hot_reload_brain(Arc::new(new_brain))?` between ticks; live slot values survive and invalid live executions or over-capacity leases fail closed without mutating state.
+- **Live parameter hot-reload**: Call `classify_brain_compatibility` (or `classify_bundle_compatibility` for bundles) to distinguish `Unchanged`, `SymbolsOnly`, `ParametersOnly`, and `RebuildRequired`. For `ParametersOnly` changes (curves, weights, hysteresis, cooldowns, priorities, quota capacities), call `kernel.try_hot_reload_brain(Arc::new(new_brain))?` between ticks; live slot values survive, while incompatible live executions, over-capacity pools, or leases exceeding the tightened `quota_lease_ticks` window fail closed with `KrisixError::InvalidBrain` and zero state mutation:
+
+  ```rust
+  match classify_brain_compatibility(kernel.brain(), &new_brain) {
+      AssetCompatibility::Unchanged | AssetCompatibility::SymbolsOnly => {
+          // Keep running; optionally swap host-side DebugSymbolTable.
+      }
+      AssetCompatibility::ParametersOnly => {
+          kernel.try_hot_reload_brain(Arc::new(new_brain))?;
+      }
+      AssetCompatibility::RebuildRequired => {
+          // Rebuild Kernel from the new CompiledBrain on a clean boundary.
+      }
+  }
+  ```
 - **Asset decoding** requires `alloc` for `krisix::wire_codec::decode_brain_*_owned` and `krisix_cook::decode_bundle(bytes, limits, options)`. For Core-only assets use `decode_brain_envelope_owned` without the cooker. For the example above enable `alloc`, `spatial` and `htn` on `krisix-cook`. `DecodeOptions` supplies local layout and pool capacity, both excluded from digests. The compiled runtime assets (`CompiledBrain`, `CompiledDomain`, `CompiledCrowdConfig`) back owned tables with `Arc<[T]>` for `O(1)` `Clone` (note that `DecodedBundle::clone` also clones its optional `DebugSymbolTable` maps when symbols are present; wrap symbols or the bundle in `Arc` if sharing across threads). When building in-process, move tables directly into `Arc::new(...)` via `BuiltHtnDomain::into_domain()` / `BuiltCrowdConfig::into_config()` for `new_shared` runtimes.
 - **Allocation-free checkpoint loading** works in `#![no_std]` with caller-provided storage. `EnvelopeView::parse_with_limits` supports required Core schema 1 (`CORE_SCHEMA_VERSION`). Use `EnvelopeView::parse_with_support` to admit the exact extension kinds and Wire v1 schemas your host can decode. See section 8 for payload decoders.
 - **Debug symbol hydration (14 tables)**: Keep `DEBUG_SYMBOLS` in dev/staging builds and hydrate structured `TraceEvent`, `IntentSlot`, and `IntentEvent` records with `DebugSymbolTable::{hydrate_trace, hydrate_intent_slot, hydrate_intent_event}` for readable logs, overlays, and desync diffs.
@@ -195,8 +209,8 @@ cfg.tile_pool_pages = cfg.min_tile_pool_pages()? * (rollback_ring_slots + 1);
 
 ### `#![no_std]` Borrowed Mode vs. `alloc` Owned Mode
 
-- **With `features = ["alloc"]`**: Use `Kernel::new_owned` / `Kernel::new_shared(Arc<CompiledBrain<'static>>, ...)` (for `'static` ECS `Resource` ownership without `Box::leak`), `kernel.alloc_snapshot()`, `kernel.alloc_batch_output(...)`, `ChunkedGridField::new_owned`, `FlowField::new_owned`, `grid.alloc_snapshot()`, `HtnPlanner::new_owned` / `HtnPlanner::new_shared(Arc<CompiledDomain<'static>>, ...)`, `HtnSnapshot::new_owned`, and `CrowdWorld::new_owned` / `CrowdWorld::new_shared(Arc<CompiledCrowdConfig<'static>>, ...)`.
-- **Caller-owned buffers** work with empty default features. Size the slices with `KernelRequirements::compute(&brain, kernel_cfg)?`, `grid_cfg.requirements()?` and `krisix_htn::planner::PlannerRequirements::compute(&domain, limits)?`. Bind them with `Kernel::from_buffers`, `ChunkedGridField::from_buffers` and `HtnPlanner::from_buffers`.
+- **With `features = ["alloc"]`**: Use `Kernel::new_owned` / `Kernel::new_shared(Arc<CompiledBrain<'static>>, ...)` (for `'static` ECS `Resource` ownership without `Box::leak`), `kernel.alloc_snapshot()`, `kernel.alloc_batch_output(...)`, `ChunkedGridField::new_owned`, `FlowField::new_owned`, `grid.alloc_snapshot()`, `HtnPlanner::new_owned` / `HtnPlanner::new_shared(Arc<CompiledDomain<'static>>, ...)`, `HtnSnapshot::new_owned`, and `CrowdWorld::new_owned` / `CrowdWorld::new_shared(Arc<CompiledCrowdConfig<'static>>, ...)`. All seven runtimes also expose infallible `alloc_snapshot()` on borrowed (`from_buffers`) instances when `alloc` is enabled.
+- **Caller-owned buffers** work with empty default features. Size the slices with `KernelRequirements::compute(&brain, kernel_cfg)?`, `grid_cfg.requirements()?`, `krisix_htn::planner::PlannerRequirements::compute(&domain, limits)?` (including `monitor_slots` for `working_monitors`/`staged_monitors`/`active_monitors`), and `CrowdWorldConfig::{scratch_len, cadence_capacity}`. Bind them with `Kernel::from_buffers`, `ChunkedGridField::from_buffers`, `HtnPlanner::from_buffers`, and `CrowdWorld::from_buffers`.
 
 ---
 
@@ -216,7 +230,28 @@ cfg.tile_pool_pages = cfg.min_tile_pool_pages()? * (rollback_ring_slots + 1);
    ```
 
 2. **Apply ordered mutations and freeze observations.** Apply the tick's user actions before autonomous stamps (using `set_walls_batch`, `set_cells_batch`, or `splat_stamps_ex_batch` for atomic batched edits). Sample `grid.sample(layer, cell)`, `grid.top_k_into(region, ...)`, `graph.sample_node(layer, index)` or `graph.sample_target(layer, target)` into the read-only world and update planner facts atomically via `planner.set_facts(&updates)?` (inspecting `FactChangeReport` for executing monitor invalidations or `facts_dirty_since_plan()`). Queue feedback, events and invalidations.
-3. **Advance EQS and HTN.** Run `eqs.step_queries_on_grid(...)` / `eqs.step_queries_on_graph(...)` (or `step_queries_budgeted` with dual candidate and probe budgets) and `planner.step_plan(tick, expansion_budget)` (or `step_plan_traced` with a bounded `HtnTraceSink`). Forward the returned wake prefix and optional planner wake to `kernel.push_extension_mandatory` before planning. EQS enforces F+1 through its read APIs. Check `eqs.status_at_stamp(query_id, tick, graph.source_stamp())` for `Some(EqsStatus::Ready)`. To enable single-tick ranked reservation fallback (e.g., cover slot #1 taken -> agent wins #2 in the same commit), fill a ranked batch with `reservation_proposals_into` and submit it via `kernel.push_external_proposals`.
+3. **Advance EQS and HTN.** Run `eqs.step_queries_on_grid(...)` / `eqs.step_queries_on_graph(...)` (or `step_queries_budgeted` with dual candidate and probe budgets) and `planner.step_plan(tick, expansion_budget)` (or `step_plan_traced` with a bounded `HtnTraceSink`). Forward the returned wake prefix and optional planner wake to `kernel.push_extension_mandatory` before planning. EQS enforces F+1 through its read APIs. Check `eqs.status_at_stamp(query_id, tick, graph.source_stamp())` for `Some(EqsStatus::Ready)`. To enable single-tick ranked reservation fallback (e.g., cover slot #1 taken -> agent wins #2 in the same commit), fill a ranked batch with `reservation_proposals_into` and submit it via `kernel.push_external_proposals`:
+
+   ```rust
+   let mut proposals = [ActionProposal::default(); 3];
+   let action_def = brain.action(cover_action).unwrap();
+   let pool_def = brain.quota_pool(action_def.quota_pool.unwrap()).unwrap();
+   let incumbent = kernel.active_execution(agent, action_def.channel);
+   let n = reservation_proposals_into(
+       &eqs,
+       query_id,
+       tick,
+       graph.source_stamp(),
+       agent,
+       action_def,
+       pool_def.keying,
+       |t| incumbent.is_some_and(|e| e.action == cover_action && e.target == t),
+       |t| world.is_cover_still_unblocked(t),
+       proposals.len(),
+       &mut proposals,
+   )?;
+   kernel.push_external_proposals(&proposals[..n])?;
+   ```
 4. **Track the exact HTN step submitted this tick.** Record it only after Core accepts the proposal into its queue.
 
    ```rust
@@ -290,7 +325,20 @@ reconciler.on_rollback(restore_tick);
 
 ### Handling All Three `EffectDelivery` Policies
 
-Use `EffectDeliveryReconciler` (or match `IntentEvent::Enter(slot, delivery)` directly). Feed each tick's committed events to `reconciler.ingest_tick(tick, kernel.committed_events(), |slot, effect_id| { ... })` and release confirmed side effects with `reconciler.advance_settlement(settled_tick, |tick, slot| { ... })?`:
+Use `EffectDeliveryReconciler` (or match `IntentEvent::Enter(slot, delivery)` directly). Feed each tick's committed events to `reconciler.ingest_tick(...)` and release confirmed side effects with `reconciler.advance_settlement(...)`:
+
+```rust
+let rec_report = reconciler.ingest_tick(tick, kernel.committed_events(), |slot, effect_id| {
+    host.play_one_shot_vfx_and_audio(slot, effect_id);
+});
+debug_assert_eq!(rec_report.overflowed_deferred, 0);
+
+if let Some(confirmed_tick) = netcode.confirmed_tick() {
+    reconciler.advance_settlement(confirmed_tick, |origin_tick, slot| {
+        host.apply_authoritative_settled_effect(origin_tick, slot);
+    })?;
+}
+```
 
 | `EffectDelivery` | Recommended Host Strategy | Examples |
 | --- | --- | --- |
@@ -345,7 +393,7 @@ pub struct AiRuntime {
 
 > **Tip**: Sort any ECS query output by `KrisixAgent.id` (`AgentId`) before calling `spawn_agent`, `despawn_agent`, `push_event`, or `push_feedback`. Bevy archetype iteration order is physical layout order and must never leak into simulation input ordering.
 
-When despawning an agent, call `kernel.despawn_agent(id)?` and `eqs.cancel_agent_queries(id)` together before stepping queries or reusing the ID. `EqsPool::cancel_agent_queries` releases all of that agent's query slots and prevents late wakeups. Publish previous spatial work before projecting the Bevy read view, then stage the next pass after movement.
+When despawning an agent, pair `kernel.despawn_agent(id)?` (or atomic `despawn_agents`) with `eqs.cancel_agent_queries(id)` AND retire/drop that agent's `HtnPlanner` (if any) before stepping queries or reusing the `AgentId`. `EqsPool::cancel_agent_queries` releases all of that agent's query slots and prevents late wakeups, while retiring its planner avoids leaving a dangling in-flight `FeedbackKey` (which causes `resolve_step_commit_outcome` to return `HtnError::InvalidSettlement`). Publish previous spatial work before projecting the Bevy read view, then stage the next pass after movement.
 
 ### Large-Scale / Total War Battles (`Kernel` + `FlowField` + `CrowdWorld`, 10,000–50,000+ Units)
 
@@ -497,7 +545,19 @@ cargo run --manifest-path sandbox/Cargo.toml --bin krisix_diff -- left.krisixcp 
 ```
 
 1. Compare `kernel.canonical_digest()` (and `grid.canonical_digest()`, `planner.canonical_digest()`) at the end of each tick. When you want to verify committed pre-filter intent output (`committed_slots` + `committed_events`) independently of queued host inputs or delivery ledgers without allocating a `StageDigestBuffer`, call `kernel.intent_digest()` (or `snap.intent_digest()` on any captured/decoded `KrisixSnapshot`).
-2. To inspect *"why did agent X pick action A instead of B?"* on demand without slowing down the hot scoring loop, call the inherent method `kernel.explain_agent_scoring_into(...)` (or `kernel.explain_agent_scoring(...)` with `alloc`) against the same frozen `WorldView` and `Tick` to evaluate **committed-state** Stage 2 scoring (yielding per-candidate `DecisionDisposition` and per-axis `ConsiderationBreakdown`; note that mid-tick Stage 1 scope transitions or slot writes are reflected once committed), or run `planner.step_plan_traced` with a bounded `HtnTraceSink` for HTN backtracking events.
+2. To inspect *"why did agent X pick action A instead of B?"* on demand without slowing down the hot scoring loop, call the inherent method `kernel.explain_agent_scoring_into(...)` (or `kernel.explain_agent_scoring(...)` with `alloc`) against the same frozen `WorldView` and `Tick` to evaluate **committed-state** Stage 2 scoring (yielding per-candidate `DecisionDisposition` and per-axis `ConsiderationBreakdown`; note that mid-tick Stage 1 scope transitions or slot writes are reflected once committed), or run `planner.step_plan_traced` with a bounded `HtnTraceSink` for HTN backtracking events:
+
+   ```rust
+   let explanation = kernel.explain_agent_scoring(agent_id, &world, tick)?;
+   for row in &explanation.candidates {
+       let axes = &explanation.considerations
+           [row.consideration_start..row.consideration_start + row.consideration_len];
+       log::debug!(
+           "scope={:?} action={:?} target={:?} util={:.3} disposition={:?} axes={}",
+           explanation.scope, row.action, row.target, row.final_utility.get(), row.disposition, axes.len()
+       );
+   }
+   ```
 3. When a divergence occurs, re-run the failing tick window with a `StageDigestBuffer` (pass `record_stage_digests = true` to `plan_tick`, allocate `StageDigestBuffer::STAGES_PER_TICK` entries per tick, and verify `!buf.is_truncated()`):
    - Compare the 7 per-stage digests (`StageId::FreezeValidate` .. `StageId::IntentPublication`) to identify the **exact first divergent stage**.
    - Enable a `TraceSink`. Structured `TraceEvent { detail: TraceDetail, .. }` records Stages 0–5 directly and hydrates in one call via `symbols.hydrate_trace(event)`. Hydrate committed intent edges separately with `hydrate_intent_event`.
