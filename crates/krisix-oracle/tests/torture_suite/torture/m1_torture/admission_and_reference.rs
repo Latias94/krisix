@@ -571,3 +571,61 @@ fn reference_matches_cross_pool_release_and_always_before_event() {
         a_p0_hi.0
     );
 }
+
+#[test]
+fn targeted_actions_skip_none_even_when_quota_is_not_keyed_by_target() {
+    use krisix::brain::QuotaKeying;
+
+    let _guard = DeterministicFpGuard::enter();
+    for keying in [QuotaKeying::Global, QuotaKeying::ByGroup] {
+        let mut b = BrainBuilder::new(1, 1);
+        let root = b.add_scope("root", None, UnhandledCompletionPolicy::Stay);
+        let pool = b.add_quota_pool("tokens", 2, keying);
+        let action = b.add_action(
+            "attack",
+            ActionDraft::new(ChannelId(0))
+                .targeted(true)
+                .quota(pool, TickDelta(2))
+                .consideration(
+                    InputSource::TargetPaired(InputKey(0)),
+                    ResponseCurve::identity(),
+                ),
+        );
+        b.scope_action(root, action);
+        let built = b.build().unwrap();
+        let cfg = KernelConfig::for_brain(&built.brain, 2, 2);
+        let mut prod = Kernel::new_owned(&built.brain, cfg).unwrap();
+        let mut reference = RefKernel::new(to_ref_brain(&built.brain), cfg.max_leases);
+        let mut world = MapWorld::default();
+        let ids = [AgentId(1), AgentId(2)];
+        for id in ids {
+            prod.spawn_agent(id, PhaseSlot(0)).unwrap();
+            reference.spawn(id.0, 0, 1);
+            // None would win on utility if it reached scoring.
+            world.set_input(id, TargetKey::None, InputKey(0), 1.0);
+        }
+        let target = TargetKey::Entity(42);
+        world.set_candidates(ids[0], action.0, &[TargetKey::None, target]);
+        world.set_input(ids[0], target, InputKey(0), 0.5);
+        world.set_candidates(ids[1], action.0, &[TargetKey::None]);
+
+        let mut batch = prod.alloc_batch_output(false);
+        prod.tick_all(
+            &world,
+            Tick(0),
+            2,
+            SimdMode::Scalar4,
+            ScoringMode::Exhaustive,
+            &mut batch,
+            &mut NoopTrace,
+            None,
+        )
+        .unwrap();
+        let state = reference.step_tick(&world.to_ref_world(), 0, 2).unwrap();
+        assert_matches_reference(&prod, &ids, 0, &state, &format!("{keying:?}"));
+        let exec = prod.active_execution(ids[0], ChannelId(0)).unwrap();
+        assert_eq!((exec.action, exec.target), (action.0, target));
+        assert!(prod.active_execution(ids[1], ChannelId(0)).is_none());
+        assert_eq!(prod.live_leases(), 1);
+    }
+}

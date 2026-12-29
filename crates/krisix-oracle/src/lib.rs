@@ -14,7 +14,7 @@ pub mod reference;
 use krisix_cook::CookedBundle;
 use reference::{RefEntry, RefHeader, RefWireError};
 
-/// Inspect a Core-only Wire v2 bundle using the independent directory decoder.
+/// Inspect a Core-only Wire v1 bundle using the independent directory decoder.
 /// Required extension schemas must be opted into via [reference::wire_with_support].
 pub fn inspect_cooked(
     asset: &CookedBundle,

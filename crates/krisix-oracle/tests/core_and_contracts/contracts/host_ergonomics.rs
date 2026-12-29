@@ -984,7 +984,7 @@ fn commander_document() -> BundleDocument {
     serde_json::from_str(r#"{
         "include_symbols": true,
         "brain": {
-            "schema_version": 2, "num_channels": 2, "default_cadence_period": 1,
+            "schema_version": 1, "num_channels": 2, "default_cadence_period": 1,
             "root_scope": "assemble",
             "channels": {"0":"movement", "1":"orders"},
             "resource_bits": {"0":"legs", "1":"radio"},

@@ -140,7 +140,7 @@ fn hostile_and_malformed_wire_payloads_never_panic_and_fail_closed() {
         assert!(decode_htn_checkpoint_into(&htn_cp[..cut], &mut h_snap).is_err());
     }
 
-    // 3b. Exhaustive byte-by-byte 1-bit flip across EVERY byte of ALL 7 BLAKE3-verified Wire v2
+    // 3b. Exhaustive byte-by-byte 1-bit flip across EVERY byte of ALL 7 BLAKE3-verified Wire v1
     //     payloads so no non-canonical or unverified byte can exist in any codec!
     for idx in 0..valid_brain_payload.len() {
         let mut bad = valid_brain_payload.to_vec();
@@ -287,7 +287,7 @@ fn hostile_and_malformed_wire_payloads_never_panic_and_fail_closed() {
 }
 
 #[test]
-fn frozen_v2_wire_determinism_is_byte_exact_across_repeated_cooks() {
+fn frozen_v1_wire_determinism_is_byte_exact_across_repeated_cooks() {
     let _guard = DeterministicFpGuard::enter();
     assert_eq!(
         [
@@ -297,7 +297,7 @@ fn frozen_v2_wire_determinism_is_byte_exact_across_repeated_cooks() {
             krisix_crowd::CROWD_SCHEMA_VERSION,
             krisix_cook::SYMBOLS_SCHEMA_VERSION
         ],
-        [2; 5]
+        [1; 5]
     );
     let b1 = build_rich_core_brain();
     let b2 = build_rich_core_brain();
@@ -313,7 +313,7 @@ fn frozen_v2_wire_determinism_is_byte_exact_across_repeated_cooks() {
         BundleExtras::new().with_htn_domain(&h2).with_symbols(true),
     )
     .unwrap();
-    assert_eq!(c1.0, c2.0, "cooked KRISIXBN v2 bytes must be deterministic");
+    assert_eq!(c1.0, c2.0, "cooked KRISIXBN v1 bytes must be deterministic");
     // Verify header fields follow the frozen v1 specification byte-for-byte.
     assert_eq!(&c1.0[0..8], &KRISIXBN_MAGIC);
     assert_eq!(u16::from_le_bytes([c1.0[8], c1.0[9]]), 1);
@@ -330,24 +330,7 @@ fn frozen_v2_wire_determinism_is_byte_exact_across_repeated_cooks() {
         None
     );
 
-    // Historical v1 bytes must fail at the required section boundary.
-    for legacy in [
-        include_bytes!("bundle-full-v1.krisixbn").as_slice(),
-        include_bytes!("checkpoint-full-v1.krisixcp"),
-        include_bytes!("delta-core-grid-v1.krisixdl"),
-        include_bytes!("active-v1.krisixcp"),
-    ] {
-        assert_eq!(
-            EnvelopeView::parse_with_support(legacy, &WireLimits::default(), |_, _| true)
-                .unwrap_err(),
-            WireError::UnknownRequired(SectionKind::CORE)
-        );
-        assert_eq!(
-            krisix_oracle::reference::wire(legacy).unwrap_err(),
-            krisix_oracle::reference::RefWireError::UnknownRequired(1)
-        );
-    }
-    let frozen = include_bytes!("minimal-v2.krisixbn");
+    let frozen = include_bytes!("minimal-v1.krisixbn");
     let mut min_b = BrainBuilder::new(1, 1);
     let s0 = min_b.add_scope("root", None, UnhandledCompletionPolicy::Stay);
     let a0 = min_b.add_action("idle", ActionDraft::new(ChannelId(0)));
@@ -357,6 +340,37 @@ fn frozen_v2_wire_determinism_is_byte_exact_across_repeated_cooks() {
     assert_eq!(min_cooked.0.as_slice(), frozen);
     let hist_brain = decode_brain_envelope_owned(frozen, &WireLimits::default()).unwrap();
     assert_eq!(hist_brain.hash(), min_built.brain.hash());
+}
+
+#[test]
+fn frozen_v1_envelopes_reject_future_core_schema_even_with_extension_support() {
+    use krisix_oracle::reference::{RefWireError, wire_with_support};
+
+    for frozen in [
+        include_bytes!("minimal-v1.krisixbn").as_slice(),
+        include_bytes!("active-v1.krisixcp"),
+        include_bytes!("bundle-full-v1.krisixbn"),
+        include_bytes!("checkpoint-full-v1.krisixcp"),
+        include_bytes!("delta-core-grid-v1.krisixdl"),
+    ] {
+        let (_, entries) = wire_with_support(frozen, |_, _| true).unwrap();
+        assert_eq!(entries[0].kind, SectionKind::CORE.0);
+        assert!(entries.iter().all(|entry| entry.schema_version == 1));
+        EnvelopeView::parse_with_support(frozen, &WireLimits::default(), |_, _| true).unwrap();
+
+        // The first directory record follows the 16-byte header and starts with a u32 kind.
+        let mut future = frozen.to_vec();
+        future[20..22].copy_from_slice(&(CORE_SCHEMA_VERSION + 1).to_le_bytes());
+        assert_eq!(
+            EnvelopeView::parse_with_support(&future, &WireLimits::default(), |_, _| true)
+                .unwrap_err(),
+            WireError::UnknownRequired(SectionKind::CORE)
+        );
+        assert_eq!(
+            wire_with_support(&future, |_, _| true).unwrap_err(),
+            RefWireError::UnknownRequired(SectionKind::CORE.0)
+        );
+    }
 }
 
 #[test]
@@ -396,7 +410,7 @@ fn frozen_checkpoint_with_active_leases_transient_writes_and_logical_limits() {
     let len = snapshot_payload_len(&snap).unwrap();
     let mut buf = vec![0; 40 + len];
     let bytes = encode_core_checkpoint(&snap, &mut buf).unwrap();
-    let frozen = include_bytes!("active-v2.krisixcp");
+    let frozen = include_bytes!("active-v1.krisixcp");
     assert_eq!(bytes, frozen);
 
     let mut restored = Kernel::new_owned(&built.brain, cfg).unwrap();

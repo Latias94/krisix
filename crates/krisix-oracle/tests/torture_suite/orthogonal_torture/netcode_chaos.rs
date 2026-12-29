@@ -1,5 +1,5 @@
 //! Client vs Server 160-tick rollback chaos, GGRS sparse snapshot ring (`K=4, S=3`, frame-0
-//! rewind), mid-chaos `KRISIXCP v2` late-joiner, `bevy_ggrs` #39 restore non-amplification,
+//! rewind), mid-chaos `KRISIXCP v1` late-joiner, `bevy_ggrs` #39 restore non-amplification,
 //! and Photon Quantum 3 `EffectDelivery` + `HostBranchEpoch` ghost-callback isolation.
 #![forbid(unsafe_code)]
 
@@ -113,7 +113,7 @@ fn build_frame_world(seed: u64, tick: u64, predicted_miss: bool) -> MapWorld {
 }
 
 /// Client vs Server 120-tick rollback with GGRS sparse snapshot ring (`K=4, S=3` + frame-0),
-/// nested wraparound rewinds, mid-chaos `KRISIXCP v2` late-joiner at tick 60, `EffectDelivery`
+/// nested wraparound rewinds, mid-chaos `KRISIXCP v1` late-joiner at tick 60, `EffectDelivery`
 /// deduplication & settlement, and Photon Quantum `HostBranchEpoch` ghost-callback rejection.
 #[test]
 fn client_server_rollback_sparse_ring_late_join_and_effect_delivery() {
@@ -145,7 +145,7 @@ fn client_server_rollback_sparse_ring_late_join_and_effect_delivery() {
     };
 
     // 1. Run authoritative Server for ticks 0..120, recording ground-truth digests, mid-chaos
-    //    `KRISIXCP v2` checkpoint at tick 60, and exact settled DeferredUntilSettlement effects.
+    //    `KRISIXCP v1` checkpoint at tick 60, and exact settled DeferredUntilSettlement effects.
     let (mut srv_k, mut srv_g, mut srv_b) = init_peer(0);
     let mut srv_core_digests = Vec::with_capacity(120);
     let mut srv_grid_digests = Vec::with_capacity(120);
@@ -188,7 +188,7 @@ fn client_server_rollback_sparse_ring_late_join_and_effect_delivery() {
         srv_grid_digests.push(srv_g.canonical_digest());
 
         if t == 59 {
-            // Capture mid-chaos portable `KRISIXCP v2` checkpoint for Late-Joiner!
+            // Capture mid-chaos portable `KRISIXCP v1` checkpoint for Late-Joiner!
             let mut ks = srv_k.alloc_snapshot();
             srv_k.capture(&mut ks).unwrap();
             let total = snapshot_payload_len(&ks).unwrap() + grid_checkpoint_len(&srv_g).unwrap();
@@ -487,7 +487,7 @@ fn client_server_rollback_sparse_ring_late_join_and_effect_delivery() {
         }
     }
 
-    // 3. Late-Joiner restores `KRISIXCP v2` at tick 60 with `FieldLayoutSkew(512)` and runs 60..120!
+    // 3. Late-Joiner restores `KRISIXCP v1` at tick 60 with `FieldLayoutSkew(512)` and runs 60..120!
     let (mut lj_k, mut lj_g, mut lj_b) = init_peer(512);
     let view = EnvelopeView::parse_with_support(&late_join_cp, &WireLimits::default(), |k, v| {
         (k, v) == (SectionKind::SPATIAL_GRID, SPATIAL_SCHEMA_VERSION)

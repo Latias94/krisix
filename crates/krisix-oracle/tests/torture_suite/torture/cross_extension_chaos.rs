@@ -109,11 +109,11 @@ fn build_heavy_mode_assets() -> (BuiltBrain, BuiltHtnDomain, GridConfig) {
 }
 
 /// Factorio FFF #63/#315 "Heavy Mode": compare (A) uninterrupted run vs (B) every-tick hot
-/// snapshot capture->restore vs (C) every-tick `KRISIXCP v2` wire encode->decode into a freshly
+/// snapshot capture->restore vs (C) every-tick `KRISIXCP v1` wire encode->decode into a freshly
 /// allocated runtime with different `FieldLayoutSkew`. Any unserialized hidden tie-break counter,
 /// waiting_age, cursor, or revision field causes immediate drift!
 #[test]
-fn factorio_heavy_mode_every_tick_snapshot_and_wire_v2_zero_drift() {
+fn factorio_heavy_mode_every_tick_snapshot_and_wire_v1_zero_drift() {
     let _guard = DeterministicFpGuard::enter();
     let (built, built_htn, gcfg) = build_heavy_mode_assets();
     let htn_dom = built_htn.domain();
@@ -405,7 +405,7 @@ fn factorio_heavy_mode_every_tick_snapshot_and_wire_v2_zero_drift() {
         rig_snap.eqs.restore(&snap_eqs).unwrap();
         rig_snap.htn.restore(&snap_htn).unwrap();
 
-        // Trajectory C: every-tick KRISIXCP v2 wire round-trip into a brand-new skewed runtime!
+        // Trajectory C: every-tick KRISIXCP v1 wire round-trip into a brand-new skewed runtime!
         let mut wk = rig_wire.k.alloc_snapshot();
         let mut wgr = rig_wire.graph.alloc_snapshot();
         let mut weq = rig_wire.eqs.alloc_snapshot();

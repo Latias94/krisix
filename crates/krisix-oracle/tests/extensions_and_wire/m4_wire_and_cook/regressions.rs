@@ -37,7 +37,7 @@ fn contiguous_envelope_and_core_schema_are_mandatory_even_with_extension_support
     let mut trailer = good.to_vec();
     trailer.push(0);
     let mut schema = good.to_vec();
-    schema[20..22].copy_from_slice(&1u16.to_le_bytes());
+    schema[20..22].copy_from_slice(&(CORE_SCHEMA_VERSION + 1).to_le_bytes());
     for (bytes, expected, reference) in [
         (gap, WireError::Overlap, RefWireError::Overlap),
         (trailer, WireError::OutOfBounds, RefWireError::OutOfBounds),
@@ -302,7 +302,7 @@ fn htn_planner_set_multi_agent_roundtrip_and_rejection() {
 }
 
 #[test]
-fn krisixdl_v2_core_and_grid_delta_envelope_roundtrip_and_compression() {
+fn krisixdl_v1_core_and_grid_delta_envelope_roundtrip_and_compression() {
     use krisix::{wire::KRISIXDL_MAGIC, wire_codec::apply_core_delta_into};
     use krisix_spatial::wire_section::{prepare_grid_delta_restore, publish_grid_delta_restore};
     let _guard = DeterministicFpGuard::enter();
@@ -897,7 +897,7 @@ fn grid_delta_foreign_token_cannot_publish_across_instances() {
 }
 
 #[test]
-fn frozen_full_v2_bundle_checkpoint_and_delta_goldens_roundtrip_byte_exact() {
+fn frozen_full_v1_bundle_checkpoint_and_delta_goldens_roundtrip_byte_exact() {
     use krisix::{wire::KRISIXDL_MAGIC, wire_codec::apply_core_delta_into};
     use krisix_htn::wire_section::{
         decode_htn_planner_set_into, encode_htn_planner_set, htn_planner_set_len,
@@ -1100,7 +1100,7 @@ fn frozen_full_v2_bundle_checkpoint_and_delta_goldens_roundtrip_byte_exact() {
         ],
     );
 
-    // Advance one more tick and produce KRISIXDL v2 (Core + Grid delta).
+    // Advance one more tick and produce KRISIXDL v1 (Core + Grid delta).
     advance_one(
         2,
         &mut core,
@@ -1123,9 +1123,9 @@ fn frozen_full_v2_bundle_checkpoint_and_delta_goldens_roundtrip_byte_exact() {
     );
     grid.recycle(&mut g_base).unwrap();
 
-    let golden_bn: &[u8] = include_bytes!("bundle-full-v2.krisixbn");
-    let golden_cp: &[u8] = include_bytes!("checkpoint-full-v2.krisixcp");
-    let golden_dl: &[u8] = include_bytes!("delta-core-grid-v2.krisixdl");
+    let golden_bn: &[u8] = include_bytes!("bundle-full-v1.krisixbn");
+    let golden_cp: &[u8] = include_bytes!("checkpoint-full-v1.krisixcp");
+    let golden_dl: &[u8] = include_bytes!("delta-core-grid-v1.krisixdl");
     assert!(
         golden_bn.len() + golden_cp.len() + golden_dl.len() < 5 * 1024,
         "frozen goldens exceeded 5 KB budget"
@@ -1133,17 +1133,17 @@ fn frozen_full_v2_bundle_checkpoint_and_delta_goldens_roundtrip_byte_exact() {
     assert_eq!(
         bundle.as_slice(),
         golden_bn,
-        "bundle-full-v2.krisixbn drift"
+        "bundle-full-v1.krisixbn drift"
     );
     assert_eq!(
         checkpoint.as_slice(),
         golden_cp,
-        "checkpoint-full-v2.krisixcp drift"
+        "checkpoint-full-v1.krisixcp drift"
     );
     assert_eq!(
         delta.as_slice(),
         golden_dl,
-        "delta-core-grid-v2.krisixdl drift"
+        "delta-core-grid-v1.krisixdl drift"
     );
 
     // Decode all 3 frozen goldens on a fresh peer world and verify exact digest & byte-for-byte re-encode!

@@ -157,7 +157,7 @@ fn cook_brain_and_bundle_roundtrip_with_independent_wire_oracle_and_trajectory_p
 }
 
 #[test]
-fn joint_krisixcp_v2_portable_checkpoint_matches_live_trajectory_across_layout_skew_and_unaligned_bytes()
+fn joint_krisixcp_v1_portable_checkpoint_matches_live_trajectory_across_layout_skew_and_unaligned_bytes()
  {
     let _guard = DeterministicFpGuard::enter();
     let built = build_rich_core_brain();
@@ -328,7 +328,7 @@ fn joint_krisixcp_v2_portable_checkpoint_matches_live_trajectory_across_layout_s
         htn_src.publish_commit(ph);
     }
 
-    // Encode unified 5-section `KRISIXCP v2` portable checkpoint!
+    // Encode unified 5-section `KRISIXCP v1` portable checkpoint!
     let mut k_snap = k_src.alloc_snapshot();
     let mut gr_snap = graph_src.alloc_snapshot();
     let mut e_snap = eqs_src.alloc_snapshot();

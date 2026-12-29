@@ -6,7 +6,7 @@ use core::cmp::Reverse;
 use std::collections::BTreeMap;
 
 /// A regiment numbered zero is distinct from an independent unit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum RefCrowdGroup {
     /// No projected order.
     Independent,
@@ -139,6 +139,8 @@ pub struct RefCrowdWorld {
     pub units: BTreeMap<u64, RefCrowdUnit>,
     /// Projected orders by regiment.
     pub orders: BTreeMap<u64, RefGroupOrder>,
+    /// Non-default (period, phase) schedules by group.
+    pub group_cadences: BTreeMap<RefCrowdGroup, (u32, u32)>,
     /// Action definitions indexed by ID.
     pub actions: Vec<RefCrowdAction>,
     /// Local action IDs per archetype.
@@ -188,7 +190,17 @@ impl RefCrowdWorld {
         self.orders.remove(&id);
     }
 
-    /// Evaluate awake units independently and return the number of transitions.
+    /// Install a valid schedule or restore every-tick evaluation with (1, 0).
+    pub fn set_group_cadence(&mut self, group: RefCrowdGroup, period: u32, phase: u32) {
+        assert!(phase < period);
+        if period == 1 {
+            self.group_cadences.remove(&group);
+        } else {
+            self.group_cadences.insert(group, (period, phase));
+        }
+    }
+
+    /// Evaluate awake units in due groups and return the number of transitions.
     pub fn tick(&mut self, now: u64, input: impl FnMut(u64, RefCrowdGroup, u16) -> f32) -> usize {
         self.tick_decisions(now, input).len()
     }
@@ -201,6 +213,11 @@ impl RefCrowdWorld {
     ) -> Vec<RefCrowdDecision> {
         let mut changed = Vec::new();
         for u in self.units.values_mut().filter(|u| !u.sleeping) {
+            if let Some(&(period, phase)) = self.group_cadences.get(&u.group)
+                && now % u64::from(period) != u64::from(phase)
+            {
+                continue;
+            }
             let old = u.active_action.map(|id| &self.actions[id as usize]);
             let order = match u.group {
                 RefCrowdGroup::Independent => None,

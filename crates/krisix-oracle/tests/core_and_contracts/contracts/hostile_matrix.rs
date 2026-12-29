@@ -17,7 +17,7 @@ use krisix_spatial::{
     wire_section::{SPATIAL_SCHEMA_VERSION, prepare_grid_wire_restore},
 };
 
-/// Feed hostile / invalid inputs to EVERY public API across Core, Spatial, HTN, Cook, and Wire v2.
+/// Feed hostile / invalid inputs to EVERY public API across Core, Spatial, HTN, Cook, and Wire v1.
 /// Every rejected call MUST return a typed `Err` AND preserve the prior canonical digest bit-for-bit!
 #[test]
 fn hostile_input_atomic_rejection_gauntlet_across_all_crates() {
@@ -354,7 +354,7 @@ fn hostile_input_atomic_rejection_gauntlet_across_all_crates() {
     assert_eq!(htn.canonical_digest(), hd0);
     let _ = TaskDef::PausePlan;
 
-    // 4. Hostile Wire v2 framing at UNALIGNED offset `&buf[1..]`:
+    // 4. Hostile Wire v1 framing at UNALIGNED offset `&buf[1..]`:
     // (a) Unknown OPTIONAL section whose offset+length is OOB -> MUST reject before skipping!
     let mut raw = [0u8; 1 + 16 + 2 * 24 + 8];
     let slice = &mut raw[1..]; // intentionally odd/unaligned pointer!

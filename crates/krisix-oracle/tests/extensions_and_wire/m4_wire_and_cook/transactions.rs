@@ -336,7 +336,7 @@ fn m4_audit_regressions_locked() {
         let mut buf = [0u8; 64];
         let mut sw = SectionWriter::new(&mut buf, KRISIXBN_MAGIC, 1).unwrap();
         assert_eq!(
-            sw.push(kind, 2, SectionFlags::OPTIONAL, &[]),
+            sw.push(kind, 1, SectionFlags::OPTIONAL, &[]),
             Err(WireError::InvalidFlags)
         );
         // Forge raw bytes directly to verify parser + independent oracle both reject!
@@ -345,7 +345,7 @@ fn m4_audit_regressions_locked() {
         raw[8..10].copy_from_slice(&1u16.to_le_bytes());
         raw[12..16].copy_from_slice(&1u32.to_le_bytes());
         raw[16..20].copy_from_slice(&kind.0.to_le_bytes());
-        raw[20..22].copy_from_slice(&2u16.to_le_bytes());
+        raw[20..22].copy_from_slice(&1u16.to_le_bytes());
         raw[22..24].copy_from_slice(&0u16.to_le_bytes()); // OPTIONAL!
         raw[24..32].copy_from_slice(&40u64.to_le_bytes());
         raw[32..40].copy_from_slice(&0u64.to_le_bytes());

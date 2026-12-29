@@ -84,12 +84,12 @@ pub enum RefWireError {
     UnknownRequired(u32),
 }
 
-/// Decode a Wire v2 asset (v1 framing) using a sequential reader and wide arithmetic (Core-only support).
+/// Decode a Wire v1 asset using a sequential reader and wide arithmetic (Core-only support).
 pub fn wire(bytes: &[u8]) -> Result<(RefHeader, Vec<RefEntry<'_>>), RefWireError> {
     wire_with_support(bytes, |_, _| false)
 }
 
-/// Decode a Wire v2 asset (v1 framing) with an explicit required-section support predicate.
+/// Decode a Wire v1 asset with an explicit required-section support predicate.
 pub fn wire_with_support(
     bytes: &[u8],
     supports: impl Fn(u32, u16) -> bool,
@@ -154,7 +154,7 @@ pub fn wire_with_support(
         }
         match (kind, schema_version, flags) {
             (1..=10, _, 0) => return Err(InvalidFlags),
-            (_, _, 0) | (1, 2, 1) => (),
+            (_, _, 0) | (1, 1, 1) => (),
             (1, _, 1) => return Err(UnknownRequired(kind)),
             (k, v, 1) if supports(k, v) => (),
             (_, _, 1) => return Err(UnknownRequired(kind)),

@@ -1436,6 +1436,9 @@ impl RefKernel {
                             .unwrap_or_default()
                     };
                     for target in targets {
+                        if act.targeted && target == RefTarget::None {
+                            continue;
+                        }
                         if let Some(pool) = act.quota_pool
                             && next.brain.pools[usize::from(pool)]
                                 .partition(a.group, target)

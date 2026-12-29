@@ -78,7 +78,7 @@ const TEST_LIMITS: PlannerLimits = PlannerLimits {
 /// - 5-subsystem joint restore barrier (`Kernel + Grid + Graph + EQS + HTN`)
 /// - D9 counter reuse defense via `HostCallbackRegistry` (`branch_epoch` + `registration_id`)
 /// - All three `EffectDelivery` policies (`Continuous`, `DeduplicatedEdge`, `DeferredUntilSettlement`)
-/// - Zero-copy `SectionWriter::push_with` multi-section `KRISIXCP v2` envelope encoding.
+/// - Zero-copy `SectionWriter::push_with` multi-section `KRISIXCP v1` envelope encoding.
 #[test]
 fn doc_recipe_host_integration_joint_lifecycle_and_d9_callback_retirement() {
     let _fp = DeterministicFpGuard::enter();
