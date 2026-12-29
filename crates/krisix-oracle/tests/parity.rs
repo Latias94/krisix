@@ -330,7 +330,7 @@ fn m2_grid_simd_stencil_is_bit_exact_across_modes_and_partial_widths() {
 }
 
 #[test]
-fn m4_portable_wire_v2_roundtrip_is_bit_exact_across_simd_modes_and_isa() {
+fn m4_portable_wire_v1_roundtrip_is_bit_exact_across_simd_modes_and_isa() {
     use krisix::{
         identity::CellKey,
         wire::{KRISIXCP_MAGIC, SectionFlags, SectionKind, SectionWriter, WireLimits},
@@ -524,7 +524,7 @@ fn m4_portable_wire_v2_roundtrip_is_bit_exact_across_simd_modes_and_isa() {
         (
             "M4_CP_WIRE_HASH",
             base.0,
-            "98195a8ab4ac05d19b3fae4036c5ef7333065f72812680b975cd7922c7e456ab",
+            "f48ad0c1f4415a88c8e4598701a87b37273663f3299e82af736dfc28cf7fb410",
         ),
         (
             "M4_CP_CORE_DIGEST",
@@ -534,7 +534,7 @@ fn m4_portable_wire_v2_roundtrip_is_bit_exact_across_simd_modes_and_isa() {
         (
             "M4_CP_GRID_DIGEST",
             base.2,
-            "62c5e40cb5a9317a9b725230f2cb374d8e058a4522302108ee930cfedb0a5c73",
+            "5c69759f6863eab8a153f3055c118ee657dd28e704a59741958577a37f66dc10",
         ),
     ] {
         let actual = blake3::Hash::from(digest);

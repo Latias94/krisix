@@ -1011,7 +1011,7 @@ fn steady_state_ticks_snapshots_and_error_paths_allocate_nothing() {
     let h_rprep = htn.prepare_restore(&htn_snap).unwrap();
     htn.publish_restore(h_rprep);
 
-    // 7. M4 portable Wire v2 config + checkpoint encode/decode + full prepare/publish across ALL 5 subsystems allocate nothing!
+    // 7. M4 portable Wire v1 config + checkpoint encode/decode + full prepare/publish across ALL 5 subsystems allocate nothing!
     let gcfg_val = grid.config();
     let cfg_n = encode_grid_config(&gcfg_val, &mut cp_scratch).unwrap();
     assert_eq!(cfg_n, grid_config_payload_len(&gcfg_val).unwrap());
@@ -1251,7 +1251,7 @@ fn steady_state_ticks_snapshots_and_error_paths_allocate_nothing() {
     big_grid.splat_stamps_batch(0, &grid_batch_stamps).unwrap();
     assert_eq!(big_kernel.despawn_agents(&despawn_agent_ids), Ok(4));
 
-    // FlowField sliced solve, F+1 publish, Tile-CoW snapshot/restore, and Wire v2 zero-alloc.
+    // FlowField sliced solve, F+1 publish, Tile-CoW snapshot/restore, and Wire v1 zero-alloc.
     let f_goal = flow.local_to_cell(1, 7, 7).unwrap();
     let f_wall = flow.local_to_cell(0, 3, 3).unwrap();
     flow.set_traversal_cost(f_wall, 0).unwrap();
@@ -1283,7 +1283,7 @@ fn steady_state_ticks_snapshots_and_error_paths_allocate_nothing() {
     assert_eq!(flow.canonical_digest(), flow_expected);
     flow.recycle(&mut flow_snap).unwrap();
 
-    // CrowdWorld 2-worker SIMD tick, group order, zero-CoW casualties, snapshot & Wire v2 zero-alloc.
+    // CrowdWorld 2-worker SIMD tick, group order, zero-CoW casualties, snapshot & Wire v1 zero-alloc.
     crowd
         .set_group_order(
             AgentId(1),

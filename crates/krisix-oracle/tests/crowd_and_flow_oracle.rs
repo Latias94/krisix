@@ -242,6 +242,24 @@ fn weighted_siege_all_cells_budgets_layouts_and_publication() {
 }
 
 #[test]
+fn flow_origin_shift_advances_the_front_revision_once() {
+    let mut field = flow(&siege(3), 0);
+    finish_flow(&mut field, u32::MAX);
+    let goal = flow_key(&field, 0);
+    let before = field.sample_flow(goal).unwrap();
+    let cfg = field.config();
+    let origin = (cfg.origin_chunk_x - 1, cfg.origin_chunk_y);
+    field.shift_origin(origin.0, origin.1).unwrap();
+    let shifted = field.sample_flow(goal).unwrap();
+    assert_eq!(shifted.next, FlowNext::Unreachable);
+    assert_eq!(shifted.field_revision.0, before.field_revision.0 + 1);
+    assert_eq!(shifted.field_revision, field.revision());
+
+    field.shift_origin(origin.0, origin.1).unwrap();
+    assert_eq!(field.revision(), shifted.field_revision);
+}
+
+#[test]
 fn breach_restore_during_incoming_portal_scan() {
     let s = siege(9);
     let mut baseline = flow(&s, 0);
@@ -286,7 +304,7 @@ fn malformed(bytes: &[u8], offsets: &[usize]) -> Vec<Vec<u8>> {
 }
 
 fn reseal_flow(bytes: &mut [u8]) {
-    let mut h = krisix::snapshot::CanonicalHasher::new(b"spatial.flow.v2");
+    let mut h = krisix::snapshot::CanonicalHasher::new(b"spatial.flow.v1");
     h.update(&bytes[..32]);
     // Canonical fields are length-prefixed individually. These cases mutate a clean front.
     let goals = u16::from_le_bytes(bytes[103..105].try_into().unwrap());
@@ -823,6 +841,70 @@ impl CrowdWorldView for Axes {
 }
 
 #[test]
+fn group_cadences_match_scalar_evaluation_through_the_tick_boundary() {
+    let _fp = DeterministicFpGuard::enter();
+    let (config, mut model) = rules();
+    let mut w = CrowdWorld::new_shared(Arc::new(config), CrowdWorldConfig::new(4, 2, 0)).unwrap();
+    let mut out = w.alloc_batch_output(1);
+    let regiment = RefCrowdGroup::Regiment(0);
+    let independent = RefCrowdGroup::Independent;
+    for (g, phase) in [(regiment, 1), (independent, 0)] {
+        model.set_group_cadence(g, 3, phase);
+        w.set_group_cadence(group(g), CrowdGroupCadence { period: 3, phase })
+            .unwrap();
+    }
+    // Different group sizes distinguish which schedule fired even without a transition.
+    for (id, g) in [
+        (0, regiment),
+        (1, independent),
+        (2, independent),
+        (3, RefCrowdGroup::Regiment(5)),
+    ] {
+        model.spawn(id, g, 0);
+        w.spawn_unit(CrowdUnitId(id), group(g), CrowdArchetypeId(0))
+            .unwrap();
+    }
+
+    for t in (0..9).chain(u64::MAX - 4..=u64::MAX) {
+        // Veto every action at tick 4. Off-phase units keep their incumbent.
+        // Keep winners stable near MAX so all deadlines remain representable.
+        let inputs = Axes([if t == 4 { 0.0 } else { 1.0 }; 8]);
+        let mut evaluated = [false; 4];
+        let changed = model.tick(t, |id, _, key| {
+            evaluated[id as usize] = true;
+            inputs.0[usize::from(key)]
+        });
+        let phase_one = matches!(t, 1 | 4 | 7) || t == u64::MAX - 2;
+        let phase_zero = matches!(t, 0 | 3 | 6 | u64::MAX) || t == u64::MAX - 3;
+        assert_eq!(
+            evaluated,
+            [phase_one, phase_zero, phase_zero, true],
+            "tick {t}"
+        );
+
+        if t == u64::MAX {
+            // The scalar schedule is defined here, but the runtime cannot advance min_next_tick.
+            let before = w.canonical_digest();
+            let result = w.tick_all(&inputs, Tick(t), SimdMode::Auto, &mut out);
+            assert_eq!(result.unwrap_err(), CrowdError::InvalidState);
+            assert_eq!(w.min_next_tick(), Tick(u64::MAX));
+            assert_eq!(w.canonical_digest(), before);
+        } else {
+            let report = w
+                .tick_all(&inputs, Tick(t), SimdMode::Auto, &mut out)
+                .unwrap();
+            assert_eq!(
+                report.evaluated_units,
+                evaluated.into_iter().filter(|&v| v).count(),
+                "tick {t}"
+            );
+            assert_eq!(report.changed_units, changed, "tick {t}");
+        }
+        compare_units(&w, &model, t);
+    }
+}
+
+#[test]
 fn local_scores_bracketed_by_projected_orders_one_ulp_apart() {
     let _fp = DeterministicFpGuard::enter();
     // The public state exposes only the winner. Orders just above and below
@@ -1107,7 +1189,7 @@ fn config_bytes(c: &CompiledCrowdConfig<'_>) -> Vec<u8> {
 
 // Repair the digest after structural mutations so checksum validation alone cannot pass.
 fn reseal_state(bytes: &mut [u8], orders: usize) {
-    let mut h = krisix::snapshot::CanonicalHasher::new(b"crowd.state.v2");
+    let mut h = krisix::snapshot::CanonicalHasher::new(b"crowd.state.v1");
     for field in [
         &bytes[..32],
         &bytes[64..72],

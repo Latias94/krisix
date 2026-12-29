@@ -384,6 +384,19 @@ fn bind_and_cook_validation_reject_invalid_graphs_cycles_and_bad_domains() {
         CompiledBrain::bind(empty_spec).unwrap_err(),
         KrisixError::InvalidBrain
     );
+
+    // 8. A target-paired input requires a targeted action.
+    let mut b = BrainBuilder::new(1, 1);
+    let root = b.add_scope("root", None, UnhandledCompletionPolicy::Stay);
+    let action = b.add_action(
+        "untargeted",
+        ActionDraft::new(ChannelId(0)).consideration(
+            InputSource::TargetPaired(InputKey(0)),
+            ResponseCurve::identity(),
+        ),
+    );
+    b.scope_action(root, action);
+    assert_eq!(b.build().unwrap_err(), CookError::InvalidBrain);
 }
 
 #[test]
