@@ -21,6 +21,45 @@ pub struct FactDef {
     pub default: FactValue,
 }
 
+/// Comparison between two slots of the same fact kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum FactCompareOp {
+    /// Equal.
+    Eq = 0,
+    /// Unequal.
+    Ne = 1,
+    /// Less than.
+    Lt = 2,
+    /// Less than or equal.
+    Le = 3,
+    /// Greater than.
+    Gt = 4,
+    /// Greater than or equal.
+    Ge = 5,
+}
+
+impl FactCompareOp {
+    fn compare(self, lhs: FactValue, rhs: FactValue) -> bool {
+        if lhs.kind() != rhs.kind() {
+            return false;
+        }
+        let order = match (lhs, rhs) {
+            (FactValue::Integer(a), FactValue::Integer(b)) => Some(a.cmp(&b)),
+            (FactValue::Score(a), FactValue::Score(b)) => Some(a.cmp(&b)),
+            _ => None,
+        };
+        match self {
+            Self::Eq => lhs == rhs,
+            Self::Ne => lhs != rhs,
+            Self::Lt => order.is_some_and(core::cmp::Ordering::is_lt),
+            Self::Le => order.is_some_and(core::cmp::Ordering::is_le),
+            Self::Gt => order.is_some_and(core::cmp::Ordering::is_gt),
+            Self::Ge => order.is_some_and(core::cmp::Ordering::is_ge),
+        }
+    }
+}
+
 /// Typed predicate evaluated against shadow facts (preconditions) or committed facts (executing conditions).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FactCondition {
@@ -66,13 +105,50 @@ pub enum FactCondition {
         /// Inclusive upper bound.
         max: NormalizedScore,
     },
+    /// Strict lower bound on a score.
+    ScoreGt(FactKey, NormalizedScore),
+    /// Strict upper bound on a score.
+    ScoreLt(FactKey, NormalizedScore),
+    /// Compare two facts. Only integers and scores support ordering.
+    CompareFacts {
+        /// Left operand.
+        lhs: FactKey,
+        /// Right operand.
+        rhs: FactKey,
+        /// Predicate.
+        op: FactCompareOp,
+    },
 }
 
 impl FactCondition {
+    pub(crate) fn key(self) -> FactKey {
+        match self {
+            Self::Eq { key, .. }
+            | Self::Ne { key, .. }
+            | Self::IntGte { key, .. }
+            | Self::IntLte { key, .. }
+            | Self::ScoreGte { key, .. }
+            | Self::ScoreLte { key, .. }
+            | Self::ScoreGt(key, _)
+            | Self::ScoreLt(key, _)
+            | Self::CompareFacts { lhs: key, .. } => key,
+        }
+    }
+
     /// Evaluate this condition against `facts` (assumes bind-time type validation succeeded).
     #[inline]
     pub fn evaluate(self, facts: &[FactValue]) -> bool {
         match self {
+            Self::ScoreGt(key, min) => {
+                matches!(facts.get(usize::from(key.0)), Some(&FactValue::Score(v)) if v > min)
+            }
+            Self::ScoreLt(key, max) => {
+                matches!(facts.get(usize::from(key.0)), Some(&FactValue::Score(v)) if v < max)
+            }
+            Self::CompareFacts { lhs, rhs, op } => facts
+                .get(usize::from(lhs.0))
+                .zip(facts.get(usize::from(rhs.0)))
+                .is_some_and(|(&a, &b)| op.compare(a, b)),
             Self::Eq { key, value } => facts
                 .get(usize::from(key.0))
                 .is_some_and(|&cur| cur == value),
@@ -96,13 +172,37 @@ impl FactCondition {
 }
 
 /// Deterministic fact mutation applied during planning (`PlanOnly`) or planning + committed execution (`PlanAndExecute`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug)]
 pub enum FactEffectOp {
     /// Overwrite fact with a constant typed value.
     Set(FactValue),
     /// Saturating integer addition (`FactKind::Integer`).
     AddInt(i32),
+    /// Read the source from the same fact table as the destination.
+    CopyFact(FactKey),
+    /// Add a finite signed delta and clamp the resulting score to the unit interval.
+    AddScore(f32),
 }
+
+pub(crate) fn score_delta(delta: f32) -> f32 {
+    verim::math::flush_subnormal_f32_eps(delta, f32::MIN_POSITIVE)
+}
+
+// Use the wire representation for equality, including unbound NaN payloads.
+impl PartialEq for FactEffectOp {
+    fn eq(&self, other: &Self) -> bool {
+        match (*self, *other) {
+            (Self::Set(a), Self::Set(b)) => a == b,
+            (Self::AddInt(a), Self::AddInt(b)) => a == b,
+            (Self::CopyFact(a), Self::CopyFact(b)) => a == b,
+            (Self::AddScore(a), Self::AddScore(b)) => {
+                score_delta(a).to_bits() == score_delta(b).to_bits()
+            }
+            _ => false,
+        }
+    }
+}
+impl Eq for FactEffectOp {}
 
 /// One typed effect belonging to a primitive task.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -116,10 +216,26 @@ pub struct FactEffect {
 }
 
 impl FactEffect {
+    /// Evaluate in table order, including reads from earlier effects.
+    pub fn apply_to_facts(self, facts: &[FactValue]) -> Option<FactValue> {
+        let current = *facts.get(usize::from(self.key.0))?;
+        if let FactEffectOp::CopyFact(source) = self.op {
+            let value = *facts.get(usize::from(source.0))?;
+            return (current.kind() == value.kind()).then_some(value);
+        }
+        self.apply(current)
+    }
+
     /// Compute the next value given `current` (pure deterministic transform).
     #[inline]
+    /// Copy operations require [Self::apply_to_facts] and return None here.
     pub fn apply(self, current: FactValue) -> Option<FactValue> {
         match (self.op, current) {
+            (FactEffectOp::AddScore(delta), FactValue::Score(cur)) if delta.is_finite() => {
+                Some(FactValue::Score(NormalizedScore::clamp_finite(
+                    cur.get() + score_delta(delta),
+                )))
+            }
             (FactEffectOp::Set(v), cur) if v.kind() == cur.kind() => Some(v),
             (FactEffectOp::AddInt(delta), FactValue::Integer(cur)) => {
                 Some(FactValue::Integer(cur.saturating_add(delta)))
@@ -138,6 +254,10 @@ pub struct MethodDef {
     pub precond_start: u32,
     /// Number of method preconditions.
     pub precond_len: u16,
+    /// First condition monitored for every descendant primitive.
+    pub exec_cond_start: u32,
+    /// Number of inherited executing conditions.
+    pub exec_cond_len: u16,
     /// Range in `domain.subtasks` expanded in left-to-right total order.
     pub subtask_start: u32,
     /// Number of subtasks in this method.
@@ -261,6 +381,14 @@ impl<'a> CompiledDomain<'a> {
         }
     }
 
+    #[cfg(feature = "alloc")]
+    pub(crate) fn snapshot_methods(&self) -> RoBuf<'static, MethodDef> {
+        match &self.methods {
+            RoBuf::Owned(methods) => RoBuf::Owned(methods.clone()),
+            RoBuf::Borrowed(methods) => RoBuf::owned_from_slice(methods),
+        }
+    }
+
     /// Borrow method definitions.
     pub fn methods(&self) -> &[MethodDef] {
         &self.methods
@@ -344,50 +472,47 @@ fn check_range(start: u32, len: u16, total: usize) -> Result<(), HtnError> {
 }
 
 fn validate_condition(cond: FactCondition, facts: &[FactDef]) -> Result<(), HtnError> {
-    match cond {
-        FactCondition::Eq { key, value } | FactCondition::Ne { key, value } => {
-            let def = facts.get(usize::from(key.0)).ok_or(HtnError::InvalidFact)?;
-            if def.kind != value.kind() {
-                return Err(HtnError::InvalidFact);
-            }
+    let kind = facts
+        .get(usize::from(cond.key().0))
+        .ok_or(HtnError::InvalidFact)?
+        .kind;
+    let valid = match cond {
+        FactCondition::Eq { value, .. } | FactCondition::Ne { value, .. } => kind == value.kind(),
+        FactCondition::IntGte { .. } | FactCondition::IntLte { .. } => kind == FactKind::Integer,
+        FactCondition::ScoreGte { .. }
+        | FactCondition::ScoreLte { .. }
+        | FactCondition::ScoreGt(..)
+        | FactCondition::ScoreLt(..) => kind == FactKind::Score,
+        FactCondition::CompareFacts { rhs, op, .. } => {
+            facts
+                .get(usize::from(rhs.0))
+                .is_some_and(|r| r.kind == kind)
+                && (matches!(op, FactCompareOp::Eq | FactCompareOp::Ne)
+                    || matches!(kind, FactKind::Integer | FactKind::Score))
         }
-        FactCondition::IntGte { key, .. } | FactCondition::IntLte { key, .. } => {
-            let def = facts.get(usize::from(key.0)).ok_or(HtnError::InvalidFact)?;
-            if def.kind != FactKind::Integer {
-                return Err(HtnError::InvalidFact);
-            }
-        }
-        FactCondition::ScoreGte { key, .. } | FactCondition::ScoreLte { key, .. } => {
-            let def = facts.get(usize::from(key.0)).ok_or(HtnError::InvalidFact)?;
-            if def.kind != FactKind::Score {
-                return Err(HtnError::InvalidFact);
-            }
-        }
-    }
-    Ok(())
+    };
+    valid.then_some(()).ok_or(HtnError::InvalidFact)
 }
 
 fn validate_effect(eff: FactEffect, facts: &[FactDef]) -> Result<(), HtnError> {
-    let def = facts
+    let kind = facts
         .get(usize::from(eff.key.0))
-        .ok_or(HtnError::InvalidFact)?;
-    match eff.op {
-        FactEffectOp::Set(v) => {
-            if v.kind() != def.kind {
-                return Err(HtnError::InvalidFact);
-            }
-        }
-        FactEffectOp::AddInt(_) => {
-            if def.kind != FactKind::Integer {
-                return Err(HtnError::InvalidFact);
-            }
-        }
-    }
-    Ok(())
+        .ok_or(HtnError::InvalidFact)?
+        .kind;
+    let valid = match eff.op {
+        FactEffectOp::Set(v) => v.kind() == kind,
+        FactEffectOp::AddInt(_) => kind == FactKind::Integer,
+        FactEffectOp::CopyFact(key) => facts
+            .get(usize::from(key.0))
+            .is_some_and(|src| src.kind == kind),
+        FactEffectOp::AddScore(delta) => kind == FactKind::Score && delta.is_finite(),
+    };
+    valid.then_some(()).ok_or(HtnError::InvalidFact)
 }
 
 fn validate_spec(spec: &DomainSpec<'_>) -> Result<usize, HtnError> {
-    if spec.facts.is_empty()
+    if spec.methods.len() > u32::MAX as usize
+        || spec.facts.is_empty()
         || spec.facts.len() > usize::from(u16::MAX)
         || spec.tasks.is_empty()
         || spec.tasks.len() > usize::from(u16::MAX)
@@ -419,6 +544,7 @@ fn validate_spec(spec: &DomainSpec<'_>) -> Result<usize, HtnError> {
         }
         max_subtasks = max_subtasks.max(usize::from(m.subtask_len));
         check_range(m.precond_start, m.precond_len, spec.conditions.len())?;
+        check_range(m.exec_cond_start, m.exec_cond_len, spec.conditions.len())?;
         check_range(m.subtask_start, m.subtask_len, spec.subtasks.len())?;
     }
 
@@ -493,7 +619,7 @@ pub(crate) fn hash_fact_value(v: FactValue, h: &mut CanonicalHasher) {
 }
 
 fn compute_domain_hash(spec: &DomainSpec<'_>) -> [u8; 32] {
-    let mut h = CanonicalHasher::new(b"htn.domain.v1");
+    let mut h = CanonicalHasher::new(b"htn.domain.v2");
     h.update(&(spec.facts.len() as u64).to_le_bytes());
     for f in spec.facts {
         h.update(&[f.kind as u8]);
@@ -546,6 +672,8 @@ fn compute_domain_hash(spec: &DomainSpec<'_>) -> [u8; 32] {
         h.update(&m.method_index.to_le_bytes());
         h.update(&m.precond_start.to_le_bytes());
         h.update(&m.precond_len.to_le_bytes());
+        h.update(&m.exec_cond_start.to_le_bytes());
+        h.update(&m.exec_cond_len.to_le_bytes());
         h.update(&m.subtask_start.to_le_bytes());
         h.update(&m.subtask_len.to_le_bytes());
     }
@@ -556,6 +684,21 @@ fn compute_domain_hash(spec: &DomainSpec<'_>) -> [u8; 32] {
     h.update(&(spec.conditions.len() as u64).to_le_bytes());
     for c in spec.conditions {
         match *c {
+            FactCondition::ScoreGt(key, v) | FactCondition::ScoreLt(key, v) => {
+                h.update(&[if matches!(c, FactCondition::ScoreGt(..)) {
+                    6
+                } else {
+                    7
+                }]);
+                h.update(&key.0.to_le_bytes());
+                h.update(&v.to_bits().to_le_bytes());
+            }
+            FactCondition::CompareFacts { lhs, rhs, op } => {
+                h.update(&[8]);
+                h.update(&lhs.0.to_le_bytes());
+                h.update(&rhs.0.to_le_bytes());
+                h.update(&[op as u8]);
+            }
             FactCondition::Eq { key, value } => {
                 h.update(&[0]);
                 h.update(&key.0.to_le_bytes());
@@ -593,6 +736,14 @@ fn compute_domain_hash(spec: &DomainSpec<'_>) -> [u8; 32] {
         h.update(&e.key.0.to_le_bytes());
         h.update(&[e.effect_type as u8]);
         match e.op {
+            FactEffectOp::CopyFact(key) => {
+                h.update(&[2]);
+                h.update(&key.0.to_le_bytes());
+            }
+            FactEffectOp::AddScore(delta) => {
+                h.update(&[3]);
+                h.update(&score_delta(delta).to_bits().to_le_bytes());
+            }
             FactEffectOp::Set(v) => {
                 h.update(&[0]);
                 hash_fact_value(v, &mut h);

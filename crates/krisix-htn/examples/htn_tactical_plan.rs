@@ -29,14 +29,27 @@ fn main() -> Result<(), Box<dyn core::error::Error>> {
     // Task 0 (primitive): plant charge -> sets fact 0 = true when executed.
     // Task 1 (primitive): assault_room -> requires fact 0 == true.
     // Task 2 (compound): breach_and_clear -> [Task 0, Task 1].
-    let facts = [FactDef {
-        kind: FactKind::Bool,
-        default: FactValue::Bool(false),
-    }];
-    let conditions = [FactCondition::Eq {
-        key: FactKey(0),
-        value: FactValue::Bool(true),
-    }];
+    // Fact 1 monitors team readiness throughout the method.
+    let facts = [
+        FactDef {
+            kind: FactKind::Bool,
+            default: FactValue::Bool(false),
+        },
+        FactDef {
+            kind: FactKind::Bool,
+            default: FactValue::Bool(false),
+        },
+    ];
+    let conditions = [
+        FactCondition::Eq {
+            key: FactKey(0),
+            value: FactValue::Bool(true),
+        },
+        FactCondition::Eq {
+            key: FactKey(1),
+            value: FactValue::Bool(true),
+        },
+    ];
     let effects = [FactEffect {
         key: FactKey(0),
         op: FactEffectOp::Set(FactValue::Bool(true)),
@@ -47,6 +60,8 @@ fn main() -> Result<(), Box<dyn core::error::Error>> {
         method_index: 0,
         precond_start: 0,
         precond_len: 0,
+        exec_cond_start: 1,
+        exec_cond_len: 1,
         subtask_start: 0,
         subtask_len: 2,
     }];
@@ -98,15 +113,26 @@ fn main() -> Result<(), Box<dyn core::error::Error>> {
     };
     let mut planner = HtnPlanner::new_owned(&domain, limits, AgentId(7))?;
 
+    let report = planner.set_facts(&[FactUpdate {
+        key: FactKey(1),
+        value: FactValue::Bool(true),
+    }])?;
+    assert_eq!(report.changed, 1);
+    assert!(planner.facts_dirty_since_plan());
+
     // Slice decomposition during tick 0 under a fixed expansion budget.
-    planner.begin_plan(TaskId(2), Tick(0), TickDelta(4), false)?;
+    planner.begin_plan(TaskId(2), Tick(0), TickDelta(4), ReplanMode::Replace)?;
+    assert!(!planner.facts_dirty_since_plan());
     let (outcome, mandatory) = planner.step_plan(Tick(0), 16);
     println!("tick 0 slice: outcome={outcome:?} mandatory_wakeup={mandatory:?}");
     assert_eq!(outcome, PlanOutcome::Ready);
     // Strict F+1 visibility: staged plan is not active until tick 1 commit.
     assert!(planner.active_plan_remaining().is_empty());
 
-    planner.commit(Tick(1), StepCommitOutcome::None)?;
+    assert_eq!(planner.staged_mtr(), Some([0].as_slice()));
+    let publish = planner.prepare_commit(Tick(1), StepCommitOutcome::None)?;
+    assert!(publish.will_publish());
+    planner.publish_commit(publish);
     println!(
         "tick 1 publish: active_steps={} first_action={:?}",
         planner.active_plan_remaining().len(),
@@ -147,7 +173,9 @@ fn main() -> Result<(), Box<dyn core::error::Error>> {
 
     // Rewind to tick 3 and replay step 0 completion -> bit-exact digest.
     let restore = planner.prepare_restore(&snap)?;
+    assert_eq!(restore.canonical_digest(), snap.canonical_digest());
     planner.publish_restore(restore);
+    snap.mark_recycled();
     assert_eq!(planner.fact(FactKey(0)), Some(FactValue::Bool(false)));
     planner.commit(Tick(4), StepCommitOutcome::StepCompleted(key0))?;
     assert_eq!(planner.canonical_digest(), post_step0);
@@ -155,5 +183,12 @@ fn main() -> Result<(), Box<dyn core::error::Error>> {
         "rewind + replay matched 0-bit exact: {}",
         format_hex_prefix(&planner.canonical_digest()),
     );
+    let change = planner.set_facts(&[FactUpdate {
+        key: FactKey(1),
+        value: FactValue::Bool(false),
+    }])?;
+    assert!(change.executing_conditions_failed);
+    planner.commit(Tick(5), StepCommitOutcome::None)?;
+    assert_eq!(planner.last_outcome(), Some(PlanOutcome::Invalidated));
     Ok(())
 }

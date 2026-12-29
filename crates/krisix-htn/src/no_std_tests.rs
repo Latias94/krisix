@@ -7,8 +7,8 @@ use crate::{
         TaskDef, TaskId,
     },
     planner::{
-        HtnPlanner, HtnSnapshot, PlanStep, PlannerBuffers, PlannerRequirements, SearchFrame,
-        StackTask, StepCommitOutcome, UndoEntry,
+        FactUpdate, HtnPlanner, HtnSnapshot, HtnTraceEvent, HtnTraceSink, PlanStep, PlannerBuffers,
+        PlannerRequirements, ReplanMode, SearchFrame, StackTask, StepCommitOutcome, UndoEntry,
     },
     wire_section::{
         HtnPlannerSetView, decode_htn_checkpoint_into, decode_htn_planner_set_into,
@@ -54,11 +54,14 @@ macro_rules! stack_buffers {
             frames: &mut fr,
             frame_task_pool: &mut fp,
             task_stack: &mut ts,
+            working_monitors: &mut [0; 10],
             working_plan: &mut wp,
             working_mtr: &mut wm,
+            staged_monitors: &mut [0; 10],
             staged_plan: &mut sp,
             staged_mtr: &mut sm,
             staged_pause_tail: &mut spt,
+            active_monitors: &mut [0; 10],
             active_plan: &mut ap,
             active_mtr: &mut am,
             active_pause_tail: &mut apt,
@@ -101,6 +104,8 @@ fn pure_no_std_htn_planner_and_planner_set_roundtrip() {
         method_index: 0,
         precond_start: 0,
         precond_len: 1,
+        exec_cond_start: 0,
+        exec_cond_len: 1,
         subtask_start: 0,
         subtask_len: 1,
     }];
@@ -133,6 +138,16 @@ fn pure_no_std_htn_planner_and_planner_set_roundtrip() {
     .unwrap();
 
     let req = PlannerRequirements::compute(&domain, LIMITS).unwrap();
+    assert_eq!(req.monitor_slots, 10);
+    stack_buffers!(small);
+    let small = PlannerBuffers {
+        working_monitors: &mut [0; 9],
+        ..small
+    };
+    assert!(matches!(
+        HtnPlanner::from_buffers(&domain, LIMITS, AgentId(1), small),
+        Err(crate::HtnError::InvalidLimits)
+    ));
     assert!(req.frame_task_pool <= 32 && req.task_stack <= 8);
 
     stack_planner!(p1, &domain, AgentId(1));
@@ -142,9 +157,21 @@ fn pure_no_std_htn_planner_and_planner_set_roundtrip() {
     stack_htn_snap!(d1, &domain);
     stack_htn_snap!(d2, &domain);
 
-    p1.begin_plan(TaskId(0), Tick(0), TickDelta(8), false)
+    p1.begin_plan(TaskId(0), Tick(0), TickDelta(8), ReplanMode::Replace)
         .unwrap();
-    assert_eq!(p1.step_plan(Tick(0), 1).0, PlanOutcome::BudgetExhausted);
+    struct Disabled;
+    impl HtnTraceSink for Disabled {
+        fn is_enabled(&self) -> bool {
+            false
+        }
+        fn record(&mut self, _: HtnTraceEvent) {
+            panic!("disabled sink was called")
+        }
+    }
+    assert_eq!(
+        p1.step_plan_traced(Tick(0), 1, &mut Disabled).0,
+        PlanOutcome::BudgetExhausted
+    );
     assert_eq!(p1.step_plan(Tick(1), 8).0, PlanOutcome::Ready);
     p1.commit(Tick(2), StepCommitOutcome::None).unwrap();
     let key1 = FeedbackKey {
@@ -157,7 +184,7 @@ fn pure_no_std_htn_planner_and_planner_set_roundtrip() {
         .unwrap();
     assert!(p1.is_active_step_in_flight());
 
-    p2.begin_plan(TaskId(0), Tick(0), TickDelta(8), false)
+    p2.begin_plan(TaskId(0), Tick(0), TickDelta(8), ReplanMode::Replace)
         .unwrap();
     assert_eq!(p2.step_plan(Tick(0), 8).0, PlanOutcome::Ready);
     p2.commit(Tick(1), StepCommitOutcome::None).unwrap();
@@ -199,6 +226,21 @@ fn pure_no_std_htn_planner_and_planner_set_roundtrip() {
     assert_eq!(p1.canonical_digest(), dig1);
     assert_eq!(p2.canonical_digest(), dig2);
     assert_eq!(p1.active_step_key(), Some(key1));
+    let report = p1
+        .set_facts(&[FactUpdate {
+            key: FactKey(0),
+            value: FactValue::Integer(-1),
+        }])
+        .unwrap();
+    assert_eq!(report.changed, 1);
+    assert!(report.executing_conditions_failed && p1.facts_dirty_since_plan());
+    p1.commit(Tick(3), StepCommitOutcome::None).unwrap();
+    assert!(p1.is_active_step_invalidated());
+    assert!(p2.facts_dirty_since_plan());
+    d1.mark_recycled();
+    assert_eq!(d1.canonical_digest(), None);
+    p1.capture(&mut d1).unwrap();
+    assert_eq!(d1.canonical_digest(), Some(p1.canonical_digest()));
     assert_eq!(p2.fact(FactKey(0)), Some(FactValue::Integer(1)));
 }
 
@@ -222,6 +264,8 @@ fn route_mixed_domains_to_stack_slots_without_roster_order() {
         method_index: 0,
         precond_start: 0,
         precond_len: 1,
+        exec_cond_start: 0,
+        exec_cond_len: 0,
         subtask_start: 0,
         subtask_len: 1,
     };
@@ -256,10 +300,10 @@ fn route_mixed_domains_to_stack_slots_without_roster_order() {
     stack_htn_snap!(s1, &paused);
     stack_htn_snap!(s2, &branching);
     stack_htn_snap!(s3, &paused);
-    p1.begin_plan(TaskId(0), Tick(0), TickDelta(8), false)
+    p1.begin_plan(TaskId(0), Tick(0), TickDelta(8), ReplanMode::Replace)
         .unwrap();
     assert_eq!(p1.step_plan(Tick(0), 1).0, PlanOutcome::Pending);
-    p2.begin_plan(TaskId(0), Tick(0), TickDelta(8), false)
+    p2.begin_plan(TaskId(0), Tick(0), TickDelta(8), ReplanMode::Replace)
         .unwrap();
     assert_eq!(p2.step_plan(Tick(0), 1).0, PlanOutcome::BudgetExhausted);
     p3.set_fact(FactKey(0), FactValue::Bool(true)).unwrap();
@@ -284,9 +328,9 @@ fn route_mixed_domains_to_stack_slots_without_roster_order() {
         };
         decode_htn_checkpoint_into(entry.payload, dst).unwrap();
     }
-    assert_eq!(d1.canonical_digest(), p1.canonical_digest());
-    assert_eq!(d2.canonical_digest(), p2.canonical_digest());
-    assert_eq!(d3.canonical_digest(), p3.canonical_digest());
+    assert_eq!(d1.canonical_digest(), Some(p1.canonical_digest()));
+    assert_eq!(d2.canonical_digest(), Some(p2.canonical_digest()));
+    assert_eq!(d3.canonical_digest(), Some(p3.canonical_digest()));
     p2.cancel_plan();
     p2.restore(&d2).unwrap();
     assert_eq!(p2.step_plan(Tick(0), 1).0, PlanOutcome::BudgetExhausted);
