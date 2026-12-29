@@ -11,13 +11,13 @@
 //!   [`planner::HtnPlanner::publish_commit`] (or [`planner::HtnPlanner::commit`]).
 //! - **Joint arbitration**: Proposals emitted by [`planner::HtnPlanner::propose_current_step`]
 //!   enter `krisix::pipeline::Kernel::push_external_proposal`. After `Kernel::prepare_commit`,
-//!   inspect `Kernel::prepared_verdict` and pass the resulting [`planner::StepCommitOutcome`] to
+//!   call [planner::resolve_step_commit_outcome] and pass the resulting [`planner::StepCommitOutcome`] to
 //!   `HtnPlanner::prepare_commit` before publishing both together.
 //! - **Execution identity**: Pass Core's [`FeedbackKey`](krisix::intent::FeedbackKey) on acceptance.
 //!   Only completion or cancellation with that same key can settle the in-flight step.
 //! - **Rejection isolation**: When Core rejects a proposed step (`StepCommitOutcome::Rejected`),
 //!   the active cursor does not advance and `PlanAndExecute` effects are never applied.
-//! - **Wire v1**: [`wire_section`] supports `HTN_DOMAIN`, `HTN_PLANNER`, and `HTN_PLANNER_SET`,
+//! - **Wire v2**: [`wire_section`] supports `HTN_DOMAIN`, `HTN_PLANNER`, and `HTN_PLANNER_SET`,
 //!   with zero-alloc `#![no_std]` codecs and `alloc` `encode_*_owned` / `decode_*_owned` helpers.
 //!
 //! # Feature Flags
@@ -77,7 +77,7 @@
 //! let mut planner = HtnPlanner::new_owned(&domain, limits, AgentId(1))?;
 //!
 //! // Slice decomposition during frame 0, then publish on frame 1 (F+1).
-//! planner.begin_plan(TaskId(0), Tick(0), TickDelta(4), false)?;
+//! planner.begin_plan(TaskId(0), Tick(0), TickDelta(4), ReplanMode::Replace)?;
 //! assert_eq!(planner.step_plan(Tick(0), 8).0, PlanOutcome::Ready);
 //! planner.commit(Tick(1), StepCommitOutcome::None)?;
 //! assert_eq!(planner.active_plan_remaining().len(), 1);
@@ -99,9 +99,13 @@
 //! planner.commit(Tick(3), StepCommitOutcome::AcceptedInFlight(key))?;
 //! let mut slot = planner.alloc_snapshot();
 //! planner.capture(&mut slot)?;
+//! assert_eq!(slot.canonical_digest(), Some(planner.canonical_digest()));
 //! planner.cancel_plan();
 //! let prepared = planner.prepare_restore(&slot)?;
+//! assert_eq!(prepared.canonical_digest(), slot.canonical_digest());
 //! planner.publish_restore(prepared);
+//! slot.mark_recycled();
+//! assert_eq!(slot.canonical_digest(), None);
 //! assert_eq!(planner.active_step_key(), Some(key));
 //! planner.commit(Tick(4), StepCommitOutcome::StepCompleted(key))?;
 //! assert_eq!(planner.fact(FactKey(0)), Some(FactValue::Bool(true)));
@@ -120,7 +124,7 @@ extern crate alloc;
 
 mod buf;
 
-use krisix::{identity::TargetKey, score::NormalizedScore, wire::WireError};
+use krisix::{error::KrisixError, identity::TargetKey, score::NormalizedScore, wire::WireError};
 
 /// Index in the bound fact schema.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -257,6 +261,8 @@ impl PlannerLimits {
 /// Invalid planner inputs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HtnError {
+    /// Core rejected a prepared transaction query.
+    Core(KrisixError),
     /// Inconsistent domain or task binding.
     InvalidDomain,
     /// Fact type or key mismatch.
@@ -269,6 +275,12 @@ pub enum HtnError {
     CapacityExceeded,
     /// Domain or checkpoint framing error.
     Wire(WireError),
+}
+
+impl From<KrisixError> for HtnError {
+    fn from(e: KrisixError) -> Self {
+        Self::Core(e)
+    }
 }
 
 impl From<WireError> for HtnError {
@@ -285,6 +297,7 @@ impl core::fmt::Display for HtnError {
             Self::InvalidSettlement => f.write_str("krisix-htn invalid step settlement"),
             Self::InvalidLimits => f.write_str("krisix-htn invalid or exceeded planner limits"),
             Self::CapacityExceeded => f.write_str("krisix-htn insufficient snapshot capacity"),
+            Self::Core(e) => write!(f, "krisix-htn core error: {e}"),
             Self::Wire(e) => write!(f, "krisix-htn wire error: {e}"),
         }
     }
@@ -293,6 +306,7 @@ impl core::fmt::Display for HtnError {
 impl core::error::Error for HtnError {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
+            Self::Core(e) => Some(e),
             Self::Wire(e) => Some(e),
             _ => None,
         }
@@ -304,17 +318,21 @@ pub mod mtr;
 pub mod planner;
 pub mod wire_section;
 
+pub use planner::resolve_step_commit_outcome;
+
 /// Commonly imported types for integrating `krisix-htn`.
 pub mod prelude {
     pub use crate::{
         EffectType, FactKey, FactKind, FactValue, HtnError, PlanOutcome, PlannerLimits,
         domain::{
-            CompiledDomain, DomainSpec, FactCondition, FactDef, FactEffect, FactEffectOp,
-            MethodDef, TaskDef, TaskId,
+            CompiledDomain, DomainSpec, FactCompareOp, FactCondition, FactDef, FactEffect,
+            FactEffectOp, MethodDef, TaskDef, TaskId,
         },
         planner::{
-            HtnPlanner, HtnSnapshot, PlanStep, PlannerBuffers, PlannerRequirements,
-            PreparedHtnCommit, PreparedHtnRestore, StepCommitOutcome,
+            FactChangeReport, FactUpdate, HtnCapacityKind, HtnPlanner, HtnSnapshot, HtnTraceEvent,
+            HtnTraceSink, NoopHtnTrace, PlanStep, PlannerBuffers, PlannerRequirements,
+            PreparedHtnCommit, PreparedHtnRestore, ReplanMode, StepCommitOutcome,
+            resolve_step_commit_outcome,
         },
         wire_section::{HtnPlannerSetEntry, HtnPlannerSetIter, HtnPlannerSetView},
     };

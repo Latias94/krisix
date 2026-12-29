@@ -1,5 +1,5 @@
-//! Frozen v1 wire section codecs for HTN domains (`KRISIXBN v1`) and planner checkpoints
-//! including multi-agent sets (`KRISIXCP v1` and `KRISIXDL v1`, ADR-0007 and ADR-0008).
+//! Frozen v2 wire section codecs for HTN domains (`KRISIXBN v2`) and planner checkpoints
+//! including multi-agent sets (`KRISIXCP v2` and `KRISIXDL v2`, ADR-0007 and ADR-0008).
 //!
 //! All encoding and checkpoint decoding paths are `#![no_std]` and zero-allocation.
 
@@ -18,19 +18,21 @@ use krisix::{
 #[cfg(feature = "alloc")]
 use crate::{
     EffectType, FactKind,
-    domain::{DomainSpec, FactDef, FactEffect, MethodDef},
+    domain::{DomainSpec, FactCompareOp, FactDef, FactEffect, MethodDef},
 };
 use crate::{
     FactKey, FactValue, HtnError, PlanOutcome, PlannerLimits,
-    domain::{CompiledDomain, FactCondition, FactEffectOp, TaskDef, TaskId, hash_fact_value},
+    domain::{
+        CompiledDomain, FactCondition, FactEffectOp, TaskDef, TaskId, hash_fact_value, score_delta,
+    },
     planner::{
-        HtnSnapshot, PlanStep, SearchFrame, SearchPhase, StackTask, UndoEntry, hash_frame,
-        hash_plan_step, hash_step_key, planner_hasher,
+        HtnSnapshot, MonitorPaths, NO_MONITOR, PlanStep, SearchFrame, SearchPhase, StackTask,
+        UndoEntry, hash_frame, hash_plan_step, hash_step_key, planner_hasher,
     },
 };
 
 /// Frozen HTN wire schema version for `HTN_DOMAIN`, `HTN_PLANNER` and `HTN_PLANNER_SET`.
-pub const HTN_SCHEMA_VERSION: u16 = 1;
+pub const HTN_SCHEMA_VERSION: u16 = 2;
 
 fn write_fact_value(w: &mut WireWriter<'_>, v: FactValue) -> Result<(), WireError> {
     match v {
@@ -153,7 +155,7 @@ fn read_stack_task(r: &mut WireReader<'_>) -> Result<StackTask, HtnError> {
 }
 
 // =========================================================================
-// KRISIXBN v1 — CompiledDomain payload codec
+// KRISIXBN v2 — CompiledDomain payload codec
 // =========================================================================
 
 fn write_domain(domain: &CompiledDomain<'_>, w: &mut WireWriter<'_>) -> Result<(), HtnError> {
@@ -215,6 +217,8 @@ fn write_domain(domain: &CompiledDomain<'_>, w: &mut WireWriter<'_>) -> Result<(
         w.u16(m.method_index)?;
         w.u32(m.precond_start)?;
         w.u16(m.precond_len)?;
+        w.u32(m.exec_cond_start)?;
+        w.u16(m.exec_cond_len)?;
         w.u32(m.subtask_start)?;
         w.u16(m.subtask_len)?;
     }
@@ -229,6 +233,21 @@ fn write_domain(domain: &CompiledDomain<'_>, w: &mut WireWriter<'_>) -> Result<(
     w.count(conds.len())?;
     for c in conds {
         match *c {
+            FactCondition::ScoreGt(key, v) | FactCondition::ScoreLt(key, v) => {
+                w.u8(if matches!(c, FactCondition::ScoreGt(..)) {
+                    6
+                } else {
+                    7
+                })?;
+                w.u16(key.0)?;
+                w.u32(v.to_bits())?;
+            }
+            FactCondition::CompareFacts { lhs, rhs, op } => {
+                w.u8(8)?;
+                w.u16(lhs.0)?;
+                w.u16(rhs.0)?;
+                w.u8(op as u8)?;
+            }
             FactCondition::Eq { key, value } => {
                 w.u8(0)?;
                 w.u16(key.0)?;
@@ -268,6 +287,14 @@ fn write_domain(domain: &CompiledDomain<'_>, w: &mut WireWriter<'_>) -> Result<(
         w.u16(e.key.0)?;
         w.u8(e.effect_type as u8)?;
         match e.op {
+            FactEffectOp::CopyFact(key) => {
+                w.u8(2)?;
+                w.u16(key.0)?;
+            }
+            FactEffectOp::AddScore(delta) => {
+                w.u8(3)?;
+                w.canon_signed_f32(score_delta(delta))?;
+            }
             FactEffectOp::Set(v) => {
                 w.u8(0)?;
                 write_fact_value(w, v)?;
@@ -370,13 +397,15 @@ pub fn decode_domain_payload_owned(payload: &[u8]) -> Result<CompiledDomain<'sta
         tasks.push(td);
     }
 
-    let method_count = read_len(&mut r, 14)?;
+    let method_count = read_len(&mut r, 20)?;
     let mut methods = Vec::with_capacity(method_count.min(PREALLOC_CAP));
     for _ in 0..method_count {
         methods.push(MethodDef {
             method_index: r.u16()?,
             precond_start: r.u32()?,
             precond_len: r.u16()?,
+            exec_cond_start: r.u32()?,
+            exec_cond_len: r.u16()?,
             subtask_start: r.u32()?,
             subtask_len: r.u16()?,
         });
@@ -392,6 +421,21 @@ pub fn decode_domain_payload_owned(payload: &[u8]) -> Result<CompiledDomain<'sta
     let mut conditions = Vec::with_capacity(cond_count.min(PREALLOC_CAP));
     for _ in 0..cond_count {
         let c = match r.u8()? {
+            6 => FactCondition::ScoreGt(FactKey(r.u16()?), read_score(&mut r)?),
+            7 => FactCondition::ScoreLt(FactKey(r.u16()?), read_score(&mut r)?),
+            8 => FactCondition::CompareFacts {
+                lhs: FactKey(r.u16()?),
+                rhs: FactKey(r.u16()?),
+                op: match r.u8()? {
+                    0 => FactCompareOp::Eq,
+                    1 => FactCompareOp::Ne,
+                    2 => FactCompareOp::Lt,
+                    3 => FactCompareOp::Le,
+                    4 => FactCompareOp::Gt,
+                    5 => FactCompareOp::Ge,
+                    _ => return Err(WireError::InvalidFlags.into()),
+                },
+            },
             0 => FactCondition::Eq {
                 key: FactKey(r.u16()?),
                 value: read_fact_value(&mut r)?,
@@ -433,6 +477,8 @@ pub fn decode_domain_payload_owned(payload: &[u8]) -> Result<CompiledDomain<'sta
         let op = match r.u8()? {
             0 => FactEffectOp::Set(read_fact_value(&mut r)?),
             1 => FactEffectOp::AddInt(r.i32()?),
+            2 => FactEffectOp::CopyFact(FactKey(r.u16()?)),
+            3 => FactEffectOp::AddScore(r.canon_signed_f32()?),
             _ => return Err(HtnError::Wire(WireError::InvalidFlags)),
         };
         effects.push(FactEffect {
@@ -458,15 +504,73 @@ pub fn decode_domain_payload_owned(payload: &[u8]) -> Result<CompiledDomain<'sta
 }
 
 // =========================================================================
-// KRISIXCP v1 — HtnPlanner portable checkpoint codec (via HtnSnapshot, zero-alloc!)
+// KRISIXCP v2 — HtnPlanner portable checkpoint codec (via HtnSnapshot, zero-alloc!)
 // =========================================================================
+
+fn write_monitors(
+    w: &mut WireWriter<'_>,
+    paths: &MonitorPaths<'_>,
+    rows: usize,
+) -> Result<(), WireError> {
+    for row in 0..rows {
+        let path = paths.path(row);
+        w.u16(path.len() as u16)?;
+        for &index in path {
+            w.u32(index)?;
+        }
+    }
+    Ok(())
+}
+
+fn read_monitors(
+    r: &mut WireReader<'_>,
+    h: &mut CanonicalHasher,
+    mut paths: Option<&mut MonitorPaths<'_>>,
+    steps: usize,
+    paused: bool,
+    limits: PlannerLimits,
+) -> Result<(), HtnError> {
+    if steps > limits.max_plan_steps as usize {
+        return Err(HtnError::InvalidLimits);
+    }
+    let rows = steps
+        .checked_add(usize::from(paused))
+        .ok_or(HtnError::InvalidLimits)?;
+    for i in 0..rows {
+        let len = usize::from(hashed_u16(r, h)?);
+        if len > usize::from(limits.max_depth) {
+            return Err(HtnError::InvalidLimits);
+        }
+        let row = if let Some(paths) = paths.as_deref_mut() {
+            let row = paths.row_mut(i);
+            if len > row.len() {
+                return Err(HtnError::InvalidLimits);
+            }
+            row[len..].fill(NO_MONITOR);
+            Some(row)
+        } else {
+            None
+        };
+        let mut last = None;
+        read_items(r, len, row, |r| {
+            let index = r.u32()?;
+            last = Some(index);
+            h.update(&index.to_le_bytes());
+            Ok(index)
+        })?;
+        if last == Some(NO_MONITOR) {
+            return Err(HtnError::InvalidDomain);
+        }
+    }
+    Ok(())
+}
 
 fn write_htn_checkpoint(snap: &HtnSnapshot<'_>, w: &mut WireWriter<'_>) -> Result<(), HtnError> {
     if !snap.valid {
         return Err(HtnError::InvalidDomain);
     }
     w.hash32(&snap.domain_hash)?;
-    w.hash32(&snap.canonical_digest)?;
+    w.hash32(&snap.canonical_digest().ok_or(HtnError::InvalidDomain)?)?;
     w.u64(snap.agent.0)?;
     w.u16(snap.limits.max_depth)?;
     w.u32(snap.limits.max_frames)?;
@@ -481,6 +585,7 @@ fn write_htn_checkpoint(snap: &HtnSnapshot<'_>, w: &mut WireWriter<'_>) -> Resul
         write_fact_value(w, v)?;
     }
 
+    w.bool(snap.facts_dirty_since_plan)?;
     // Active plan
     w.bool(snap.has_active_plan)?;
     if snap.has_active_plan {
@@ -499,6 +604,11 @@ fn write_htn_checkpoint(snap: &HtnSnapshot<'_>, w: &mut WireWriter<'_>) -> Resul
         for s in &snap.active_plan[..snap.active_plan_len] {
             write_plan_step(w, *s)?;
         }
+        write_monitors(
+            w,
+            &snap.active_monitors,
+            snap.active_plan_len + usize::from(snap.active_is_paused),
+        )?;
         w.count(snap.active_mtr_len)?;
         for &m in &snap.active_mtr[..snap.active_mtr_len] {
             w.u16(m)?;
@@ -522,6 +632,11 @@ fn write_htn_checkpoint(snap: &HtnSnapshot<'_>, w: &mut WireWriter<'_>) -> Resul
         for s in &snap.staged_plan[..snap.staged_plan_len] {
             write_plan_step(w, *s)?;
         }
+        write_monitors(
+            w,
+            &snap.staged_monitors,
+            snap.staged_plan_len + usize::from(snap.staged_is_paused),
+        )?;
         w.count(snap.staged_mtr_len)?;
         for &m in &snap.staged_mtr[..snap.staged_mtr_len] {
             w.u16(m)?;
@@ -574,6 +689,7 @@ fn write_htn_checkpoint(snap: &HtnSnapshot<'_>, w: &mut WireWriter<'_>) -> Resul
         for s in &snap.working_plan[..snap.working_plan_len] {
             write_plan_step(w, *s)?;
         }
+        write_monitors(w, &snap.working_monitors, snap.working_plan_len)?;
         w.count(snap.working_mtr_len)?;
         for &m in &snap.working_mtr[..snap.working_mtr_len] {
             w.u16(m)?;
@@ -612,7 +728,7 @@ pub fn decode_htn_checkpoint_into(
     payload: &[u8],
     dst: &mut HtnSnapshot<'_>,
 ) -> Result<(), HtnError> {
-    dst.valid = false;
+    dst.mark_recycled();
     read_checkpoint(payload, Some(dst))
 }
 
@@ -654,6 +770,8 @@ fn read_checkpoint(payload: &[u8], mut dst: Option<&mut HtnSnapshot<'_>>) -> Res
         |r| hashed_fact_value(r, &mut h),
     )?;
 
+    let facts_dirty_since_plan = r.bool()?;
+    h.update(&[u8::from(facts_dirty_since_plan)]);
     // Active plan
     let has_active_plan = r.bool()?;
     h.update(&[u8::from(has_active_plan)]);
@@ -688,6 +806,14 @@ fn read_checkpoint(payload: &[u8], mut dst: Option<&mut HtnSnapshot<'_>>) -> Res
             active_plan_len,
             dst.as_deref_mut().map(|d| &mut d.active_plan[..]),
             |r| hashed_plan_step(r, &mut h),
+        )?;
+        read_monitors(
+            &mut r,
+            &mut h,
+            dst.as_deref_mut().map(|d| &mut d.active_monitors),
+            active_plan_len,
+            active_is_paused,
+            limits,
         )?;
         active_mtr_len = hashed_count(&mut r, &mut h)?;
         read_items(
@@ -734,6 +860,14 @@ fn read_checkpoint(payload: &[u8], mut dst: Option<&mut HtnSnapshot<'_>>) -> Res
             staged_plan_len,
             dst.as_deref_mut().map(|d| &mut d.staged_plan[..]),
             |r| hashed_plan_step(r, &mut h),
+        )?;
+        read_monitors(
+            &mut r,
+            &mut h,
+            dst.as_deref_mut().map(|d| &mut d.staged_monitors),
+            staged_plan_len,
+            staged_is_paused,
+            limits,
         )?;
         staged_mtr_len = hashed_count(&mut r, &mut h)?;
         read_items(
@@ -844,6 +978,14 @@ fn read_checkpoint(payload: &[u8], mut dst: Option<&mut HtnSnapshot<'_>>) -> Res
             dst.as_deref_mut().map(|d| &mut d.working_plan[..]),
             |r| hashed_plan_step(r, &mut h),
         )?;
+        read_monitors(
+            &mut r,
+            &mut h,
+            dst.as_deref_mut().map(|d| &mut d.working_monitors),
+            working_plan_len,
+            false,
+            limits,
+        )?;
         working_mtr_len = hashed_count(&mut r, &mut h)?;
         read_items(
             &mut r,
@@ -883,8 +1025,9 @@ fn read_checkpoint(payload: &[u8], mut dst: Option<&mut HtnSnapshot<'_>>) -> Res
         dst.shadow_facts.copy_from_slice(&dst.committed_facts);
     }
     dst.domain_hash = domain_hash;
-    dst.canonical_digest = canonical_digest;
+    dst.canonical_digest = Some(canonical_digest);
     dst.agent = agent;
+    dst.facts_dirty_since_plan = facts_dirty_since_plan;
     dst.search_active = search_active;
     dst.search_phase = search_phase;
     dst.search_root = search_root;
@@ -926,7 +1069,7 @@ fn planner_set_count(count: usize) -> Result<u16, HtnError> {
 }
 
 fn planner_set_hasher(count: usize) -> CanonicalHasher {
-    let mut h = CanonicalHasher::new(b"krisix.htn.planner_set.v1");
+    let mut h = CanonicalHasher::new(b"krisix.htn.planner_set.v2");
     h.update(&(count as u64).to_le_bytes());
     h
 }
@@ -960,7 +1103,12 @@ fn write_planner_set(
     header.hash32(&[0; 32])?;
     let mut offset = header.finish();
     for snap in snaps {
-        hash_planner_entry(&mut h, &mut previous, snap.agent, &snap.canonical_digest)?;
+        hash_planner_entry(
+            &mut h,
+            &mut previous,
+            snap.agent,
+            &snap.canonical_digest().ok_or(HtnError::InvalidDomain)?,
+        )?;
         // Reserve the length, then backfill it after encoding the checkpoint once.
         let mut entry = out.as_deref_mut().map_or_else(WireWriter::sizing, |dst| {
             WireWriter::writing(&mut dst[offset..])
@@ -1012,7 +1160,7 @@ pub struct HtnPlannerSetEntry<'a> {
     pub agent: AgentId,
     /// Domain hash bound to this planner record.
     pub domain_hash: [u8; 32],
-    /// Complete `HTN_PLANNER` v1 payload slice for [decode_htn_checkpoint_into].
+    /// Complete `HTN_PLANNER` v2 payload slice for [decode_htn_checkpoint_into].
     pub payload: &'a [u8],
 }
 
@@ -1030,7 +1178,7 @@ fn read_entry<'a>(r: &mut WireReader<'a>) -> Result<(HtnPlannerSetEntry<'a>, [u8
     ))
 }
 
-/// Validated zero-allocation view over an `HTN_PLANNER_SET` v1 payload.
+/// Validated zero-allocation view over an `HTN_PLANNER_SET` v2 payload.
 #[derive(Debug, Clone, Copy)]
 pub struct HtnPlannerSetView<'a> {
     entries: &'a [u8],
@@ -1125,7 +1273,7 @@ pub fn decode_htn_planner_set_into(
     });
     if result.is_err() {
         for slot in slots {
-            slot.valid = false;
+            slot.mark_recycled();
         }
     }
     result

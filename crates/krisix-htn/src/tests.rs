@@ -54,6 +54,8 @@ fn method(len: u16) -> MethodDef {
         method_index: 0,
         precond_start: 0,
         precond_len: 0,
+        exec_cond_start: 0,
+        exec_cond_len: 0,
         subtask_start: 0,
         subtask_len: len,
     }
@@ -137,7 +139,7 @@ fn domain(subtasks: &[TaskId]) -> CompiledDomain<'static> {
 
 fn published<'d>(domain: &'d CompiledDomain<'d>) -> HtnPlanner<'d, 'static> {
     let mut p = HtnPlanner::new_owned(domain, LIMITS, AgentId(7)).unwrap();
-    p.begin_plan(TaskId(0), Tick(0), TickDelta(10), false)
+    p.begin_plan(TaskId(0), Tick(0), TickDelta(10), ReplanMode::Replace)
         .unwrap();
     assert!(matches!(
         p.step_plan(Tick(0), 16).0,
@@ -157,7 +159,7 @@ fn cancelling_pause_resume_leaves_restorable_scratch() {
     p.capture(&mut snap).unwrap();
     p.restore(&snap).unwrap();
     assert!(!p.is_search_active());
-    assert_eq!(p.canonical_digest(), snap.canonical_digest());
+    assert_eq!(p.canonical_digest(), snap.canonical_digest().unwrap());
 }
 
 #[test]
@@ -289,9 +291,14 @@ fn invalidation_survives_wire_restore_until_core_settlement() {
     for outcome in [StepCommitOutcome::None, AcceptedInFlight(KEY)] {
         let mut p = published(&d);
         p.commit(Tick(2), AcceptedInFlight(KEY)).unwrap();
-        p.begin_plan(TaskId(3), Tick(2), TickDelta(10), false)
+        p.begin_plan(TaskId(3), Tick(2), TickDelta(10), ReplanMode::Replace)
             .unwrap();
         assert_eq!(p.step_plan(Tick(2), 16).0, PlanOutcome::Ready);
+        assert!(!p.has_pending_preemption(Tick(2)));
+        assert!(p.has_pending_preemption(Tick(3)));
+        assert_eq!(p.staged_plan().unwrap()[0].task, TaskId(3));
+        assert_eq!(p.staged_mtr(), Some([].as_slice()));
+        assert!(!p.prepare_commit(Tick(3), outcome).unwrap().will_publish());
         p.set_fact(FactKey(0), FactValue::Bool(false)).unwrap();
         p.commit(Tick(3), outcome).unwrap();
         assert_eq!(p.last_outcome(), Some(PlanOutcome::Invalidated));
@@ -317,7 +324,16 @@ fn invalidation_survives_wire_restore_until_core_settlement() {
                 p.commit(Tick(5), Rejected),
                 Err(HtnError::InvalidSettlement)
             );
+            assert!(p.is_active_step_invalidated());
+            assert!(
+                p.prepare_commit(Tick(5), settlement)
+                    .unwrap()
+                    .will_publish()
+            );
             p.commit(Tick(5), settlement).unwrap();
+            assert!(!p.is_active_step_invalidated());
+            assert_eq!(p.staged_plan(), None);
+            assert_eq!(p.staged_mtr(), None);
             assert!(!p.has_staged_plan() && !p.is_active_step_in_flight());
             assert_eq!(p.current_step().unwrap().task, TaskId(3));
             assert_eq!(
@@ -361,8 +377,8 @@ fn planner_and_set_wire_bind_the_complete_execution_key() {
     let mut p = published(&d);
     let mut snap = p.alloc_snapshot();
     let mut dst = p.alloc_snapshot();
-    // This fixture has a 98-byte header, one boolean fact and a 12-byte active plan prefix.
-    const TAG: usize = 98 + 2 + 12;
+    // This fixture has a 98-byte header, one boolean fact, a dirty flag and a 12-byte active plan prefix.
+    const TAG: usize = 98 + 2 + 1 + 12;
     const ENTRY: usize = 4 + 32 + 4; // count, set digest, entry length
     p.capture(&mut snap).unwrap();
     let mut idle = vec![0; htn_checkpoint_len(&snap).unwrap()];
@@ -418,7 +434,7 @@ fn reject_invalid_checkpoint_structure_before_marking_valid() {
     p.capture(&mut snap).unwrap();
     snap.active_plan[0].target = TargetKey::Entity(5);
     reject(&snap);
-    p.begin_plan(TaskId(0), Tick(2), TickDelta(5), false)
+    p.begin_plan(TaskId(0), Tick(2), TickDelta(5), ReplanMode::Replace)
         .unwrap();
     p.step_plan(Tick(2), 1);
     p.capture(&mut snap).unwrap();
@@ -463,7 +479,7 @@ fn planner_set_restores_mixed_agents_and_next_ticks() {
         || [0, 7, 99, u64::MAX].map(|id| HtnPlanner::new_owned(&d, LIMITS, AgentId(id)).unwrap());
     let mut planners = fresh();
     for (p, root) in planners.iter_mut().zip([3, 0, 1, 0]) {
-        p.begin_plan(TaskId(root), Tick(0), TickDelta(10), false)
+        p.begin_plan(TaskId(root), Tick(0), TickDelta(10), ReplanMode::Replace)
             .unwrap();
     }
     for p in &mut planners[..3] {
@@ -563,13 +579,13 @@ fn planner_set_rejects_noncanonical_order_and_invalidates_every_slot() {
         assert!(htn_planner_set_len(&snaps).is_err());
         assert!(encode_htn_planner_set(&snaps, &mut bad).is_err());
         // Build otherwise intact entries with a matching digest for the invalid order.
-        let mut h = CanonicalHasher::new(b"krisix.htn.planner_set.v1");
+        let mut h = CanonicalHasher::new(b"krisix.htn.planner_set.v2");
         h.update(&3u64.to_le_bytes());
         for (entry, snap) in bad[36..].chunks_exact_mut(stride).zip(snaps) {
             entry[..4].copy_from_slice(&((stride - 4) as u32).to_le_bytes());
             encode_htn_checkpoint(snap, &mut entry[4..]).unwrap();
             h.update(&snap.agent.0.to_le_bytes());
-            h.update(&snap.canonical_digest());
+            h.update(&snap.canonical_digest().unwrap());
         }
         bad[4..36].copy_from_slice(&h.finalize());
         assert!(matches!(
@@ -610,7 +626,7 @@ fn planner_set_rejects_noncanonical_order_and_invalidates_every_slot() {
 
 fn search<'d>(d: &'d CompiledDomain<'d>, limits: PlannerLimits) -> HtnPlanner<'d, 'static> {
     let mut p = HtnPlanner::new_owned(d, limits, KEY.agent).unwrap();
-    p.begin_plan(TaskId(0), Tick(0), TickDelta(10), false)
+    p.begin_plan(TaskId(0), Tick(0), TickDelta(10), ReplanMode::Replace)
         .unwrap();
     p
 }
@@ -741,12 +757,17 @@ fn each_method_trial_spends_one_unit_and_resumes_at_the_next_offset() {
     // With an incumbent at method zero all methods match, but MTR prunes each one.
     let mut p = search(&d, limits);
     p.set_fact(FactKey(0), FactValue::Bool(false)).unwrap();
-    p.begin_plan(TaskId(0), Tick(0), TickDelta(10), false)
+    p.begin_plan(TaskId(0), Tick(0), TickDelta(10), ReplanMode::Replace)
         .unwrap();
     assert_eq!(finish_search(&mut p, 2).0, PlanOutcome::Ready);
     assert_eq!(p.active_mtr(), &[0]);
-    p.begin_plan(TaskId(0), Tick(1), TickDelta(10), true)
-        .unwrap();
+    p.begin_plan(
+        TaskId(0),
+        Tick(1),
+        TickDelta(10),
+        ReplanMode::StrictlyBetter,
+    )
+    .unwrap();
     assert_eq!(p.step_plan(Tick(1), 128).0, PlanOutcome::BudgetExhausted);
     assert_eq!(p.step_plan(Tick(1), 1).0, PlanOutcome::NoPlan);
     assert_eq!(p.expansions_used(), 129);
@@ -846,7 +867,7 @@ fn backtracking_slices_undo_and_frames_and_survives_every_checkpoint() {
         decode_htn_planner_set_into(&wire, &mut [&mut dst]).unwrap();
         p = search(&d, ROLLBACK_LIMITS);
         p.restore(&dst).unwrap();
-        assert_eq!(p.canonical_digest(), snap.canonical_digest());
+        assert_eq!(p.canonical_digest(), snap.canonical_digest().unwrap());
     }
     assert_eq!(finish_search(&mut p, 1).0, PlanOutcome::Ready);
     assert_eq!(p.canonical_digest(), reference.canonical_digest());
@@ -887,8 +908,8 @@ fn restore_rejects_invalid_phases_and_undo_marks() {
     p.capture(&mut snap).unwrap();
     let mut wire = vec![0; htn_checkpoint_len(&snap).unwrap()];
     encode_htn_checkpoint(&snap, &mut wire).unwrap();
-    // Fixed header, one boolean, absent active/staged plans, search flag and count.
-    const PHASE: usize = 98 + 2 + 2 + 1 + 4;
+    // Fixed header, one boolean, dirty flag, absent active/staged plans, search flag and count.
+    const PHASE: usize = 98 + 2 + 1 + 2 + 1 + 4;
     assert_eq!(wire[PHASE], 2);
     // Root, flags, deadline, shadow fact, undo count and entries, frame count,
     // two earlier frames (one saved sibling), then three u16 fields.
@@ -928,7 +949,7 @@ fn planner_set_view_binds_mixed_domain_headers_and_borrows_exact_records() {
     let roster = [(77, &b, 7), (4, &a, 62), (91, &a, 130)];
     let snaps = roster.map(|(id, d, units)| {
         let mut p = HtnPlanner::new_owned(d, limits, AgentId(id)).unwrap();
-        p.begin_plan(TaskId(0), Tick(0), TickDelta(10), false)
+        p.begin_plan(TaskId(0), Tick(0), TickDelta(10), ReplanMode::Replace)
             .unwrap();
         p.step_plan(Tick(0), units);
         let mut snap = p.alloc_snapshot();
@@ -985,16 +1006,16 @@ fn shared_arc_planner_is_static_and_bit_exact_with_borrowed() {
     assert_eq!(shared.domain().hash(), domain.hash());
 
     owned
-        .begin_plan(TaskId(0), Tick(0), TickDelta(10), false)
+        .begin_plan(TaskId(0), Tick(0), TickDelta(10), ReplanMode::Replace)
         .unwrap();
     shared
-        .begin_plan(TaskId(0), Tick(0), TickDelta(10), false)
+        .begin_plan(TaskId(0), Tick(0), TickDelta(10), ReplanMode::Replace)
         .unwrap();
     assert_eq!(owned.step_plan(Tick(0), 64), shared.step_plan(Tick(0), 64));
     assert_eq!(owned.canonical_digest(), shared.canonical_digest());
     let mut snap = shared.alloc_snapshot();
     shared.capture(&mut snap).unwrap();
-    assert_eq!(snap.canonical_digest(), owned.canonical_digest());
+    assert_eq!(snap.canonical_digest().unwrap(), owned.canonical_digest());
 }
 
 #[test]
@@ -1042,6 +1063,8 @@ fn restore_rejects_mismatched_undo_key_and_oob_active_or_staged_mtr() {
             method_index: 0,
             precond_start: 0,
             precond_len: 0,
+            exec_cond_start: 0,
+            exec_cond_len: 0,
             subtask_start: 0,
             subtask_len: 2,
         }],
@@ -1065,7 +1088,7 @@ fn restore_rejects_mismatched_undo_key_and_oob_active_or_staged_mtr() {
         AgentId(1),
     )
     .unwrap();
-    p.begin_plan(TaskId(0), Tick(0), TickDelta(10), false)
+    p.begin_plan(TaskId(0), Tick(0), TickDelta(10), ReplanMode::Replace)
         .unwrap();
     // Step 1 expands Compound(0); Step 2 executes Primitive(1) logging UndoEntry for FactKey(0).
     assert_eq!(p.step_plan(Tick(0), 2).0, PlanOutcome::BudgetExhausted);
@@ -1099,3 +1122,5 @@ fn restore_rejects_mismatched_undo_key_and_oob_active_or_staged_mtr() {
         HtnError::InvalidDomain
     );
 }
+
+mod upgrade;
