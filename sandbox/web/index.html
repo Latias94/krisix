@@ -4,6 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Krisix — Interactive Deterministic Game AI Sandbox (WASM SIMD128)</title>
+  <link rel="icon" type="image/svg+xml" href="./logo-dark.svg" />
   <style>
     :root {
       color-scheme: dark;
@@ -17,6 +18,7 @@
       --green: #3fb950;
       --amber: #f59e0b;
       --magenta: #f472b6;
+      --purple: #a78bfa;
       --red: #f85149;
       --ok-bg: rgba(46, 160, 67, 0.14);
       --warn-bg: rgba(210, 153, 34, 0.14);
@@ -27,62 +29,117 @@
     * { box-sizing: border-box; }
     body {
       margin: 0;
-      padding: 20px 18px 36px;
+      padding: 18px 18px 36px;
       background: var(--bg);
       color: var(--text);
       font-family: var(--font-sans);
       line-height: 1.5;
     }
-    .shell { max-width: 1180px; margin: 0 auto; }
+    .shell { max-width: 1200px; margin: 0 auto; }
+
     header {
       display: flex;
       justify-content: space-between;
-      align-items: flex-start;
+      align-items: center;
       gap: 14px;
       flex-wrap: wrap;
       padding-bottom: 14px;
       border-bottom: 1px solid var(--border);
       margin-bottom: 14px;
     }
-    .brand h1 { margin: 0 0 4px; font-size: 21px; font-weight: 650; letter-spacing: -0.01em; }
-    .brand p { margin: 0; color: var(--muted); font-size: 13px; max-width: 720px; }
-    .header-right { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-    .nav-links { display: flex; gap: 12px; font-size: 13px; }
+    .brand-wrap { display: flex; align-items: center; gap: 12px; }
+    .brand-logo { width: 40px; height: 40px; flex: 0 0 40px; display: block; }
+    .brand h1 { margin: 0 0 3px; font-size: 20px; font-weight: 650; letter-spacing: -0.01em; }
+    .brand p { margin: 0; color: var(--muted); font-size: 12.5px; max-width: 560px; }
+    .brand p code {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      background: rgba(255, 255, 255, 0.06);
+      padding: 1px 4px;
+      border-radius: 4px;
+    }
+    .header-right { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+    .nav-links { display: flex; gap: 12px; font-size: 13px; flex-wrap: wrap; }
     .nav-links a { color: var(--cyan); text-decoration: none; }
     .nav-links a:hover { text-decoration: underline; }
-    .lang-switch {
+
+    .seg-switch {
       display: inline-flex;
       background: var(--surface);
       border: 1px solid var(--border);
       border-radius: 8px;
       padding: 2px;
+      gap: 2px;
     }
-    .lang-switch button {
+    .seg-switch button {
       background: transparent;
       color: var(--muted);
       border: 0;
       border-radius: 6px;
-      padding: 4px 10px;
+      padding: 5px 10px;
       font-size: 12px;
       font-weight: 600;
       cursor: pointer;
+      transition: background 110ms ease, color 110ms ease;
     }
-    .lang-switch button.active { background: var(--surface-alt); color: var(--text); }
+    .seg-switch button.active { background: var(--surface-alt); color: var(--text); }
+    .seg-switch button:hover:not(.active) { color: #cbd5e1; }
+
+    .tab-bar {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+      margin-bottom: 12px;
+    }
+    .scene-tabs {
+      display: inline-flex;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 3px;
+      gap: 4px;
+    }
+    .scene-tab {
+      background: transparent;
+      color: var(--muted);
+      border: 0;
+      border-radius: 7px;
+      padding: 7px 14px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 120ms ease, color 120ms ease;
+    }
+    .scene-tab.active {
+      background: rgba(56, 189, 248, 0.16);
+      color: #fff;
+      box-shadow: inset 0 0 0 1px rgba(56, 189, 248, 0.45);
+    }
+    .scene-tab:hover:not(.active) { color: #e2e8f0; }
+
+    .scene-panel { display: none; }
+    .scene-panel.active { display: block; }
 
     .story-bar {
       background: linear-gradient(180deg, rgba(56, 189, 248, 0.08), rgba(18, 23, 33, 0.9));
       border: 1px solid rgba(56, 189, 248, 0.28);
       border-radius: 9px;
-      padding: 11px 14px;
+      padding: 10px 14px;
       font-size: 13px;
       color: #d6e4f2;
       margin-bottom: 14px;
     }
+    .story-bar.flow {
+      background: linear-gradient(180deg, rgba(167, 139, 250, 0.10), rgba(18, 23, 33, 0.9));
+      border-color: rgba(167, 139, 250, 0.34);
+    }
     .story-bar strong { color: #fff; }
     .story-bar code {
       font-family: var(--font-mono);
-      font-size: 12px;
-      background: rgba(255, 255, 255, 0.06);
+      font-size: 11.5px;
+      background: rgba(255, 255, 255, 0.07);
       padding: 1px 5px;
       border-radius: 4px;
     }
@@ -100,7 +157,7 @@
       border: 1px solid var(--border);
       border-radius: 7px;
       padding: 7px 12px;
-      font-size: 13px;
+      font-size: 12.5px;
       font-weight: 550;
       cursor: pointer;
       transition: background 110ms ease, border-color 110ms ease;
@@ -113,6 +170,19 @@
     .btn.rollback:hover:not(:disabled) { background: #8957e5; }
     .btn.green { background: #238636; border-color: #2ea043; color: #fff; }
     .btn.green:hover:not(:disabled) { background: #2ea043; }
+    .btn.amber { background: #9a5b13; border-color: #d97706; color: #fff; }
+    .btn.amber:hover:not(:disabled) { background: #b45309; }
+    .btn.cyan { background: #0e6f92; border-color: #38bdf8; color: #fff; }
+    .btn.cyan:hover:not(:disabled) { background: #0284c7; }
+    .kbd {
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      opacity: 0.72;
+      margin-left: 4px;
+      padding: 0 4px;
+      border-radius: 3px;
+      border: 1px solid rgba(255, 255, 255, 0.22);
+    }
 
     .pill {
       display: inline-flex;
@@ -125,7 +195,6 @@
       border: 1px solid var(--border);
       background: var(--surface);
       color: var(--muted);
-      margin-left: auto;
     }
     .pill.ok { color: #56d364; border-color: rgba(46, 160, 67, 0.5); background: var(--ok-bg); }
     .pill.warn { color: #e3b341; border-color: rgba(210, 153, 34, 0.5); background: var(--warn-bg); }
@@ -139,7 +208,6 @@
     }
     @media (max-width: 920px) {
       .grid-layout { grid-template-columns: 1fr; }
-      .pill { margin-left: 0; }
     }
     .card {
       background: var(--surface);
@@ -163,7 +231,7 @@
       display: flex;
       gap: 6px;
       flex-wrap: wrap;
-      margin-bottom: 10px;
+      margin-bottom: 8px;
     }
     .mode-btn {
       flex: 1 1 auto;
@@ -187,7 +255,7 @@
       color: var(--muted);
       margin-bottom: 8px;
     }
-    canvas#arena {
+    canvas.arena-canvas {
       width: 100%;
       max-width: 488px;
       aspect-ratio: 1 / 1;
@@ -200,7 +268,7 @@
     }
     .legend {
       display: flex;
-      gap: 10px 14px;
+      gap: 8px 13px;
       flex-wrap: wrap;
       margin-top: 11px;
       font-size: 12px;
@@ -216,13 +284,13 @@
       display: grid;
       grid-template-columns: repeat(2, minmax(0, 1fr));
       gap: 8px;
-      margin-bottom: 12px;
+      margin-bottom: 11px;
     }
     .kv {
       background: var(--surface-alt);
       border: 1px solid var(--border);
       border-radius: 8px;
-      padding: 9px 11px;
+      padding: 8px 10px;
     }
     .kv .k { font-size: 11px; color: var(--muted); margin-bottom: 2px; }
     .kv .v { font-size: 13px; font-weight: 650; color: #fff; }
@@ -240,14 +308,47 @@
     .m-pill.on { border-color: var(--cyan); color: #bae6fd; background: rgba(56, 189, 248, 0.14); }
     .m-pill.med { border-color: var(--magenta); color: #fbcfe8; background: rgba(244, 114, 182, 0.18); }
 
-    .score-list { display: flex; flex-direction: column; gap: 7px; }
+    .explain-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 11.5px;
+      color: var(--muted);
+      margin: 4px 0 7px;
+      padding-bottom: 4px;
+      border-bottom: 1px solid rgba(37, 48, 66, 0.7);
+    }
+    .score-list { display: flex; flex-direction: column; gap: 6px; }
     .score-row { font-size: 12px; }
-    .score-head { display: flex; justify-content: space-between; gap: 8px; margin-bottom: 3px; }
-    .score-head .tag { color: var(--muted); font-family: var(--font-mono); font-size: 11px; }
-    .score-head .tag.won { color: #7dd3fc; font-weight: 650; }
+    .score-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 3px; }
+    .score-head .left { display: inline-flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+    .ch-chip {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      padding: 1px 5px;
+      border-radius: 4px;
+      background: #0d131d;
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+    .ch-chip.c0 { color: #7dd3fc; border-color: rgba(56, 189, 248, 0.35); }
+    .ch-chip.c1 { color: #86efac; border-color: rgba(63, 185, 80, 0.35); }
+    .hyst-chip {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      padding: 0 5px;
+      border-radius: 4px;
+      background: rgba(167, 139, 250, 0.16);
+      border: 1px solid rgba(167, 139, 250, 0.45);
+      color: #ddd6fe;
+    }
+    .score-head .tag { color: var(--muted); font-family: var(--font-mono); font-size: 10.5px; white-space: nowrap; }
+    .score-head .tag.won { color: #56d364; font-weight: 650; }
     .score-head .tag.denied { color: #f59e0b; }
+    .score-head .tag.locked { color: #f472b6; }
+    .score-head .tag.veto { color: #64748b; }
     .bar-track {
-      height: 7px;
+      height: 6px;
       background: #0c1018;
       border: 1px solid var(--border);
       border-radius: 999px;
@@ -256,12 +357,12 @@
     .bar-fill { height: 100%; border-radius: 999px; transition: width 120ms ease; }
 
     .why-note {
-      margin-top: 10px;
-      padding: 9px 11px;
+      margin-top: 9px;
+      padding: 8px 11px;
       border-radius: 8px;
       background: #0d131d;
       border-left: 3px solid var(--cyan);
-      font-size: 12.5px;
+      font-size: 12px;
       color: #d2e0ee;
     }
 
@@ -271,7 +372,8 @@
       gap: 8px;
       margin-bottom: 10px;
     }
-    @media (max-width: 560px) { .stats { grid-template-columns: repeat(2, 1fr); } }
+    .stats.three { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    @media (max-width: 560px) { .stats, .stats.three { grid-template-columns: repeat(2, 1fr); } }
     .stat {
       background: var(--surface-alt);
       border: 1px solid var(--border);
@@ -279,18 +381,19 @@
       padding: 8px 10px;
     }
     .stat .label { font-size: 11px; color: var(--muted); }
-    .stat .val { font-family: var(--font-mono); font-size: 16px; font-weight: 650; margin-top: 1px; }
+    .stat .val { font-family: var(--font-mono); font-size: 15px; font-weight: 650; margin-top: 1px; }
 
     .banner {
       border-radius: 8px;
       padding: 9px 11px;
-      font-size: 12.5px;
+      font-size: 12px;
       margin-bottom: 10px;
       border: 1px solid var(--border);
       background: var(--surface-alt);
       white-space: pre-line;
     }
     .banner.ok { border-color: rgba(46, 160, 67, 0.5); background: var(--ok-bg); color: #7ee787; }
+    .banner.warn { border-color: rgba(210, 153, 34, 0.5); background: var(--warn-bg); color: #facc15; }
     .banner.err { border-color: rgba(248, 81, 73, 0.5); background: var(--err-bg); color: #ffa198; }
 
     .digest-box {
@@ -299,17 +402,17 @@
       border-radius: 8px;
       padding: 9px 11px;
       font-family: var(--font-mono);
-      font-size: 11.5px;
+      font-size: 10.2px;
       margin-bottom: 10px;
       overflow-x: auto;
     }
     .digest-row { display: flex; justify-content: space-between; gap: 10px; margin-bottom: 4px; }
     .digest-row:last-child { margin-bottom: 0; }
     .digest-row .k { color: var(--muted); white-space: nowrap; }
-    .digest-row .v { color: #d2e4ff; word-break: break-all; text-align: right; }
+    .digest-row .v { color: #d2e4ff; white-space: nowrap; text-align: right; }
 
-    .rts-row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 8px; }
-    .rts-result {
+    .bench-row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 8px; }
+    .bench-result {
       font-family: var(--font-mono);
       font-size: 11.5px;
       color: var(--muted);
@@ -321,7 +424,7 @@
     }
     details summary {
       cursor: pointer;
-      font-size: 12.5px;
+      font-size: 12px;
       color: var(--muted);
       user-select: none;
     }
@@ -332,10 +435,10 @@
       border-radius: 8px;
       padding: 10px;
       font-family: var(--font-mono);
-      font-size: 11.5px;
+      font-size: 11px;
       line-height: 1.5;
       color: #c9d1d9;
-      max-height: 190px;
+      max-height: 185px;
       overflow: auto;
       white-space: pre-wrap;
       word-break: break-word;
@@ -345,123 +448,237 @@
 <body>
   <div class="shell">
     <header>
-      <div class="brand">
-        <h1 data-i18n="title">Krisix — Interactive Deterministic Game AI Sandbox</h1>
-        <p data-i18n="subtitle">
-          Real Rust <code>krisix</code> + <code>krisix-spatial</code> + <code>krisix-cook</code> running in-browser via <code>wasm32-unknown-unknown +simd128</code> with bit-exact native AVX2/NEON parity.
-        </p>
+      <div class="brand-wrap">
+        <img class="brand-logo" src="./logo-dark.svg" alt="Krisix Logo" width="40" height="40" />
+        <div class="brand">
+          <h1 data-i18n="title">Krisix — Interactive Deterministic Game AI Sandbox</h1>
+          <p data-i18n="subtitle">
+            Real Rust <code>krisix</code> + <code>krisix-spatial</code> + <code>krisix-crowd</code> + <code>krisix-cook</code> running in-browser via <code>wasm32-unknown-unknown +simd128</code> with bit-exact AVX2/NEON parity.
+          </p>
+        </div>
       </div>
       <div class="header-right">
         <nav class="nav-links" aria-label="Documentation links">
           <a id="link-readme" href="https://github.com/Latias94/krisix/blob/main/README.md" target="_blank" rel="noopener" data-i18n="linkReadme">README</a>
           <a id="link-guide" href="https://github.com/Latias94/krisix/blob/main/docs/host-integration.md" target="_blank" rel="noopener" data-i18n="linkGuide">Host Guide</a>
+          <a href="https://docs.rs/krisix" target="_blank" rel="noopener">docs.rs</a>
+          <a href="https://github.com/Latias94/krisix/blob/main/CHANGELOG.md" target="_blank" rel="noopener" data-i18n="linkChangelog">Changelog</a>
           <a href="https://github.com/Latias94/krisix" target="_blank" rel="noopener">GitHub</a>
         </nav>
-        <div class="lang-switch" role="group" aria-label="Language switcher">
+        <div class="seg-switch" role="group" aria-label="Language switcher">
           <button id="lang-en" type="button">EN</button>
           <button id="lang-zh" type="button">简体中文</button>
         </div>
       </div>
     </header>
 
-    <div class="story-bar" data-i18n="storyHtml"></div>
-
-    <div class="toolbar">
-      <button id="btn-play" class="btn primary" disabled data-i18n="btnPlay">Play</button>
-      <button id="btn-step" class="btn" disabled data-i18n="btnStep">Step +1</button>
-      <button id="btn-rollback" class="btn rollback" disabled data-i18n="btnRollback">⏪ Rollback 6 Ticks &amp; Replay</button>
-      <button id="btn-reset" class="btn" disabled data-i18n="btnReset">Reset</button>
+    <div class="tab-bar">
+      <div class="scene-tabs" role="tablist" aria-label="Sandbox scenarios">
+        <button id="tab-squad" class="scene-tab active" role="tab" aria-selected="true" type="button" data-i18n="tabSquad">1. Tactical Squad · IAUS Explain &amp; 50k Crowd</button>
+        <button id="tab-flow" class="scene-tab" role="tab" aria-selected="false" type="button" data-i18n="tabFlow">2. 2.5D Siege FlowField · Portals &amp; Tile-CoW</button>
+      </div>
       <span id="status-pill" class="pill warn" data-i18n="statusLoading">Loading krisix_sandbox.wasm…</span>
     </div>
 
-    <div class="grid-layout">
-      <section class="card">
-        <h2>
-          <span data-i18n="arenaHeading">12-Unit Tactical Squad · Live 2.5D Danger Field</span>
-          <span class="sub" id="simd-label">SIMD: —</span>
-        </h2>
+    <!-- ==================== TAB 1: TACTICAL SQUAD ==================== -->
+    <div id="panel-squad" class="scene-panel active" role="tabpanel">
+      <div class="story-bar" data-i18n="storyHtml"></div>
 
-        <div class="mode-bar" role="group" aria-label="Canvas interaction mode">
-          <button id="mode-inspect" class="mode-btn active" type="button" data-i18n="modeInspect">Inspect Unit</button>
-          <button id="mode-flare" class="mode-btn" type="button" data-i18n="modeFlare">Drop Threat Flare</button>
-          <button id="mode-wall" class="mode-btn" type="button" data-i18n="modeWall">Toggle Wall</button>
+      <div class="toolbar">
+        <button id="btn-play" class="btn primary" disabled><span data-i18n="btnPlay">Play</span><span class="kbd">Space</span></button>
+        <button id="btn-step" class="btn" disabled><span data-i18n="btnStep">Step +1</span><span class="kbd">.</span></button>
+        <div class="seg-switch" role="group" aria-label="Playback speed">
+          <button id="spd-slow" type="button">0.5×</button>
+          <button id="spd-norm" class="active" type="button">1×</button>
+          <button id="spd-fast" type="button">2×</button>
         </div>
-        <div id="canvas-hint" class="canvas-hint"></div>
+        <button id="btn-rollback" class="btn rollback" disabled data-i18n="btnRollback">⏪ Rollback 6 Ticks &amp; Replay</button>
+        <button id="btn-reset" class="btn" disabled data-i18n="btnReset">Reset</button>
+      </div>
 
-        <canvas id="arena" width="488" height="488" aria-label="Interactive Tactical Squad and 2.5D Danger Heatmap"></canvas>
-
-        <div class="legend">
-          <span class="legend-item"><span class="swatch round" style="background:#f85149"></span><span data-i18n="legDrone">Enemy Threat Drone</span></span>
-          <span class="legend-item"><span class="swatch" style="background:#f59e0b"></span><span data-i18n="legHeat">Danger Field</span></span>
-          <span class="legend-item"><span class="swatch" style="background:#334155;border:1px solid #64748b"></span><span data-i18n="legWall">Wall (0 Leakage)</span></span>
-          <span class="legend-item"><span class="swatch round" style="background:#38bdf8"></span><span data-i18n="legCover">Take Cover (C1–C4 Cap=1)</span></span>
-          <span class="legend-item"><span class="swatch round" style="background:#f59e0b"></span><span data-i18n="legRetreat">Retreat Downhill</span></span>
-          <span class="legend-item"><span class="swatch round" style="background:#64748b"></span><span data-i18n="legPatrol">Patrol Flank</span></span>
-          <span class="legend-item"><span class="swatch round" style="background:#f472b6"></span><span data-i18n="legMed">2-Handed Medkit (0b11)</span></span>
-          <span class="legend-item"><span class="swatch" style="background:#3fb950"></span><span data-i18n="legFire">Ch1 Suppress Fire</span></span>
-        </div>
-      </section>
-
-      <div class="stack">
+      <div class="grid-layout">
         <section class="card">
           <h2>
-            <span id="unit-heading">Unit #1 — Live IAUS Decision Breakdown</span>
-            <span class="sub" id="unit-pos">pos=(—, —)</span>
+            <span data-i18n="arenaHeading">12-Unit Tactical Squad · Live 2.5D Danger Field</span>
+            <span class="sub" id="simd-label">SIMD: —</span>
           </h2>
-          <div class="inspector-grid">
-            <div class="kv">
-              <div class="k" data-i18n="lblCh0">Channel 0 (Position / Movement)</div>
-              <div class="v" id="u-ch0">—</div>
-            </div>
-            <div class="kv">
-              <div class="k" data-i18n="lblCh1">Channel 1 (Weapon — Orthogonal)</div>
-              <div class="v" id="u-ch1">—</div>
-            </div>
-            <div class="kv">
-              <div class="k" data-i18n="lblMask">Active ResourceMask</div>
-              <div class="mask-pills" id="u-mask"></div>
-            </div>
-            <div class="kv">
-              <div class="k" data-i18n="lblDanger">Sampled Local Danger (Grid)</div>
-              <div class="v mono" id="u-danger">0.00</div>
-            </div>
-          </div>
 
-          <div class="score-list" id="u-scores"></div>
-          <div class="why-note" id="u-why">—</div>
+          <div class="mode-bar" role="group" aria-label="Canvas interaction mode">
+            <button id="mode-inspect" class="mode-btn active" type="button"><span data-i18n="modeInspect">Inspect Unit</span><span class="kbd">1</span></button>
+            <button id="mode-flare" class="mode-btn" type="button"><span data-i18n="modeFlare">Drop Threat Flare</span><span class="kbd">2</span></button>
+            <button id="mode-wall" class="mode-btn" type="button"><span data-i18n="modeWall">Toggle Wall</span><span class="kbd">3</span></button>
+          </div>
+          <div id="canvas-hint" class="canvas-hint"></div>
+
+          <canvas id="arena" class="arena-canvas" width="488" height="488" aria-label="Interactive Tactical Squad and 2.5D Danger Heatmap"></canvas>
+
+          <div class="legend">
+            <span class="legend-item"><span class="swatch round" style="background:#f85149"></span><span data-i18n="legDrone">Threat Drone</span></span>
+            <span class="legend-item"><span class="swatch" style="background:#f59e0b"></span><span data-i18n="legHeat">Danger Field</span></span>
+            <span class="legend-item"><span class="swatch" style="background:#334155;border:1px solid #64748b"></span><span data-i18n="legWall">Wall (0 Leakage)</span></span>
+            <span class="legend-item"><span class="swatch round" style="background:#38bdf8"></span><span data-i18n="legCover">Take Cover (Cap=1)</span></span>
+            <span class="legend-item"><span class="swatch round" style="background:#f59e0b"></span><span data-i18n="legRetreat">Retreat Downhill</span></span>
+            <span class="legend-item"><span class="swatch round" style="background:#64748b"></span><span data-i18n="legPatrol">Patrol Flank</span></span>
+            <span class="legend-item"><span class="swatch round" style="background:#f472b6"></span><span data-i18n="legMed">2-Handed Medkit (0b11)</span></span>
+            <span class="legend-item"><span class="swatch" style="background:#3fb950"></span><span data-i18n="legFire">Ch1 Suppress Fire</span></span>
+          </div>
         </section>
 
+        <div class="stack">
+          <section class="card">
+            <h2>
+              <span id="unit-heading">Unit #1 — Kernel::explain_agent_scoring</span>
+              <span class="sub" id="unit-pos">pos=(—, —)</span>
+            </h2>
+            <div class="inspector-grid">
+              <div class="kv">
+                <div class="k" data-i18n="lblCh0">Channel 0 (Position / Movement)</div>
+                <div class="v" id="u-ch0">—</div>
+              </div>
+              <div class="kv">
+                <div class="k" data-i18n="lblCh1">Channel 1 (Weapon — Orthogonal)</div>
+                <div class="v" id="u-ch1">—</div>
+              </div>
+              <div class="kv">
+                <div class="k" data-i18n="lblMask">Active ResourceMask</div>
+                <div class="mask-pills" id="u-mask"></div>
+              </div>
+              <div class="kv">
+                <div class="k" data-i18n="lblDanger">Sampled Local Danger (Grid)</div>
+                <div class="v mono" id="u-danger">0.000</div>
+              </div>
+            </div>
+
+            <div class="explain-head">
+              <span data-i18n="explainColLeft">Live Stage 2 Candidates (Final Utility · Hysteresis)</span>
+              <span data-i18n="explainColRight">DecisionDisposition / Quota</span>
+            </div>
+            <div class="score-list" id="u-scores"></div>
+            <div class="why-note" id="u-why">—</div>
+          </section>
+
+          <section class="card">
+            <h2>
+              <span data-i18n="detHeading">Rollback Proof, Cross-ISA Parity &amp; Mass Benchmarks</span>
+              <span class="sub" id="step-ms">—</span>
+            </h2>
+
+            <div class="stats">
+              <div class="stat"><div class="label" data-i18n="statTick">Tick</div><div class="val" id="m-tick">0</div></div>
+              <div class="stat"><div class="label" data-i18n="statUnits">Units</div><div class="val" id="m-agents">12</div></div>
+              <div class="stat"><div class="label" data-i18n="statLeases">Cover Leases</div><div class="val" id="m-leases">0 / 4</div></div>
+              <div class="stat"><div class="label" data-i18n="statEvents">Intent Edges</div><div class="val" id="m-events">0</div></div>
+            </div>
+
+            <div id="parity-banner" class="banner"></div>
+
+            <div class="digest-box">
+              <div class="digest-row"><span class="k">Core BLAKE3</span><span class="v" id="d-core">—</span></div>
+              <div class="digest-row"><span class="k">Intent BLAKE3</span><span class="v" id="d-intent">—</span></div>
+              <div class="digest-row"><span class="k">Grid BLAKE3</span><span class="v" id="d-grid">—</span></div>
+            </div>
+
+            <div class="bench-row">
+              <button id="btn-verify12" class="btn green" disabled data-i18n="btnVerify12">Verify Tick 12 Parity</button>
+              <button id="btn-crowd50k" class="btn cyan" disabled data-i18n="btnCrowd50k">Run 50k CrowdWorld (2t)</button>
+              <button id="btn-rts" class="btn" disabled data-i18n="btnRts">Run 10k Core RTS (2t)</button>
+            </div>
+            <div id="bench-box" class="bench-result" data-i18n="benchIdle"></div>
+
+            <details style="margin-top: 10px;">
+              <summary data-i18n="traceToggle">Raw Hydrated Trace &amp; Intent Log (DebugSymbolTable · TraceOff == TraceOn)</summary>
+              <pre id="trace-log"></pre>
+            </details>
+          </section>
+        </div>
+      </div>
+    </div>
+
+    <!-- ==================== TAB 2: 2.5D SIEGE FLOWFIELD ==================== -->
+    <div id="panel-flow" class="scene-panel" role="tabpanel">
+      <div class="story-bar flow" data-i18n="flowStoryHtml"></div>
+
+      <div class="toolbar">
+        <button id="flow-play" class="btn primary" disabled data-i18n="flowPlay">Pause Marchers</button>
+        <div class="seg-switch" role="group" aria-label="Active floor">
+          <button id="flow-f0" class="active" type="button" data-i18n="flowF0">Floor 0 · Ground</button>
+          <button id="flow-f1" type="button" data-i18n="flowF1">Floor 1 · Battlements</button>
+        </div>
+        <button id="flow-breach" class="btn amber" disabled data-i18n="flowBreach">💥 Breach Main Gate</button>
+        <button id="flow-multigoal" class="btn" disabled data-i18n="flowMultiGoal">Toggle Tower Goal (+18)</button>
+        <button id="flow-capture" class="btn" disabled data-i18n="flowCapture">Capture Tile-CoW</button>
+        <button id="flow-restore" class="btn rollback" disabled data-i18n="flowRestore">⏪ Restore Tile-CoW Snapshot</button>
+        <button id="flow-reset" class="btn" disabled data-i18n="flowReset">Reset Fortress</button>
+      </div>
+
+      <div class="grid-layout">
         <section class="card">
           <h2>
-            <span data-i18n="detHeading">Rollback Proof, Cross-ISA Parity &amp; 10k Stress</span>
-            <span class="sub" id="step-ms">—</span>
+            <span data-i18n="flowArenaHeading">2.5D Fortress Siege · Reverse-Dijkstra FlowField</span>
+            <span class="sub" id="flow-floor-badge">Floor 0 · 16×16×2</span>
           </h2>
 
-          <div class="stats">
-            <div class="stat"><div class="label" data-i18n="statTick">Tick</div><div class="val" id="m-tick">0</div></div>
-            <div class="stat"><div class="label" data-i18n="statUnits">Units</div><div class="val" id="m-agents">12</div></div>
-            <div class="stat"><div class="label" data-i18n="statLeases">Cover Leases</div><div class="val" id="m-leases">0 / 4</div></div>
-            <div class="stat"><div class="label" data-i18n="statEvents">Intent Edges</div><div class="val" id="m-events">0</div></div>
+          <div class="mode-bar" role="group" aria-label="FlowField brush">
+            <button id="fmode-wall" class="mode-btn active" type="button" data-i18n="fmodeWall">Toggle Wall (Cost=0)</button>
+            <button id="fmode-mud" class="mode-btn" type="button" data-i18n="fmodeMud">Paint Mud (Cost×3)</button>
+            <button id="fmode-goal" class="mode-btn" type="button" data-i18n="fmodeGoal">Move Primary Goal</button>
           </div>
+          <div id="flow-hint" class="canvas-hint"></div>
 
-          <div id="parity-banner" class="banner"></div>
+          <canvas id="flow-arena" class="arena-canvas" width="488" height="488" aria-label="Interactive 2.5D Siege FlowField"></canvas>
 
-          <div class="digest-box">
-            <div class="digest-row"><span class="k">Core BLAKE3</span><span class="v" id="d-core">—</span></div>
-            <div class="digest-row"><span class="k">Grid BLAKE3</span><span class="v" id="d-grid">—</span></div>
+          <div class="legend">
+            <span class="legend-item"><span class="swatch" style="background:#334155;border:1px solid #64748b"></span><span data-i18n="flegWall">Stone Wall</span></span>
+            <span class="legend-item"><span class="swatch" style="background:#713f12;border:1px solid #ca8a04"></span><span data-i18n="flegMud">Mud Moat (Cost×3)</span></span>
+            <span class="legend-item"><span class="swatch round" style="background:#a78bfa"></span><span data-i18n="flegPortal">2.5D Stairwell Portal</span></span>
+            <span class="legend-item"><span class="swatch round" style="background:#facc15"></span><span data-i18n="flegGoal">Weighted Goal</span></span>
+            <span class="legend-item"><span class="swatch" style="background:#38bdf8"></span><span data-i18n="flegVec">Smooth Gradient Vector</span></span>
+            <span class="legend-item"><span class="swatch round" style="background:#3fb950"></span><span data-i18n="flegMarch">Siege Marchers (24)</span></span>
           </div>
-
-          <div class="rts-row">
-            <button id="btn-verify12" class="btn green" disabled data-i18n="btnVerify12">Verify Tick 12 Cross-ISA Parity</button>
-            <button id="btn-rts" class="btn" disabled data-i18n="btnRts">Run 10,000-Unit RTS (2 ticks)</button>
-          </div>
-          <div id="rts-box" class="rts-result" data-i18n="rtsIdle"></div>
-
-          <details style="margin-top: 10px;">
-            <summary data-i18n="traceToggle">Raw Hydrated Trace &amp; Intent Log (DebugSymbolTable · TraceOff == TraceOn)</summary>
-            <pre id="trace-log"></pre>
-          </details>
         </section>
+
+        <div class="stack">
+          <section class="card">
+            <h2>
+              <span data-i18n="flowTelHeading">2.5D FlowField Telemetry &amp; Tile-CoW Proof</span>
+              <span class="sub" id="flow-ms">—</span>
+            </h2>
+
+            <div class="stats three">
+              <div class="stat"><div class="label" data-i18n="fstatTopo">Topology Rev</div><div class="val" id="fm-topo">0</div></div>
+              <div class="stat"><div class="label" data-i18n="fstatField">Field Rev</div><div class="val" id="fm-field">0</div></div>
+              <div class="stat"><div class="label" data-i18n="fstatReach">Reachable (Floor)</div><div class="val" id="fm-reach">0 / 256</div></div>
+            </div>
+
+            <div id="flow-banner" class="banner"></div>
+
+            <div class="digest-box">
+              <div class="digest-row"><span class="k">FlowField BLAKE3</span><span class="v" id="d-flow">—</span></div>
+              <div class="digest-row"><span class="k" data-i18n="fdigMeta">Origin / Goals / Portals</span><span class="v" id="d-flow-meta">—</span></div>
+            </div>
+
+            <div class="inspector-grid">
+              <div class="kv">
+                <div class="k" data-i18n="fkvCell">Hovered Cell (x, y, floor)</div>
+                <div class="v mono" id="f-cell">—</div>
+              </div>
+              <div class="kv">
+                <div class="k" data-i18n="fkvCost">Integration Cost / Terrain</div>
+                <div class="v mono" id="f-cost">—</div>
+              </div>
+              <div class="kv">
+                <div class="k" data-i18n="fkvNext">FlowNext Policy</div>
+                <div class="v mono" id="f-next">—</div>
+              </div>
+              <div class="kv">
+                <div class="k" data-i18n="fkvVec">sample_direction_smooth</div>
+                <div class="v mono" id="f-vec">—</div>
+              </div>
+            </div>
+
+            <div class="why-note" id="flow-note" data-i18n="flowNote"></div>
+          </section>
+        </div>
       </div>
     </div>
   </div>
@@ -471,28 +688,33 @@
       en: {
         pageTitle: "Krisix — Interactive Deterministic Game AI Sandbox (WASM SIMD128)",
         title: "Krisix — Interactive Deterministic Game AI Sandbox",
-        subtitle: "Real Rust <code>krisix</code> + <code>krisix-spatial</code> + <code>krisix-cook</code> running in-browser via <code>wasm32-unknown-unknown +simd128</code> with bit-exact native AVX2/NEON parity.",
-        storyHtml: "<strong>What you're watching:</strong> The red <strong>Threat Drone</strong> patrols the block and stamps real danger heat into a 2.5D <code>ChunkedGridField</code> (walls block diffusion with <strong>zero leakage</strong>). All 12 units sample live heat: winners of exclusive <code>QuotaPool</code> cover slots <code>C1–C4</code> (cap = 1) move along cyan tethers; denied units under high heat retreat downhill; extreme heat spikes trigger 2-handed <code>EmergencyMed</code> (<code>ResourceMask 0b11</code>, preempting both movement &amp; weapon); orthogonal Channel 1 fires green suppression tracers.",
+        subtitle: "Real Rust <code>krisix</code> + <code>krisix-spatial</code> + <code>krisix-crowd</code> + <code>krisix-cook</code> running in-browser via <code>wasm32-unknown-unknown +simd128</code> with bit-exact AVX2/NEON parity.",
         linkReadme: "README",
         linkGuide: "Host Guide",
+        linkChangelog: "Changelog",
         readmeUrl: "https://github.com/Latias94/krisix/blob/main/README.md",
         guideUrl: "https://github.com/Latias94/krisix/blob/main/docs/host-integration.md",
+        tabSquad: "1. Tactical Squad · IAUS Explain & 50k Crowd",
+        tabFlow: "2. 2.5D Siege FlowField · Portals & Tile-CoW",
+        storyHtml: "<strong>What you're watching:</strong> The red <strong>Threat Drone</strong> stamps danger into a 2.5D <code>ChunkedGridField</code> (walls block diffusion with <strong>zero leakage</strong>). All 12 units compete for exclusive <code>QuotaPool</code> cover slots <code>C1–C4</code> (cap = 1), retreat downhill under threat, fire orthogonal Ch1 tracers, and trigger 2-handed <code>EmergencyMed</code> (<code>0b11</code>). Clicking any unit invokes real read-only <code>Kernel::explain_agent_scoring</code>.",
         btnPlay: "Play",
         btnPause: "Pause",
         btnStep: "Step +1",
-        btnRollback: "⏪ Rollback 6 Ticks & Replay",
+        btnRollback: (n) => `⏪ Rollback ${n}t & Replay`,
         btnReset: "Reset",
-        btnVerify12: "Verify Tick 12 Cross-ISA Parity",
-        btnRts: "Run 10,000-Unit RTS (2 ticks)",
+        btnVerify12: "Verify Tick 12 Parity",
+        btnCrowd50k: "Run 50k CrowdWorld (2t)",
+        btnRts: "Run 10k Core RTS (2t)",
         statusLoading: "Loading krisix_sandbox.wasm…",
         statusReady: "WASM Ready",
+        statusStepWarn: "Action Cap / Guard",
         statusError: "Load Failed",
         arenaHeading: "12-Unit Tactical Squad · Live 2.5D Danger Field",
         modeInspect: "Inspect Unit",
         modeFlare: "Drop Threat Flare",
         modeWall: "Toggle Wall",
-        hintInspect: "Click any unit (#1–#12) on the map to see its committed actions and live cover desirability before weighting and hysteresis.",
-        hintFlare: "Click any open tile to drop a danger flare — watch heat flow around walls and units scramble or pop 2-handed Medkit!",
+        hintInspect: "Click any unit (#1–#12) to run live Kernel::explain_agent_scoring (weighted utility, hysteresis, and exact DecisionDisposition).",
+        hintFlare: "Click any open tile to drop a danger flare — watch heat wrap around walls (zero leakage) and units scramble or pop 2-handed Medkit!",
         hintWall: "Click any non-cover tile to toggle a zero-leakage Neumann wall barricade live.",
         legDrone: "Threat Drone",
         legHeat: "Danger Field",
@@ -506,75 +728,135 @@
         lblCh1: "Channel 1 (Weapon — Orthogonal)",
         lblMask: "Active ResourceMask",
         lblDanger: "Sampled Local Danger (Grid)",
+        explainColLeft: "Live Stage 2 Candidates (Final Utility · Hysteresis)",
+        explainColRight: "DecisionDisposition / Quota",
         bitMove: "Bit0 Move",
         bitWeapon: "Bit1 Weapon",
         bitBoth: "0b11 Locked Both",
-        unitHeading: (id) => `Unit #${id} — Live IAUS Decision Breakdown`,
+        unitHeading: (id) => `Unit #${id} — Kernel::explain_agent_scoring`,
         actNames: {
           0: "Idle",
           1: "Take Cover",
           2: "Retreat from Danger",
           3: "Patrol Flank",
-          4: "Emergency Medkit (2-Handed!)",
+          4: "Emergency Medkit (2-Handed)",
           5: "Suppress Fire",
           6: "Hold / Overwatch",
         },
+        dispNames: {
+          0: "Selected",
+          1: "Outscored",
+          2: "OnCooldown",
+          3: "CommitLocked",
+          4: "ZeroAxisPruned",
+          5: "NoCandidates",
+          6: "ProbeUnavailable",
+          7: "Vetoed (0)",
+          8: "QuotaFiltered",
+        },
         ch0CoverLabel: (slot, rem) => `Take Cover C${slot} (lease ${rem}t left)`,
         ch1Preempted: "Preempted by 2-Handed 0b11",
-        coverBarLabel: (s) => `C${s} Live Desirability`,
-        tagOwnedBySelf: "LEASED BY THIS UNIT ✓",
-        tagHeldByOther: (owner) => `QUOTA FULL (Held by #${owner})`,
-        tagOpen: "Available",
+        tagMine: "LEASED ✓",
+        tagHeld: (o) => `Quota #${o}`,
         whyIdle: (id) => `Unit #${id} has no committed movement action this tick.`,
-        whyCover: (id, slot, rem, danger) => `Unit #${id} holds the exclusive lease on C${slot} for ${rem} more ticks. Current danger is ${danger}. Cover selection also accounts for weight and hysteresis.`,
-        whyMed: (id, danger) => `Unit #${id} is using both channels for EmergencyMed. Entry requires danger of at least 0.72. The two-tick minimum commitment can keep it active as danger falls. Current danger is ${danger}.`,
-        whyRetreat: (id, danger) => `Unit #${id} tries to move toward a safer open neighbor. Danger is sampled again after movement, so it can already be low (${danger}).`,
-        whyPatrol: (id, danger) => `Unit #${id} patrols near its home waypoint. Patrol drive rises as danger falls. Current danger is ${danger}.`,
-        detHeading: "Rollback Proof, Cross-ISA Parity & 10k Stress",
+        whyCover: (id, slot, rem, danger) => `Unit #${id} holds the exclusive QuotaPool lease on C${slot} (${rem} ticks left; local danger ${danger}). Final utilities above include weighting and incumbent hysteresis directly from Kernel::explain_agent_scoring.`,
+        whyMed: (id, danger) => `Unit #${id} holds 2-handed ResourceMask(0b11) for EmergencyMed (entry threshold ≥ 0.72, 2-tick min commit; local danger ${danger}), atomically preempting Channel 1.`,
+        whyRetreat: (id, danger) => `Unit #${id} retreats along the negative danger gradient (post-move local danger ${danger}).`,
+        whyPatrol: (id, danger) => `Unit #${id} patrols near its home waypoint while danger is low (${danger}).`,
+        detHeading: "Rollback Proof, Cross-ISA Parity & Mass Benchmarks",
         statTick: "Tick",
         statUnits: "Units",
         statLeases: "Cover Leases",
         statEvents: "Intent Edges",
-        parityIdle: "Click \"Rollback 6 Ticks & Replay\" to test real Tile-CoW joint restore, or click \"Verify Tick 12 Cross-ISA Parity\" to compare Wasm128 with the native reference.",
-        parityRbOk: (from, to) => `LIVE TILE-COW ROLLBACK & REPLAY BIT-EXACT ✓\nRewound Tick ${from} → ${to} (KrisixSnapshot + GridSnapshot) and replayed cleanly: Core and Grid digests and all unit kinematics match.`,
+        parityIdle: "Click \"Rollback & Replay\" to verify real Tile-CoW joint restore, or \"Verify Tick 12 Parity\" to compare Wasm128 against the native digest.",
+        parityStepGuard: "Step/Edit guard triggered (check Trace log below): out-of-bounds or pending action cap (16) failed closed without corrupting state.",
+        parityRbOk: (from, to) => `LIVE TILE-COW ROLLBACK & REPLAY BIT-EXACT ✓\nRewound Tick ${from} → ${to} (KrisixSnapshot + GridSnapshot) and replayed cleanly: Core, Intent, Grid digests and all unit kinematics match.`,
         parityRbErr: (from, to) => `ROLLBACK MISMATCH ✗ (${from} → ${to})`,
         parityTick12Ok: (c, g) => `CROSS-ISA PARITY MATCH ✓ (Tick 12)\nBrowser Wasm128 == Native reference | Core=${c} | Grid=${g}`,
         parityTick12Err: (gc, ec, gg, eg) => `CROSS-ISA MISMATCH ✗\nCore got=${gc} exp=${ec} | Grid got=${gg} exp=${eg}`,
-        rtsIdle: "Click \"Run 10,000-Unit RTS (2 ticks)\" to benchmark 10,000 agents in-browser and verify bit-exact parity.",
-        rtsDone: (ms, got, exp, ok) => `[10,000-Unit RTS · 2 ticks] ${ms} ms (${(ms / 2).toFixed(2)} ms/tick)\ncore_digest = ${got} | native_ref = ${exp} → ${ok ? "MATCH ✓" : "MISMATCH ✗"}`,
+        benchIdle: "Compare 50,000-soldier CrowdWorld (full-width SIMD128 + 0-page-copy casualties) vs 10,000-agent Core RTS right inside your browser.",
+        crowdDone: (ms, evals, changed, cas, zc, got, exp, ok) => `[50,000-Soldier CrowdWorld · 2 ticks · 40 regiments] ${ms} ms (${(ms / 2).toFixed(2)} ms/tick)\nevaluated=${evals.toLocaleString()} | changed=${changed.toLocaleString()} | ${cas} casualties → ${zc ? "0 CoW page copies ✓" : "COPIED ✗"}\ndigest = ${got} | native_ref = ${exp} → ${ok ? "BIT-EXACT MATCH ✓" : "MISMATCH ✗"}`,
+        rtsDone: (ms, got, exp, ok) => `[10,000-Agent Core RTS · 2 ticks] ${ms} ms (${(ms / 2).toFixed(2)} ms/tick)\ncore_digest = ${got} | native_ref = ${exp} → ${ok ? "BIT-EXACT MATCH ✓" : "MISMATCH ✗"}`,
         traceToggle: "Raw Hydrated Trace & Intent Log (DebugSymbolTable · TraceOff == TraceOn)",
         traceEmpty: "(Step simulation to inspect hydrated intent events.)",
         fmtStepMs: (ms) => `${ms} ms/tick`,
         fmtBatchMs: (n, ms) => `${n} ticks in ${ms} ms`,
         loadHttpErr: (st) => `Failed to fetch ./krisix_sandbox.wasm (HTTP ${st}).`,
-        arenaAria: "Interactive Tactical Squad and 2.5D Danger Heatmap",
         droneLbl: "THREAT",
+
+        // Tab 2: 2.5D Siege FlowField
+        flowStoryHtml: "<strong>2.5D Siege FlowField:</strong> An intact stone curtain wall blocks Ground (<code>Floor 0</code>), forcing all 24 siege marchers to curve around the mud moat (<code>cost ×3</code>), climb the purple <strong>West Stairwell Portal</strong> onto <code>Floor 1</code> battlements, cross the bridge, and descend the <strong>East Stairs</strong> to the Keep. Click <strong>Breach Main Gate</strong> (or click any wall tile) to watch smooth gradient arrows reroute instantly, then click <strong>Restore Tile-CoW Snapshot</strong> to prove bit-exact rollback!",
+        flowPlay: "Play Marchers",
+        flowPause: "Pause Marchers",
+        flowF0: "Floor 0 · Ground",
+        flowF1: "Floor 1 · Battlements",
+        flowBreach: "💥 Breach Main Gate",
+        flowMultiGoal: "Toggle Tower Goal (+18)",
+        flowCapture: "Capture Tile-CoW",
+        flowRestore: "⏪ Restore Tile-CoW Snapshot",
+        flowReset: "Reset Fortress",
+        flowArenaHeading: "2.5D Fortress Siege · Reverse-Dijkstra FlowField",
+        fmodeWall: "Toggle Wall (Cost=0)",
+        fmodeMud: "Paint Mud (Cost×3)",
+        fmodeGoal: "Move Primary Goal",
+        fhintWall: "Click any open/wall cell on the active floor to breach or rebuild stone walls (portal & goal cells stay protected).",
+        fhintMud: "Click any passable cell to toggle slow mud terrain (cost ×3) — watch smooth downhill arrows bend around the swamp.",
+        fhintGoal: "Click any non-portal cell on the active floor to relocate the primary weighted goal (base cost = 0).",
+        flegWall: "Stone Wall",
+        flegMud: "Mud Moat (Cost×3)",
+        flegPortal: "2.5D Stairwell Portal",
+        flegGoal: "Weighted Goal",
+        flegVec: "Smooth Gradient Vector",
+        flegMarch: "Siege Marchers (24)",
+        flowTelHeading: "2.5D FlowField Telemetry & Tile-CoW Proof",
+        fstatTopo: "Topology Rev",
+        fstatField: "Field Rev",
+        fstatReach: "Reachable (Floor)",
+        fdigMeta: "Origin / Goals / Portals",
+        fkvCell: "Hovered Cell (x, y, floor)",
+        fkvCost: "Integration Cost / Terrain",
+        fkvNext: "FlowNext Policy",
+        fkvVec: "sample_direction_smooth",
+        flowBannerIntact: "Initial intact-wall Tile-CoW snapshot captured. Breach the gate or edit walls, then click \"Restore Tile-CoW Snapshot\" to snap back bit-exact.",
+        flowBannerBreached: "Main gate breached! Notice Floor 0 vectors now pour straight through x=8 instead of climbing the stairwell. Click \"Restore Tile-CoW Snapshot\" to roll back.",
+        flowBannerRestoredOk: (ms) => `TILE-COW FLOWFIELD RESTORE BIT-EXACT ✓ (${ms} ms)\nprepare_restore + publish_restore verified the full 32-byte BLAKE3 digest and restored pre-breach routing.`,
+        flowBannerRestoredErr: "TILE-COW RESTORE MISMATCH ✗",
+        flowBannerCaptured: "Captured audited FlowFieldSnapshot (capture_with_digest). Edit walls or goals, then restore anytime.",
+        flowNote: "Reverse Dijkstra uses exact integer costs (10 cardinal, 14 diagonal × terrain weight) with zero corner-cutting. Smooth directions normalize legal downhill neighbors via verim deterministic math.",
+        flowNextKind: { 0: "Unreachable", 1: "Goal", 2: "Step(dir)", 3: "Portal(F0↔F1)" },
+        flowFloorLabel: (f) => `Floor ${f} · ${f === 0 ? "Ground" : "Battlements"} · 16×16×2`,
+        terrainLabel: (c) => c === 0 ? "Wall (0)" : c === 3 ? "Mud (×3)" : `Open (×${c})`,
       },
       zh: {
         pageTitle: "Krisix — 交互式确定性游戏 AI 在线沙盒（WASM SIMD128）",
         title: "Krisix — 交互式确定性游戏 AI 在线沙盒",
-        subtitle: "在浏览器内直接运行由 Rust <code>krisix</code> + <code>krisix-spatial</code> + <code>krisix-cook</code> 编译生成的 <code>wasm32-unknown-unknown +simd128</code> 内核，与原生 x86_64 AVX2 / ARM64 NEON 逐比特一致。",
-        storyHtml: "<strong>你正在看什么？</strong> 红色 <strong>敌方威胁无人机</strong> 绕街区巡逻，实时向真实 2.5D <code>ChunkedGridField</code> 空间场释放危险热力（遇灰色掩体墙<strong>严格零穿透</strong>）。12 名友军小队单位通过 <code>WorldView</code> 实时采样脚下危险度：抢到独占 <code>QuotaPool</code>（容量=1）掩体位 <code>C1–C4</code> 的单位带蓝线奔向掩体；被配额拒收的高危单位沿热力负梯度撤离；极端危险触发<strong>双手互斥急救</strong>（<code>ResourceMask 0b11</code>，原子抢占移动+武器双通道）；正交通道 1 同步输出绿色压制火力。",
+        subtitle: "在浏览器内直接运行由 Rust <code>krisix</code> + <code>krisix-spatial</code> + <code>krisix-crowd</code> + <code>krisix-cook</code> 编译生成的 <code>wasm32-unknown-unknown +simd128</code> 内核，与原生 AVX2 / NEON 逐比特一致。",
         linkReadme: "中文文档",
         linkGuide: "宿主接入指南",
+        linkChangelog: "更新日志",
         readmeUrl: "https://github.com/Latias94/krisix/blob/main/README.zh-CN.md",
         guideUrl: "https://github.com/Latias94/krisix/blob/main/docs/host-integration.zh-CN.md",
+        tabSquad: "1. 12人战术小队 · 实时 IAUS 解释 & 5万集群",
+        tabFlow: "2. 2.5D 攻城流场 · 双层传送门 & Tile-CoW 回滚",
+        storyHtml: "<strong>你正在看什么？</strong> 红色 <strong>敌方威胁无人机</strong> 向真实 2.5D <code>ChunkedGridField</code> 释放危险热力（遇墙<strong>严格零穿透</strong>）。12 名小队成员争抢独占 <code>QuotaPool</code> 掩体 <code>C1–C4</code>（容量=1）、沿负梯度撤离、正交通道 1 火力压制并触发双手急救（<code>0b11</code>）。点击任意单位即可实时调用只读 <code>Kernel::explain_agent_scoring</code> 查看真实评分与淘汰原因。",
         btnPlay: "播放",
         btnPause: "暂停",
         btnStep: "单步 +1",
-        btnRollback: "⏪ 回滚 6 帧并重演",
+        btnRollback: (n) => `⏪ 回滚 ${n} 帧并重演`,
         btnReset: "重置",
-        btnVerify12: "校验第 12 帧跨平台一致性",
-        btnRts: "运行 10,000 单位 RTS（2 帧）",
+        btnVerify12: "校验第 12 帧一致性",
+        btnCrowd50k: "运行 5万士兵 CrowdWorld (2帧)",
+        btnRts: "运行 1万 Core RTS (2帧)",
         statusLoading: "正在加载 krisix_sandbox.wasm…",
         statusReady: "WASM 已就绪",
+        statusStepWarn: "操作护栏触发",
         statusError: "加载失败",
         arenaHeading: "12 人战术小队 · 实时 2.5D 危险热力场",
-        modeInspect: "点击选中单位",
-        modeFlare: "点击空投威胁热斑",
-        modeWall: "点击开关掩体墙",
-        hintInspect: "点击地图上任意单位（#1–#12），查看已提交动作和实时掩体吸引力。条形图显示加权和迟滞调整前的采样值。",
-        hintFlare: "点击任意空地空投威胁热点：亲眼看热力绕墙扩散（绝不穿墙），附近单位立即抢掩体、撤离或触发双手急救！",
+        modeInspect: "选中透视单位",
+        modeFlare: "空投威胁热斑",
+        modeWall: "开关掩体墙",
+        hintInspect: "点击地图上任意单位（#1–#12），实时运行 Kernel::explain_agent_scoring 展示真实加权效用、迟滞加成与 DecisionDisposition。",
+        hintFlare: "点击任意空地空投威胁热点：观察热力绕墙扩散（零穿透），附近单位立即抢掩体、撤离或触发双手急救！",
         hintWall: "点击任意非掩体格即可实时修建/拆除零穿透 Neumann 掩体墙。",
         legDrone: "敌方威胁无人机",
         legHeat: "危险热力场",
@@ -588,49 +870,104 @@
         lblCh1: "通道 1（武器 — 正交并行）",
         lblMask: "活跃资源掩码（ResourceMask）",
         lblDanger: "实时采样脚下危险度（空间场）",
+        explainColLeft: "实时 Stage 2 候选明细（最终效用 · 迟滞加成）",
+        explainColRight: "决策结论 / 配额状态",
         bitMove: "位0 移动",
         bitWeapon: "位1 武器",
         bitBoth: "0b11 双手独占",
-        unitHeading: (id) => `单位 #${id} — 实时 IAUS 决策透视`,
+        unitHeading: (id) => `单位 #${id} — Kernel::explain_agent_scoring 实时透视`,
         actNames: {
           0: "待命",
           1: "占领掩体",
           2: "沿危险梯度撤离",
           3: "侧翼巡逻",
-          4: "双手紧急急救（抢占双通道！）",
+          4: "双手紧急急救",
           5: "火力压制开火",
           6: "警戒持枪",
         },
+        dispNames: {
+          0: "胜出 Selected",
+          1: "落后 Outscored",
+          2: "冷却 OnCooldown",
+          3: "承诺锁定 Locked",
+          4: "零轴剪枝 Pruned",
+          5: "无候选",
+          6: "探针不可用",
+          7: "零分否决 Veto",
+          8: "配额键过滤",
+        },
         ch0CoverLabel: (slot, rem) => `占领掩体 C${slot}（独占租约剩 ${rem} 帧）`,
         ch1Preempted: "被双手动作 0b11 原子抢占",
-        coverBarLabel: (s) => `C${s} 实时吸引力`,
-        tagOwnedBySelf: "已由本单位独占租用 ✓",
-        tagHeldByOther: (owner) => `配额已满（#${owner} 独占中）`,
-        tagOpen: "空闲可抢",
-        whyIdle: (id) => `单位 #${id} 本帧待命，移动通道没有已提交的动作。`,
-        whyCover: (id, slot, rem, danger) => `单位 #${id} 独占掩体 C${slot}，租约剩余 ${rem} 帧。当前危险度为 ${danger}。选择掩体时还会考虑权重和迟滞。`,
-        whyMed: (id, danger) => `单位 #${id} 正占用两个通道进行紧急急救。启动阈值为 0.72，最短承诺期为 2 帧，危险度下降后仍可能继续。当前危险度为 ${danger}。`,
-        whyRetreat: (id, danger) => `单位 #${id} 尝试朝危险度更低的相邻空地撤离。移动后会重新采样，当前格的危险度（${danger}）可能已经降低。`,
-        whyPatrol: (id, danger) => `单位 #${id} 在初始位置附近巡逻。危险度越低，巡逻意愿越强。当前危险度为 ${danger}。`,
-        detHeading: "真实回滚验证、跨指令集一致性与 10k 压测",
+        tagMine: "已租用 ✓",
+        tagHeld: (o) => `配额被 #${o} 占`,
+        whyIdle: (id) => `单位 #${id} 本帧待命，移动通道没有已提交动作。`,
+        whyCover: (id, slot, rem, danger) => `单位 #${id} 持有掩体 C${slot} 独占配额租约（剩 ${rem} 帧，当前危险度 ${danger}）。上方条形图直接来自 Kernel::explain_agent_scoring，含真实权重与现任迟滞。`,
+        whyMed: (id, danger) => `单位 #${id} 占用双手 ResourceMask(0b11) 执行紧急急救（入场阈值 ≥ 0.72、最短承诺 2 帧，当前危险度 ${danger}），原子抢占通道 1。`,
+        whyRetreat: (id, danger) => `单位 #${id} 沿危险热力负梯度撤离（移动后当前格危险度 ${danger}）。`,
+        whyPatrol: (id, danger) => `单位 #${id} 处于低危状态（${danger}），在初始点附近巡逻。`,
+        detHeading: "真实回滚验证、跨指令集一致性与大规模压测",
         statTick: "当前帧",
         statUnits: "存活单位",
         statLeases: "掩体租约",
         statEvents: "意图事件",
-        parityIdle: "点击「回滚 6 帧并重演」亲测真实 Tile-CoW 联合快照恢复，或点击「校验第 12 帧跨平台一致性」比对浏览器与原生参考摘要。",
-        parityRbOk: (from, to) => `真实 Tile-CoW 回滚并重演逐比特一致 ✓\n已从第 ${from} 帧联合回退至第 ${to} 帧（KrisixSnapshot + GridSnapshot）并完整重演：Core 和 Grid 摘要、所有单位的运动状态均逐比特一致。`,
+        parityIdle: "点击「回滚并重演」验证真实 Tile-CoW 联合恢复，或点击「校验第 12 帧一致性」比对浏览器与原生参考摘要。",
+        parityStepGuard: "操作护栏已触发（详见下方日志）：越界或待处理点击达上限（16）时 fail-closed 保护状态零污染。",
+        parityRbOk: (from, to) => `真实 Tile-CoW 回滚并重演逐比特一致 ✓\n已从第 ${from} 帧联合回退至第 ${to} 帧（KrisixSnapshot + GridSnapshot）并完整重演：Core、Intent、Grid 摘要与单位运动状态完全一致。`,
         parityRbErr: (from, to) => `回滚重演不匹配 ✗（${from} → ${to}）`,
         parityTick12Ok: (c, g) => `跨指令集逐比特一致性通过 ✓（第 12 帧）\n浏览器 Wasm128 == 原生参考摘要 | Core=${c} | Grid=${g}`,
         parityTick12Err: (gc, ec, gg, eg) => `跨指令集不一致 ✗\nCore 实际=${gc} 期望=${ec} | Grid 实际=${gg} 期望=${eg}`,
-        rtsIdle: "点击「运行 10,000 单位 RTS（2 帧）」实测浏览器内 1 万单位决策吞吐与原生一致性。",
-        rtsDone: (ms, got, exp, ok) => `[10,000 单位 RTS · 2 帧] 耗时 ${ms} ms（约 ${(ms / 2).toFixed(2)} ms/帧）\ncore_digest = ${got} | 原生参考 = ${exp} → ${ok ? "一致 ✓" : "不匹配 ✗"}`,
+        benchIdle: "在浏览器内直接对比 50,000 士兵 CrowdWorld（满宽 SIMD128 + 伤亡零页复制）与 10,000 代理 Core RTS 吞吐。",
+        crowdDone: (ms, evals, changed, cas, zc, got, exp, ok) => `[50,000 士兵 CrowdWorld · 2 帧 · 40 军团] 耗时 ${ms} ms（约 ${(ms / 2).toFixed(2)} ms/帧）\n累计评估=${evals.toLocaleString()} | 状态切换=${changed.toLocaleString()} | ${cas} 名随机伤亡 → ${zc ? "0 次 CoW 页复制 ✓" : "发生页复制 ✗"}\n摘要 = ${got} | 原生参考 = ${exp} → ${ok ? "逐比特一致 ✓" : "不匹配 ✗"}`,
+        rtsDone: (ms, got, exp, ok) => `[10,000 代理 Core RTS · 2 帧] 耗时 ${ms} ms（约 ${(ms / 2).toFixed(2)} ms/帧）\ncore_digest = ${got} | 原生参考 = ${exp} → ${ok ? "逐比特一致 ✓" : "不匹配 ✗"}`,
         traceToggle: "查看底层符号水合 Trace 与意图日志（DebugSymbolTable · TraceOff == TraceOn）",
         traceEmpty: "（推进仿真帧后可查看水合后的原始意图事件。）",
         fmtStepMs: (ms) => `${ms} ms/帧`,
         fmtBatchMs: (n, ms) => `${n} 帧耗时 ${ms} ms`,
         loadHttpErr: (st) => `无法加载 ./krisix_sandbox.wasm（HTTP ${st}）。`,
-        arenaAria: "交互式 12 人战术小队与 2.5D 危险热力场画布",
         droneLbl: "威胁源",
+
+        // Tab 2: 2.5D Siege FlowField
+        flowStoryHtml: "<strong>2.5D 攻城流场演示：</strong> 一道完好的石墙阻断了地面层（<code>Floor 0</code>），迫使 24 名攻城士兵绕过泥潭护城河（<code>代价 ×3</code>），经紫色<strong>西塔楼梯传送门</strong>登上 <code>Floor 1</code> 城墙通道、越过中庭后从<strong>东塔楼梯</strong>下到堡垒主目标。点击 <strong>炸开正门城墙</strong>（或直接点击任意城墙格）观察平滑向量场瞬间重算涌入缺口，再点击 <strong>恢复 Tile-CoW 快照</strong> 见证微秒级逐比特回滚！",
+        flowPlay: "播放行军",
+        flowPause: "暂停行军",
+        flowF0: "0 层 · 地面战场",
+        flowF1: "1 层 · 城墙栈道",
+        flowBreach: "💥 炸开正门城墙",
+        flowMultiGoal: "开关双目标（+塔楼 18）",
+        flowCapture: "捕获 Tile-CoW 快照",
+        flowRestore: "⏪ 恢复 Tile-CoW 快照",
+        flowReset: "重置堡垒",
+        flowArenaHeading: "2.5D 堡垒攻城 · 逆向 Dijkstra 流场",
+        fmodeWall: "开关石墙（代价=0）",
+        fmodeMud: "涂抹泥潭（代价×3）",
+        fmodeGoal: "移动主目标",
+        fhintWall: "点击当前楼层任意格子修建或炸毁石墙（楼梯传送门与目标格受保护）。",
+        fhintMud: "点击任意可通行格开关慢速泥潭（代价 ×3）——观察平滑下坡箭头自动绕开泥潭。",
+        fhintGoal: "点击当前楼层任意非传送门格，即时迁移主攻城目标（基础代价 = 0）。",
+        flegWall: "堡垒石墙",
+        flegMud: "泥潭护城河（代价×3）",
+        flegPortal: "2.5D 跨层楼梯门",
+        flegGoal: "加权攻城目标",
+        flegVec: "平滑梯度向量",
+        flegMarch: "攻城士兵（24）",
+        flowTelHeading: "2.5D FlowField 实时遥测与 Tile-CoW 回滚校验",
+        fstatTopo: "拓扑修订号",
+        fstatField: "前沿修订号",
+        fstatReach: "当前层可达格",
+        fdigMeta: "窗口原点 / 目标 / 传送门",
+        fkvCell: "悬停格子 (x, y, floor)",
+        fkvCost: "积分代价 / 地形权重",
+        fkvNext: "FlowNext 导航策略",
+        fkvVec: "sample_direction_smooth",
+        flowBannerIntact: "已自动捕获完好城墙的 Tile-CoW 快照。可点击「炸开正门城墙」或自由改墙，再点「恢复 Tile-CoW 快照」验证逐比特回滚。",
+        flowBannerBreached: "正门城墙已炸开！观察 0 层箭头已不再绕行楼梯，而是直接涌入 x=8 缺口；点击「恢复 Tile-CoW 快照」可一键回滚至破墙前。",
+        flowBannerRestoredOk: (ms) => `TILE-COW 流场回滚逐比特一致 ✓（${ms} ms）\nprepare_restore + publish_restore 已完整校验 32 字节 BLAKE3 摘要并恢复破墙前路径。`,
+        flowBannerRestoredErr: "TILE-COW 流场恢复摘要不匹配 ✗",
+        flowBannerCaptured: "已捕获带摘要校验的 FlowFieldSnapshot（capture_with_digest），可继续修改地形并随时回滚。",
+        flowNote: "逆向 Dijkstra 采用严格整数权重（正交 10、斜向 14 × 地形权重）并禁止穿墙切角；平滑方向向量基于 verim 确定性数学对合法下坡邻格归一化。",
+        flowNextKind: { 0: "不可达", 1: "目标点 Goal", 2: "邻格步进 Step", 3: "跨层传送门 Portal" },
+        flowFloorLabel: (f) => `${f} 层 · ${f === 0 ? "地面战场" : "城墙栈道"} · 16×16×2`,
+        terrainLabel: (c) => c === 0 ? "石墙 (0)" : c === 3 ? "泥潭 (×3)" : `平地 (×${c})`,
       }
     };
 
@@ -642,6 +979,8 @@
       { slot: 4, x: 10.5, y: 10.5, label: "C4" },
     ];
     const UNIT_STRIDE = 13;
+    const EXPLAIN_STRIDE = 8;
+    const SPEED_MS = { slow: 560, norm: 280, fast: 120 };
 
     function detectLang() {
       const q = new URLSearchParams(window.location.search).get("lang");
@@ -655,19 +994,32 @@
     }
 
     let lang = detectLang();
+    let activeTab = "squad"; // "squad" | "flow"
     let wasm = null;
     let playing = false;
+    let speedKey = "norm";
     let timerId = null;
-    let clickMode = "inspect"; // "inspect" | "flare" | "wall"
+    let clickMode = "inspect";
     let selectedUnitId = 1;
     let verifiedTick12 = false;
-    let lastRts = null;
+    let lastBench = null; // { kind: "crowd" | "rts", ... }
     let lastTiming = null;
     let loadErrorMsg = null;
+
+    // Tab 2 FlowField state
+    let flowPlaying = true;
+    let flowTimerId = null;
+    let flowMode = "wall"; // "wall" | "mud" | "goal"
+    let flowHover = null; // { gx, gy }
+    let flowBannerState = "intact"; // "intact" | "breached" | "captured" | "restored_ok" | "restored_err"
+    let flowRestoreMs = "0.00";
+    let flowLastMs = null;
 
     const el = (id) => document.getElementById(id);
     const canvas = el("arena");
     const ctx = canvas.getContext("2d");
+    const flowCanvas = el("flow-arena");
+    const flowCtx = flowCanvas.getContext("2d");
 
     const fmtU64 = (v) => "0x" + BigInt.asUintN(64, v).toString(16).padStart(16, "0");
     const bytesToHex = (arr) => Array.from(arr, (b) => b.toString(16).padStart(2, "0")).join("");
@@ -676,6 +1028,26 @@
       for (let i = 0; i < 8; i++) v |= BigInt(bytes[i]) << BigInt(i * 8);
       return v;
     };
+
+    function setTab(tab) {
+      activeTab = tab;
+      el("tab-squad").classList.toggle("active", tab === "squad");
+      el("tab-flow").classList.toggle("active", tab === "flow");
+      el("tab-squad").setAttribute("aria-selected", String(tab === "squad"));
+      el("tab-flow").setAttribute("aria-selected", String(tab === "flow"));
+      el("panel-squad").classList.toggle("active", tab === "squad");
+      el("panel-flow").classList.toggle("active", tab === "flow");
+      if (tab === "flow") {
+        stopPlay();
+        startFlowLoop();
+        if (wasm) renderFlowAll();
+      } else {
+        stopFlowLoop();
+        if (wasm) renderAll();
+      }
+    }
+    el("tab-squad").onclick = () => setTab("squad");
+    el("tab-flow").onclick = () => setTab("flow");
 
     function setClickMode(mode) {
       clickMode = mode;
@@ -686,10 +1058,36 @@
       el("canvas-hint").textContent =
         mode === "inspect" ? t.hintInspect : mode === "flare" ? t.hintFlare : t.hintWall;
     }
-
     el("mode-inspect").onclick = () => setClickMode("inspect");
     el("mode-flare").onclick = () => setClickMode("flare");
     el("mode-wall").onclick = () => setClickMode("wall");
+
+    function setFlowMode(mode) {
+      flowMode = mode;
+      el("fmode-wall").classList.toggle("active", mode === "wall");
+      el("fmode-mud").classList.toggle("active", mode === "mud");
+      el("fmode-goal").classList.toggle("active", mode === "goal");
+      const t = I18N[lang];
+      el("flow-hint").textContent =
+        mode === "wall" ? t.fhintWall : mode === "mud" ? t.fhintMud : t.fhintGoal;
+    }
+    el("fmode-wall").onclick = () => setFlowMode("wall");
+    el("fmode-mud").onclick = () => setFlowMode("mud");
+    el("fmode-goal").onclick = () => setFlowMode("goal");
+
+    function setSpeed(key) {
+      speedKey = key;
+      el("spd-slow").classList.toggle("active", key === "slow");
+      el("spd-norm").classList.toggle("active", key === "norm");
+      el("spd-fast").classList.toggle("active", key === "fast");
+      if (playing) {
+        clearInterval(timerId);
+        timerId = setInterval(tickSquadOnce, SPEED_MS[speedKey]);
+      }
+    }
+    el("spd-slow").onclick = () => setSpeed("slow");
+    el("spd-norm").onclick = () => setSpeed("norm");
+    el("spd-fast").onclick = () => setSpeed("fast");
 
     function applyI18n() {
       const t = I18N[lang];
@@ -699,23 +1097,27 @@
       el("lang-zh").classList.toggle("active", lang === "zh");
       el("link-readme").href = t.readmeUrl;
       el("link-guide").href = t.guideUrl;
-      canvas.setAttribute("aria-label", t.arenaAria);
 
       for (const node of document.querySelectorAll("[data-i18n]")) {
         const key = node.getAttribute("data-i18n");
-        if (key === "subtitle" || key === "storyHtml") {
+        if (key === "subtitle" || key === "storyHtml" || key === "flowStoryHtml") {
           node.innerHTML = t[key];
         } else if (key === "btnPlay") {
           node.textContent = playing ? t.btnPause : t.btnPlay;
+        } else if (key === "flowPlay") {
+          node.textContent = flowPlaying ? t.flowPause : t.flowPlay;
+        } else if (key === "btnRollback") {
+          node.textContent = t.btnRollback(6);
         } else if (typeof t[key] === "string") {
           node.textContent = t[key];
         }
       }
       setClickMode(clickMode);
+      setFlowMode(flowMode);
       if (wasm) {
-        const backend = BACKEND_NAMES[wasm.krisix_wasm_simd_backend_id()] || "Unknown";
-        el("status-pill").textContent = `${t.statusReady} · ${backend}`;
-        renderAll();
+        updateStatusPill();
+        if (activeTab === "squad") renderAll();
+        else renderFlowAll();
       } else if (loadErrorMsg) {
         el("status-pill").textContent = t.statusError;
         el("trace-log").textContent = loadErrorMsg;
@@ -725,8 +1127,20 @@
     el("lang-en").onclick = () => { lang = "en"; try { localStorage.setItem("krisix_lang", "en"); } catch (_) {} applyI18n(); };
     el("lang-zh").onclick = () => { lang = "zh"; try { localStorage.setItem("krisix_lang", "zh"); } catch (_) {} applyI18n(); };
 
+    function updateStatusPill() {
+      if (!wasm) return;
+      const t = I18N[lang];
+      const backend = BACKEND_NAMES[wasm.krisix_wasm_simd_backend_id()] || "Unknown";
+      const ok = wasm.krisix_wasm_last_step_ok() === 1;
+      const pill = el("status-pill");
+      pill.className = ok ? "pill ok" : "pill warn";
+      pill.textContent = ok ? `${t.statusReady} · ${backend}` : `${t.statusStepWarn} · ${backend}`;
+    }
+
+    // ==================== TAB 1 READ & RENDER ====================
     function readState() {
-      // Resolve every export before borrowing views. A WASM call can grow memory.
+      // Trigger explain BEFORE taking TypedArray views (memory could grow on first call).
+      const expCount = wasm.krisix_wasm_explain_unit(selectedUnitId);
       const dim = wasm.krisix_wasm_grid_dim();
       const nUnits = wasm.krisix_wasm_unit_count();
       const cellsPtr = wasm.krisix_wasm_grid_cells_ptr();
@@ -734,18 +1148,28 @@
       const unitsPtr = wasm.krisix_wasm_units_ptr();
       const summaryPtr = wasm.krisix_wasm_summary_ptr();
       const corePtr = wasm.krisix_wasm_core_digest_ptr();
+      const intentPtr = wasm.krisix_wasm_intent_digest_ptr();
       const gridPtr = wasm.krisix_wasm_grid_digest_ptr();
+      const expPtr = wasm.krisix_wasm_explain_ptr();
       const tracePtr = wasm.krisix_wasm_trace_ptr();
       const traceLen = wasm.krisix_wasm_trace_len();
+      const lastOk = wasm.krisix_wasm_last_step_ok() === 1;
       const mem = wasm.memory.buffer;
-      const cells = new Float32Array(mem, cellsPtr, dim * dim);
-      const walls = new Uint8Array(mem, wallsPtr, dim * dim);
-      const units = new Uint32Array(mem, unitsPtr, nUnits * UNIT_STRIDE);
-      const summary = new Uint32Array(mem, summaryPtr, 9);
-      const coreBytes = new Uint8Array(mem, corePtr, 32);
-      const gridBytes = new Uint8Array(mem, gridPtr, 32);
-      const traceStr = new TextDecoder().decode(new Uint8Array(mem, tracePtr, traceLen)).trim();
-      return { dim, cells, walls, nUnits, units, summary, coreBytes, gridBytes, traceStr };
+      return {
+        dim,
+        nUnits,
+        lastOk,
+        cells: new Float32Array(mem, cellsPtr, dim * dim),
+        walls: new Uint8Array(mem, wallsPtr, dim * dim),
+        units: new Uint32Array(mem, unitsPtr, nUnits * UNIT_STRIDE),
+        summary: new Uint32Array(mem, summaryPtr, 9),
+        coreBytes: new Uint8Array(mem, corePtr, 32),
+        intentBytes: new Uint8Array(mem, intentPtr, 32),
+        gridBytes: new Uint8Array(mem, gridPtr, 32),
+        expCount,
+        expRows: new Uint32Array(mem, expPtr, expCount * EXPLAIN_STRIDE),
+        traceStr: new TextDecoder().decode(new Uint8Array(mem, tracePtr, traceLen)).trim(),
+      };
     }
 
     function drawArena(st) {
@@ -764,7 +1188,6 @@
       ctx.fillStyle = "#090c11";
       ctx.fillRect(0, 0, size, size);
 
-      // 1. Danger heatmap & zero-leakage barricade walls.
       let maxVal = 3.0;
       for (let i = 0; i < st.cells.length; i++) if (st.cells[i] > maxVal) maxVal = st.cells[i];
       for (let gy = 0; gy < st.dim; gy++) {
@@ -797,19 +1220,15 @@
         }
       }
 
-      // Build cover owner map & drone pixel position.
       const droneX = (st.summary[4] / 1000) * cellPx;
       const droneY = (st.summary[5] / 1000) * cellPx;
       const slotOwners = new Map();
       for (let i = 0; i < st.nUnits; i++) {
         const base = i * UNIT_STRIDE;
-        const id = st.units[base];
         const slot = st.units[base + 4];
-        const rem = st.units[base + 5];
-        if (slot >= 1 && slot <= 4) slotOwners.set(slot, { id, rem });
+        if (slot >= 1 && slot <= 4) slotOwners.set(slot, { id: st.units[base], rem: st.units[base + 5] });
       }
 
-      // 2. Exclusive Cover Positions C1–C4 (rings drawn under units; labels drawn above rings).
       for (const c of COVER_POS) {
         const px = c.x * cellPx;
         const py = c.y * cellPx;
@@ -823,7 +1242,6 @@
         ctx.stroke();
       }
 
-      // 3. Tactical lines: cyan cover tethers + green Ch1 suppression tracers.
       for (let i = 0; i < st.nUnits; i++) {
         const base = i * UNIT_STRIDE;
         const ux = (st.units[base + 1] / 1000) * cellPx;
@@ -831,7 +1249,6 @@
         const ch0Act = st.units[base + 3];
         const ch0Slot = st.units[base + 4];
         const ch1Act = st.units[base + 6];
-
         if (ch0Act === 1 && ch0Slot >= 1 && ch0Slot <= 4) {
           const c = COVER_POS[ch0Slot - 1];
           ctx.save();
@@ -857,7 +1274,6 @@
         }
       }
 
-      // 4. Patrolling Enemy Threat Drone.
       ctx.save();
       ctx.fillStyle = "rgba(248, 81, 73, 0.18)";
       ctx.beginPath();
@@ -880,7 +1296,6 @@
       ctx.fillText(I18N[lang].droneLbl, droneX, droneY - cellPx * 0.62);
       ctx.restore();
 
-      // 5. 12 Moving Squad Units with clear state color + ID label + selection halo.
       for (let i = 0; i < st.nUnits; i++) {
         const base = i * UNIT_STRIDE;
         const id = st.units[base];
@@ -927,7 +1342,6 @@
         ctx.fillText(ch0Act === 4 ? "+" : String(id), ux, uy + 0.5);
       }
 
-      // 6. Cover labels drawn above rings (never occluded by units occupying the cover center).
       ctx.save();
       ctx.font = `650 ${Math.max(9.5, Math.round(cellPx * 0.31))}px var(--font-mono)`;
       ctx.textAlign = "center";
@@ -944,7 +1358,6 @@
         ctx.fillText(lbl, px, py);
       }
       ctx.restore();
-
       ctx.restore();
     }
 
@@ -961,7 +1374,6 @@
       const ch1Act = st.units[base + 6];
       const mask = st.units[base + 7];
       const danger = (st.units[base + 8] / 1000).toFixed(3);
-      const cScores = [st.units[base + 9], st.units[base + 10], st.units[base + 11], st.units[base + 12]];
 
       const slotOwners = new Map();
       for (let i = 0; i < st.nUnits; i++) {
@@ -995,24 +1407,60 @@
         maskBox.appendChild(p1);
       }
 
+      // Live Kernel::explain_agent_scoring candidate rows!
+      let maxUtil = 1.0;
+      for (let r = 0; r < st.expCount; r++) {
+        const u = st.expRows[r * EXPLAIN_STRIDE + 3] / 1000;
+        if (u > maxUtil) maxUtil = u;
+      }
+
       const list = el("u-scores");
       list.innerHTML = "";
-      for (let s = 1; s <= 4; s++) {
-        const scoreVal = cScores[s - 1] / 1000;
-        const owner = slotOwners.get(s);
-        const isMine = owner === id;
-        const isDenied = owner && owner !== id;
+      for (let r = 0; r < st.expCount; r++) {
+        const rb = r * EXPLAIN_STRIDE;
+        const ch = st.expRows[rb];
+        const act = st.expRows[rb + 1];
+        const slot = st.expRows[rb + 2];
+        const util = st.expRows[rb + 3] / 1000;
+        const baseScore = st.expRows[rb + 4] / 1000;
+        const disp = st.expRows[rb + 5];
+        const incumbent = st.expRows[rb + 6] === 1;
+
+        const name = (t.actNames[act] || `Act#${act}`) + (slot > 0 ? ` C${slot}` : "");
+        const hasHyst = incumbent && util > baseScore + 0.001;
+        const dispLabel = t.dispNames[disp] || `#${disp}`;
+
+        let quotaBadge = "";
+        let tagClass = disp === 0 ? "tag won" : disp === 3 ? "tag locked" : disp === 7 ? "tag veto" : "tag";
+        if (slot >= 1 && slot <= 4) {
+          const owner = slotOwners.get(slot);
+          if (owner === id) {
+            quotaBadge = ` · ${t.tagMine}`;
+            tagClass = "tag won";
+          } else if (owner) {
+            quotaBadge = ` · ${t.tagHeld(owner)}`;
+            if (disp === 0) tagClass = "tag denied";
+          }
+        }
+
+        const fillColor =
+          disp === 0 ? (ch === 1 ? "#3fb950" : act === 4 ? "#f472b6" : "#38bdf8") :
+          disp === 3 ? "#f472b6" :
+          disp === 7 ? "#334155" : "#475569";
+        const pct = Math.min(100, Math.round((util / maxUtil) * 100));
+
         const row = document.createElement("div");
         row.className = "score-row";
-        const tagText = isMine ? t.tagOwnedBySelf : isDenied ? t.tagHeldByOther(owner) : t.tagOpen;
-        const tagClass = isMine ? "tag won" : isDenied ? "tag denied" : "tag";
-        const fillColor = isMine ? "#38bdf8" : isDenied ? "#b45309" : "#475569";
         row.innerHTML = `
           <div class="score-head">
-            <span>${t.coverBarLabel(s)} · <strong>${scoreVal.toFixed(2)}</strong></span>
-            <span class="${tagClass}">${tagText}</span>
+            <span class="left">
+              <span class="ch-chip ${ch === 0 ? "c0" : "c1"}">Ch${ch}</span>
+              <span>${name} · <strong>${util.toFixed(2)}</strong></span>
+              ${hasHyst ? `<span class="hyst-chip">+hyst</span>` : ""}
+            </span>
+            <span class="${tagClass}">${dispLabel}${quotaBadge}</span>
           </div>
-          <div class="bar-track"><div class="bar-fill" style="width:${Math.round(scoreVal * 100)}%;background:${fillColor}"></div></div>
+          <div class="bar-track"><div class="bar-fill" style="width:${pct}%;background:${fillColor}"></div></div>
         `;
         list.appendChild(row);
       }
@@ -1031,6 +1479,7 @@
       const st = readState();
       drawArena(st);
       renderInspector(st);
+      updateStatusPill();
 
       const [tick, liveUnits, liveLeases, events, , , rbStatus, rbFrom, rbTo] = st.summary;
       el("m-tick").textContent = String(tick);
@@ -1038,12 +1487,19 @@
       el("m-leases").textContent = `${liveLeases} / 4`;
       el("m-events").textContent = String(events);
       el("d-core").textContent = bytesToHex(st.coreBytes);
+      el("d-intent").textContent = bytesToHex(st.intentBytes);
       el("d-grid").textContent = bytesToHex(st.gridBytes);
       el("trace-log").textContent = st.traceStr || t.traceEmpty;
 
+      const rbSpan = Math.max(1, Math.min(6, tick));
+      el("btn-rollback").textContent = t.btnRollback(rbSpan);
+
       const banner = el("parity-banner");
       banner.className = "banner";
-      if (rbStatus === 1) {
+      if (!st.lastOk) {
+        banner.classList.add("warn");
+        banner.textContent = t.parityStepGuard;
+      } else if (rbStatus === 1) {
         banner.classList.add("ok");
         banner.textContent = t.parityRbOk(rbFrom, rbTo);
       } else if (rbStatus === 2) {
@@ -1063,16 +1519,16 @@
         banner.textContent = t.parityIdle;
       }
 
-      if (lastRts) {
-        el("rts-box").textContent = t.rtsDone(lastRts.ms, lastRts.got, lastRts.exp, lastRts.ok);
-      }
-      if (lastTiming) {
-        el("step-ms").textContent = lastTiming.batch !== null
-          ? t.fmtBatchMs(lastTiming.batch, lastTiming.ms)
-          : t.fmtStepMs(lastTiming.ms);
+      if (lastBench) {
+        el("bench-box").textContent = lastBench.kind === "crowd"
+          ? t.crowdDone(lastBench.ms, lastBench.evals, lastBench.changed, lastBench.cas, lastBench.zc, lastBench.got, lastBench.exp, lastBench.ok)
+          : t.rtsDone(lastBench.ms, lastBench.got, lastBench.exp, lastBench.ok);
       } else {
-        el("step-ms").textContent = "—";
+        el("bench-box").textContent = t.benchIdle;
       }
+      el("step-ms").textContent = lastTiming
+        ? (lastTiming.batch !== null ? t.fmtBatchMs(lastTiming.batch, lastTiming.ms) : t.fmtStepMs(lastTiming.ms))
+        : "—";
     }
 
     canvas.addEventListener("click", (evt) => {
@@ -1090,13 +1546,8 @@
         let bestDist = Infinity;
         for (let i = 0; i < st.nUnits; i++) {
           const b = i * UNIT_STRIDE;
-          const ux = st.units[b + 1] / 1000;
-          const uy = st.units[b + 2] / 1000;
-          const d = Math.hypot(ux - cx, uy - cy);
-          if (d < bestDist) {
-            bestDist = d;
-            bestId = st.units[b];
-          }
+          const d = Math.hypot(st.units[b + 1] / 1000 - cx, st.units[b + 2] / 1000 - cy);
+          if (d < bestDist) { bestDist = d; bestId = st.units[b]; }
         }
         selectedUnitId = bestId;
         renderAll();
@@ -1111,39 +1562,33 @@
       }
     });
 
+    function tickSquadOnce() {
+      const t0 = performance.now();
+      wasm.krisix_wasm_step_squad();
+      lastTiming = { batch: null, ms: (performance.now() - t0).toFixed(2) };
+      renderAll();
+    }
+
     function stopPlay() {
       playing = false;
       if (timerId !== null) { clearInterval(timerId); timerId = null; }
-      el("btn-play").textContent = I18N[lang].btnPlay;
+      el("btn-play").querySelector("[data-i18n='btnPlay']").textContent = I18N[lang].btnPlay;
     }
 
-    el("btn-play").onclick = () => {
+    function togglePlay() {
       if (!wasm) return;
       if (playing) {
         stopPlay();
       } else {
         playing = true;
         verifiedTick12 = false;
-        el("btn-play").textContent = I18N[lang].btnPause;
-        timerId = setInterval(() => {
-          const t0 = performance.now();
-          wasm.krisix_wasm_step_squad();
-          lastTiming = { batch: null, ms: (performance.now() - t0).toFixed(2) };
-          renderAll();
-        }, 280);
+        el("btn-play").querySelector("[data-i18n='btnPlay']").textContent = I18N[lang].btnPause;
+        timerId = setInterval(tickSquadOnce, SPEED_MS[speedKey]);
       }
-    };
+    }
 
-    el("btn-step").onclick = () => {
-      if (!wasm) return;
-      stopPlay();
-      verifiedTick12 = false;
-      const t0 = performance.now();
-      wasm.krisix_wasm_step_squad();
-      lastTiming = { batch: null, ms: (performance.now() - t0).toFixed(2) };
-      renderAll();
-    };
-
+    el("btn-play").onclick = togglePlay;
+    el("btn-step").onclick = () => { if (!wasm) return; stopPlay(); verifiedTick12 = false; tickSquadOnce(); };
     el("btn-rollback").onclick = () => {
       if (!wasm) return;
       stopPlay();
@@ -1154,7 +1599,6 @@
       lastTiming = { batch: rbFrom - rbTo, ms };
       renderAll();
     };
-
     el("btn-verify12").onclick = () => {
       if (!wasm) return;
       stopPlay();
@@ -1164,7 +1608,6 @@
       lastTiming = { batch: 12, ms: (performance.now() - t0).toFixed(2) };
       renderAll();
     };
-
     el("btn-reset").onclick = () => {
       if (!wasm) return;
       stopPlay();
@@ -1174,16 +1617,369 @@
       lastTiming = null;
       renderAll();
     };
-
+    el("btn-crowd50k").onclick = () => {
+      if (!wasm) return;
+      const t0 = performance.now();
+      const got = BigInt.asUintN(64, wasm.krisix_wasm_run_crowd_50k(2));
+      const ms = (performance.now() - t0).toFixed(2);
+      const exp = BigInt.asUintN(64, wasm.krisix_wasm_expected_crowd_50k_digest());
+      const sumPtr = wasm.krisix_wasm_crowd_50k_summary_ptr();
+      const sum = new Uint32Array(wasm.memory.buffer, sumPtr, 5);
+      lastBench = {
+        kind: "crowd",
+        ms,
+        evals: sum[1],
+        changed: sum[2],
+        cas: sum[3],
+        zc: sum[4] === 1,
+        got: fmtU64(got),
+        exp: fmtU64(exp),
+        ok: got === exp,
+      };
+      renderAll();
+    };
     el("btn-rts").onclick = () => {
       if (!wasm) return;
       const t0 = performance.now();
       const got = BigInt.asUintN(64, wasm.krisix_wasm_run_rts_10k(2));
       const ms = (performance.now() - t0).toFixed(2);
       const exp = BigInt.asUintN(64, wasm.krisix_wasm_expected_rts2_core_digest());
-      lastRts = { ms, got: fmtU64(got), exp: fmtU64(exp), ok: got === exp };
+      lastBench = { kind: "rts", ms, got: fmtU64(got), exp: fmtU64(exp), ok: got === exp };
       renderAll();
     };
+
+    // ==================== TAB 2: 2.5D SIEGE FLOWFIELD ====================
+    function readFlowState() {
+      const dim = wasm.krisix_wasm_flow_dim();
+      const nMarch = wasm.krisix_wasm_flow_marcher_count();
+      const tPtr = wasm.krisix_wasm_flow_terrain_ptr();
+      const cPtr = wasm.krisix_wasm_flow_cost_ptr();
+      const vPtr = wasm.krisix_wasm_flow_vec_ptr();
+      const kPtr = wasm.krisix_wasm_flow_kind_ptr();
+      const mPtr = wasm.krisix_wasm_flow_marchers_ptr();
+      const sPtr = wasm.krisix_wasm_flow_summary_ptr();
+      const dPtr = wasm.krisix_wasm_flow_digest_ptr();
+      const mem = wasm.memory.buffer;
+      return {
+        dim,
+        nMarch,
+        terrain: new Uint8Array(mem, tPtr, dim * dim),
+        costs: new Uint32Array(mem, cPtr, dim * dim),
+        vecs: new Float32Array(mem, vPtr, dim * dim * 2),
+        kinds: new Uint8Array(mem, kPtr, dim * dim),
+        marchers: new Uint32Array(mem, mPtr, nMarch * 4),
+        summary: new Uint32Array(mem, sPtr, 12),
+        digest: new Uint8Array(mem, dPtr, 32),
+      };
+    }
+
+    function drawFlowArena(st) {
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const cssW = flowCanvas.clientWidth || 488;
+      const targetPx = Math.round(cssW * dpr);
+      if (flowCanvas.width !== targetPx || flowCanvas.height !== targetPx) {
+        flowCanvas.width = targetPx;
+        flowCanvas.height = targetPx;
+      }
+      flowCtx.save();
+      flowCtx.scale(dpr, dpr);
+      const size = cssW;
+      const cellPx = size / st.dim;
+      const activeFloor = st.summary[0];
+
+      flowCtx.fillStyle = "#090c11";
+      flowCtx.fillRect(0, 0, size, size);
+
+      let maxCost = 100;
+      for (let i = 0; i < st.costs.length; i++) {
+        if (st.costs[i] < 0xFFFFFFFF && st.costs[i] > maxCost) maxCost = st.costs[i];
+      }
+
+      for (let gy = 0; gy < st.dim; gy++) {
+        for (let gx = 0; gx < st.dim; gx++) {
+          const idx = gy * st.dim + gx;
+          const x = gx * cellPx;
+          const y = gy * cellPx;
+          const terr = st.terrain[idx];
+          const cost = st.costs[idx];
+          const kind = st.kinds[idx];
+
+          if (terr === 0) {
+            flowCtx.fillStyle = "#263244";
+            flowCtx.fillRect(x + 0.5, y + 0.5, cellPx - 1, cellPx - 1);
+            flowCtx.strokeStyle = "#52637c";
+            flowCtx.lineWidth = 1;
+            flowCtx.beginPath();
+            flowCtx.moveTo(x + 3, y + 3);
+            flowCtx.lineTo(x + cellPx - 3, y + cellPx - 3);
+            flowCtx.stroke();
+          } else {
+            if (terr === 3) {
+              flowCtx.fillStyle = "rgba(161, 98, 7, 0.42)";
+              flowCtx.fillRect(x + 0.5, y + 0.5, cellPx - 1, cellPx - 1);
+            } else if (cost < 0xFFFFFFFF) {
+              const tNorm = 1 - Math.min(1, cost / maxCost);
+              const r = Math.round(14 + tNorm * 30);
+              const g = Math.round(35 + tNorm * 95);
+              const b = Math.round(62 + tNorm * 88);
+              flowCtx.fillStyle = `rgba(${r},${g},${b},0.48)`;
+              flowCtx.fillRect(x + 0.5, y + 0.5, cellPx - 1, cellPx - 1);
+            }
+
+            // Draw smooth downhill gradient arrow on Step cells.
+            if (kind === 2) {
+              const vx = st.vecs[idx * 2];
+              const vy = st.vecs[idx * 2 + 1];
+              const mag = Math.hypot(vx, vy);
+              if (mag > 0.05) {
+                const cx = x + cellPx * 0.5;
+                const cy = y + cellPx * 0.5;
+                const len = cellPx * 0.30;
+                const nx = vx / mag;
+                const ny = vy / mag;
+                const x1 = cx - nx * len * 0.45;
+                const y1 = cy - ny * len * 0.45;
+                const x2 = cx + nx * len * 0.85;
+                const y2 = cy + ny * len * 0.85;
+                flowCtx.strokeStyle = terr === 3 ? "rgba(250, 204, 21, 0.72)" : "rgba(56, 189, 248, 0.72)";
+                flowCtx.lineWidth = 1.4;
+                flowCtx.beginPath();
+                flowCtx.moveTo(x1, y1);
+                flowCtx.lineTo(x2, y2);
+                // Arrowhead
+                const ah = cellPx * 0.14;
+                flowCtx.lineTo(x2 - nx * ah - ny * ah * 0.65, y2 - ny * ah + nx * ah * 0.65);
+                flowCtx.moveTo(x2, y2);
+                flowCtx.lineTo(x2 - nx * ah + ny * ah * 0.65, y2 - ny * ah - nx * ah * 0.65);
+                flowCtx.stroke();
+              }
+            }
+          }
+
+          // Portal marker (West 3,3 and East 12,12)
+          if ((gx === 3 && gy === 3) || (gx === 12 && gy === 12)) {
+            const cx = x + cellPx * 0.5;
+            const cy = y + cellPx * 0.5;
+            flowCtx.fillStyle = "rgba(167, 139, 250, 0.30)";
+            flowCtx.strokeStyle = "#a78bfa";
+            flowCtx.lineWidth = 1.8;
+            flowCtx.beginPath();
+            flowCtx.arc(cx, cy, cellPx * 0.42, 0, Math.PI * 2);
+            flowCtx.fill();
+            flowCtx.stroke();
+            flowCtx.fillStyle = "#ede9fe";
+            flowCtx.font = `700 ${Math.max(8, Math.round(cellPx * 0.28))}px var(--font-mono)`;
+            flowCtx.textAlign = "center";
+            flowCtx.textBaseline = "middle";
+            flowCtx.fillText(activeFloor === 0 ? "UP" : "DN", cx, cy + 0.5);
+          }
+
+          // Goal marker
+          if (kind === 1) {
+            const cx = x + cellPx * 0.5;
+            const cy = y + cellPx * 0.5;
+            flowCtx.fillStyle = "rgba(250, 204, 21, 0.28)";
+            flowCtx.strokeStyle = "#facc15";
+            flowCtx.lineWidth = 2;
+            flowCtx.beginPath();
+            flowCtx.arc(cx, cy, cellPx * 0.44, 0, Math.PI * 2);
+            flowCtx.fill();
+            flowCtx.stroke();
+            flowCtx.fillStyle = "#fef08a";
+            flowCtx.font = `700 ${Math.max(9, Math.round(cellPx * 0.34))}px var(--font-mono)`;
+            flowCtx.textAlign = "center";
+            flowCtx.textBaseline = "middle";
+            flowCtx.fillText("★", cx, cy + 0.5);
+          }
+
+          flowCtx.strokeStyle = "rgba(148, 163, 184, 0.08)";
+          flowCtx.lineWidth = 1;
+          flowCtx.strokeRect(x, y, cellPx, cellPx);
+        }
+      }
+
+      // Animated siege marchers on the currently viewed floor (dim ghosts for other floor).
+      for (let i = 0; i < st.nMarch; i++) {
+        const b = i * 4;
+        const mx = (st.marchers[b] / 1000) * cellPx;
+        const my = (st.marchers[b + 1] / 1000) * cellPx;
+        const mf = st.marchers[b + 2];
+        const done = st.marchers[b + 3] === 1;
+        if (done) continue;
+        if (mf === activeFloor) {
+          flowCtx.fillStyle = "#3fb950";
+          flowCtx.strokeStyle = "#08120c";
+          flowCtx.lineWidth = 1.4;
+          flowCtx.beginPath();
+          flowCtx.arc(mx, my, Math.max(4.5, cellPx * 0.17), 0, Math.PI * 2);
+          flowCtx.fill();
+          flowCtx.stroke();
+        } else {
+          flowCtx.fillStyle = "rgba(167, 139, 250, 0.35)";
+          flowCtx.beginPath();
+          flowCtx.arc(mx, my, Math.max(3, cellPx * 0.11), 0, Math.PI * 2);
+          flowCtx.fill();
+        }
+      }
+
+      if (flowHover) {
+        flowCtx.strokeStyle = "#ffffff";
+        flowCtx.lineWidth = 1.8;
+        flowCtx.strokeRect(flowHover.gx * cellPx + 1, flowHover.gy * cellPx + 1, cellPx - 2, cellPx - 2);
+      }
+
+      flowCtx.restore();
+    }
+
+    function renderFlowAll() {
+      if (!wasm) return;
+      const t = I18N[lang];
+      const st = readFlowState();
+      drawFlowArena(st);
+
+      const [floor, topoRev, fieldRev, reach, goals, portals, hasSnap, restStatus, oxBits, oyBits, gateOpen, secGoal] = st.summary;
+      const ox = oxBits | 0;
+      const oy = oyBits | 0;
+
+      el("flow-f0").classList.toggle("active", floor === 0);
+      el("flow-f1").classList.toggle("active", floor === 1);
+      el("flow-floor-badge").textContent = t.flowFloorLabel(floor);
+      el("fm-topo").textContent = String(topoRev);
+      el("fm-field").textContent = String(fieldRev);
+      el("fm-reach").textContent = `${reach} / ${st.dim * st.dim}`;
+      el("d-flow").textContent = bytesToHex(st.digest);
+      el("d-flow-meta").textContent = `origin=(${ox}, ${oy}) · goals=${goals} · portals=${portals}`;
+      el("flow-ms").textContent = flowLastMs !== null ? `${flowLastMs} ms` : "—";
+      el("flow-multigoal").classList.toggle("cyan", secGoal === 1);
+      el("flow-restore").disabled = !hasSnap;
+
+      const banner = el("flow-banner");
+      banner.className = "banner";
+      if (flowBannerState === "restored_ok" || restStatus === 1) {
+        banner.classList.add("ok");
+        banner.textContent = t.flowBannerRestoredOk(flowRestoreMs);
+      } else if (flowBannerState === "restored_err" || restStatus === 2) {
+        banner.classList.add("err");
+        banner.textContent = t.flowBannerRestoredErr;
+      } else if (flowBannerState === "captured") {
+        banner.classList.add("ok");
+        banner.textContent = t.flowBannerCaptured;
+      } else if (gateOpen === 1) {
+        banner.classList.add("warn");
+        banner.textContent = t.flowBannerBreached;
+      } else {
+        banner.textContent = t.flowBannerIntact;
+      }
+
+      const h = flowHover || { gx: 2, gy: 8 };
+      const idx = h.gy * st.dim + h.gx;
+      const cost = st.costs[idx];
+      const terr = st.terrain[idx];
+      const kind = st.kinds[idx];
+      const vx = st.vecs[idx * 2];
+      const vy = st.vecs[idx * 2 + 1];
+      el("f-cell").textContent = `(${h.gx}, ${h.gy}, f${floor})`;
+      el("f-cost").textContent = `${cost === 0xFFFFFFFF ? "∞" : cost} · ${t.terrainLabel(terr)}`;
+      el("f-next").textContent = t.flowNextKind[kind] || "—";
+      el("f-vec").textContent = `(${vx.toFixed(2)}, ${vy.toFixed(2)})`;
+    }
+
+    function startFlowLoop() {
+      if (!flowPlaying || flowTimerId !== null) return;
+      flowTimerId = setInterval(() => {
+        if (!wasm || activeTab !== "flow") return;
+        wasm.krisix_wasm_flow_step_marchers();
+        renderFlowAll();
+      }, 150);
+    }
+
+    function stopFlowLoop() {
+      if (flowTimerId !== null) { clearInterval(flowTimerId); flowTimerId = null; }
+    }
+
+    el("flow-play").onclick = () => {
+      flowPlaying = !flowPlaying;
+      el("flow-play").textContent = flowPlaying ? I18N[lang].flowPause : I18N[lang].flowPlay;
+      if (flowPlaying) startFlowLoop(); else stopFlowLoop();
+    };
+    el("flow-f0").onclick = () => { if (!wasm) return; wasm.krisix_wasm_flow_set_floor(0); renderFlowAll(); };
+    el("flow-f1").onclick = () => { if (!wasm) return; wasm.krisix_wasm_flow_set_floor(1); renderFlowAll(); };
+    el("flow-breach").onclick = () => {
+      if (!wasm) return;
+      const t0 = performance.now();
+      wasm.krisix_wasm_flow_preset(1);
+      flowLastMs = (performance.now() - t0).toFixed(2);
+      flowBannerState = "breached";
+      renderFlowAll();
+    };
+    el("flow-multigoal").onclick = () => {
+      if (!wasm) return;
+      const t0 = performance.now();
+      wasm.krisix_wasm_flow_preset(2);
+      flowLastMs = (performance.now() - t0).toFixed(2);
+      flowBannerState = "intact";
+      renderFlowAll();
+    };
+    el("flow-capture").onclick = () => {
+      if (!wasm) return;
+      wasm.krisix_wasm_flow_capture_snapshot();
+      flowBannerState = "captured";
+      renderFlowAll();
+    };
+    el("flow-restore").onclick = () => {
+      if (!wasm) return;
+      const t0 = performance.now();
+      const st = wasm.krisix_wasm_flow_restore_snapshot();
+      flowRestoreMs = (performance.now() - t0).toFixed(3);
+      flowLastMs = flowRestoreMs;
+      flowBannerState = st === 1 ? "restored_ok" : "restored_err";
+      renderFlowAll();
+    };
+    el("flow-reset").onclick = () => {
+      if (!wasm) return;
+      wasm.krisix_wasm_flow_init();
+      flowBannerState = "intact";
+      flowLastMs = null;
+      renderFlowAll();
+    };
+
+    flowCanvas.addEventListener("mousemove", (evt) => {
+      if (!wasm) return;
+      const rect = flowCanvas.getBoundingClientRect();
+      const dim = wasm.krisix_wasm_flow_dim();
+      const gx = Math.max(0, Math.min(dim - 1, Math.floor(((evt.clientX - rect.left) / rect.width) * dim)));
+      const gy = Math.max(0, Math.min(dim - 1, Math.floor(((evt.clientY - rect.top) / rect.height) * dim)));
+      if (!flowHover || flowHover.gx !== gx || flowHover.gy !== gy) {
+        flowHover = { gx, gy };
+        renderFlowAll();
+      }
+    });
+    flowCanvas.addEventListener("click", (evt) => {
+      if (!wasm) return;
+      const rect = flowCanvas.getBoundingClientRect();
+      const dim = wasm.krisix_wasm_flow_dim();
+      const gx = Math.max(0, Math.min(dim - 1, Math.floor(((evt.clientX - rect.left) / rect.width) * dim)));
+      const gy = Math.max(0, Math.min(dim - 1, Math.floor(((evt.clientY - rect.top) / rect.height) * dim)));
+      const t0 = performance.now();
+      if (flowMode === "wall") wasm.krisix_wasm_flow_toggle_wall(gx, gy);
+      else if (flowMode === "mud") wasm.krisix_wasm_flow_toggle_mud(gx, gy);
+      else wasm.krisix_wasm_flow_set_goal(gx, gy);
+      flowLastMs = (performance.now() - t0).toFixed(2);
+      flowBannerState = "intact";
+      renderFlowAll();
+    });
+
+    // Global keyboard shortcuts for Tab 1 (ignored when typing in inputs).
+    window.addEventListener("keydown", (evt) => {
+      if (!wasm || evt.target.tagName === "INPUT" || evt.target.tagName === "TEXTAREA") return;
+      if (activeTab === "squad") {
+        if (evt.code === "Space") { evt.preventDefault(); togglePlay(); }
+        else if (evt.key === ".") { evt.preventDefault(); stopPlay(); verifiedTick12 = false; tickSquadOnce(); }
+        else if (evt.key === "1") setClickMode("inspect");
+        else if (evt.key === "2") setClickMode("flare");
+        else if (evt.key === "3") setClickMode("wall");
+      }
+    });
 
     async function boot() {
       applyI18n();
@@ -1201,14 +1997,16 @@
         }
         wasm = instance.exports;
         wasm.krisix_wasm_init_squad();
-        // Advance 4 ticks on boot so the canvas opens alive with heat diffusion, moving units, and active cover leases!
         for (let i = 0; i < 4; i++) wasm.krisix_wasm_step_squad();
+        wasm.krisix_wasm_flow_init();
+
         const backend = BACKEND_NAMES[wasm.krisix_wasm_simd_backend_id()] || "Unknown";
         el("simd-label").textContent = `SIMD: ${backend}`;
-        const pill = el("status-pill");
-        pill.className = "pill ok";
-        pill.textContent = `${I18N[lang].statusReady} · ${backend}`;
-        for (const id of ["btn-play", "btn-step", "btn-rollback", "btn-reset", "btn-verify12", "btn-rts"]) {
+        updateStatusPill();
+        for (const id of [
+          "btn-play", "btn-step", "btn-rollback", "btn-reset", "btn-verify12", "btn-crowd50k", "btn-rts",
+          "flow-play", "flow-breach", "flow-multigoal", "flow-capture", "flow-restore", "flow-reset"
+        ]) {
           el(id).disabled = false;
         }
         renderAll();

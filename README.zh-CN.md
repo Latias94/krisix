@@ -218,11 +218,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | 示例 | 运行命令 | 演示内容 |
 | --- | --- | --- |
 | [hello_kernel](crates/krisix/examples/hello_kernel.rs) | `cargo run -p krisix --features alloc --example hello_kernel` | Depth-0 `CompiledBrain::bind`、容量为 1 的 `QuotaPool` 争抢、`Auto` 与 `Scalar4 Exhaustive` 回滚逐位一致 |
-| [spatial_flow_field](crates/krisix-spatial/examples/spatial_flow_field.rs) | `cargo run -p krisix-spatial --features alloc --example spatial_flow_field` | 2.5D 危险网格与梯度、带跨层传送门的分片 `FlowField`、破墙重算与 Tile-CoW 零比特回滚 |
-| [htn_tactical_plan](crates/krisix-htn/examples/htn_tactical_plan.rs) | `cargo run -p krisix-htn --features alloc --example htn_tactical_plan` | 复合 HTN 任务分解、严格 F+1 可见性、拒收零泄漏、`FeedbackKey` 结算与快照回滚 |
-| [crowd_50k_regiments](crates/krisix-crowd/examples/crowd_50k_regiments.rs) | `cargo run -p krisix-crowd --features std --release --example crowd_50k_regiments` | 10,000 士兵 `CrowdWorld`、F+1 团级军令、`1T == 4T` 多核一致与分散伤亡零页复制证明 |
+| [spatial_flow_field](crates/krisix-spatial/examples/spatial_flow_field.rs) | `cargo run -p krisix-spatial --features alloc --example spatial_flow_field` | 2.5D 危险网格与梯度、带跨层传送门的分片 `FlowField`、破墙重算、`shift_origin`/`set_origin` 与 Tile-CoW 零比特回滚 |
+| [htn_tactical_plan](crates/krisix-htn/examples/htn_tactical_plan.rs) | `cargo run -p krisix-htn --features alloc --example htn_tactical_plan` | 复合 HTN 任务分解、方法执行监视器、严格 F+1 可见性、拒收零泄漏、`FeedbackKey` 结算与快照回滚 |
+| [crowd_50k_regiments](crates/krisix-crowd/examples/crowd_50k_regiments.rs) | `cargo run -p krisix-crowd --features std --release --example crowd_50k_regiments` | 50,000 士兵 `CrowdWorld`、F+1 团级军令、`CrowdGroupCadence`、`1T == 4T` 多核一致与分散伤亡零页复制证明 |
 | [cook_and_diff](crates/krisix-cook/examples/cook_and_diff.rs) | `cargo run -p krisix-cook --all-features --example cook_and_diff` | 多资产 `BrainBuilder` + `CrowdConfigBuilder`、`diagnose_bundle`、`CookedBundle` 往返与结构化 `diff_checkpoints` |
-| [ecs_integration](sandbox/src/bin/ecs_integration.rs) | `cargo run --manifest-path sandbox/Cargo.toml --bin ecs_integration` | 四子系统宿主完整闭环（Core + Grid + EQS + HTN）、`KRISIXCP` v1 检查点与实时 BLAKE3 校验 |
+| [authoring_and_hot_reload](crates/krisix-cook/examples/authoring_and_hot_reload.rs) | `cargo run -p krisix-cook --features serde --example authoring_and_hot_reload` | 声明式 `BundleDocument::compile()`、`classify_bundle_compatibility` 与保留槽位状态的在线 `Kernel::try_hot_reload_brain` |
+| [ecs_integration](sandbox/src/bin/ecs_integration.rs) | `cargo run --manifest-path sandbox/Cargo.toml --bin ecs_integration` | 四子系统宿主完整闭环（Core + Grid + EQS + HTN）、`krisix::reconcile`、`KRISIXCP` v1 检查点与实时 BLAKE3 校验 |
 
 ## 隔离的验证与演示工作区
 

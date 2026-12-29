@@ -58,3 +58,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 [[example]]
 name = "cook_and_diff"
 required-features = ["std", "spatial", "htn", "crowd"]
+
+[[example]]
+name = "authoring_and_hot_reload"
+required-features = ["std", "serde"]

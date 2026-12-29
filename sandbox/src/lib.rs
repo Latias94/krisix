@@ -20,6 +20,12 @@ use krisix_cook::{
 use krisix_spatial::prelude::*;
 use verim::simd::SimdLevel;
 
+pub mod crowd_bench;
+pub mod siege_flow;
+
+/// Flat stride (`u32` words per row) for [`SquadSession::explain_flat`].
+pub const EXPLAIN_STRIDE: usize = 8;
+
 /// Grid side length (`4` chunks × `4` cells = `16 × 16` cells) for the interactive squad arena.
 pub const SQUAD_GRID_DIM: usize = 16;
 /// Number of visible tactical squad units in the interactive arena.
@@ -592,6 +598,11 @@ pub struct SquadSession {
     pub summary: [u32; 9],
     pub core_digest: [u8; 32],
     pub grid_digest: [u8; 32],
+    pub intent_digest: [u8; 32],
+    /// Flat `Kernel::explain_agent_scoring` rows (`EXPLAIN_STRIDE = 8` u32s per candidate):
+    /// `[channel, action_plus1, target_slot, final_utility_milli, base_score_milli, disposition, is_incumbent, raw_input_milli]`
+    pub explain_flat: Vec<u32>,
+    pub explain_count: usize,
     pub trace_utf8: Vec<u8>,
 }
 
@@ -657,6 +668,9 @@ impl SquadSession {
             summary: [0; 9],
             core_digest: [0; 32],
             grid_digest: [0; 32],
+            intent_digest: [0; 32],
+            explain_flat: Vec::with_capacity(16 * EXPLAIN_STRIDE),
+            explain_count: 0,
             trace_utf8: Vec::new(),
         };
         session.refresh_unit_perceptions();
@@ -1066,6 +1080,75 @@ impl SquadSession {
         }
     }
 
+    /// Run read-only `Kernel::explain_agent_scoring` for `unit_id` (1..=12) against the live
+    /// tactical world and populate `self.explain_flat` with `EXPLAIN_STRIDE`-word candidate rows.
+    /// Never mutates simulation state or digests.
+    pub fn explain_unit(&mut self, unit_id: u32) -> u32 {
+        let _guard = DeterministicFpGuard::enter();
+        self.explain_flat.clear();
+        self.explain_count = 0;
+        let clamped = unit_id.clamp(1, SQUAD_AGENT_COUNT as u32);
+        let world = TacticalWorld {
+            units: &self.units,
+            drone: self.drone,
+            grid: &self.grid,
+            cover_danger_milli: self.cover_danger_milli,
+        };
+        let Ok(exp) =
+            self.kernel
+                .explain_agent_scoring(AgentId(u64::from(clamped)), &world, Tick(self.tick))
+        else {
+            return 0;
+        };
+        let mut rows: Vec<_> = exp.candidates.iter().collect();
+        rows.sort_by(|a, b| {
+            a.channel
+                .0
+                .cmp(&b.channel.0)
+                .then_with(|| b.final_utility.get().total_cmp(&a.final_utility.get()))
+                .then_with(|| a.action.0.cmp(&b.action.0))
+                .then_with(|| a.target.cmp(&b.target))
+        });
+        for row in rows {
+            let slot = match row.target {
+                TargetKey::Slot(SlotId(s)) => s,
+                _ => 0,
+            };
+            let disp = match row.disposition {
+                DecisionDisposition::Selected => 0u32,
+                DecisionDisposition::Outscored => 1,
+                DecisionDisposition::OnCooldown => 2,
+                DecisionDisposition::CommitLocked => 3,
+                DecisionDisposition::ZeroAxisPruned => 4,
+                DecisionDisposition::NoCandidates => 5,
+                DecisionDisposition::ProbeUnavailable => 6,
+                DecisionDisposition::ConsiderationVeto => 7,
+                DecisionDisposition::FilteredByQuotaKey => 8,
+            };
+            let raw_milli = exp
+                .considerations
+                .get(row.consideration_start)
+                .and_then(|c| c.raw_input)
+                .map_or(0u32, |v| {
+                    ((v * 1000.0).round() as i32).clamp(0, 1000) as u32
+                });
+            let final_milli = ((row.final_utility.get() * 1000.0).round() as i32).max(0) as u32;
+            let base_milli = ((row.base_score.get() * 1000.0).round() as i32).max(0) as u32;
+            self.explain_flat.extend_from_slice(&[
+                u32::from(row.channel.0),
+                u32::from(row.action.0) + 1,
+                slot,
+                final_milli,
+                base_milli,
+                disp,
+                u32::from(row.is_incumbent),
+                raw_milli,
+            ]);
+            self.explain_count += 1;
+        }
+        self.explain_count as u32
+    }
+
     // A preview may differ from the captured frame. Normal steps reuse both stored hashes.
     fn refresh_preview_exports(&mut self) {
         self.core_digest = self.kernel.canonical_digest();
@@ -1074,6 +1157,7 @@ impl SquadSession {
     }
 
     fn refresh_exports(&mut self) {
+        self.intent_digest = self.kernel.intent_digest();
         let (_, symbols) = demo_assets();
         for gy in 0..SQUAD_GRID_DIM {
             for gx in 0..SQUAD_GRID_DIM {
@@ -1428,5 +1512,35 @@ mod tests {
             assert!(s.grid.has_staged_commit());
             assert_eq!(s.rollback_and_replay(6), 1);
         }
+    }
+
+    #[test]
+    fn explain_unit_and_intent_digest_are_read_only_and_populated() {
+        let mut s = SquadSession::new();
+        for _ in 0..4 {
+            s.step();
+        }
+        let before_core = s.core_digest;
+        let before_grid = s.grid_digest;
+        let before_intent = s.intent_digest;
+        assert_eq!(before_intent, s.kernel.intent_digest());
+        let rows = s.explain_unit(1);
+        assert!(
+            rows >= 6,
+            "expected competing candidates across both channels, got {rows}"
+        );
+        assert_eq!(s.explain_flat.len(), rows as usize * EXPLAIN_STRIDE);
+        // Must have at least one Selected candidate (disposition == 0).
+        assert!(
+            s.explain_flat
+                .as_chunks::<EXPLAIN_STRIDE>()
+                .0
+                .iter()
+                .any(|r| r[5] == 0)
+        );
+        // Read-only guarantee: digests untouched.
+        assert_eq!(s.core_digest, before_core);
+        assert_eq!(s.grid_digest, before_grid);
+        assert_eq!(s.intent_digest, before_intent);
     }
 }

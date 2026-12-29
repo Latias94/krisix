@@ -6,6 +6,7 @@ on:
     paths:
       - "crates/**"
       - "sandbox/**"
+      - "docs/assets/logo-dark.svg"
       - ".github/workflows/pages.yml"
   workflow_dispatch:
 
@@ -56,6 +57,7 @@ jobs:
         run: |
           mkdir -p _site
           cp sandbox/web/index.html _site/index.html
+          cp docs/assets/logo-dark.svg _site/logo-dark.svg
           cp sandbox/target/wasm32-unknown-unknown/release/krisix_sandbox.wasm _site/krisix_sandbox.wasm
           python3 -c 'import os, pathlib, sys; data = pathlib.Path("_site/krisix_sandbox.wasm").read_bytes(); bad = [p.encode() for p in (os.environ["HOME"], os.getcwd()) if p and p.encode() in data]; sys.exit(f"Host path leaked in wasm: {bad}") if bad else print("WASM path-leak check passed (0 local paths).")'
           touch _site/.nojekyll

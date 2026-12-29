@@ -391,8 +391,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         // Resolve the proposed action and target against the prepared Core verdict.
         let pk = kernel.prepare_commit(&plan, core::slice::from_ref(&batch))?;
-        let htn_outcome =
-            krisix_htn::resolve_step_commit_outcome(&kernel, &pk, &htn, proposed_step)?;
+        let htn_outcome = htn.resolve_step_commit_outcome(&kernel, &pk, proposed_step)?;
         let ph = htn.prepare_commit(Tick(t), htn_outcome)?;
 
         kernel.publish_commit(pk, &mut trace, Some(&mut digests));

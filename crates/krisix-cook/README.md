@@ -85,9 +85,10 @@ Core checkpoints include agent groups and lease partitions. Pool keying lives in
 
 `classify_brain_compatibility` checks the kernel's static layout rules. `ParametersOnly` allows a reload attempt. The kernel still checks live executions, proposals and lease counts before publication. `classify_bundle_compatibility` distinguishes `SymbolsOnly` from `Unchanged` and reports `RebuildRequired` when a logical extension asset changes. Physical grid storage options do not affect this decision.
 
-Run the full authoring, bundling, and structural checkpoint diffing example from a checkout:
+Run the offline authoring, live hot-reload, bundling, and structural checkpoint diffing examples from a checkout:
 
 ```sh
+cargo run -p krisix-cook --features serde --example authoring_and_hot_reload
 cargo run -p krisix-cook --all-features --example cook_and_diff
 ```
 

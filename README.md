@@ -218,11 +218,12 @@ For WebAssembly, compile for `wasm32-unknown-unknown` with `-C target-feature=+s
 | Example | Command | What it demonstrates |
 | --- | --- | --- |
 | [hello_kernel](crates/krisix/examples/hello_kernel.rs) | `cargo run -p krisix --features alloc --example hello_kernel` | Direct depth-0 `CompiledBrain::bind`, capacity-1 `QuotaPool`, `Auto` vs `Scalar4 Exhaustive` rollback parity |
-| [spatial_flow_field](crates/krisix-spatial/examples/spatial_flow_field.rs) | `cargo run -p krisix-spatial --features alloc --example spatial_flow_field` | 2.5D danger grid + gradient, sliced multi-floor `FlowField` with portal, wall breach reroute, and Tile-CoW rewind |
-| [htn_tactical_plan](crates/krisix-htn/examples/htn_tactical_plan.rs) | `cargo run -p krisix-htn --features alloc --example htn_tactical_plan` | Compound HTN decomposition, strict F+1 visibility, rejection isolation, `FeedbackKey` settlement, and rewind |
-| [crowd_50k_regiments](crates/krisix-crowd/examples/crowd_50k_regiments.rs) | `cargo run -p krisix-crowd --features std --release --example crowd_50k_regiments` | 10,000-soldier `CrowdWorld`, F+1 regiment orders, 1T == 4T worker parity, and 0-page-copy scattered casualties |
+| [spatial_flow_field](crates/krisix-spatial/examples/spatial_flow_field.rs) | `cargo run -p krisix-spatial --features alloc --example spatial_flow_field` | 2.5D danger grid + gradient, sliced multi-floor `FlowField` with portal, wall breach reroute, `shift_origin`/`set_origin`, and Tile-CoW rewind |
+| [htn_tactical_plan](crates/krisix-htn/examples/htn_tactical_plan.rs) | `cargo run -p krisix-htn --features alloc --example htn_tactical_plan` | Compound HTN decomposition, method executing monitors, strict F+1 visibility, rejection isolation, `FeedbackKey` settlement, and rewind |
+| [crowd_50k_regiments](crates/krisix-crowd/examples/crowd_50k_regiments.rs) | `cargo run -p krisix-crowd --features std --release --example crowd_50k_regiments` | 50,000-soldier `CrowdWorld`, F+1 regiment orders, `CrowdGroupCadence`, 1T == 4T worker parity, and 0-page-copy scattered casualties |
 | [cook_and_diff](crates/krisix-cook/examples/cook_and_diff.rs) | `cargo run -p krisix-cook --all-features --example cook_and_diff` | Multi-asset `BrainBuilder` + `CrowdConfigBuilder`, `diagnose_bundle`, `CookedBundle` round-trip, and structural `diff_checkpoints` |
-| [ecs_integration](sandbox/src/bin/ecs_integration.rs) | `cargo run --manifest-path sandbox/Cargo.toml --bin ecs_integration` | Full 4-subsystem host loop (Core + Grid + EQS + HTN), `KRISIXCP` v1 checkpointing, and live BLAKE3 verification |
+| [authoring_and_hot_reload](crates/krisix-cook/examples/authoring_and_hot_reload.rs) | `cargo run -p krisix-cook --features serde --example authoring_and_hot_reload` | Declarative `BundleDocument::compile()`, `classify_bundle_compatibility`, and live `Kernel::try_hot_reload_brain` preserving slot state |
+| [ecs_integration](sandbox/src/bin/ecs_integration.rs) | `cargo run --manifest-path sandbox/Cargo.toml --bin ecs_integration` | Full 4-subsystem host loop (Core + Grid + EQS + HTN), `krisix::reconcile`, `KRISIXCP` v1 checkpointing, and live BLAKE3 verification |
 
 ## Excluded verification & demo workspaces
 

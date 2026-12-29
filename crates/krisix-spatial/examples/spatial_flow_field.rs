@@ -163,5 +163,15 @@ fn main() -> Result<(), Box<dyn core::error::Error>> {
     );
 
     flow.recycle(&mut snap)?;
+
+    // Scroll the active window via relative `shift_origin` and jump back with absolute `set_origin`.
+    flow.shift_origin(1, 0)?;
+    assert_eq!(flow.origin_chunk(), (1, 0));
+    flow.set_origin(0, 0)?;
+    assert_eq!(flow.origin_chunk(), (0, 0));
+    println!(
+        "scrolling window origin verified: shift_origin(1, 0) -> set_origin(0, 0) = {:?}",
+        flow.origin_chunk(),
+    );
     Ok(())
 }
