@@ -1,4 +1,4 @@
-//! Author and validate Krisix assets offline, emit Wire v2 bundles, and inspect checkpoints.
+//! Author and validate Krisix assets offline, emit Wire v1 bundles, and inspect checkpoints.
 //!
 //! # Compilation passes
 //!
@@ -10,8 +10,8 @@
 //! 3. Call `cook_brain` or `cook_bundle` to emit `CookedBundle` (`AsRef<[u8]>`, `into_bytes`,
 //!    `From<CookedBundle> for Vec<u8>`). Both cooking and `decode_bundle` enforce the same HTN
 //!    action, target and quota contracts. Cloning a decoded bundle also copies its debug names.
-//! 4. Use `extract_debug_symbols_with_hash` or `DecodedBundle::diff_options` to associate
-//!    [`symbols`] with the correct Core brain when comparing `KRISIXCP v2` checkpoints.
+//! 4. Use `DecodedBundle::diff_options` to bind [`symbols`] to each asset when comparing
+//!    `KRISIXCP v1` checkpoints. `extract_debug_symbols_with_hash` verifies only Core provenance.
 //!
 //! # Features
 //!
@@ -54,7 +54,7 @@
 //! let step = hb.add_primitive("patrol_step", PrimitiveDraft::new(patrol.0));
 //! let htn_dom = hb.build()?;
 //!
-//! // 2. Cross-validate and cook into a frozen KRISIXBN v2 bundle (with debug symbols).
+//! // 2. Cross-validate and cook into a frozen KRISIXBN v1 bundle (with debug symbols).
 //! let cooked = cook_bundle(
 //!     &built,
 //!     BundleExtras::new()
@@ -243,19 +243,19 @@ impl core::error::Error for CookError {
     }
 }
 
-/// Owned asset bundle bytes (`KRISIXBN v2`). Binding still validates all required sections.
+/// Owned asset bundle bytes (`KRISIXBN v1`). Binding still validates all required sections.
 #[cfg(feature = "alloc")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CookedBundle(pub Vec<u8>);
 
 #[cfg(feature = "alloc")]
 impl CookedBundle {
-    /// Borrow the entire Wire v2 envelope.
+    /// Borrow the entire Wire v1 envelope.
     pub fn as_bytes(&self) -> &[u8] {
         &self.0
     }
 
-    /// Consume the bundle and return the owned Wire v2 bytes.
+    /// Consume the bundle and return the owned Wire v1 bytes.
     pub fn into_bytes(self) -> Vec<u8> {
         self.0
     }
@@ -333,10 +333,10 @@ pub mod prelude {
     };
 }
 
-/// Cook a validated [builder::BuiltBrain] into a frozen `KRISIXBN v2` envelope.
+/// Cook a validated [builder::BuiltBrain] into a frozen `KRISIXBN v1` envelope.
 ///
-/// Always emits `SectionKind::CORE` (`SectionFlags::REQUIRED`, schema 2).
-/// When `include_symbols` is `true`, appends `SectionKind::DEBUG_SYMBOLS` (`SectionFlags::OPTIONAL`, schema 2).
+/// Always emits `SectionKind::CORE` (`SectionFlags::REQUIRED`, schema 1).
+/// When `include_symbols` is `true`, appends `SectionKind::DEBUG_SYMBOLS` (`SectionFlags::OPTIONAL`, schema 1).
 #[cfg(feature = "alloc")]
 pub fn cook_brain(
     built: &builder::BuiltBrain,
@@ -345,7 +345,7 @@ pub fn cook_brain(
     cook_bundle(built, BundleExtras::new().with_symbols(include_symbols))
 }
 
-/// Optional extension sections bundled into a unified `KRISIXBN v2` envelope.
+/// Optional extension sections bundled into a unified `KRISIXBN v1` envelope.
 #[cfg(feature = "alloc")]
 #[derive(Debug, Default)]
 #[non_exhaustive]
@@ -428,7 +428,7 @@ impl<'a> BundleExtras<'a> {
     }
 }
 
-/// Decoded contents of a `KRISIXBN v2` asset bundle loaded via [decode_bundle].
+/// Decoded contents of a `KRISIXBN v1` asset bundle loaded via [decode_bundle].
 #[cfg(feature = "alloc")]
 #[derive(Debug, Clone)]
 #[non_exhaustive]
@@ -450,9 +450,19 @@ pub struct DecodedBundle {
 
 #[cfg(feature = "alloc")]
 impl DecodedBundle {
-    /// Bind checkpoint names to this brain and resolve coordinates with its grid.
+    /// Bind names to each decoded asset and resolve coordinates with its grid.
     pub fn diff_options(&self) -> Result<diff::DiffOptions, CookError> {
         let opts = diff::DiffOptions::new().with_symbols_brain_hash(self.brain.hash());
+        #[cfg(feature = "htn")]
+        let opts = match &self.htn_domain {
+            Some(domain) => opts.with_symbols_htn_domain_hash(domain.hash()),
+            None => opts,
+        };
+        #[cfg(feature = "crowd")]
+        let opts = match &self.crowd_config {
+            Some(config) => opts.with_symbols_crowd_config_hash(config.config_hash()),
+            None => opts,
+        };
         #[cfg(feature = "spatial")]
         if let Some(grid) = &self.spatial_grid {
             return opts.with_grid_config(grid);
@@ -545,7 +555,7 @@ fn bundle_symbols<'a>(
     table
 }
 
-/// Cook a full `KRISIXBN v2` asset bundle containing Core brain plus optional Spatial, HTN, Crowd and
+/// Cook a full `KRISIXBN v1` asset bundle containing Core brain plus optional Spatial, HTN, Crowd and
 /// debug symbol sections in strictly ascending `SectionKind` directory order.
 ///
 /// When `htn` is enabled and `extras.htn_domain` is present, validates cross-asset consistency:
@@ -555,7 +565,7 @@ fn bundle_symbols<'a>(
 /// # Errors
 ///
 /// Returns [`CookError::CrossAssetMismatch`] on HTN/Brain contract violations,
-/// [`CookError::CapacityExceeded`] if section counts exceed Wire v2 bounds, or forwards spatial,
+/// [`CookError::CapacityExceeded`] if section counts exceed Wire v1 bounds, or forwards spatial,
 /// HTN, crowd, or wire encoding errors.
 #[cfg(feature = "alloc")]
 pub fn cook_bundle(
@@ -636,7 +646,7 @@ pub fn cook_bundle(
     Ok(CookedBundle(env))
 }
 
-/// Decode a `KRISIXBN v2` asset bundle in a single validated envelope pass.
+/// Decode a `KRISIXBN v1` asset bundle in a single validated envelope pass.
 ///
 /// Uses [`DecodeOptions`] so the function signature remains identical across all Cargo feature
 /// combinations (preserving Cargo feature additivity). When `htn` is enabled and a
@@ -785,7 +795,7 @@ pub fn extract_debug_symbols_with_hash(
     }))
 }
 
-/// Extract and decode the optional `SectionKind::DEBUG_SYMBOLS` table from a `KRISIXBN v2` asset.
+/// Extract and decode the optional `SectionKind::DEBUG_SYMBOLS` table from a `KRISIXBN v1` asset.
 ///
 /// Tolerates required extension sections so offline tools can inspect symbols without loading
 /// every extension runtime.
@@ -829,7 +839,7 @@ impl<'de> serde::Deserialize<'de> for CookedBundle {
             type Value = CookedBundle;
 
             fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-                f.write_str("a byte buffer or sequence of u8 containing a KRISIXBN v2 envelope")
+                f.write_str("a byte buffer or sequence of u8 containing a KRISIXBN v1 envelope")
             }
 
             fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
@@ -1010,7 +1020,7 @@ mod target_fact_tests {
 
     #[cfg(feature = "spatial")]
     #[test]
-    fn frozen_v2_bundle() {
+    fn frozen_v1_bundle() {
         let _fp = DeterministicFpGuard::enter();
         let (built, domain) = assets(TargetKey::Slot(SlotId(7)), Some(TargetKey::None));
         let grid = grid_config();
@@ -1022,13 +1032,13 @@ mod target_fact_tests {
                 .with_symbols(true),
         )
         .unwrap();
-        let mut h = krisix::snapshot::CanonicalHasher::new(b"cook.v2.fixture");
+        let mut h = krisix::snapshot::CanonicalHasher::new(b"cook.v1.fixture");
         h.update(&bytes.0);
         assert_eq!(
             h.finalize(),
             [
-                177, 215, 230, 96, 176, 57, 132, 249, 109, 101, 184, 60, 92, 182, 131, 127, 107,
-                210, 136, 113, 15, 245, 81, 155, 44, 223, 185, 108, 206, 236, 101, 140
+                113, 170, 8, 153, 34, 12, 8, 109, 91, 241, 174, 121, 255, 125, 168, 223, 207, 248,
+                71, 249, 119, 153, 136, 148, 242, 196, 24, 13, 26, 104, 64, 53
             ]
         );
     }

@@ -1,4 +1,4 @@
-//! HTN v2. Planner-set members have independent length bounds.
+//! HTN v1. Planner-set members have independent length bounds.
 use super::*;
 
 fn member<'a>(r: &mut Reader<'a>) -> ResultWire<&'a [u8]> {
@@ -32,7 +32,8 @@ impl<'a> Walk<'a, '_, '_> {
     }
 
     pub(super) fn planner(&mut self) -> ResultWire {
-        self.field("domain_hash", digest)?;
+        let hashes = self.field("domain_hash", digest)?;
+        self.bind_symbols(hashes, self.options.symbols_htn_domain_hash);
         self.field("canonical_digest", digest)?;
         self.field("agent", Reader::u64)?;
         self.field("limits.max_depth", Reader::u16)?;

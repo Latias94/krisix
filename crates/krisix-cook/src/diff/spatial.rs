@@ -1,4 +1,4 @@
-//! Spatial v2 uses interleaved grid values and separate graph value arrays.
+//! Spatial v1 uses interleaved grid values and separate graph value arrays.
 use super::*;
 use krisix::identity::CellKey;
 use krisix_spatial::{FieldLayoutSkew, grid::GridConfig, wire_section};

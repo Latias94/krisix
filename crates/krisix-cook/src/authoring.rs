@@ -11,7 +11,7 @@ use krisix::{
 use serde::{Deserialize, Serialize};
 
 /// Document schema accepted by the compiler.
-pub const SCHEMA_VERSION: u16 = 2;
+pub const SCHEMA_VERSION: u16 = 1;
 
 /// A complete portable source asset. Compiling it also performs cross-asset checks.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -41,7 +41,7 @@ pub struct CompiledAuthoring {
     /// Bound crowd tables and names.
     #[cfg(feature = "crowd")]
     pub built_crowd: Option<BuiltCrowdConfig>,
-    /// Wire v2 bundle.
+    /// Wire v1 bundle.
     pub cooked: CookedBundle,
     /// Builder and cross-asset diagnostics.
     pub diagnostics: CookDiagnostics,
@@ -80,7 +80,7 @@ impl BundleDocument {
             return Err(diagnostics);
         }
         let cooked = cook_bundle(&built_brain, extras)
-            .map_err(|e| failure(Code::InvalidBrainStructure, "bundle", e))?;
+            .map_err(|e| build_failure(Code::InvalidBrainStructure, "bundle", e))?;
         Ok(CompiledAuthoring {
             built_brain,
             #[cfg(feature = "htn")]
@@ -99,19 +99,63 @@ fn failure(code: Code, subject: &str, error: impl core::fmt::Display) -> CookDia
     report.error(code, subject, format!("{error}"));
     report
 }
+fn build_failure(default: Code, subject: &str, error: CookError) -> CookDiagnostics {
+    use krisix::wire::WireError;
+    let code = match error {
+        CookError::CapacityExceeded
+        | CookError::Wire(WireError::Overflow | WireError::LimitExceeded) => Code::CapacityExceeded,
+        CookError::InvalidHandle => Code::InvalidHandle,
+        #[cfg(feature = "htn")]
+        CookError::Htn(krisix_htn::HtnError::CapacityExceeded) => Code::CapacityExceeded,
+        #[cfg(feature = "htn")]
+        CookError::Htn(_) => Code::HtnInvalidDomain,
+        #[cfg(feature = "crowd")]
+        CookError::Crowd(krisix_crowd::CrowdError::CapacityExceeded) => Code::CapacityExceeded,
+        #[cfg(feature = "crowd")]
+        CookError::Crowd(_) => Code::CrowdInvalidConfig,
+        _ => default,
+    };
+    failure(code, subject, error)
+}
 fn invalid(subject: &str, error: impl core::fmt::Display) -> CookDiagnostics {
     failure(Code::InvalidBrainStructure, subject, error)
 }
-fn score(value: f32) -> Checked<NormalizedScore> {
+fn score_at(value: f32, code: Code, path: impl core::fmt::Display) -> Checked<NormalizedScore> {
     NormalizedScore::try_new(value).map_err(|_| {
-        invalid(
-            "score",
+        failure(
+            code,
+            &format!("{path}"),
             format!("Expected a finite score in [0, 1], got {value}"),
         )
     })
 }
-fn utility(value: f32) -> Checked<UtilityValue> {
-    UtilityValue::try_new(value).map_err(|_| invalid("utility", format!("Invalid utility {value}")))
+
+// Core and Crowd share curve lowering but have separate action namespaces and errors.
+struct ActionFields<'a> {
+    asset: &'static str,
+    name: &'a str,
+    code: Code,
+}
+impl ActionFields<'_> {
+    fn utility(&self, field: &str, value: f32) -> Checked<UtilityValue> {
+        UtilityValue::try_new(value).map_err(|_| {
+            failure(
+                self.code,
+                &format!("{}.actions[{}].{field}", self.asset, self.name),
+                format!("Invalid utility {value}"),
+            )
+        })
+    }
+    fn score(&self, index: usize, field: &str, value: f32) -> Checked<NormalizedScore> {
+        score_at(
+            value,
+            self.code,
+            format_args!(
+                "{}.actions[{}].considerations[{index}].{field}",
+                self.asset, self.name
+            ),
+        )
+    }
 }
 fn one() -> f32 {
     1.0
@@ -292,14 +336,17 @@ pub enum ResponseCurveDoc {
         /// Right endpoint.
         y1: f32,
     },
-    /// At least two equally spaced samples.
+    /// Between 2 and 65,535 equally spaced samples.
     BakedLut(Vec<f32>),
 }
 impl ResponseCurveDoc {
     fn lower(
         &self,
+        fields: &ActionFields<'_>,
+        index: usize,
         lut: impl FnOnce(&[NormalizedScore]) -> Result<LutHandle, CookError>,
     ) -> Checked<ResponseCurve> {
+        let score = |value| fields.score(index, "curve", value);
         Ok(match *self {
             Self::Linear { y0, y1 } => ResponseCurve::linear(score(y0)?, score(y1)?),
             Self::Step {
@@ -325,13 +372,37 @@ impl ResponseCurveDoc {
                 y0: score(y0)?,
                 y1: score(y1)?,
             },
-            Self::BakedLut(ref values) => lut(&values
-                .iter()
-                .copied()
-                .map(score)
-                .collect::<Checked<Vec<_>>>()?)
-            .map_err(|e| invalid("BakedLut", e))?
-            .as_curve(),
+            Self::BakedLut(ref values) => {
+                let path = || {
+                    format!(
+                        "{}.actions[{}].considerations[{index}].curve.BakedLut",
+                        fields.asset, fields.name
+                    )
+                };
+                // Reject unrepresentable lengths before allocating a second sample buffer.
+                if values.len() > usize::from(u16::MAX) {
+                    return Err(failure(
+                        Code::CapacityExceeded,
+                        &path(),
+                        format!("Expected at most 65535 LUT samples, got {}", values.len()),
+                    ));
+                }
+                if values.len() < 2 {
+                    return Err(failure(
+                        fields.code,
+                        &path(),
+                        "Expected at least two LUT samples",
+                    ));
+                }
+                let samples = values
+                    .iter()
+                    .copied()
+                    .map(score)
+                    .collect::<Checked<Vec<_>>>()?;
+                lut(&samples)
+                    .map_err(|e| build_failure(fields.code, &path(), e))?
+                    .as_curve()
+            }
         })
     }
 }

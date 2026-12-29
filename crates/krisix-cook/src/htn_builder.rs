@@ -203,7 +203,7 @@ impl BuiltHtnDomain {
         self.domain.hash()
     }
 
-    /// Encode this validated domain into a `SectionKind::HTN_DOMAIN` v2 wire payload.
+    /// Encode this validated domain into a `SectionKind::HTN_DOMAIN` v1 wire payload.
     pub fn encode_wire_payload(&self) -> Result<Vec<u8>, CookError> {
         let len = domain_payload_len(&self.domain)?;
         let mut buf = vec![0u8; len];

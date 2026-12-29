@@ -1,4 +1,4 @@
-//! Structural comparison of KRISIXCP v2 without runtime instances.
+//! Structural comparison of KRISIXCP v1 without runtime instances.
 //!
 //! Checks framing, field encodings and record order without enforcing restore
 //! invariants. A stale simulation digest must never hide a changed field.
@@ -42,6 +42,10 @@ pub struct DiffOptions {
     pub max_value_bytes: usize,
     /// Bind names to matching CORE hashes. Without a hash, both brains must agree.
     pub symbols_brain_hash: Option<[u8; 32]>,
+    /// Bind HTN facts and tasks to this domain. Without a hash, both domains must agree.
+    pub symbols_htn_domain_hash: Option<[u8; 32]>,
+    /// Bind Crowd actions and archetypes to this config. Without a hash, both configs must agree.
+    pub symbols_crowd_config_hash: Option<[u8; 32]>,
     #[cfg(feature = "spatial")]
     grid: Option<spatial::Geometry>,
     #[cfg(feature = "spatial")]
@@ -57,6 +61,8 @@ impl DiffOptions {
             max_total_bytes: 256 * 1024,
             max_value_bytes: 256,
             symbols_brain_hash: None,
+            symbols_htn_domain_hash: None,
+            symbols_crowd_config_hash: None,
             #[cfg(feature = "spatial")]
             grid: None,
             #[cfg(feature = "spatial")]
@@ -67,6 +73,18 @@ impl DiffOptions {
     /// Associate the supplied debug symbols with their originating brain.
     pub const fn with_symbols_brain_hash(mut self, brain_hash: [u8; 32]) -> Self {
         self.symbols_brain_hash = Some(brain_hash);
+        self
+    }
+
+    /// Associate HTN symbols with their originating domain.
+    pub const fn with_symbols_htn_domain_hash(mut self, hash: [u8; 32]) -> Self {
+        self.symbols_htn_domain_hash = Some(hash);
+        self
+    }
+
+    /// Associate Crowd symbols with their originating configuration.
+    pub const fn with_symbols_crowd_config_hash(mut self, hash: [u8; 32]) -> Self {
+        self.symbols_crowd_config_hash = Some(hash);
         self
     }
 }
@@ -261,10 +279,10 @@ fn directory(bytes: &[u8], limits: &WireLimits) -> ResultWire<Vec<SectionEntry>>
     Ok(entries)
 }
 
-/// Compare full `KRISIXCP v2` checkpoints without instantiating runtime engines.
+/// Compare full `KRISIXCP v1` checkpoints without instantiating runtime engines.
 ///
 /// Each checkpoint requires `SectionKind::CORE`; unknown required sections fail parsing.
-/// Supported v2 payloads are validated even when presence or version differs. Grid v2 stores only
+/// Supported v1 payloads are validated even when presence or version differs. Grid v1 stores only
 /// a configuration hash: supply a matching grid config in `options` (for example via
 /// [`crate::DecodedBundle::diff_options`]) for floor/row/column labels, otherwise paths use linear
 /// indices per layer.
@@ -289,7 +307,7 @@ pub fn diff_checkpoints(
         bytes: options.max_total_bytes,
     };
     // CORE precedes all extensions that can reference action symbols.
-    let mut bound_symbols = [None; 2];
+    let mut core_symbols = [None; 2];
     let mut dirs = [a.as_slice(), b.as_slice()];
     while let Some(kind) = dirs.iter().filter_map(|d| d.first().map(|e| e.kind)).min() {
         let mut versions = [None; 2];
@@ -320,7 +338,9 @@ pub fn diff_checkpoints(
             enabled: [true; 2],
             report: &mut section,
             prefix: String::new(),
-            symbols: bound_symbols,
+            source_symbols: symbols,
+            core_symbols,
+            symbols: [None; 2],
             budget: &mut budget,
             options,
             silent: false,
@@ -363,8 +383,8 @@ pub fn diff_checkpoints(
         }
         match (kind, versions.contains(&Some(supported))) {
             (Kind::CORE, true) => {
-                w.core(symbols)?;
-                bound_symbols = w.symbols;
+                w.core()?;
+                core_symbols = w.core_symbols;
             }
             #[cfg(feature = "spatial")]
             (Kind::SPATIAL_GRID, true) => w.grid()?,
@@ -512,6 +532,9 @@ struct Walk<'a, 'b, 'sym> {
     enabled: [bool; 2],
     report: &'b mut SectionDiff,
     prefix: String,
+    source_symbols: Option<&'sym DebugSymbolTable>,
+    // HTN steps reference Core actions and channels even when the domain differs.
+    core_symbols: [Option<&'sym DebugSymbolTable>; 2],
     symbols: [Option<&'sym DebugSymbolTable>; 2],
     budget: &'b mut Budget,
     options: DiffOptions,
@@ -538,7 +561,7 @@ impl<'a> Walk<'a, '_, '_> {
             |out, _, n| write!(out, "{n}"),
         );
         self.compare("blake3", payloads, |out, _, p| {
-            let mut hash = CanonicalHasher::new(b"checkpoint.diff.raw.v2");
+            let mut hash = CanonicalHasher::new(b"checkpoint.diff.raw.v1");
             hash.update(p);
             write!(out, "{:?}", Digest(hash.finalize()))
         });
@@ -616,6 +639,13 @@ impl<'a> Walk<'a, '_, '_> {
             .field(path, Reader::count)?
             .map(Option::unwrap_or_default))
     }
+    fn bind_symbols(&mut self, hashes: [Option<Digest>; 2], expected: Option<[u8; 32]>) {
+        self.symbols = match expected {
+            Some(hash) => hashes.map(|id| self.source_symbols.filter(|_| id == Some(Digest(hash)))),
+            None if hashes[0] == hashes[1] => [self.source_symbols; 2],
+            None => [None; 2],
+        };
+    }
     fn symbol<T: Copy + fmt::Debug + Eq>(
         &mut self,
         path: impl fmt::Display,
@@ -633,7 +663,7 @@ impl<'a> Walk<'a, '_, '_> {
         self.channel_action(None)
     }
     fn channel_action(&mut self, channel: Option<u8>) -> ResultWire {
-        let symbols = self.symbols;
+        let symbols = self.core_symbols;
         let pair = self.read(|r| Ok(ActionId(r.u16()?)))?;
         self.compare("action", pair, |out, side, v| {
             named(out, v, symbols[side].and_then(|s| s.action_name(v)))?;
@@ -680,12 +710,12 @@ impl<'a> Walk<'a, '_, '_> {
     }
     // Merge sorted ID streams. A one-sided record is still parsed in full,
     // but its presence accounts for a single change instead of one per field.
-    fn keyed(
+    fn keyed<K: Copy + Ord + fmt::Debug>(
         &mut self,
         name: &str,
         id_type: &str,
         mut remaining: Counts,
-        peek: impl Fn(&mut Reader<'a>) -> ResultWire<u64>,
+        peek: impl Fn(&mut Reader<'a>) -> ResultWire<K>,
         mut body: impl FnMut(&mut Self) -> ResultWire,
     ) -> ResultWire {
         let mut previous = None;
@@ -707,12 +737,12 @@ impl<'a> Walk<'a, '_, '_> {
             previous = Some(id);
             let take = ids.map(|v| v == Some(id));
             self.compare(
-                format_args!("{name}[{id}]"),
+                format_args!("{name}[{id:?}]"),
                 take.map(|yes| yes.then_some(id)),
-                |out, _, v| write!(out, "{id_type}({v})"),
+                |out, _, v| write!(out, "{id_type}({v:?})"),
             );
             let len = self.prefix.len();
-            write!(self.prefix, "{name}[{id}].").unwrap();
+            write!(self.prefix, "{name}[{id:?}].").unwrap();
             let silent = self.silent;
             self.silent |= ids[0] != ids[1];
             self.branch(take, &mut body)?;
@@ -924,13 +954,13 @@ mod tests {
     #[test]
     fn identical_sections_and_id_merge() {
         let (core, _) = core_payload(true, Some(12));
-        let a = envelope(&[(Kind::CORE, 2, &core), (Kind::DEBUG_SYMBOLS, 1, b"meta")]);
+        let a = envelope(&[(Kind::CORE, 1, &core), (Kind::DEBUG_SYMBOLS, 1, b"meta")]);
         let same = diff(&a, &a);
         assert!(same.is_identical());
         assert_eq!(same.sections.len(), 2);
         assert_eq!(same.total_diffs(), 0);
         let (other, _) = core_payload(true, Some(99));
-        let b = envelope(&[(Kind::CORE, 2, &other)]);
+        let b = envelope(&[(Kind::CORE, 1, &other)]);
         let d = diff(&a, &b);
         let report = d.format_report();
         assert!(
@@ -950,8 +980,8 @@ mod tests {
     fn core_hydration_and_budget() {
         let (idle, symbols) = core_payload(false, None);
         let (combat, _) = core_payload(true, None);
-        let a = envelope(&[(Kind::CORE, 2, &idle)]);
-        let b = envelope(&[(Kind::CORE, 2, &combat)]);
+        let a = envelope(&[(Kind::CORE, 1, &idle)]);
+        let b = envelope(&[(Kind::CORE, 1, &combat)]);
         let compare = |max| {
             let mut opts = DiffOptions::new();
             opts.max_entries_per_section = max;
@@ -990,8 +1020,8 @@ mod tests {
     #[test]
     fn unknown_optional_payloads_report_raw_comparison() {
         let (core, _) = core_payload(false, None);
-        let left = envelope(&[(Kind::CORE, 2, &core), (Kind(101), 1, b"old")]);
-        let right = envelope(&[(Kind::CORE, 2, &core), (Kind(101), 1, b"new")]);
+        let left = envelope(&[(Kind::CORE, 1, &core), (Kind(101), 1, b"old")]);
+        let right = envelope(&[(Kind::CORE, 1, &core), (Kind(101), 1, b"new")]);
         let report = diff(&left, &right);
         assert_eq!(report.sections[1].comparison, SectionComparison::RawBytes);
         assert_eq!(report.sections[1].diffs[0].path, "kind[101].blake3");
@@ -1001,7 +1031,7 @@ mod tests {
     #[test]
     fn full_checkpoints_require_core_on_both_sides() {
         let (core, _) = core_payload(false, None);
-        let valid = envelope(&[(Kind::CORE, 2, &core)]);
+        let valid = envelope(&[(Kind::CORE, 1, &core)]);
         for missing in [
             envelope(&[]),
             envelope(&[(Kind::DEBUG_SYMBOLS, 1, b"extra")]),
@@ -1017,9 +1047,9 @@ mod tests {
 
     #[cfg(any(feature = "htn", feature = "spatial"))]
     #[test]
-    fn corrupt_v2_extensions_fail_even_without_a_matching_peer() {
+    fn corrupt_v1_extensions_fail_even_without_a_matching_peer() {
         let (core, _) = core_payload(false, None);
-        let base = envelope(&[(Kind::CORE, 2, &core)]);
+        let base = envelope(&[(Kind::CORE, 1, &core)]);
         for kind in [
             #[cfg(feature = "spatial")]
             Kind::SPATIAL_GRID,
@@ -1032,8 +1062,8 @@ mod tests {
             #[cfg(feature = "htn")]
             Kind::HTN_PLANNER_SET,
         ] {
-            let bad = envelope(&[(Kind::CORE, 2, &core), (kind, 2, &[0; 3])]);
-            let future = envelope(&[(Kind::CORE, 2, &core), (kind, 3, b"future")]);
+            let bad = envelope(&[(Kind::CORE, 1, &core), (kind, 1, &[0; 3])]);
+            let future = envelope(&[(Kind::CORE, 1, &core), (kind, 2, b"future")]);
             for peer in [&base, &future] {
                 for (a, b) in [(&bad, peer), (peer, &bad)] {
                     assert_eq!(
@@ -1051,8 +1081,8 @@ mod tests {
         let (idle, a) = snapshot(false, None, 1);
         let (combat, b) = snapshot(true, None, 2);
         assert_ne!(a.brain.hash(), b.brain.hash());
-        let left = envelope(&[(Kind::CORE, 2, &idle)]);
-        let right = envelope(&[(Kind::CORE, 2, &combat)]);
+        let left = envelope(&[(Kind::CORE, 1, &idle)]);
+        let right = envelope(&[(Kind::CORE, 1, &combat)]);
         let compare = |l: &[u8], r: &[u8], opts| {
             diff_checkpoints(l, r, &WireLimits::default(), Some(&a.symbols), opts).unwrap()
         };
@@ -1084,8 +1114,8 @@ mod tests {
     fn global_limits_keep_exact_counts_across_sections() {
         let (idle, _) = core_payload(false, None);
         let (combat, _) = core_payload(true, None);
-        let left = envelope(&[(Kind::CORE, 2, &idle), (Kind::DEBUG_SYMBOLS, 1, b"a")]);
-        let right = envelope(&[(Kind::CORE, 2, &combat), (Kind::DEBUG_SYMBOLS, 1, b"bc")]);
+        let left = envelope(&[(Kind::CORE, 1, &idle), (Kind::DEBUG_SYMBOLS, 1, b"a")]);
+        let right = envelope(&[(Kind::CORE, 1, &combat), (Kind::DEBUG_SYMBOLS, 1, b"bc")]);
         let all = diff(&left, &right);
         assert_eq!(all.sections[0].comparison, SectionComparison::Structural);
         assert_eq!(all.sections[1].comparison, SectionComparison::RawBytes);
@@ -1135,8 +1165,8 @@ mod tests {
         let (idle, mut symbols) = core_payload(false, None);
         let (combat, _) = core_payload(true, None);
         symbols.actions.insert(ActionId(0), "巡逻".repeat(1000));
-        let a = envelope(&[(Kind::CORE, 2, &idle)]);
-        let b = envelope(&[(Kind::CORE, 2, &combat)]);
+        let a = envelope(&[(Kind::CORE, 1, &idle)]);
+        let b = envelope(&[(Kind::CORE, 1, &combat)]);
         for (limit, expected) in [
             (0, ""),
             (1, "."),
@@ -1170,8 +1200,8 @@ mod tests {
     #[test]
     fn schema_limits_wrong_magic_and_truncated_payloads() {
         let (core, _) = core_payload(true, None);
-        let a = envelope(&[(Kind::CORE, 2, &core)]);
-        let b = envelope(&[(Kind::CORE, 3, b"future")]);
+        let a = envelope(&[(Kind::CORE, 1, &core)]);
+        let b = envelope(&[(Kind::CORE, 2, b"future")]);
         let mismatch = diff(&a, &b);
         assert_eq!(
             mismatch.sections[0].comparison,
@@ -1183,7 +1213,7 @@ mod tests {
             diff(&b, &b).sections[0].comparison,
             SectionComparison::RawBytes
         );
-        let bad = envelope(&[(Kind::CORE, 2, &core[..core.len() - 1])]);
+        let bad = envelope(&[(Kind::CORE, 1, &core[..core.len() - 1])]);
         for (left, right) in [(&bad, &b), (&b, &bad)] {
             assert_eq!(
                 diff_checkpoints(
@@ -1214,7 +1244,7 @@ mod tests {
             Err(CookError::Wire(WireError::LimitExceeded))
         );
         for n in 0..core.len() {
-            let bad = envelope(&[(Kind::CORE, 2, &core[..n])]);
+            let bad = envelope(&[(Kind::CORE, 1, &core[..n])]);
             assert!(
                 compare(&bad, &WireLimits::default()).is_err(),
                 "accepted prefix {n}"
@@ -1227,8 +1257,8 @@ mod tests {
     fn disabled_extensions_compare_raw_bytes() {
         let (core, _) = core_payload(false, None);
         let check = |kind| {
-            let a = envelope(&[(Kind::CORE, 2, &core), (kind, 2, b"abc")]);
-            let b = envelope(&[(Kind::CORE, 2, &core), (kind, 2, b"abd")]);
+            let a = envelope(&[(Kind::CORE, 1, &core), (kind, 1, b"abc")]);
+            let b = envelope(&[(Kind::CORE, 1, &core), (kind, 1, b"abd")]);
             let d = diff(&a, &b);
             assert_eq!(d.total_diffs(), 1);
             assert_eq!(d.sections[1].comparison, SectionComparison::RawBytes);
@@ -1270,7 +1300,7 @@ mod tests {
             grid.step_slice(Tick(1), 64, SimdMode::Auto).unwrap();
             let mut payload = vec![0; grid_checkpoint_len(&grid).unwrap()];
             encode_grid_checkpoint(&grid, &mut payload).unwrap();
-            envelope(&[(Kind::CORE, 2, &core), (Kind::SPATIAL_GRID, 2, &payload)])
+            envelope(&[(Kind::CORE, 1, &core), (Kind::SPATIAL_GRID, 1, &payload)])
         };
         let a = make(false);
         let b = make(true);
@@ -1288,7 +1318,7 @@ mod tests {
         let mut payload = vec![0; grid_config_payload_len(&cfg).unwrap()];
         encode_grid_config(&cfg, &mut payload).unwrap();
         writer
-            .push(Kind::SPATIAL_GRID, 2, SectionFlags::REQUIRED, &payload)
+            .push(Kind::SPATIAL_GRID, 1, SectionFlags::REQUIRED, &payload)
             .unwrap();
         let limits = WireLimits::default();
         let options = DiffOptions::new()
@@ -1351,7 +1381,7 @@ mod tests {
                 .unwrap();
             let mut payload = vec![0; grid_checkpoint_len(&grid).unwrap()];
             encode_grid_checkpoint(&grid, &mut payload).unwrap();
-            envelope(&[(Kind::CORE, 2, &core), (Kind::SPATIAL_GRID, 2, &payload)])
+            envelope(&[(Kind::CORE, 1, &core), (Kind::SPATIAL_GRID, 1, &payload)])
         };
         let periodic = GridConfig {
             update_policy: UpdatePolicy::Periodic { period: 3 },
@@ -1459,9 +1489,9 @@ mod tests {
             encode_graph_checkpoint(&g, &mut graph_bytes).unwrap();
             encode_eqs_checkpoint(&e, &mut eqs_bytes).unwrap();
             envelope(&[
-                (Kind::CORE, 2, &core),
-                (Kind::SPATIAL_GRAPH, 2, &graph_bytes),
-                (Kind::SPATIAL_EQS, 2, &eqs_bytes),
+                (Kind::CORE, 1, &core),
+                (Kind::SPATIAL_GRAPH, 1, &graph_bytes),
+                (Kind::SPATIAL_EQS, 1, &eqs_bytes),
             ])
         };
         let a = make(false);
@@ -1543,12 +1573,12 @@ mod tests {
         let single = |s: &HtnSnapshot<'_>| {
             let mut raw = vec![0; htn_checkpoint_len(s).unwrap()];
             encode_htn_checkpoint(s, &mut raw).unwrap();
-            envelope(&[(Kind::CORE, 2, &core), (Kind::HTN_PLANNER, 2, &raw)])
+            envelope(&[(Kind::CORE, 1, &core), (Kind::HTN_PLANNER, 1, &raw)])
         };
         let set = |ss: &[&HtnSnapshot<'_>]| {
             let mut raw = vec![0; htn_planner_set_len(ss).unwrap()];
             encode_htn_planner_set(ss, &mut raw).unwrap();
-            envelope(&[(Kind::CORE, 2, &core), (Kind::HTN_PLANNER_SET, 2, &raw)])
+            envelope(&[(Kind::CORE, 1, &core), (Kind::HTN_PLANNER_SET, 1, &raw)])
         };
         let (search, staged, active) = (make(8, 0), make(8, 1), make(8, 2));
         let report = diff(&single(&search), &single(&staged)).format_report();
@@ -1588,7 +1618,7 @@ mod tests {
         ] {
             assert!(report.contains(expected), "missing {expected} in {report}");
         }
-        let base = envelope(&[(Kind::CORE, 2, &core)]);
+        let base = envelope(&[(Kind::CORE, 1, &core)]);
         let only_set = diff(&base, &a);
         assert_eq!(only_set.total_diffs(), 1);
         assert_eq!(

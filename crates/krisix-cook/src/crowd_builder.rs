@@ -316,7 +316,7 @@ fn append<T>(table: &mut Vec<T>, items: Vec<T>) -> Result<IndexRange, CookError>
     Ok(range)
 }
 
-/// Validated crowd configuration with names available to the optional v2 debug section.
+/// Validated crowd configuration with names available to the optional v1 debug section.
 #[derive(Debug, Clone)]
 pub struct BuiltCrowdConfig {
     config: CompiledCrowdConfig<'static>,

@@ -55,19 +55,19 @@ pub struct BrainDocument {
     #[serde(default)]
     pub optimize_scope_action_order: bool,
     /// Channel labels.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::symbols::symbol_map::deserialize")]
     pub channels: BTreeMap<u8, String>,
     /// Zero-based resource bit labels.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::symbols::symbol_map::deserialize")]
     pub resource_bits: BTreeMap<u8, String>,
     /// Event labels.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::symbols::symbol_map::deserialize")]
     pub events: BTreeMap<u32, String>,
     /// Probe labels.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::symbols::symbol_map::deserialize")]
     pub probes: BTreeMap<u16, String>,
     /// Host input labels.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::symbols::symbol_map::deserialize")]
     pub inputs: BTreeMap<u16, String>,
     /// Global quota definitions.
     #[serde(default)]
@@ -329,7 +329,11 @@ impl SlotValueDoc {
         Ok(match *self {
             Self::Bool(v) => SlotValue::Bool(v),
             Self::Int(v) => SlotValue::Int(v),
-            Self::Score(v) => SlotValue::Score(score(v)?),
+            Self::Score(v) => SlotValue::Score(score_at(
+                v,
+                Code::InvalidBrainStructure,
+                "brain.slot.score",
+            )?),
             Self::Target(v) => SlotValue::Target(v.into()),
         })
     }
@@ -396,6 +400,11 @@ impl BrainDocument {
         }
         let mut actions = Names::new("action");
         for a in &self.actions {
+            let fields = ActionFields {
+                asset: "brain",
+                name: &a.name,
+                code: Code::InvalidBrainStructure,
+            };
             let resources = match &a.resources {
                 ResourcesDoc::Mask(mask) => *mask,
                 ResourcesDoc::Names(names) => {
@@ -411,10 +420,10 @@ impl BrainDocument {
                 .targeted(a.targeted)
                 .priority(a.priority)
                 .aggregation(a.aggregation.into())
-                .weight(utility(a.weight)?)
+                .weight(fields.utility("weight", a.weight)?)
                 .hysteresis(
-                    utility(a.hysteresis_multiplier)?,
-                    utility(a.hysteresis_additive)?,
+                    fields.utility("hysteresis_multiplier", a.hysteresis_multiplier)?,
+                    fields.utility("hysteresis_additive", a.hysteresis_additive)?,
                 )
                 .min_commit(TickDelta(a.min_commit))
                 .cooldown(TickDelta(a.cooldown))
@@ -427,7 +436,7 @@ impl BrainDocument {
             } else if a.quota_lease_ticks != 0 {
                 return Err(invalid(&a.name, "Lease duration requires a quota pool"));
             }
-            for c in &a.considerations {
+            for (index, c) in a.considerations.iter().enumerate() {
                 let source = match &c.source {
                     InputSourceDoc::Slot(n) => InputSource::Slot { key: slots.get(n)? },
                     InputSourceDoc::Agent(id) => InputSource::Agent(InputKey(inputs.resolve(id)?)),
@@ -440,9 +449,9 @@ impl BrainDocument {
                     } => InputSource::SpatialProbe {
                         kind: ProbeKind(probes.resolve(kind)?),
                         on_unavailable: match on_unavailable {
-                            UnavailableProbeDoc::Fallback(v) => {
-                                UnavailableProbePolicy::Fallback(score(*v)?)
-                            }
+                            UnavailableProbeDoc::Fallback(v) => UnavailableProbePolicy::Fallback(
+                                fields.score(index, "source.SpatialProbe.on_unavailable", *v)?,
+                            ),
                             UnavailableProbeDoc::RejectCandidate => {
                                 UnavailableProbePolicy::RejectCandidate
                             }
@@ -451,9 +460,9 @@ impl BrainDocument {
                 };
                 draft = draft.consideration_window(
                     source,
-                    score(c.domain_min)?,
-                    score(c.domain_max)?,
-                    c.curve.lower(|v| b.add_lut(v))?,
+                    fields.score(index, "domain_min", c.domain_min)?,
+                    fields.score(index, "domain_max", c.domain_max)?,
+                    c.curve.lower(&fields, index, |v| b.add_lut(v))?,
                 );
             }
             actions.insert(&a.name, b.add_action(&a.name, draft))?;
@@ -499,7 +508,11 @@ impl BrainDocument {
                 } => TransitionTrigger::OnInputThreshold {
                     input: InputKey(inputs.resolve(input)?),
                     op: (*op).into(),
-                    threshold: score(*threshold)?,
+                    threshold: score_at(
+                        *threshold,
+                        Code::InvalidBrainStructure,
+                        "brain.transitions.trigger.threshold",
+                    )?,
                 },
                 TransitionTriggerDoc::OnSlotEquals { slot, expected } => {
                     TransitionTrigger::OnSlotEquals {
@@ -542,6 +555,7 @@ impl BrainDocument {
         if report.has_errors() {
             return Err(core::mem::take(report));
         }
-        b.build().map_err(|e| invalid("brain", e))
+        b.build()
+            .map_err(|e| build_failure(Code::InvalidBrainStructure, "brain", e))
     }
 }

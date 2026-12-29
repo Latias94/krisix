@@ -1,5 +1,5 @@
 //! End-to-end offline authoring, multi-error diagnostics, portable `CookedBundle`
-//! round-trip, joint `KRISIXCP v2` checkpointing, and structural desync diffing.
+//! round-trip, joint `KRISIXCP v1` checkpointing, and structural desync diffing.
 //!
 //! Run with:
 //! ```sh
@@ -165,7 +165,7 @@ fn main() -> Result<(), Box<dyn core::error::Error>> {
     let names = decoded.symbols.as_ref().expect("requested debug symbols");
     assert_eq!(names.crowd_actions[&march.0.0], "march");
     println!(
-        "cooked KRISIXBN v2 bundle: {} bytes (Core + SpatialGrid + CrowdConfig + DebugSymbols)",
+        "cooked KRISIXBN v1 bundle: {} bytes (Core + SpatialGrid + CrowdConfig + DebugSymbols)",
         bundle.as_bytes().len(),
     );
 
@@ -212,7 +212,7 @@ fn main() -> Result<(), Box<dyn core::error::Error>> {
     let left_cp = run_peer(0.35, 0.40)?;
     let right_cp = run_peer(0.80, 0.40)?;
 
-    // Provenance-bound diff_options() automatically hydrates Core names & grid coordinates.
+    // Bind Core and Crowd names to their assets and resolve grid coordinates.
     let diff_opts = decoded.diff_options()?;
     let report = diff_checkpoints(
         &left_cp,

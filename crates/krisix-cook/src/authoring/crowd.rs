@@ -4,7 +4,7 @@ use super::*;
 #[serde(deny_unknown_fields)]
 pub struct CrowdDocument {
     /// Host input labels.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::symbols::symbol_map::deserialize")]
     pub inputs: BTreeMap<u16, String>,
     /// Local action definitions.
     pub actions: Vec<CrowdActionDoc>,
@@ -76,22 +76,27 @@ impl CrowdDocument {
         let inputs = Names::symbols("crowd input", &self.inputs)?;
         let mut actions = Names::new("crowd action");
         for a in &self.actions {
+            let fields = ActionFields {
+                asset: "crowd",
+                name: &a.name,
+                code: Code::CrowdInvalidConfig,
+            };
             let mut draft = CrowdActionDraft::new()
                 .priority(a.priority)
                 .aggregation(a.aggregation.into())
-                .weight(utility(a.weight)?)
+                .weight(fields.utility("weight", a.weight)?)
                 .hysteresis(
-                    utility(a.hysteresis_multiplier)?,
-                    utility(a.hysteresis_additive)?,
+                    fields.utility("hysteresis_multiplier", a.hysteresis_multiplier)?,
+                    fields.utility("hysteresis_additive", a.hysteresis_additive)?,
                 )
                 .min_commit_ticks(TickDelta(a.min_commit))
                 .cooldown_ticks(TickDelta(a.cooldown));
-            for c in &a.considerations {
+            for (index, c) in a.considerations.iter().enumerate() {
                 draft = draft.consideration_ranged(
                     InputKey(inputs.resolve(&c.input)?),
-                    score(c.domain_min)?,
-                    score(c.domain_max)?,
-                    c.curve.lower(|v| b.add_lut(v))?,
+                    fields.score(index, "domain_min", c.domain_min)?,
+                    fields.score(index, "domain_max", c.domain_max)?,
+                    c.curve.lower(&fields, index, |v| b.add_lut(v))?,
                 );
             }
             actions.insert(&a.name, b.add_action(&a.name, draft))?;
@@ -109,6 +114,6 @@ impl CrowdDocument {
             return Err(core::mem::take(report));
         }
         b.build()
-            .map_err(|e| failure(Code::CrowdInvalidConfig, "crowd", e))
+            .map_err(|e| build_failure(Code::CrowdInvalidConfig, "crowd", e))
     }
 }

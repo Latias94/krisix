@@ -1,8 +1,8 @@
 # `krisix-cook`
 
-**Offline authoring builders, compiler-grade multi-diagnostics, portable `KRISIXBN v2` bundling, and structural `KRISIXCP v2` checkpoint diffing for [`krisix`](https://crates.io/crates/krisix).**
+**Offline authoring builders, compiler-grade multi-diagnostics, portable `KRISIXBN v1` bundling, and structural `KRISIXCP v1` checkpoint diffing for [`krisix`](https://crates.io/crates/krisix).**
 
-`krisix-cook` validates every table with the exact binders used by the Krisix runtimes, collects independent errors and static lint warnings in one pass, binds debug symbol provenance to `brain_hash`, and isolates optional `serde` support outside all four `#![no_std]` runtime crates.
+`krisix-cook` validates every table with the exact binders used by the Krisix runtimes, collects independent errors and static lint warnings in one pass, checks debug names against each asset hash, and isolates optional `serde` support outside all four `#![no_std]` runtime crates.
 
 [API Reference](https://docs.rs/krisix-cook) · [Workspace README](https://github.com/Latias94/krisix) · [Host Integration Guide](https://github.com/Latias94/krisix/blob/main/docs/host-integration.md)
 
@@ -49,7 +49,7 @@ Enable `serde` to deserialize `authoring::BundleDocument` with a self-describing
 ```json
 {
   "brain": {
-    "schema_version": 2,
+    "schema_version": 1,
     "num_channels": 1,
     "default_cadence_period": 1,
     "root_scope": "camp",
@@ -69,15 +69,17 @@ Enable `serde` to deserialize `authoring::BundleDocument` with a self-describing
 }
 ```
 
-Lists assign IDs in declaration order. References to scopes, actions, quota pools, slots, facts, tasks and archetype actions use names. Both slot lifetimes share a namespace. Forward scope and subtask references are supported. Host channels, inputs, probes and events accept numeric IDs or names from the corresponding symbol maps. Resources accept a mask or a list of bit names. A `BakedLut` curve holds its sample array directly.
+Lists assign IDs in declaration order. References to scopes, actions, quota pools, slots, facts, tasks and archetype actions use names. Both slot lifetimes share a namespace. Forward scope and subtask references are supported. Host channels, inputs, probes and events accept numeric IDs or names from the corresponding symbol maps. Resources accept a mask or a list of bit names. Numeric symbol keys must be unique, including alternate spellings such as `"0"` and `"00"`. Only targeted actions can use `TargetPaired` inputs. A `BakedLut` curve holds 2 to 65,535 samples directly.
 
 `BundleDocument::compile()` runs the builders, `diagnose_bundle` and `cook_bundle`. A successful `CompiledAuthoring` contains the bound assets, cooked bytes and warnings. Invalid documents return `CookDiagnostics`. Add `htn` or `crowd` for their document fields. An HTN primitive names a Core action and can read a target fact. Compound methods can monitor execution conditions. Crowd archetypes reference local action names.
 
-## Wire v2 and checkpoint inspection
+## Wire v1 and checkpoint inspection
 
-Wire v2 uses section schema 2 inside the existing version 1 envelope. Bundles store required Core and any attached Spatial grid, HTN domain and Crowd configuration in section order. The optional `DEBUG_SYMBOLS` section holds fourteen maps covering Core scopes, actions, pools, transient and persistent slots, inputs, channels, resource bits, events and probes, plus HTN facts and tasks and Crowd archetypes and actions. Names stay outside runtime hashes. Use `extract_debug_symbols_with_hash` to recover names without loading the extensions, or `symbols.hydrate_trace(event)` to resolve a structured Core event.
+Wire v1 uses section schema 1 inside a version 1 envelope. Bundles store required Core and any attached Spatial grid, HTN domain and Crowd configuration in section order. The optional `DEBUG_SYMBOLS` section holds fourteen maps covering Core scopes, actions, pools, transient and persistent slots, inputs, channels, resource bits, events and probes, plus HTN facts and tasks and Crowd archetypes and actions. Names stay outside runtime hashes. Use `extract_debug_symbols_with_hash` to recover names without loading the extensions, or `symbols.hydrate_trace(event)` to resolve a structured Core event.
 
-Pass `decoded.symbols.as_ref()` and `decoded.diff_options()?` to `diff_checkpoints` for brain-specific names and grid coordinates. Core checkpoints include agent groups and lease partitions. Pool keying lives in the compiled brain. Grid layer overrides live in the grid configuration referenced by the checkpoint hash. Graph checkpoints carry per-layer rates and mutable edge weights directly. Flow comparisons cover the origin, weighted goals, portals and search state. EQS reports include generators and query tags. HTN comparisons cover method monitors and dirty facts. Crowd comparisons include group cadences, regiment orders and units. Disabled extensions use `SectionComparison::RawBytes`.
+Pass `decoded.symbols.as_ref()` and `decoded.diff_options()?` to `diff_checkpoints` for asset-specific names and grid coordinates. The diff checks `brain_hash`, `domain_hash` and `config_hash` independently on each side. Unmatched IDs stay numeric. If you omit a provenance hash, the two checkpoints must agree on that asset hash for names to appear.
+
+Core checkpoints include agent groups and lease partitions. Pool keying lives in the compiled brain. Grid layer overrides live in the grid configuration referenced by the checkpoint hash. Graph checkpoints carry per-layer rates and mutable edge weights directly. Flow comparisons cover the origin, weighted goals, portals and search state. EQS reports include generators and query tags. HTN comparisons cover method monitors and dirty facts. Crowd comparisons match cadences by `CrowdGroup`, regiment orders by `AgentId` and units by `CrowdUnitId`. Disabled extensions use `SectionComparison::RawBytes`.
 
 ## Hot reload
 

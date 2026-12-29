@@ -15,7 +15,7 @@ use krisix::{
 use crate::CookError;
 
 /// Frozen schema version for optional `SectionKind::DEBUG_SYMBOLS`.
-pub const SYMBOLS_SCHEMA_VERSION: u16 = 2;
+pub const SYMBOLS_SCHEMA_VERSION: u16 = 1;
 pub use SYMBOLS_SCHEMA_VERSION as DEBUG_SYMBOLS_SCHEMA_VERSION;
 
 /// Human-readable symbol table emitted offline by `krisix-cook` for trace hydration.
@@ -277,7 +277,7 @@ impl DebugSymbolTable {
         write_map(&mut out, &self.crowd_actions)?;
         Ok(out)
     }
-    /// Read a canonical v2 payload and reject trailing data.
+    /// Read a canonical v1 payload and reject trailing data.
     pub fn decode_payload(payload: &[u8]) -> Result<Self, CookError> {
         let mut reader = WireReader::new(payload);
         let table = Self {
@@ -302,7 +302,7 @@ impl DebugSymbolTable {
 }
 
 #[cfg(feature = "alloc")]
-trait SymbolId: Copy + Ord {
+pub(crate) trait SymbolId: Copy + Ord {
     type Raw: Copy;
     fn raw(self) -> Self::Raw;
     fn from_raw(key: Self::Raw) -> Self;
@@ -379,8 +379,9 @@ fn read_map<K: SymbolId>(r: &mut WireReader<'_>) -> Result<BTreeMap<K, String>, 
 }
 
 #[cfg(feature = "serde")]
-mod symbol_map {
+pub(crate) mod symbol_map {
     use super::*;
+    use core::str::FromStr;
     use serde::{
         Deserialize, Deserializer, Serialize, Serializer,
         de::{Error, MapAccess, Visitor},
@@ -398,12 +399,20 @@ mod symbol_map {
         d: D,
     ) -> Result<BTreeMap<K, String>, D::Error>
     where
-        K::Raw: Deserialize<'de>,
+        K::Raw: Deserialize<'de> + FromStr + core::fmt::Display,
     {
-        struct Unique<K>(core::marker::PhantomData<K>);
+        // Read textual IDs before numeric conversion so aliases such as "00" and
+        // "0" collide even in formats that reject leading zeros in integer keys.
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Key<T> {
+            Number(T),
+            Text(String),
+        }
+        struct Unique<K>(bool, core::marker::PhantomData<K>);
         impl<'de, K: SymbolId> Visitor<'de> for Unique<K>
         where
-            K::Raw: Deserialize<'de>,
+            K::Raw: Deserialize<'de> + FromStr + core::fmt::Display,
         {
             type Value = BTreeMap<K, String>;
             fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -411,15 +420,29 @@ mod symbol_map {
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 let mut result = BTreeMap::new();
-                while let Some((k, v)) = map.next_entry()? {
-                    if result.insert(K::from_raw(k), v).is_some() {
-                        return Err(A::Error::custom("duplicate symbol ID"));
+                loop {
+                    let key = if self.0 {
+                        match map.next_key::<Key<K::Raw>>()? {
+                            Some(Key::Text(s)) => s.parse().map_err(|_| {
+                                A::Error::custom(format!("invalid symbol ID '{s}'"))
+                            })?,
+                            Some(Key::Number(id)) => id,
+                            None => break,
+                        }
+                    } else if let Some(id) = map.next_key()? {
+                        id
+                    } else {
+                        break;
+                    };
+                    if result.insert(K::from_raw(key), map.next_value()?).is_some() {
+                        return Err(A::Error::custom(format!("duplicate symbol ID {key}")));
                     }
                 }
                 Ok(result)
             }
         }
-        d.deserialize_map(Unique(core::marker::PhantomData))
+        let human_readable = d.is_human_readable();
+        d.deserialize_map(Unique(human_readable, core::marker::PhantomData))
     }
 }
 

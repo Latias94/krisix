@@ -196,7 +196,9 @@ impl FactValueDoc {
         Ok(match *self {
             Self::Bool(v) => FactValue::Bool(v),
             Self::Integer(v) => FactValue::Integer(v),
-            Self::Score(v) => FactValue::Score(score(v)?),
+            Self::Score(v) => {
+                FactValue::Score(score_at(v, Code::HtnInvalidDomain, "htn.fact.score")?)
+            }
             Self::Target(v) => FactValue::Target(v.into()),
         })
     }
@@ -219,14 +221,30 @@ impl FactConditionDoc {
             },
             Self::ScoreGte { fact, min } => FactCondition::ScoreGte {
                 key: facts.get(fact)?.0,
-                min: score(*min)?,
+                min: score_at(
+                    *min,
+                    Code::HtnInvalidDomain,
+                    format_args!("htn.conditions[{fact}].min"),
+                )?,
             },
             Self::ScoreLte { fact, max } => FactCondition::ScoreLte {
                 key: facts.get(fact)?.0,
-                max: score(*max)?,
+                max: score_at(
+                    *max,
+                    Code::HtnInvalidDomain,
+                    format_args!("htn.conditions[{fact}].max"),
+                )?,
             },
-            Self::ScoreGt { fact, min } => facts.get(fact)?.score_gt(score(*min)?),
-            Self::ScoreLt { fact, max } => facts.get(fact)?.score_lt(score(*max)?),
+            Self::ScoreGt { fact, min } => facts.get(fact)?.score_gt(score_at(
+                *min,
+                Code::HtnInvalidDomain,
+                format_args!("htn.conditions[{fact}].min"),
+            )?),
+            Self::ScoreLt { fact, max } => facts.get(fact)?.score_lt(score_at(
+                *max,
+                Code::HtnInvalidDomain,
+                format_args!("htn.conditions[{fact}].max"),
+            )?),
             Self::CompareFacts { lhs, rhs, op } => {
                 facts.get(lhs)?.compare_with(facts.get(rhs)?, (*op).into())
             }
@@ -327,7 +345,13 @@ impl HtnDocument {
                         draft = draft.subtask(tasks.get(n)?);
                     }
                     b.add_method_draft(tasks.get(&t.name)?, draft)
-                        .map_err(|e| failure(Code::HtnInvalidDomain, &t.name, e))?;
+                        .map_err(|e| {
+                            build_failure(
+                                Code::HtnInvalidDomain,
+                                &format!("htn.tasks[{}].methods", t.name),
+                                e,
+                            )
+                        })?;
                 }
             }
         }
@@ -336,6 +360,6 @@ impl HtnDocument {
             return Err(core::mem::take(report));
         }
         b.build()
-            .map_err(|e| failure(Code::HtnInvalidDomain, "htn", e))
+            .map_err(|e| build_failure(Code::HtnInvalidDomain, "htn", e))
     }
 }

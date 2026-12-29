@@ -350,15 +350,9 @@ fn bundle_and_diagnostics_roundtrip() {
     );
 }
 
-#[test]
-fn authoring_round_trip_preserves_order_bindings_and_cooked_bytes() {
-    use crate::{
-        authoring::*,
-        prelude::{DecodeOptions, decode_bundle},
-    };
+fn authoring_document() -> crate::authoring::BundleDocument {
+    use crate::authoring::*;
     use alloc::{collections::BTreeMap, vec};
-    use serde::Deserialize;
-    let _fp = krisix::prelude::DeterministicFpGuard::enter();
     let scope = |name: &str, parent: Option<&str>| ScopeDoc {
         name: name.into(),
         parent: parent.map(String::from),
@@ -530,14 +524,126 @@ fn authoring_round_trip_preserves_order_bindings_and_cooked_bytes() {
             actions: vec!["march".into()],
         }],
     });
-    let doc = BundleDocument {
+    BundleDocument {
         brain,
         #[cfg(feature = "htn")]
         htn,
         #[cfg(feature = "crowd")]
         crowd,
         include_symbols: true,
-    };
+    }
+}
+
+#[test]
+fn authoring_rejects_duplicate_numeric_symbol_keys() {
+    use crate::authoring::*;
+    use alloc::vec;
+    use serde::Deserialize;
+
+    for second in ["0", "00"] {
+        let input = |field| {
+            Shape::Map(vec![(
+                field,
+                Shape::Pairs(vec![
+                    (Shape::Text("0".into()), Shape::Text("first".into())),
+                    (Shape::Text(second.into()), Shape::Text("second".into())),
+                ]),
+            )])
+        };
+        for field in ["channels", "resource_bits", "events", "probes", "inputs"] {
+            let err = BrainDocument::deserialize(input(field)).unwrap_err();
+            assert!(
+                err.to_string().contains("duplicate symbol ID 0"),
+                "{field}: {err}"
+            );
+        }
+        #[cfg(feature = "crowd")]
+        {
+            let err = CrowdDocument::deserialize(input("inputs")).unwrap_err();
+            assert!(err.to_string().contains("duplicate symbol ID 0"), "{err}");
+        }
+    }
+}
+
+#[test]
+fn authoring_rejects_paired_input_on_untargeted_action() {
+    use crate::{authoring::*, validate::DiagnosticCode};
+    let _fp = krisix::prelude::DeterministicFpGuard::enter();
+    let mut doc = authoring_document();
+    let action = &mut doc.brain.actions[0];
+    action.targeted = false;
+    action.quota_pool = None;
+    action.quota_lease_ticks = 0;
+    action.considerations[1].source = InputSourceDoc::TargetPaired(IdDoc::Id(0));
+    let report = doc.compile().unwrap_err();
+    let error = report.errors().next().unwrap();
+    assert_eq!(error.code, DiagnosticCode::InvalidBrainStructure);
+    assert_eq!(error.subject, "move");
+    assert!(error.message.contains("consideration[1]"));
+    assert!(error.message.contains("TargetPaired"));
+}
+
+#[test]
+fn authoring_lut_capacity_preserves_asset_and_field() {
+    use crate::{authoring::ResponseCurveDoc::BakedLut, validate::DiagnosticCode};
+    let _fp = krisix::prelude::DeterministicFpGuard::enter();
+    let mut doc = authoring_document();
+    let max = usize::from(u16::MAX);
+    doc.brain.actions[0].considerations[0].curve = BakedLut(alloc::vec![0.5; max]);
+    doc.compile().unwrap();
+    doc.brain.actions[0].considerations[0].curve = BakedLut(alloc::vec![0.5; max + 1]);
+    let report = doc.compile().unwrap_err();
+    let error = report.errors().next().unwrap();
+    assert_eq!(error.code, DiagnosticCode::CapacityExceeded);
+    assert_eq!(
+        error.subject,
+        "brain.actions[move].considerations[0].curve.BakedLut"
+    );
+    #[cfg(feature = "crowd")]
+    {
+        let mut crowd = doc.crowd.unwrap();
+        crowd.actions[0].considerations[0].curve = BakedLut(alloc::vec![0.5; max]);
+        crowd.compile().unwrap();
+        crowd.actions[0].considerations[0].curve = BakedLut(alloc::vec![0.5; max + 1]);
+        let report = crowd.compile().unwrap_err();
+        let error = report.errors().next().unwrap();
+        assert_eq!(error.code, DiagnosticCode::CapacityExceeded);
+        assert_eq!(
+            error.subject,
+            "crowd.actions[march].considerations[0].curve.BakedLut"
+        );
+    }
+}
+
+#[cfg(feature = "crowd")]
+#[test]
+fn crowd_authoring_reports_local_build_errors() {
+    use crate::{authoring::ResponseCurveDoc, validate::DiagnosticCode};
+    let _fp = krisix::prelude::DeterministicFpGuard::enter();
+    let mut doc = authoring_document();
+    doc.crowd.as_mut().unwrap().actions[0].considerations[0].curve =
+        ResponseCurveDoc::BakedLut(alloc::vec![1.]);
+    let report = doc.compile().unwrap_err();
+    let error = report.errors().next().unwrap();
+    assert_eq!(error.code, DiagnosticCode::CrowdInvalidConfig);
+    assert!(error.message.contains("at least two LUT samples"));
+    assert_eq!(
+        error.subject,
+        "crowd.actions[march].considerations[0].curve.BakedLut"
+    );
+    doc.crowd.as_mut().unwrap().actions[0].weight = -1.;
+    let report = doc.compile().unwrap_err();
+    let error = report.errors().next().unwrap();
+    assert_eq!(error.code, DiagnosticCode::CrowdInvalidConfig);
+    assert_eq!(error.subject, "crowd.actions[march].weight");
+}
+
+#[test]
+fn authoring_round_trip_preserves_order_bindings_and_cooked_bytes() {
+    use crate::prelude::{BundleDocument, DecodeOptions, decode_bundle};
+    use serde::Deserialize;
+    let _fp = krisix::prelude::DeterministicFpGuard::enter();
+    let doc = authoring_document();
     let mut copy = BundleDocument::deserialize(doc.serialize(Probe).unwrap()).unwrap();
     assert_eq!(doc, copy);
     let built = doc.compile().unwrap();
@@ -580,7 +686,7 @@ fn authoring_round_trip_preserves_order_bindings_and_cooked_bytes() {
     );
     copy.brain.transient_slots[0].name = "unknown".into();
     assert!(copy.compile().unwrap_err().to_string().contains("ready"));
-    copy.brain.schema_version = 1;
+    copy.brain.schema_version = 2;
     assert!(
         copy.compile()
             .unwrap_err()

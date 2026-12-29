@@ -12,6 +12,35 @@ fn brain() -> BrainBuilder {
 }
 
 #[test]
+fn paired_input_requires_a_targeted_action() {
+    let _fp = DeterministicFpGuard::enter();
+    for targeted in [false, true] {
+        let mut b = brain();
+        let action = b.add_action(
+            "chase",
+            ActionDraft::new(ChannelId(0))
+                .targeted(targeted)
+                .consideration(InputSource::Agent(InputKey(0)), ResponseCurve::identity())
+                .consideration(
+                    InputSource::TargetPaired(InputKey(1)),
+                    ResponseCurve::identity(),
+                ),
+        );
+        b.scope_action(ScopeHandle(ScopeId(0)), action);
+        let report = b.diagnose();
+        assert_eq!(report.has_errors(), !targeted, "{report}");
+        if !targeted {
+            let error = report.errors().next().unwrap();
+            assert_eq!(error.code, Code::InvalidBrainStructure);
+            assert_eq!(error.subject, "chase");
+            assert!(error.message.contains("consideration[1]"));
+            assert!(error.message.contains("TargetPaired"));
+        }
+        assert_eq!(b.build().is_ok(), targeted);
+    }
+}
+
+#[test]
 fn errors_and_warnings_survive_independent_failures() {
     let mut b = brain();
     let root = ScopeHandle(ScopeId(0));
@@ -166,7 +195,7 @@ fn required_crowd_config_fails_closed() {
     let mut buf = alloc::vec![0;SectionWriter::envelope_len(2,0).unwrap()];
     let mut writer = SectionWriter::new(&mut buf, KRISIXBN_MAGIC, 2).unwrap();
     for kind in [SectionKind::CORE, SectionKind::CROWD_CONFIG] {
-        writer.push(kind, 2, SectionFlags::REQUIRED, &[]).unwrap();
+        writer.push(kind, 1, SectionFlags::REQUIRED, &[]).unwrap();
     }
     assert_eq!(
         decode_bundle(
@@ -371,7 +400,7 @@ fn all_five_sections_in_wire_order() {
         [1, 2, 5, 9, 100]
     );
     for e in view.entries() {
-        assert_eq!(e.schema_version, 2);
+        assert_eq!(e.schema_version, 1);
         assert_eq!(
             e.flags,
             if e.kind == SectionKind::DEBUG_SYMBOLS {
@@ -403,6 +432,8 @@ fn all_five_sections_in_wire_order() {
             .with_grid_config(&grid)
             .unwrap()
             .with_symbols_brain_hash(built.brain.hash())
+            .with_symbols_htn_domain_hash(domain.hash())
+            .with_symbols_crowd_config_hash(crowd.config_hash())
     );
     let extracted = extract_debug_symbols_with_hash(bytes.as_bytes(), &limits)
         .unwrap()

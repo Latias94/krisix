@@ -1,11 +1,12 @@
-//! Crowd v2 stores fixed-width optional fields and three sorted identity streams.
+//! Crowd v1 stores fixed-width optional fields and three sorted identity streams.
 use super::*;
 use krisix::identity::AgentId;
 use krisix_crowd::{CrowdActionId, CrowdGroup};
 
 impl Walk<'_, '_, '_> {
     pub(super) fn crowd_state(&mut self) -> ResultWire {
-        self.field("config_hash", digest)?;
+        let hashes = self.field("config_hash", digest)?;
+        self.bind_symbols(hashes, self.options.symbols_crowd_config_hash);
         self.field("canonical_digest", digest)?;
         self.field("min_next_tick", Reader::u64)?;
         let live = self.count("live_count")?;
@@ -20,16 +21,8 @@ impl Walk<'_, '_, '_> {
             w.field("utility", float)?;
             Ok(())
         })?;
-        let mut previous = [None; 2];
-        self.indexed("group_cadences", cadences, |w| {
-            for (prev, current) in previous.iter_mut().zip(w.field("group", group)?) {
-                if let Some(id) = current {
-                    if prev.is_some_and(|p| p >= id) {
-                        return Err(WireError::Unsorted);
-                    }
-                    *prev = Some(id);
-                }
-            }
+        self.keyed("group_cadences", "CrowdGroup", cadences, group, |w| {
+            w.read(group)?;
             w.field("period", Reader::u32)?;
             w.field("phase", Reader::u32)?;
             Ok(())

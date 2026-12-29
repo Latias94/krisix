@@ -1,14 +1,11 @@
-//! CORE v2 in the order used by wire_codec::write_snapshot.
+//! CORE v1 in the order used by wire_codec::write_snapshot.
 use super::*;
 
-impl<'a, 'sym> Walk<'a, '_, 'sym> {
-    pub(super) fn core(&mut self, symbols: Option<&'sym DebugSymbolTable>) -> ResultWire {
+impl<'a> Walk<'a, '_, '_> {
+    pub(super) fn core(&mut self) -> ResultWire {
         let hashes = self.field("brain_hash", digest)?;
-        self.symbols = match self.options.symbols_brain_hash {
-            Some(expected) => hashes.map(|hash| symbols.filter(|_| hash == Some(Digest(expected)))),
-            None if hashes[0] == hashes[1] => [symbols; 2],
-            None => [None; 2],
-        };
+        self.bind_symbols(hashes, self.options.symbols_brain_hash);
+        self.core_symbols = self.symbols;
         self.field("canonical_digest", digest)?;
         for path in [
             "max_leases",
@@ -186,9 +183,15 @@ impl<'a, 'sym> Walk<'a, '_, 'sym> {
     pub(super) fn feedback_key(&mut self, key: &str) -> ResultWire {
         self.field(format_args!("{key}agent"), Reader::u64)?;
         self.field(format_args!("{key}activation"), Reader::u64)?;
-        self.symbol(format_args!("{key}channel"), Reader::u8, |s, id| {
-            s.channels.get(&id).map(String::as_str)
-        })?;
+        let symbols = self.core_symbols;
+        let channels = self.read(Reader::u8)?;
+        self.compare(format_args!("{key}channel"), channels, |out, side, id| {
+            named(
+                out,
+                id,
+                symbols[side].and_then(|s| s.channels.get(&id).map(String::as_str)),
+            )
+        });
         self.field(format_args!("{key}execution"), Reader::u64)?;
         Ok(())
     }

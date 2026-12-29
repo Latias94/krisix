@@ -8,7 +8,7 @@ fn flow_all_continuations_geometry_and_truncation() {
     let (core, _) = core_payload(false, None);
     let wrap = |payload: &[u8]| {
         envelope(&[
-            (Kind::CORE, 2, &core),
+            (Kind::CORE, 1, &core),
             (Kind::SPATIAL_FLOW_FIELD, SPATIAL_SCHEMA_VERSION, payload),
         ])
     };
@@ -65,7 +65,7 @@ fn flow_all_continuations_geometry_and_truncation() {
             assert_eq!(report.sections[1].comparison, SectionComparison::Structural);
         }
         let bad = wrap(&a[..a.len() - 1]);
-        let peer = envelope(&[(Kind::CORE, 2, &core)]);
+        let peer = envelope(&[(Kind::CORE, 1, &core)]);
         for other in [wrap(a), peer] {
             assert_eq!(
                 diff_checkpoints(
@@ -167,7 +167,7 @@ fn crowd_merges_identity_streams_and_checks_fixed_width_options() {
     let (core, _) = core_payload(false, None);
     let wrap = |payload: &[u8]| {
         envelope(&[
-            (Kind::CORE, 2, &core),
+            (Kind::CORE, 1, &core),
             (Kind::CROWD_STATE, CROWD_SCHEMA_VERSION, payload),
         ])
     };
@@ -271,8 +271,7 @@ fn crowd_merges_identity_streams_and_checks_fixed_width_options() {
     .format_report();
     for name in [
         "march",
-        "group_cadences[0].period",
-        "group_cadences[0].phase",
+        "group_cadences[Independent]: <missing> -> CrowdGroup(Independent)",
         "scout",
     ] {
         assert!(hydrated.contains(name), "{hydrated}");
@@ -319,7 +318,7 @@ fn crowd_merges_identity_streams_and_checks_fixed_width_options() {
         assert!(report.contains(path), "{path} missing from {report}");
     }
     // Single-side corrupt CROWD_STATE without a matching peer must still fail closed.
-    let peer_core_only = envelope(&[(Kind::CORE, 2, &core)]);
+    let peer_core_only = envelope(&[(Kind::CORE, 1, &core)]);
     let raw_state = encode(&world);
     let bad_state = wrap(&raw_state[..raw_state.len() - 1]);
     assert_eq!(
@@ -335,7 +334,7 @@ fn crowd_merges_identity_streams_and_checks_fixed_width_options() {
     );
     // Bundle-only CROWD_CONFIG must be rejected in KRISIXCP checkpoint diffs.
     let bad_cfg_cp = envelope(&[
-        (Kind::CORE, 2, &core),
+        (Kind::CORE, 1, &core),
         (Kind::CROWD_CONFIG, CROWD_SCHEMA_VERSION, &[0u8; 4]),
     ]);
     assert_eq!(
@@ -349,4 +348,200 @@ fn crowd_merges_identity_streams_and_checks_fixed_width_options() {
         .unwrap_err(),
         CookError::Wire(WireError::UnknownRequired(Kind::CROWD_CONFIG))
     );
+}
+
+#[cfg(feature = "crowd")]
+#[test]
+fn inserting_an_earlier_cadence_only_reports_the_new_group() {
+    use crate::crowd_builder::*;
+    use krisix_crowd::prelude::*;
+    let _fp = DeterministicFpGuard::enter();
+    let (core, _) = core_payload(false, None);
+    let checkpoint = |world: &CrowdWorld<'_>| {
+        let mut raw = vec![0; crowd_state_payload_len(world).unwrap()];
+        encode_crowd_state_payload(world, &mut raw).unwrap();
+        envelope(&[
+            (Kind::CORE, 1, &core),
+            (Kind::CROWD_STATE, CROWD_SCHEMA_VERSION, &raw),
+        ])
+    };
+    let mut builder = CrowdConfigBuilder::new();
+    builder.add_action("march", CrowdActionDraft::new());
+    builder.add_archetype("guard");
+    let config = builder.build().unwrap();
+    let mut world = CrowdWorld::new_owned(config.config(), CrowdWorldConfig::new(1, 3, 1)).unwrap();
+    for id in [0, u64::MAX] {
+        world
+            .set_group_cadence(
+                CrowdGroup::Regiment(AgentId(id)),
+                CrowdGroupCadence {
+                    period: 3,
+                    phase: 1,
+                },
+            )
+            .unwrap();
+    }
+    let before = checkpoint(&world);
+    world
+        .set_group_cadence(
+            CrowdGroup::Independent,
+            CrowdGroupCadence {
+                period: 5,
+                phase: 2,
+            },
+        )
+        .unwrap();
+    let after = checkpoint(&world);
+    let report = diff(&before, &after);
+    let paths = report.sections[1]
+        .diffs
+        .iter()
+        .filter(|d| d.path.starts_with("group_cadences"))
+        .map(|d| d.path.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(paths, ["group_cadences[Independent]"]);
+    world
+        .set_group_cadence(
+            CrowdGroup::Regiment(AgentId(0)),
+            CrowdGroupCadence {
+                period: 4,
+                phase: 2,
+            },
+        )
+        .unwrap();
+    let changed = diff(&after, &checkpoint(&world)).format_report();
+    assert!(changed.contains("group_cadences[Regiment(AgentId(0))].period: 3 -> 4"));
+    assert!(changed.contains("group_cadences[Regiment(AgentId(0))].phase: 1 -> 2"));
+}
+
+#[cfg(all(feature = "htn", feature = "crowd"))]
+#[test]
+fn shared_brain_does_not_authorize_foreign_domain_or_crowd_names() {
+    use crate::prelude::*;
+    use krisix_crowd::prelude::*;
+    use krisix_htn::{prelude::*, wire_section::*};
+    let _fp = DeterministicFpGuard::enter();
+    let (core, brain) = snapshot(false, None, 1);
+    let limits = WireLimits::default();
+    let make = |foreign: bool| {
+        let index = usize::from(foreign);
+        let mut h = HtnDomainBuilder::new();
+        h.add_bool_fact(if foreign { "hidden" } else { "ready" }, foreign);
+        let tasks = [
+            h.add_primitive("walk", PrimitiveDraft::new(ActionId(0))),
+            h.add_primitive(
+                if foreign { "dodge" } else { "hide" },
+                PrimitiveDraft::new(ActionId(1)),
+            ),
+        ];
+        let domain = h.build().unwrap();
+        let mut planner = HtnPlanner::new_owned(
+            domain.domain(),
+            PlannerLimits {
+                max_depth: 4,
+                max_frames: 8,
+                max_facts: 4,
+                max_expansions: 16,
+                max_plan_steps: 4,
+                max_undo_entries: 8,
+            },
+            AgentId(8),
+        )
+        .unwrap();
+        planner
+            .begin_plan(
+                tasks[index].0,
+                Tick(1),
+                TickDelta(9),
+                krisix_htn::planner::ReplanMode::Replace,
+            )
+            .unwrap();
+        assert_eq!(planner.step_plan(Tick(1), 8).0, PlanOutcome::Ready);
+        let mut state = planner.alloc_snapshot();
+        planner.capture(&mut state).unwrap();
+        let mut htn = vec![0; htn_checkpoint_len(&state).unwrap()];
+        encode_htn_checkpoint(&state, &mut htn).unwrap();
+
+        let mut c = CrowdConfigBuilder::new();
+        let actions = [
+            c.add_action("march", CrowdActionDraft::new().priority(index as u16)),
+            c.add_action(
+                if foreign { "wait" } else { "rest" },
+                CrowdActionDraft::new(),
+            ),
+        ];
+        let types = [
+            c.add_archetype("guard"),
+            c.add_archetype(if foreign { "medic" } else { "scout" }),
+        ];
+        let config = c.build().unwrap();
+        let mut world =
+            CrowdWorld::new_owned(config.config(), CrowdWorldConfig::new(1, 1, 1)).unwrap();
+        world
+            .spawn_unit(CrowdUnitId(1), CrowdGroup::Independent, types[index].0)
+            .unwrap();
+        world
+            .set_group_order(
+                AgentId(8),
+                CrowdGroupOrder {
+                    action: actions[index].0,
+                    priority: 1,
+                    utility: UtilityValue::ONE,
+                },
+            )
+            .unwrap();
+        let mut crowd = vec![0; crowd_state_payload_len(&world).unwrap()];
+        encode_crowd_state_payload(&world, &mut crowd).unwrap();
+        let cp = envelope(&[
+            (Kind::CORE, 1, &core),
+            (Kind::HTN_PLANNER, HTN_SCHEMA_VERSION, &htn),
+            (Kind::CROWD_STATE, CROWD_SCHEMA_VERSION, &crowd),
+        ]);
+        let bundle = cook_bundle(
+            &brain,
+            BundleExtras::new()
+                .with_htn_domain(&domain)
+                .with_crowd_config(&config)
+                .with_symbols(true),
+        )
+        .unwrap();
+        (
+            cp,
+            decode_bundle(bundle.as_bytes(), &limits, DecodeOptions::new()).unwrap(),
+        )
+    };
+    let (left, local) = make(false);
+    let (right, foreign) = make(true);
+    let compare = |bundle: &DecodedBundle, opts| {
+        diff_checkpoints(&left, &right, &limits, bundle.symbols.as_ref(), opts).unwrap()
+    };
+    let report = compare(&local, local.diff_options().unwrap());
+    let reverse = compare(&foreign, foreign.diff_options().unwrap());
+    let unbound = compare(&local, DiffOptions::new());
+    fn field<'a>(report: &'a CheckpointDiff, path: &str) -> &'a FieldDiff {
+        report
+            .sections
+            .iter()
+            .flat_map(|s| &s.diffs)
+            .find(|d| d.path == path)
+            .unwrap()
+    }
+    for (path, label, foreign_label) in [
+        ("committed_facts[0]", "ready", "hidden"),
+        ("staged_root", "walk", "dodge"),
+        ("group_order[8].action", "march", "wait"),
+        ("unit[1].archetype", "guard", "medic"),
+    ] {
+        let named = field(&report, path);
+        let numeric = field(&unbound, path);
+        assert!(named.left.contains(label), "{named:?}");
+        assert_eq!(named.right, numeric.right);
+        assert_eq!(field(&reverse, path).left, numeric.left);
+        assert!(field(&reverse, path).right.contains(foreign_label));
+        assert!(!numeric.right.contains('"'));
+        assert!(!numeric.left.contains('"'));
+    }
+    let action = field(&report, "staged_plan[0].action");
+    assert!(action.left.contains("patrol"));
+    assert!(action.right.contains("take_cover"));
 }

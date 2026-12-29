@@ -155,6 +155,13 @@ impl BrainBuilder {
                 }
             }
             for (index, c) in a.considerations.iter().enumerate() {
+                if !a.targeted && matches!(c.source, InputSource::TargetPaired(_)) {
+                    out.error(
+                        Invalid,
+                        name,
+                        format!("consideration[{index}] uses TargetPaired, which requires a targeted action"),
+                    );
+                }
                 if let InputSource::Slot { key } = c.source
                     && !matches!(
                         self.initial(key),
