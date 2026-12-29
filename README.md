@@ -35,12 +35,12 @@ All four recordings are rendered directly from Krisix's deterministic runtimes a
 
 ## Why Krisix?
 
-- **5/5 cross-ISA bit-exact SIMD—kept on during rollback.** Mandatory [`verim 0.4`](https://crates.io/crates/verim) deterministic arithmetic (software subnormal & `-0.0` canonicalization plus explicit `DeterministicFpGuard`) produces bit-identical BLAKE3 digests and Wire v2 checkpoints across `Scalar4`, `Sse2`, `Avx2` (8-lane), `Neon`, and `Wasm128`—verified through 9-digest physical binary relays across architectures.
+- **5/5 cross-ISA bit-exact SIMD—kept on during rollback.** Mandatory [`verim 0.4`](https://crates.io/crates/verim) deterministic arithmetic (software subnormal & `-0.0` canonicalization plus explicit `DeterministicFpGuard`) produces bit-identical BLAKE3 digests and Wire v1 checkpoints across `Scalar4`, `Sse2`, `Avx2` (8-lane), `Neon`, and `Wasm128`—verified through 9-digest physical binary relays across architectures.
 - **Zero `unsafe`, `#![no_std]` with empty defaults, and zero hot-loop allocations.** All five published crates enforce `#![forbid(unsafe_code)]`; all four runtime crates (`krisix`, `krisix-spatial`, `krisix-htn`, `krisix-crowd`) ship `#![no_std]` with `default = []`, caller-owned slice construction (`from_buffers`), optional `alloc`/`std` convenience constructors, no ECS/Tokio/Rayon coupling, and CI-verified zero steady-state allocations.
 - **Single-commit 7-stage pipeline with worker-count invariance (`1..=16` threads).** `plan_tick -> run_batch -> prepare_commit / publish_commit` guarantees identical outcomes across worker counts and reversed merge orders, admits all five mandatory classes before spending optional cadence budgets, resolves indivisible per-agent `ResourceMask` conflicts and 6-mode `QuotaKeying` (global/target/group/slot) leases atomically, supports ranked EQS reservation fallback, and preserves `TraceOff == TraceOn` alongside on-demand `krisix::explain` diagnostics.
 - **Uniform 7-runtime rollback & host reconciliation from tactical squads to 50k-soldier armies.** All seven runtimes share uniform snapshot APIs (`alloc_snapshot`, `capture`, `prepare_restore`, `publish_restore`, `restore`, plus lazy vs. `capture_with_digest` and fail-closed `recycle` on CoW runtimes). Opt-in `krisix::reconcile` provides non-blocking `EffectDeliveryReconciler` and `CallbackEpochTable` outside simulation digests; `CrowdWorld` splits `alive_bits`/`sleep_bits` from 256-unit `CrowdPage`s for **0** data-page CoW copies on mass casualties (`50,000` soldiers in **`2.87 ms`** at 4T; restore in **`3.4 µs`**).
-- **Wire v2 (`KRISIXBN`, `KRISIXCP`, `KRISIXDL`, section `schema_version = 2`).** Portable multi-extension `CookedBundle` asset envelopes (`SectionKind` `1..=10` + `100`), full multi-subsystem checkpoints (`HTN_PLANNER_SET`, `SPATIAL_FLOW_FIELD`, `CROWD_STATE`), and `#![no_std]` sparse Core/Grid deltas enforce upfront DoS caps (`WireLimits::DEFAULT`), streaming BLAKE3 validation, and zero physical-layout leakage (`FieldLayoutSkew`-invariant).
-- **Compiler-grade offline cooker, declarative `serde` authoring & hot-reload (`krisix-cook`).** Both imperative builders (`BrainBuilder`, `HtnDomainBuilder`, `CrowdConfigBuilder`) and optional `serde` `authoring::BundleDocument` compile through the same single-pass diagnostics/lints (`diagnose*`), emit 14-table `brain_hash`-bound `DEBUG_SYMBOLS` v2, classify live hot-reload safety (`classify_*_compatibility` + `Kernel::try_hot_reload_brain`), and pinpoint field-level divergence via `diff_checkpoints` or `krisix_diff`.
+- **Wire v1 (`KRISIXBN`, `KRISIXCP`, `KRISIXDL`, section `schema_version = 1`).** Portable multi-extension `CookedBundle` asset envelopes (`SectionKind` `1..=10` + `100`), full multi-subsystem checkpoints (`HTN_PLANNER_SET`, `SPATIAL_FLOW_FIELD`, `CROWD_STATE`), and `#![no_std]` sparse Core/Grid deltas enforce upfront DoS caps (`WireLimits::DEFAULT`), streaming BLAKE3 validation, and zero physical-layout leakage (`FieldLayoutSkew`-invariant).
+- **Compiler-grade offline cooker, declarative `serde` authoring & hot-reload (`krisix-cook`).** Both imperative builders (`BrainBuilder`, `HtnDomainBuilder`, `CrowdConfigBuilder`) and optional `serde` `authoring::BundleDocument` compile through the same single-pass diagnostics/lints (`diagnose*`), emit 14-table provenance-bound `DEBUG_SYMBOLS`, classify live hot-reload safety (`classify_*_compatibility` + `Kernel::try_hot_reload_brain`), and pinpoint field-level divergence via `diff_checkpoints` or `krisix_diff`.
 
 ## 30-second quickstart
 
@@ -145,15 +145,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## Benchmarks
 
-### Cross-ISA Executed Parity & 9-Digest Physical Relay (Wire v2)
+### Cross-ISA Executed Parity & 9-Digest Physical Relay (Wire v1)
 
-Physical `KRISIXBN` + `KRISIXCP` + `KRISIXDL` (section `schema_version = 2`) packets emitted on `FieldLayoutSkew(0)` are transferred intact and decoded with `FieldLayoutSkew(7)`, checking all **9 full 32-byte BLAKE3 digests** (Core, Grid, Graph, EQS, FlowField, 3×HTN, Crowd) across tick 12 restore, tick 16 delta, and tick 66 replay (**27/27** state digests + 3 wire file hashes):
+Physical `KRISIXBN` + `KRISIXCP` + `KRISIXDL` (Wire v1, section `schema_version = 1`) packets emitted on `FieldLayoutSkew(0)` are transferred intact and decoded with `FieldLayoutSkew(7)`, checking all **9 full 32-byte BLAKE3 digests** (Core, Grid, Graph, EQS, FlowField, 3×HTN, Crowd) across tick 12 restore, tick 16 delta, and tick 66 replay (**27/27** state digests + 3 wire file hashes):
 
-| Target | Executed Backends | 9-Digest Physical Relay | Frozen `KRISIXCP` v2 Prefix | Core Digest Prefix | Grid Digest Prefix |
+| Target | Executed Backends | 9-Digest Physical Relay | Frozen `KRISIXCP` v1 Prefix | Core Digest Prefix | Grid Digest Prefix |
 | --- | --- | --- | --- | --- | --- |
-| macOS `aarch64` | `Scalar4`, `Neon` | **27/27 matched** | `98195a8ab4ac05d1` | `9ca559e50fe69812` | `62c5e40cb5a9317a` |
-| `wasm32-wasip1` (`wasmtime -W simd=y`) | `Scalar4`, `Wasm128` | **27/27 matched** | `98195a8ab4ac05d1` | `9ca559e50fe69812` | `62c5e40cb5a9317a` |
-| Windows / Linux `x86_64` | `Scalar4`, `Sse2`, `Avx2` (8-lane) | *Verified in CI `relay-emit` / `relay-verify-native`* | `98195a8ab4ac05d1` | `9ca559e50fe69812` | `62c5e40cb5a9317a` |
+| macOS `aarch64` | `Scalar4`, `Neon` | **27/27 matched** | `f48ad0c1f4415a88` | `9ca559e50fe69812` | `5c69759f6863eab8` |
+| `wasm32-wasip1` (`wasmtime -W simd=y`) | `Scalar4`, `Wasm128` | **27/27 matched** | `f48ad0c1f4415a88` | `9ca559e50fe69812` | `5c69759f6863eab8` |
+| Windows / Linux `x86_64` | `Scalar4`, `Sse2`, `Avx2` (8-lane) | *Verified in CI `relay-emit` / `relay-verify-native`* | `f48ad0c1f4415a88` | `9ca559e50fe69812` | `5c69759f6863eab8` |
 
 ### Core Kernel, Spatial, HTN & 50k Crowd Workloads
 
@@ -190,11 +190,11 @@ Five publishable crates ship together at **`v0.2.0`** in a strict dependency DAG
 
 | Depth | Crate | Role | Runtime Mode | MSRV | `unsafe` |
 | ---: | --- | --- | --- | ---: | --- |
-| 0 | [`krisix`](crates/krisix) | Core identity (`GroupId`, `SlotKey`), canonical scores, stateless SIMD IAUS (`iaus`), 7-stage `Kernel`, 6-mode `QuotaKeying`, `explain`, `reconcile`, hot-reload, snapshots, Wire v2 | `#![no_std]`, `default = []` | 1.88 | Forbidden |
+| 0 | [`krisix`](crates/krisix) | Core identity (`GroupId`, `SlotKey`), canonical scores, stateless SIMD IAUS (`iaus`), 7-stage `Kernel`, 6-mode `QuotaKeying`, `explain`, `reconcile`, hot-reload, snapshots, Wire v1 | `#![no_std]`, `default = []` | 1.88 | Forbidden |
 | 1 | [`krisix-spatial`](crates/krisix-spatial) | 2.5D influence grids (per-layer diffusion, region queries, typed stamps, Tile-CoW), weighted multi-goal `FlowField` + `shift_origin`, dynamic-weight CSR graphs, context/local EQS & ranked reservations | `#![no_std]`, `default = []` | 1.88 | Forbidden |
-| 1 | [`krisix-htn`](crates/krisix-htn) | Bounded total-order HTN planner with flat undo stack, method executing monitors, `resolve_step_commit_outcome`, `HtnTraceSink`, F+1 publication, and `HTN_PLANNER_SET` Wire v2 | `#![no_std]`, `default = []` | 1.88 | Forbidden |
+| 1 | [`krisix-htn`](crates/krisix-htn) | Bounded total-order HTN planner with flat undo stack, method executing monitors, `resolve_step_commit_outcome`, `HtnTraceSink`, F+1 publication, and `HTN_PLANNER_SET` Wire v1 | `#![no_std]`, `default = []` | 1.88 | Forbidden |
 | 1 | [`krisix-crowd`](crates/krisix-crowd) | 10k–50k cross-unit SIMD crowd AI (`1..=16` workers), split `alive_bits`/`sleep_bits` + 256-unit CoW pages, per-group cadence, stable transitions, commander histograms, F+1 regiment orders | `#![no_std]`, `default = []` | 1.88 | Forbidden |
-| 2 | [`krisix-cook`](crates/krisix-cook) | Builders + optional `serde` `authoring::BundleDocument`, multi-diagnostics & static lints, `CookedBundle` Wire v2, 14-table `DEBUG_SYMBOLS` v2, hot-reload classifier, structural `diff_checkpoints` | `#![no_std]` + `default = ["std"]` | 1.88 | Forbidden |
+| 2 | [`krisix-cook`](crates/krisix-cook) | Builders + optional `serde` `authoring::BundleDocument`, multi-diagnostics & static lints, `CookedBundle` Wire v1, 14-table `DEBUG_SYMBOLS`, hot-reload classifier, structural `diff_checkpoints` | `#![no_std]` + `default = ["std"]` | 1.88 | Forbidden |
 
 The unpublished `krisix-oracle` crate sits outside the DAG and cross-checks all five published crates against five independent zero-dependency pure-scalar reference models (`m1_ref`, `m2_ref`, `m3_ref`, `flow_ref`, `crowd_ref`).
 
@@ -204,7 +204,7 @@ All four runtime crates default to `default = []` (pure `#![no_std]`, caller-own
 
 | Crate(s) | Feature | Default | Effect |
 | --- | --- | --- | --- |
-| `krisix`, `krisix-spatial`, `krisix-htn`, `krisix-crowd` | `alloc` | off | Owned constructors (`new_owned`, `new_shared`), owned snapshots/outputs, and owned Wire v2 decode helpers |
+| `krisix`, `krisix-spatial`, `krisix-htn`, `krisix-crowd` | `alloc` | off | Owned constructors (`new_owned`, `new_shared`), owned snapshots/outputs, and owned Wire v1 decode helpers |
 | `krisix`, `krisix-spatial`, `krisix-htn`, `krisix-crowd` | `std` | off | Implies `alloc` and forwards `verim/std` runtime AVX2 detection (runtimes stay `#![no_std]`) |
 | `krisix-cook` | `std` | **on** | Includes `alloc` and forwards standard library support |
 | `krisix-cook` | `alloc` | via `std` | Builders, diagnostics, `CookedBundle` codecs, debug symbols, and structural checkpoint diffing |
@@ -222,7 +222,7 @@ For WebAssembly, compile for `wasm32-unknown-unknown` with `-C target-feature=+s
 | [htn_tactical_plan](crates/krisix-htn/examples/htn_tactical_plan.rs) | `cargo run -p krisix-htn --features alloc --example htn_tactical_plan` | Compound HTN decomposition, strict F+1 visibility, rejection isolation, `FeedbackKey` settlement, and rewind |
 | [crowd_50k_regiments](crates/krisix-crowd/examples/crowd_50k_regiments.rs) | `cargo run -p krisix-crowd --features std --release --example crowd_50k_regiments` | 10,000-soldier `CrowdWorld`, F+1 regiment orders, 1T == 4T worker parity, and 0-page-copy scattered casualties |
 | [cook_and_diff](crates/krisix-cook/examples/cook_and_diff.rs) | `cargo run -p krisix-cook --all-features --example cook_and_diff` | Multi-asset `BrainBuilder` + `CrowdConfigBuilder`, `diagnose_bundle`, `CookedBundle` round-trip, and structural `diff_checkpoints` |
-| [ecs_integration](sandbox/src/bin/ecs_integration.rs) | `cargo run --manifest-path sandbox/Cargo.toml --bin ecs_integration` | Full 4-subsystem host loop (Core + Grid + EQS + HTN), `KRISIXCP` v2 checkpointing, and live BLAKE3 verification |
+| [ecs_integration](sandbox/src/bin/ecs_integration.rs) | `cargo run --manifest-path sandbox/Cargo.toml --bin ecs_integration` | Full 4-subsystem host loop (Core + Grid + EQS + HTN), `KRISIXCP` v1 checkpointing, and live BLAKE3 verification |
 
 ## Excluded verification & demo workspaces
 
@@ -230,12 +230,12 @@ Four standalone workspaces live outside the root `Cargo.lock` so benchmark, fuzz
 
 - [`bench/`](bench): B1–B14 qualification runner (`krisix_bench`), L5 synthetic playtester (`playtester`), 20,000-tick zero-alloc soak (`soak20k`), and cache-topology benchmark (`cache_topology`).
 - [`shootout/`](shootout): Shared-judge comparisons against handwritten scalar Rust baselines.
-- [`fuzz/`](fuzz): Deterministic 5-harness corpus & mutation fuzzer for `KRISIXBN`, `KRISIXCP`, and `KRISIXDL` Wire v2, checkpoint diffing, and stateful kernel lifecycles.
+- [`fuzz/`](fuzz): Deterministic 5-harness corpus & mutation fuzzer for `KRISIXBN`, `KRISIXCP`, and `KRISIXDL` Wire v1, checkpoint diffing, and stateful kernel lifecycles.
 - [`sandbox/`](sandbox): Bilingual (`EN / 简体中文`) interactive WASM32 SIMD128 browser sandbox, `ecs_integration` host binary, and `krisix_diff` checkpoint diff CLI.
 
 ## Known boundaries (`v0.2.0`)
 
-- **Wire v2 schema cutover**: Wire v2 preserves envelope framing `version = 1` (`KRISIXBN`/`KRISIXCP`/`KRISIXDL`) while advancing every section payload to `schema_version = 2`. Re-cook `v0.1.0` assets and checkpoints rather than mixing v1 and v2 payloads.
+- **Wire v1 layout refresh (incompatible with `v0.1.0`)**: `v0.2.0` retains `version = 1` framing and `schema_version = 1` across all sections while refreshing section payloads for the new `v0.2.0` features. Re-cook `v0.1.0` assets and regenerate persisted checkpoints rather than mixing `v0.1.0` and `v0.2.0` payloads.
 - **Delta bases**: `KRISIXDL` Core and Grid deltas require matching base digests; multi-subsystem relays carry full Graph, EQS, FlowField, HTN planner-set, and Crowd payloads alongside the two deltas.
 - **Peer `KernelConfig` parity on restore**: Peers restoring `KRISIXCP` must bind the same `CompiledBrain` hash and matching `KernelConfig` / `MandatoryLimits` bounds for identical post-restore overload semantics.
 - **External `shootout/` adapters**: `v0.2.0` compares Krisix against transparent handwritten Rust baselines; third-party game AI crate adapters remain `Uncovered` until pinned in a future milestone.

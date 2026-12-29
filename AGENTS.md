@@ -54,9 +54,9 @@ WASM checks verify compilation. Count only executed backends for parity.
 ## Release sequence
 
 M0–M5 qualified `v0.1.0` across core, spatial, HTN, crowd, wire, and cook.
-`v0.2.0` upgrades section schemas to Wire v2 (envelope framing v1, section
-`schema_version = 2`), adds explainability, declarative `serde` authoring,
-host reconciliation, and cross-extension parity.
+`v0.2.0` refreshes the Wire v1 section layouts (`schema_version = 1`), adds
+explainability, declarative `serde` authoring, host reconciliation, and
+cross-extension parity.
 Keep benchmark, comparison, fuzz and sandbox workspaces isolated.
 
 ## Architecture map
