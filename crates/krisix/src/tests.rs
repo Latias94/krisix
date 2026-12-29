@@ -296,7 +296,7 @@ fn default_candidate_pages_and_wire_limits() {
     const LIMITS: WireLimits = WireLimits::new(64 << 20, 1024, 32 << 20);
     assert_eq!(LIMITS, WireLimits::DEFAULT);
     assert_eq!(LIMITS, WireLimits::default());
-    assert_eq!(crate::wire_codec::CORE_SCHEMA_VERSION, 2);
+    assert_eq!(crate::wire_codec::CORE_SCHEMA_VERSION, 1);
 }
 
 #[test]

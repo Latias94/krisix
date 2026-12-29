@@ -405,6 +405,34 @@ fn single_request_agent_beats_duplicate_lower_priority_after_cross_pool_release(
 }
 
 #[test]
+fn zero_trace_capacity_preserves_proposals() {
+    let _guard = DeterministicFpGuard::enter();
+    let actions = [action(0, 0, 1, 0, None)];
+    let brain = CompiledBrain::bind(BrainSpec {
+        actions: &actions,
+        scope_actions: &IDS[..1],
+        ..spec(&ROOT, &[])
+    })
+    .unwrap();
+    let mut k = kernel(&brain, 0);
+    let plan = k.plan_tick(&EMPTY, Tick(0), 1, false).unwrap();
+    let mut batch = BatchOutput::new_owned(1, 0, true);
+    k.run_batch(
+        &plan,
+        0..plan.work_count,
+        &EMPTY,
+        SimdMode::Auto,
+        ScoringMode::Pruned,
+        &mut batch,
+    )
+    .unwrap();
+    assert_eq!(batch.dropped_traces(), 1);
+    assert!(batch.is_trace_truncated());
+    assert_eq!(batch.proposals().len(), 1);
+    k.prepare_commit(&plan, &[batch]).unwrap();
+}
+
+#[test]
 fn batch_trace_overflow_counts_only_enabled_events_and_resets() {
     let _guard = DeterministicFpGuard::enter();
     let actions = [action(0, 0, 1, 0, None)];

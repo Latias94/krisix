@@ -1,6 +1,10 @@
-//! Read-only Stage 2 diagnostics for the current committed scope. Use the same frozen
-//! world, tick and deterministic floating-point guard as scoring. Local resource and
-//! global quota decisions are available separately through Kernel::prepared_verdicts.
+//! Read-only Stage 2 scoring diagnostics for the agent's committed state.
+//!
+//! The inherent [`Kernel::explain_agent_scoring_into`] method uses caller-provided
+//! storage. With `alloc`, `Kernel::explain_agent_scoring` collects owned results.
+//! Both read the committed scope and slots, excluding staged transitions and writes.
+//! Use the same frozen world, tick and deterministic floating-point guard as scoring.
+//! See [`Kernel::prepared_verdicts`] for local resource and global quota decisions.
 
 use crate::{
     brain::{ActionDef, InputSource, MAX_CHANNELS, UnavailableProbePolicy},
@@ -284,7 +288,7 @@ impl Kernel<'_, '_> {
     ) -> Result<ExplainSummary, KrisixError> {
         self.explain(agent, world, tick, Output::Fixed(buffers))
     }
-    /// Collect all scoring diagnostics with owned storage.
+    /// Collect scoring diagnostics for the committed scope with owned storage.
     #[cfg(feature = "alloc")]
     pub fn explain_agent_scoring<W: WorldView + ?Sized>(
         &self,

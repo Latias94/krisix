@@ -1,6 +1,6 @@
 [package]
 name = "krisix"
-description = "Deterministic, #![no_std], #![forbid(unsafe_code)] game AI decision microkernel and Wire v2 contracts"
+description = "Deterministic, #![no_std], #![forbid(unsafe_code)] game AI decision microkernel and Wire v1 contracts"
 readme = "README.md"
 documentation = "https://docs.rs/krisix"
 keywords = ["game-ai", "utility-ai", "deterministic", "no-std", "rollback"]

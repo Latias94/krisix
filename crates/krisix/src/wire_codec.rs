@@ -1,4 +1,4 @@
-//! Wire v2 binary codecs for Core `KRISIXBN` brains, `KRISIXCP` checkpoints and `KRISIXDL` deltas.
+//! Wire v1 binary codecs for Core `KRISIXBN` brains, `KRISIXCP` checkpoints and `KRISIXDL` deltas.
 //!
 //! All encoding and snapshot decoding paths are `#![no_std]` and zero-allocation, strictly
 //! little-endian, bounds-checked, and reject unknown tags, non-canonical floats, or trailing bytes.
@@ -43,7 +43,7 @@ use crate::{
 };
 
 /// Frozen Core schema version for brains, checkpoints and deltas.
-pub const CORE_SCHEMA_VERSION: u16 = 2;
+pub const CORE_SCHEMA_VERSION: u16 = 1;
 
 impl WireWriter<'_> {
     // Size-only passes must not hash a lazy snapshot.

@@ -248,7 +248,8 @@ impl<'s> EffectDeliveryReconciler<'s> {
             suppressed: 0,
         }
     }
-    /// Deliver new edges and enqueue unsettled effects. Zero ledger capacity suppresses edges.
+    /// Deliver new edges and enqueue deferred effects only for ticks after settlement.
+    /// Zero ledger capacity suppresses edges.
     pub fn ingest_tick(
         &mut self,
         tick: Tick,
@@ -256,6 +257,9 @@ impl<'s> EffectDeliveryReconciler<'s> {
         mut on_fire_edge: impl FnMut(IntentSlot, EffectId),
     ) -> ReconcileTickReport {
         let mut report = ReconcileTickReport::default();
+        if self.watermark.is_some_and(|w| tick <= w) {
+            return report;
+        }
         for &event in events {
             let IntentEvent::Enter(slot, delivery) = event else {
                 continue;
@@ -286,9 +290,6 @@ impl<'s> EffectDeliveryReconciler<'s> {
                     on_fire_edge(slot, effect_id);
                 }
                 EffectDelivery::DeferredUntilSettlement => {
-                    if self.watermark.is_some_and(|w| tick <= w) {
-                        continue;
-                    }
                     if self.deferred_len == self.deferred.len() {
                         report.overflowed_deferred += 1;
                         continue;
@@ -306,7 +307,10 @@ impl<'s> EffectDeliveryReconciler<'s> {
         self.suppressed = self.suppressed.saturating_add(report.suppressed_edges);
         report
     }
-    /// Discard speculative deferred effects. Delivered edge identities survive replay.
+    /// `restore_tick` is the first tick to replay. Discard deferred effects from that tick onward.
+    /// Delivered edge identities survive rollback until settlement. The inclusive
+    /// [`Self::settled_watermark`] is irreversible. Replaying ticks at or below it
+    /// neither fires edges nor queues deferred effects.
     pub fn on_rollback(&mut self, restore_tick: Tick) {
         self.deferred_len =
             self.deferred[..self.deferred_len].partition_point(|entry| entry.tick < restore_tick);
@@ -371,5 +375,51 @@ impl EffectDeliveryReconciler<'static> {
             MutBuf::owned_filled(deferred_cap, DeferredEntry::default()),
             overflow_policy,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settlement_skips_replayed_edges_through_the_watermark() {
+        let mut ledger = [LedgerEntry::default(); 2];
+        let mut effects = EffectDeliveryReconciler::from_buffers(
+            &mut ledger,
+            &mut [],
+            EdgeOverflowPolicy::SuppressNew,
+        );
+        let edge = |id| {
+            IntentEvent::Enter(
+                IntentSlot::default(),
+                EffectDelivery::DeduplicatedEdge {
+                    effect_id: EffectId(id),
+                },
+            )
+        };
+        for t in [4, 5] {
+            assert_eq!(
+                effects
+                    .ingest_tick(Tick(t), &[edge(t)], |_, _| {})
+                    .fired_edges,
+                1
+            );
+        }
+        effects
+            .advance_settlement(Tick(5), |_, _| panic!())
+            .unwrap();
+        effects.on_rollback(Tick(4));
+        assert_eq!(effects.settled_watermark(), Some(Tick(5)));
+        for t in [4, 5] {
+            let report = effects.ingest_tick(Tick(t), &[edge(t)], |_, _| panic!());
+            assert_eq!(report, ReconcileTickReport::default());
+            assert_eq!(effects.ledger_len(), 0);
+        }
+        let mut fired = None;
+        let report = effects.ingest_tick(Tick(6), &[edge(6)], |_, id| fired = Some(id));
+        assert_eq!(fired, Some(EffectId(6)));
+        assert_eq!(report.fired_edges, 1);
+        assert_eq!(effects.ledger_len(), 1);
     }
 }

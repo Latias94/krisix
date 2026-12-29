@@ -436,7 +436,12 @@ impl<'a> StageDigestBuffer<'a> {
     }
 }
 
-/// Disjoint per-worker output buffer written exclusively by `Kernel::run_batch`.
+/// Per-worker output written by [`Kernel::run_batch`].
+///
+/// Running out of proposal slots returns [`KrisixError::CapacityExceeded`].
+/// When tracing is enabled, each event beyond the trace buffer's capacity
+/// increments [`Self::dropped_traces`]. Batch evaluation continues even with
+/// zero trace slots.
 #[derive(Debug)]
 pub struct BatchOutput<'a> {
     instance_id: u64,

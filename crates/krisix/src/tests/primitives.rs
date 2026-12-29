@@ -85,11 +85,12 @@ fn byte_primitives_roundtrip_and_reject_noncanonical_or_truncated_data() {
 }
 
 #[test]
-fn directory_borrows_core_v1_but_decoders_require_v2() {
+fn directory_borrows_future_core_but_decoders_require_v1() {
+    const FUTURE: u16 = crate::wire_codec::CORE_SCHEMA_VERSION + 1;
     let mut buf = [0; 64];
     let mut writer = SectionWriter::new(&mut buf, KRISIXCP_MAGIC, 1).unwrap();
     writer
-        .push(SectionKind::CORE, 1, SectionFlags::REQUIRED, b"core")
+        .push(SectionKind::CORE, FUTURE, SectionFlags::REQUIRED, b"core")
         .unwrap();
     let bytes = writer.finish().unwrap();
     let limits = WireLimits::default();
@@ -101,7 +102,7 @@ fn directory_borrows_core_v1_but_decoders_require_v2() {
     .unwrap();
     assert_eq!(calls, 1);
     let (entry, payload) = view.section_entry(SectionKind::CORE).unwrap();
-    assert_eq!(entry.schema_version, 1);
+    assert_eq!(entry.schema_version, FUTURE);
     assert!(core::ptr::eq(payload, &bytes[40..]));
     for result in [
         EnvelopeView::parse_with_limits(bytes, &limits),

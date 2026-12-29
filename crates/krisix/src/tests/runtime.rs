@@ -1591,7 +1591,7 @@ fn intent_digest_matches_snapshot_wire_and_publication_stage() {
     assert_ne!(k_a.canonical_digest(), full_before_queue);
     assert_eq!(k_a.intent_digest(), intent_t0);
 
-    // 4. Snapshot capture, Wire v2 checkpoint round-trip, and restore preserve `intent_digest()`.
+    // 4. Snapshot capture, Wire v1 checkpoint round-trip, and restore preserve `intent_digest()`.
     k_a.capture_with_digest(&mut snap).unwrap();
     assert_eq!(snap.intent_digest(), Some(intent_t0));
     let wire_bytes = encode_core_checkpoint_owned(&snap).unwrap();

@@ -419,7 +419,7 @@ fn pure_no_std_kernel_lifecycle_checkpoint_and_delta_roundtrip() {
         Some(SlotValue::Int(1))
     );
 
-    // 1. Full KRISIXCP Core v2 stack roundtrip.
+    // 1. Full KRISIXCP Core v1 stack roundtrip.
     let mut cp_env = [0u8; 2048];
     let cp_bytes = encode_core_checkpoint(&base, &mut cp_env).unwrap();
     decode_core_checkpoint_into(cp_bytes, &WireLimits::default(), &mut restored).unwrap();
@@ -427,7 +427,7 @@ fn pure_no_std_kernel_lifecycle_checkpoint_and_delta_roundtrip() {
     kernel.publish_restore(p_base);
     assert_eq!(kernel.canonical_digest(), base.canonical_digest().unwrap());
 
-    // 2. KRISIXDL Core v2 stack roundtrip using `SectionWriter::push_with` + `apply_core_delta_into`.
+    // 2. KRISIXDL Core v1 stack roundtrip using `SectionWriter::push_with` + `apply_core_delta_into`.
     let delta_len = core_delta_len(&base, &target).unwrap();
     let mut dl_env = [0u8; 2048];
     let mut sw = SectionWriter::new(&mut dl_env, KRISIXDL_MAGIC, 1).unwrap();

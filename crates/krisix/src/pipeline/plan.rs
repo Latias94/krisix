@@ -4,7 +4,9 @@ impl<'b, 's> Kernel<'b, 's> {
     /// Stage 0 & Stage 1: freeze world observations, validate feedback, admit all five mandatory
     /// classes before optional work, and build a deterministic worker partition list.
     ///
-    /// Set record_stage_digests when publication will receive a digest buffer.
+    /// Set `record_stage_digests` when publication will receive a digest buffer.
+    /// Trace capacity does not affect planning. Workers count excess trace events
+    /// in [`BatchOutput::dropped_traces`] and continue scoring.
     /// On error, committed state and pending queues remain untouched.
     ///
     /// # Errors
@@ -15,7 +17,8 @@ impl<'b, 's> Kernel<'b, 's> {
     ///   exceeds [`MandatoryLimits`].
     /// - [`KrisixError::UnhandledCompletion`]: a scope with `UnhandledCompletionPolicy::Error`
     ///   finished without a matching transition.
-    /// - [`KrisixError::CapacityExceeded`]: staged transitions exceed preallocated capacity.
+    /// - [`KrisixError::CapacityExceeded`]: staged transitions exceed the preallocated work buffer
+    ///   or the per-chain limit, or the activation ID space is exhausted.
     pub fn plan_tick<W: WorldView + ?Sized>(
         &mut self,
         world: &W,
@@ -437,13 +440,15 @@ impl<'b, 's> Kernel<'b, 's> {
     /// Takes `&self` so callers may safely invoke disjoint ranges across `1..=N` worker threads
     /// in any order and write only into private [`BatchOutput`] slices. Every participating thread
     /// must hold an active [`verim::fp_guard::DeterministicFpGuard`].
+    /// Once the trace buffer fills, scoring continues and each additional enabled
+    /// trace event increments [`BatchOutput::dropped_traces`].
     ///
     /// # Errors
     ///
     /// - [`KrisixError::InvalidInput`]: `plan` is stale or belongs to another kernel, `range` is
     ///   out of bounds, or [`WorldView::read_input`] / [`WorldView::read_input_batch`] returns an
     ///   invalid score.
-    /// - [`KrisixError::CapacityExceeded`]: `out` does not have enough proposal or trace slots.
+    /// - [`KrisixError::CapacityExceeded`]: `out` does not have enough proposal slots.
     pub fn run_batch<W: WorldView + ?Sized>(
         &self,
         plan: &TickPlan,

@@ -34,6 +34,8 @@ impl Kernel<'static, 'static> {
     /// Replace a structurally compatible brain between ticks. Validate live executions,
     /// quotas, and pending proposals before touching state. Recompute deadlines from
     /// original start ticks and refresh resource masks on live slots and retained enters.
+    /// Existing leases keep their expiration ticks. A shorter lease duration must
+    /// still allow every live lease as of the last committed tick.
     /// Current slot values survive. New transient defaults apply on the next activation.
     /// A larger transition table may require a one-time scratch allocation.
     pub fn try_hot_reload_brain(
@@ -70,6 +72,17 @@ impl Kernel<'static, 'static> {
                     })
                 {
                     return Err(invalid);
+                }
+                if def.quota_pool.is_some() {
+                    let lease = self.leases.get(exec.lease_slot as usize).ok_or(invalid)?;
+                    if !lease.active
+                        || lease.lease_id != exec.lease_id
+                        || lease.owner != exec.feedback_key(agent.id, def.channel)
+                        || lease.expires_at
+                            > restore::max_lease_expires(self.min_next_tick, def.quota_lease_ticks)
+                    {
+                        return Err(invalid);
+                    }
                 }
                 used |= def.resources;
             }

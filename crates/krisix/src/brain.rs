@@ -186,6 +186,7 @@ pub enum InputSource {
     /// Agent-only input queried with `TargetKey::None`.
     Agent(InputKey),
     /// Target-paired input queried with the candidate's concrete `TargetKey`.
+    /// Only targeted actions may use this source.
     TargetPaired(InputKey),
     /// Spatial probe queried via [crate::world::WorldView::spatial_probe].
     SpatialProbe {
@@ -855,9 +856,17 @@ fn validate_spec(spec: &BrainSpec<'_>) -> Result<(), KrisixError> {
                 return Err(KrisixError::InvalidBrain);
             }
         }
-        action
+        let considerations = action
             .considerations
-            .check_bounds(spec.considerations.len())?;
+            .slice(spec.considerations)
+            .ok_or(KrisixError::InvalidBrain)?;
+        if !action.targeted
+            && considerations
+                .iter()
+                .any(|c| matches!(c.source, InputSource::TargetPaired(_)))
+        {
+            return Err(KrisixError::InvalidBrain);
+        }
     }
 
     // Validate slot writes.

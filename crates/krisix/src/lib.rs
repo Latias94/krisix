@@ -1,4 +1,4 @@
-//! Deterministic game AI decision kernel and Wire v2 framing contracts.
+//! Deterministic game AI decision kernel and Wire v1 framing contracts.
 //!
 //! `krisix` is the depth-0 microkernel of the Krisix workspace. It separates **decision
 //! arbitration** from the host game loop: the host owns world state, ECS storage, thread pools,

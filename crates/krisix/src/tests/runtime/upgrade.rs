@@ -149,6 +149,23 @@ pub(super) fn axis(source: InputSource) -> ConsiderationDef {
 }
 
 #[test]
+fn bind_rejects_target_paired_input_on_untargeted_action() {
+    let actions = [ActionDef {
+        targeted: false,
+        considerations: IndexRange::new(0, 1),
+        ..action(0, 0, 1, 0, None)
+    }];
+    let axes = [axis(InputSource::TargetPaired(InputKey(0)))];
+    let brain = CompiledBrain::bind(BrainSpec {
+        actions: &actions,
+        considerations: &axes,
+        scope_actions: &IDS[..1],
+        ..spec(&ROOT, &[])
+    });
+    assert_eq!(brain.unwrap_err(), KrisixError::InvalidBrain);
+}
+
+#[test]
 fn compare_and_score_staged_slots_and_preview_enter_in_new_scope() {
     let _guard = DeterministicFpGuard::enter();
     let counter = SlotKey::Persistent(0);
@@ -339,6 +356,82 @@ fn compare_and_score_staged_slots_and_preview_enter_in_new_scope() {
     tick(&mut k, 1, 2, &EMPTY);
     assert_eq!(k.agent_scope(AGENT).unwrap().0, ScopeId(0));
     assert_eq!(k.read_slot(AGENT, flag), Some(SlotValue::Bool(false)));
+}
+
+fn lease_brain(ticks: u32) -> Arc<CompiledBrain<'static>> {
+    let actions = [ActionDef {
+        quota_lease_ticks: TickDelta(ticks),
+        ..action(0, 0, 1, 0, Some(POOL))
+    }];
+    let pools = [QuotaPoolDef {
+        id: POOL,
+        capacity: 1,
+        keying: QuotaKeying::Global,
+    }];
+    owned(
+        &CompiledBrain::bind(BrainSpec {
+            actions: &actions,
+            quota_pools: &pools,
+            scope_actions: &IDS[..1],
+            ..spec(&ROOT, &[])
+        })
+        .unwrap(),
+    )
+}
+
+fn kernel_with_live_lease() -> Kernel<'static, 'static> {
+    let brain = lease_brain(5);
+    let config = KernelConfig::for_brain(&brain, 1, 1);
+    let mut k = Kernel::new_shared(brain, config).unwrap();
+    k.spawn_agent(AGENT, PhaseSlot(0)).unwrap();
+    tick(&mut k, 7, 1, &EMPTY);
+    tick(&mut k, 8, 0, &EMPTY); // Keep the original lease without renewing it.
+    assert_eq!(k.active_leases().next().unwrap().expires_at, Tick(12));
+    k
+}
+
+#[test]
+fn reload_rejects_lease_beyond_new_bound_without_mutation() {
+    let _guard = DeterministicFpGuard::enter();
+    let mut k = kernel_with_live_lease();
+    let before = k.canonical_digest();
+    let exec = k.active_execution(AGENT, ChannelId(0)).unwrap();
+    let leases = k.active_leases().collect::<Vec<_>>();
+    assert_eq!(
+        k.try_hot_reload_brain(lease_brain(3)),
+        Err(KrisixError::InvalidBrain)
+    );
+    assert_eq!(k.canonical_digest(), before);
+    let after = k.active_execution(AGENT, ChannelId(0)).unwrap();
+    assert_eq!(after, exec);
+    assert_eq!(after.lease_slot, exec.lease_slot);
+    assert_eq!(k.active_leases().collect::<Vec<_>>(), leases);
+}
+
+#[test]
+fn reload_accepts_lease_at_new_bound_and_restores_immediately() {
+    let _guard = DeterministicFpGuard::enter();
+    let mut k = kernel_with_live_lease();
+    let exec = k.active_execution(AGENT, ChannelId(0)).unwrap();
+    let leases = k.active_leases().collect::<Vec<_>>();
+    let replacement = lease_brain(4);
+    k.try_hot_reload_brain(replacement.clone()).unwrap();
+    assert_eq!(k.brain().hash(), replacement.hash());
+    let digest = k.canonical_digest();
+    let mut snap = k.alloc_snapshot();
+    k.capture_with_digest(&mut snap).unwrap();
+    k.validate_snapshot(&snap).unwrap();
+    k.restore(&snap).unwrap();
+    assert_eq!(snap.canonical_digest(), Some(digest));
+    assert_eq!(k.canonical_digest(), digest);
+    assert_eq!(k.active_execution(AGENT, ChannelId(0)), Some(exec));
+    assert_eq!(k.active_leases().collect::<Vec<_>>(), leases);
+    let mut restored = k.alloc_snapshot();
+    k.capture_with_digest(&mut restored).unwrap();
+    assert_eq!(
+        encode_core_checkpoint_owned(&restored).unwrap(),
+        encode_core_checkpoint_owned(&snap).unwrap()
+    );
 }
 
 #[test]

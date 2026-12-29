@@ -1,4 +1,4 @@
-//! Wire v2 uses the version 1 envelope framing with Core schema 2.
+//! Wire v1 uses the version 1 envelope framing with Core schema 1.
 //! Payload validation belongs to each section owner.
 //! All integers are little-endian and offsets start at the envelope magic.
 
@@ -234,7 +234,7 @@ pub struct EnvelopeView<'a> {
 }
 
 impl<'a> EnvelopeView<'a> {
-    /// Parse with core schema 2 support. Unknown optional sections remain accessible.
+    /// Parse with Core schema 1 support. Unknown optional sections remain accessible.
     pub fn parse_with_limits(bytes: &'a [u8], limits: &WireLimits) -> Result<Self, WireError> {
         Self::parse_with_support(bytes, limits, |_, _| false)
     }

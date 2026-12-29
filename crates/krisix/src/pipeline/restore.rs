@@ -1,4 +1,12 @@
 use super::*;
+use crate::tick::TickDelta;
+
+// The last committed tick is the latest possible grant or renewal time.
+pub(super) fn max_lease_expires(min_next_tick: Tick, quota_lease_ticks: TickDelta) -> Tick {
+    Tick(min_next_tick.0.saturating_sub(1))
+        .checked_add(quota_lease_ticks)
+        .unwrap_or(Tick(u64::MAX))
+}
 
 // Reversible mixing spreads consecutive IDs and separates prefix bits from probe bits.
 fn mix_key(mut key: u64, salt: u64) -> u64 {
@@ -368,12 +376,10 @@ impl<'b, 's> Kernel<'b, 's> {
                                 return Err(KrisixError::RestoreFailed);
                             };
                             let lease = slot.leases[lpos];
-                            let max_lease_expires = Tick(slot.min_next_tick.0.saturating_sub(1))
-                                .checked_add(def.quota_lease_ticks)
-                                .unwrap_or(Tick(u64::MAX));
                             if lease.key != expected_key
                                 || lease.owner != exec.feedback_key(a.id, ChannelId(c as u8))
-                                || lease.expires_at > max_lease_expires
+                                || lease.expires_at
+                                    > max_lease_expires(slot.min_next_tick, def.quota_lease_ticks)
                             {
                                 return Err(KrisixError::RestoreFailed);
                             }
