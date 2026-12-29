@@ -2,7 +2,7 @@
 
 [package]
 name = "krisix-fuzz"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.88"
 publish = false
@@ -11,7 +11,8 @@ publish = false
 krisix = { path = "../crates/krisix", features = ["std"] }
 krisix-spatial = { path = "../crates/krisix-spatial", features = ["std"] }
 krisix-htn = { path = "../crates/krisix-htn", features = ["std"] }
-krisix-cook = { path = "../crates/krisix-cook", features = ["std", "spatial", "htn"] }
+krisix-crowd = { path = "../crates/krisix-crowd", features = ["std"] }
+krisix-cook = { path = "../crates/krisix-cook", features = ["std", "spatial", "htn", "crowd"] }
 verim = { version = "0.4", default-features = false }
 blake3 = { version = "1.8", default-features = false, features = ["pure"] }
 

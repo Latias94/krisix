@@ -4,7 +4,7 @@
 #![forbid(unsafe_code)]
 
 use krisix::{
-    brain::{ActionDeliveryPolicy, Aggregation, InputSource, ResponseCurve},
+    brain::{ActionDeliveryPolicy, Aggregation, InputSource, QuotaKeying, ResponseCurve},
     error::KrisixError,
     iaus::ScoringMode,
     identity::{ActionId, AgentId, ChannelId, InputKey, PhaseSlot, SlotId, TargetKey},
@@ -12,7 +12,6 @@ use krisix::{
     pipeline::{BatchOutput, Kernel, KernelConfig},
     scheduler::{AgentEvent, AgentInvalidation},
     score::{NormalizedScore, UtilityValue},
-    snapshot::SnapshotContract,
     tick::{Tick, TickDelta},
     world::{Candidate, CandidateBatch, NoopTrace, WorldView},
 };
@@ -21,7 +20,7 @@ use krisix_cook::builder::{ActionDraft, BrainBuilder, BuiltBrain};
 use krisix_htn::{
     EffectType, FactValue, PlanOutcome, PlannerLimits,
     domain::{FactCondition, FactEffect, FactEffectOp},
-    planner::{HtnPlanner, StepCommitOutcome},
+    planner::{HtnPlanner, ReplanMode, StepCommitOutcome},
 };
 use verim::{fp_guard::DeterministicFpGuard, simd::SimdMode};
 
@@ -207,7 +206,7 @@ impl WorldView for ColonyWorld {
 
 fn run_arena2_colony_job_queue(disable_aging: bool) -> ArenaVerdict {
     let mut b = BrainBuilder::new(1, 1);
-    let pool = b.add_quota_pool("workbench", 1, false);
+    let pool = b.add_quota_pool("workbench", 1, QuotaKeying::Global);
     let root = b.add_scope("colony", None, UnhandledCompletionPolicy::Stay);
     for band in 0..3 {
         let work = b.add_action(
@@ -471,7 +470,7 @@ impl WorldView for SquadWorld {
 
 fn run_arena4_tactical_squad(bypass_cover_exclusivity: bool) -> ArenaVerdict {
     let mut b = BrainBuilder::new(1, 1);
-    let cover_pool = b.add_quota_pool("cover", 1, true);
+    let cover_pool = b.add_quota_pool("cover", 1, QuotaKeying::ByTargetSlot);
     let root = b.add_scope("squad", None, UnhandledCompletionPolicy::Stay);
     let mut draft = ActionDraft::new(ChannelId(0))
         .targeted(true)
@@ -652,7 +651,7 @@ fn extra_check_phase_starvation() -> (bool, String) {
 
 fn extra_check_reservation_livelock() -> (bool, String) {
     let mut b = BrainBuilder::new(1, 1);
-    let pool = b.add_quota_pool("slot", 2, false);
+    let pool = b.add_quota_pool("slot", 2, QuotaKeying::Global);
     let root = b.add_scope("work", None, UnhandledCompletionPolicy::Stay);
     let job = b.add_action(
         "job",
@@ -827,7 +826,8 @@ fn extra_check_htn_rejection_cancellation_rewind() -> (bool, String) {
     };
 
     let plan = |p: &mut HtnPlanner<'_, '_>| {
-        p.begin_plan(root.0, Tick(0), TickDelta(10), false).unwrap();
+        p.begin_plan(root.0, Tick(0), TickDelta(10), ReplanMode::Replace)
+            .unwrap();
         let (outcome, wake) = p.step_plan(Tick(0), 16);
         assert!(wake.is_none());
         p.commit(Tick(1), StepCommitOutcome::None).unwrap();
@@ -858,7 +858,7 @@ fn extra_check_htn_rejection_cancellation_rewind() -> (bool, String) {
     let mut p = HtnPlanner::new_owned(dom, lim, agent).unwrap();
     assert_eq!(plan(&mut p), PlanOutcome::Ready);
     let mut snap = p.alloc_snapshot();
-    let mut core_snap = k.alloc_snapshot().unwrap();
+    let mut core_snap = k.alloc_snapshot();
     let mut completed = Vec::new();
     for (i, expected) in MISSION.into_iter().enumerate() {
         check(&p, &completed);

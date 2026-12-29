@@ -79,9 +79,14 @@ fn brain(cadence: u32) -> BuiltBrain {
 }
 
 fn checkpoint(built: &BuiltBrain, input: InputKey) -> Vec<u8> {
+    checkpoint_for_group(built, input, GroupId(0))
+}
+
+fn checkpoint_for_group(built: &BuiltBrain, input: InputKey, group: GroupId) -> Vec<u8> {
     let mut kernel =
         Kernel::new_owned(&built.brain, KernelConfig::for_brain(&built.brain, 1, 1)).unwrap();
     kernel.spawn_agent(AgentId(1), PhaseSlot(0)).unwrap();
+    kernel.set_agent_group(AgentId(1), group).unwrap();
     let mut batch = kernel.alloc_batch_output(false);
     kernel
         .tick_all(
@@ -95,9 +100,28 @@ fn checkpoint(built: &BuiltBrain, input: InputKey) -> Vec<u8> {
             None,
         )
         .unwrap();
-    let mut snapshot = kernel.alloc_snapshot().unwrap();
-    kernel.capture_snapshot(&mut snapshot).unwrap();
+    let mut snapshot = kernel.alloc_snapshot();
+    kernel.capture(&mut snapshot).unwrap();
+    assert_eq!(snapshot.canonical_digest(), None);
+    assert_eq!(snapshot.intent_digest(), Some(kernel.intent_digest()));
     encode_core_checkpoint_owned(&snapshot).unwrap()
+}
+
+#[test]
+fn wire_v2_group_is_compared_structurally() {
+    let _fp = DeterministicFpGuard::enter();
+    let dir = TempDir::new();
+    let built = brain(1);
+    dir.save(
+        "left",
+        &checkpoint_for_group(&built, InputKey(0), GroupId(7)),
+    );
+    dir.save(
+        "right",
+        &checkpoint_for_group(&built, InputKey(0), GroupId(9)),
+    );
+    let report = dir.run(&["left", "right"], 1);
+    assert!(report.contains("group: 7 -> 9"), "{report}");
 }
 
 #[test]

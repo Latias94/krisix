@@ -2,19 +2,20 @@
 //!
 //! Demonstrates clean zero-ECS-coupling host integration:
 //! - Single lightweight component (`KrisixAgent { id, phase }`) stored in any ECS or world array.
-//! - Offline-cooked `KRISIXBN v1` bundle decoded in one pass via `krisix_cook::decode_bundle`.
-//! - Start-of-tick spatial publication and joint Core/HTN arbitration with `prepared_verdict`.
+//! - Offline-cooked `KRISIXBN v2` bundle decoded in one pass via `krisix_cook::decode_bundle`.
+//! - Start-of-tick spatial publication and joint Core/HTN arbitration with `resolve_step_commit_outcome`.
 //! - Four-party Core, grid, EQS and HTN checkpoint restore.
 //! - Host reconciliation of all three `EffectDelivery` modes (`Continuous`, `DeduplicatedEdge`
 //!   with `EffectId` ledger, and `DeferredUntilSettlement`).
-//! - Zero-copy portable `KRISIXCP v1` save/load via `SectionWriter::push_with` +
+//! - Zero-copy portable `KRISIXCP v2` save/load via `SectionWriter::push_with` +
 //!   `DebugSymbolTable` trace/intent hydration.
 #![forbid(unsafe_code)]
 
-use std::{collections::BTreeSet, sync::Arc};
+use std::sync::Arc;
 
 use krisix::{
     prelude::*,
+    reconcile::{CallbackEpochTable, EdgeOverflowPolicy, EffectDeliveryReconciler},
     wire_codec::{
         CORE_SCHEMA_VERSION, decode_snapshot_payload_into, encode_snapshot_payload,
         snapshot_payload_len,
@@ -114,9 +115,15 @@ impl TraceSink for VecTrace {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _guard = DeterministicFpGuard::enter();
 
-    // 1. Offline cooking phase -> emit a unified `KRISIXBN v1` bundle with optional debug symbols.
+    // 1. Offline cooking phase -> emit a unified `KRISIXBN v2` bundle with optional debug symbols.
     let mut b = BrainBuilder::new(3, 1);
-    let cover_pool = b.add_quota_pool("cover", 1, true);
+    b.name_channel(ChannelId(0), "movement");
+    b.name_channel(ChannelId(1), "radio");
+    b.name_channel(ChannelId(2), "steering");
+    let leader: SlotKey = b
+        .add_persistent_slot("squad_leader", SlotValue::Bool(false))
+        .key();
+    let cover_pool = b.add_quota_pool("cover", 1, QuotaKeying::ByTargetSlot);
     let root = b.add_scope("patrol_or_cover", None, UnhandledCompletionPolicy::Stay);
     let take_cover = b.add_action(
         "take_cover",
@@ -183,6 +190,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         update_policy: UpdatePolicy::EveryTick,
         diffusion: 0.5,
         decay: 0.05,
+        layer_params: Default::default(),
         layout_skew: FieldLayoutSkew(0),
         max_portals: 2,
         tile_pool_pages: 1,
@@ -239,6 +247,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for a in &ecs.agents {
         kernel.spawn_agent(a.id, a.phase)?;
     }
+    kernel.set_agent_slots(
+        AgentId(1),
+        &[SlotUpdate {
+            key: leader,
+            value: SlotValue::Bool(true),
+        }],
+    )?;
     // Dynamic AI LOD example: keep far-away Agent(3) at cadence 2 without despawning it.
     kernel.set_agent_cadence(AgentId(3), 2)?;
     assert_eq!(kernel.agent_cadence_period(AgentId(3)), Some(2));
@@ -262,6 +277,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             update_policy: UpdatePolicy::DirtyEvent,
             diffusion: 0.4,
             decay: 0.05,
+            layer_params: Default::default(),
         },
         &[TargetKey::Slot(SlotId(1)), TargetKey::Slot(SlotId(2))],
         &[0, 1, 2],
@@ -271,6 +287,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut eqs = EqsPool::new_owned(4, 2)?;
     let qid = eqs.submit(
         EqsRequest {
+            query_tag: 1,
+            generator: EqsGenerator::GraphHops {
+                root_node: 0,
+                max_hops: 1,
+            },
             agent: AgentId(1),
             top_k: 2,
             restart_policy: EqsRestartPolicy::FailOnChange,
@@ -289,33 +310,48 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let mut htn: HtnPlanner<'static, 'static> =
         HtnPlanner::new_shared(Arc::clone(&htn_dom), h_lim, AgentId(1))?;
-    htn.begin_plan(TaskId(0), Tick(0), TickDelta(5), false)?;
+    htn.begin_plan(TaskId(0), Tick(0), TickDelta(5), ReplanMode::Replace)?;
 
     let mut batch = kernel.alloc_batch_output(true);
     let mut trace = VecTrace(Vec::new());
+    let mut stages = [StageDigestEntry {
+        step_index: 0,
+        stage_id: StageId::FreezeValidate,
+        digest: [0; 32],
+    }; StageDigestBuffer::STAGES_PER_TICK];
+    let mut callbacks = CallbackEpochTable::new_owned(1);
+    let mut step_callback = None;
     let mut wakes = [ExtensionMandatoryItem {
         agent: AgentId(0),
         tag: 0,
     }; 4];
 
     // Host EffectDelivery ledgers (Continuous / DeduplicatedEdge / DeferredUntilSettlement).
-    let mut dedup_ledger: BTreeSet<EffectId> = BTreeSet::new();
-    let mut deferred_queue: BTreeSet<(Tick, FeedbackKey)> = BTreeSet::new();
+    let mut effects = EffectDeliveryReconciler::new_owned(16, 16, EdgeOverflowPolicy::SuppressNew);
+    let mut fired_edges = 0usize;
     let mut continuous_updates = 0usize;
     let mut continuous_enters = 0usize;
     let mut settled_effects = 0usize;
 
     let query_score = UtilityValue::try_new(0.8)?;
 
-    // 4. Tick loop: joint step + `prepared_verdict` before publish + pure-data intent consumption!
+    // 4. Plan and commit jointly before applying any host effects.
     for t in 0..4u64 {
         ecs.tick = t;
         if t > 0 {
             let pg = grid.prepare_commit(Tick(t))?;
             grid.publish_commit(pg);
         }
-        let (_scored, wake_count) =
-            eqs.step_queries(Tick(t), 4, &graph, |_, _| Some(query_score), &mut wakes)?;
+        let (_scored, wake_count) = eqs.step_queries(
+            Tick(t),
+            4,
+            &graph,
+            |ctx: EqsScoreContext, _| {
+                assert_eq!((ctx.query, ctx.agent, ctx.query_tag), (qid, AgentId(1), 1));
+                Some(query_score)
+            },
+            &mut wakes,
+        )?;
         for &w in &wakes[..wake_count] {
             kernel.push_extension_mandatory(w)?;
         }
@@ -335,17 +371,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             proposed_step = Some(step);
         }
 
-        // Settle the in-flight HTN step once it has run for one tick.
-        if t == 3
-            && let Some(active_key) = htn.active_step_key()
-        {
-            kernel.push_feedback(ActionFeedback {
-                key: active_key,
-                status: TaskStatus::Success,
-            })?;
+        // Only a registration for a live execution on this branch can submit feedback.
+        if t == 3 {
+            let registration = step_callback.take().ok_or("missing HTN callback")?;
+            assert!(callbacks.admit_into(registration, TaskStatus::Success, &mut kernel)?);
         }
 
-        let plan = kernel.plan_tick(&ecs, Tick(t), 8, &mut trace, None)?;
+        let mut digests = StageDigestBuffer::new(&mut stages);
+        let plan = kernel.plan_tick(&ecs, Tick(t), 8, true)?;
         batch.clear(trace.is_enabled());
         kernel.run_batch(
             &plan,
@@ -356,84 +389,63 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             &mut batch,
         )?;
 
-        // Joint Stage 5 atomic barrier: inspect `prepared_verdict` & `prepared_exit` BEFORE publish!
+        // Resolve the proposed action and target against the prepared Core verdict.
         let pk = kernel.prepare_commit(&plan, core::slice::from_ref(&batch))?;
-        let htn_outcome = if let Some(step) = proposed_step {
-            let action = brain.action(step.action).ok_or("unknown action")?;
-            match kernel.prepared_verdict(&pk, htn.agent(), action.channel)? {
-                Some(v) if v.accepted && v.action == step.action && v.target == step.target => {
-                    StepCommitOutcome::AcceptedInFlight(
-                        v.feedback_key.ok_or("accepted winner missing key")?,
-                    )
-                }
-                _ => StepCommitOutcome::Rejected,
-            }
-        } else if let Some(active_key) = htn.active_step_key() {
-            match kernel.prepared_exit(&pk, active_key)? {
-                Some(ExitReason::Success) => StepCommitOutcome::StepCompleted(active_key),
-                Some(ExitReason::Failure | ExitReason::Invalidated | ExitReason::Preempted) => {
-                    StepCommitOutcome::Cancelled(active_key)
-                }
-                None => StepCommitOutcome::None,
-            }
-        } else {
-            StepCommitOutcome::None
-        };
+        let htn_outcome =
+            krisix_htn::resolve_step_commit_outcome(&kernel, &pk, &htn, proposed_step)?;
         let ph = htn.prepare_commit(Tick(t), htn_outcome)?;
 
-        let _rep = kernel.publish_commit(pk, core::slice::from_ref(&batch), &mut trace, None);
+        kernel.publish_commit(pk, &mut trace, Some(&mut digests));
         htn.publish_commit(ph);
+        assert_eq!(digests.as_slice().len(), StageDigestBuffer::STAGES_PER_TICK);
+        assert_eq!(
+            digests.as_slice().last().unwrap().digest,
+            kernel.intent_digest()
+        );
+        if let StepCommitOutcome::AcceptedInFlight(key) = htn_outcome {
+            step_callback = Some(callbacks.register(Tick(t), key)?.registration);
+        }
 
         // Reconcile the current state even when no new Enter edge was emitted.
-        for slot in kernel.committed_slots() {
-            if brain
-                .action(slot.action)
-                .is_some_and(|a| a.delivery == ActionDeliveryPolicy::Continuous)
-            {
-                let agent = ecs
-                    .agents
-                    .iter_mut()
-                    .find(|a| a.id == slot.key.agent)
-                    .ok_or("unknown agent")?;
-                agent.x += 0.25;
-                continuous_updates += 1;
-            }
+        for slot in kernel.committed_continuous_slots() {
+            let agent = ecs
+                .agents
+                .iter_mut()
+                .find(|a| a.id == slot.key.agent)
+                .ok_or("unknown agent")?;
+            agent.x += 0.25;
+            continuous_updates += 1;
         }
-        for &ev in kernel.committed_events() {
-            if let IntentEvent::Enter(slot, delivery) = ev {
-                match delivery {
-                    EffectDelivery::Continuous => continuous_enters += 1,
-                    EffectDelivery::DeduplicatedEdge { effect_id } => {
-                        if dedup_ledger.insert(effect_id) {
-                            let agent = ecs
-                                .agents
-                                .iter_mut()
-                                .find(|a| a.id == slot.key.agent)
-                                .ok_or("unknown agent")?;
-                            agent.x += 0.5;
-                            agent.y += 0.25;
-                        }
-                    }
-                    EffectDelivery::DeferredUntilSettlement => {
-                        deferred_queue.insert((Tick(t), slot.key));
-                    }
-                }
-            }
-        }
+        let events = kernel.committed_events();
+        continuous_enters += events
+            .iter()
+            .filter(|ev| matches!(ev, IntentEvent::Enter(_, EffectDelivery::Continuous)))
+            .count();
+        let report = effects.ingest_tick(Tick(t), events, |slot, _| {
+            let agent = ecs
+                .agents
+                .iter_mut()
+                .find(|a| a.id == slot.key.agent)
+                .expect("spawned agent");
+            agent.x += 0.5;
+            agent.y += 0.25;
+        });
+        assert_eq!(
+            (report.suppressed_edges, report.overflowed_deferred),
+            (0, 0)
+        );
+        fired_edges += report.fired_edges;
         // Settle once the two-tick rollback horizon has passed.
         if let Some(settled_tick) = t.checked_sub(2) {
-            while deferred_queue
-                .first()
-                .is_some_and(|(tick, _)| tick.0 <= settled_tick)
-            {
-                deferred_queue.pop_first();
-                settled_effects += 1;
-            }
+            settled_effects += effects.advance_settlement(Tick(settled_tick), |_, slot| {
+                assert_eq!(slot.action, radio_report.0);
+            })?;
         }
         assert_eq!(continuous_updates, (t as usize + 1) * ecs.agents.len());
         assert_eq!(settled_effects, if t < 2 { 0 } else { 3 });
         grid.step_slice(Tick(t), u32::MAX, SimdMode::Auto)?;
     }
+    assert!(callbacks.is_empty());
     assert_eq!(continuous_enters, 3);
     assert_eq!(continuous_updates, 12);
     assert_eq!(
@@ -441,13 +453,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         FactValue::Integer(1)
     );
     assert_eq!(settled_effects, 3);
-    assert!(deferred_queue.is_empty());
+    assert_eq!(effects.deferred_len(), 0);
+    assert!(fired_edges > 0);
 
-    // 5. Zero-copy portable `KRISIXCP v1` save via `SectionWriter::push_with` + cross-skew restore!
-    let mut ks = kernel.alloc_snapshot()?;
+    // 5. Zero-copy portable `KRISIXCP v2` save via `SectionWriter::push_with` + cross-skew restore!
+    let mut ks = kernel.alloc_snapshot();
     let mut es = eqs.alloc_snapshot();
     let mut hs = htn.alloc_snapshot();
-    kernel.capture(&mut ks)?;
+    kernel.capture_with_digest(&mut ks)?;
     eqs.capture(&mut es)?;
     htn.capture(&mut hs)?;
 
@@ -492,7 +505,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut e2 = EqsPool::new_owned(4, 2)?;
     let mut es2 = e2.alloc_snapshot();
     let mut h2 = HtnPlanner::new_owned(&htn_dom, h_lim, AgentId(1))?;
-    let mut ks2 = k2.alloc_snapshot()?;
+    let mut ks2 = k2.alloc_snapshot();
     let mut hs2 = h2.alloc_snapshot();
     let cp_view = EnvelopeView::parse_with_support(cp_bytes, &limits, |k, v| {
         matches!(
@@ -533,6 +546,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     e2.publish_restore(pe2);
     h2.publish_restore(ph2);
 
+    assert_eq!(
+        k2.read_slot(AgentId(1), leader),
+        Some(SlotValue::Bool(true))
+    );
+    assert_eq!(ks2.canonical_digest(), Some(kernel.canonical_digest()));
+    assert_eq!(ks2.intent_digest(), Some(k2.intent_digest()));
     assert_eq!(k2.canonical_digest(), kernel.canonical_digest());
     assert_eq!(g2.canonical_digest(), grid.canonical_digest());
     assert_eq!(e2.canonical_digest(), eqs.canonical_digest());
@@ -546,16 +565,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     assert_eq!(h2.canonical_digest(), htn.canonical_digest());
 
-    // The first stage trace has no channel, action or captured scope context.
-    let sample = *trace.0.first().ok_or("missing trace")?;
-    let hydrated = symbols.hydrate_trace(sample, None, None);
+    let sample = *trace
+        .0
+        .iter()
+        .find(|ev| matches!(ev.detail, TraceDetail::QuotaGranted { .. }))
+        .ok_or("missing quota trace")?;
+    let hydrated = symbols.hydrate_trace(sample);
+    assert_eq!(hydrated.action_name.as_deref(), Some("take_cover"));
+    assert_eq!(hydrated.pool_name.as_deref(), Some("cover"));
     println!("ECS INTEGRATION EXAMPLE PASSED:");
     println!(
         "  agents={} live_leases={} continuous_updates={} dedup_effects={} settled_effects={} cp_bytes={}",
         ecs.agents.len(),
         kernel.live_leases(),
         continuous_updates,
-        dedup_ledger.len(),
+        fired_edges,
         settled_effects,
         cp_bytes.len()
     );

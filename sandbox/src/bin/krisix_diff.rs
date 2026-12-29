@@ -1,4 +1,4 @@
-//! Compare two portable checkpoints offline.
+//! Compare two Wire v2 checkpoints offline.
 #![forbid(unsafe_code)]
 
 use std::{
@@ -42,6 +42,7 @@ fn run() -> Result<bool, Box<dyn Error>> {
             _ => return Err(USAGE.into()),
         }
     }
+    let _fp = krisix::prelude::DeterministicFpGuard::enter();
     let limits = WireLimits::default();
     let mut options = DiffOptions::new();
     if let Some(n) = max_diffs {
@@ -53,7 +54,6 @@ fn run() -> Result<bool, Box<dyn Error>> {
         // Validate logical geometry without allocating runtime tile pages.
         let decode = DecodeOptions::new()
             .with_spatial(krisix_spatial::FieldLayoutSkew(0), u32::MAX as usize - 1);
-        let _fp = krisix::prelude::DeterministicFpGuard::enter();
         let decoded = decode_bundle(&bytes, &limits, decode)?;
         options = options.with_symbols_brain_hash(decoded.brain.hash());
         if let Some(cfg) = decoded.spatial_grid {

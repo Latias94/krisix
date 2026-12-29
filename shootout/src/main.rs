@@ -28,7 +28,7 @@ use krisix_cook::{
 use krisix_htn::{
     EffectType, FactValue, PlannerLimits,
     domain::{FactCondition, FactEffect, FactEffectOp, TaskId},
-    planner::{HtnPlanner, StepCommitOutcome},
+    planner::{HtnPlanner, ReplanMode, StepCommitOutcome},
 };
 use krisix_spatial::{
     FieldLayoutSkew, UpdatePolicy,
@@ -305,12 +305,13 @@ fn run_task_b(reps: usize) {
         update_policy: UpdatePolicy::EveryTick,
         diffusion: 0.5,
         decay: 0.05,
+        layer_params: Default::default(),
         layout_skew: FieldLayoutSkew(0),
         max_portals: 2,
         tile_pool_pages: usize::from(chunks) * usize::from(chunks) * planes * 2 + 16,
     };
     let mut k_grid = ChunkedGridField::new_owned(cfg).unwrap();
-    let mut k_snap = k_grid.alloc_snapshot().unwrap();
+    let mut k_snap = k_grid.alloc_snapshot();
     k_grid
         .splat_stamp(
             0,
@@ -361,7 +362,7 @@ fn run_task_b(reps: usize) {
         let ts0 = Instant::now();
         k_grid.capture(&mut k_snap).unwrap();
         k_snap_ns[r] = ts0.elapsed().as_nanos() as u64;
-        k_grid.recycle(&mut k_snap);
+        k_grid.recycle(&mut k_snap).unwrap();
     }
     let k_allocs = ALLOCS.load(Ordering::SeqCst) - a0;
 
@@ -520,7 +521,7 @@ fn run_task_c(reps: usize) {
     for (r, slot) in k_ns.iter_mut().enumerate().take(reps) {
         let t0 = Instant::now();
         planner
-            .begin_plan(TaskId(0), Tick(r as u64), TickDelta(5), false)
+            .begin_plan(TaskId(0), Tick(r as u64), TickDelta(5), ReplanMode::Replace)
             .unwrap();
         let _ = black_box(planner.step_plan(Tick(r as u64), 64));
         let pc = planner
