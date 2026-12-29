@@ -76,6 +76,7 @@ fn main() {
         .unwrap_or(2_000);
 
     let corpus = generate_seed_corpus();
+    corpus.assert_publication();
     let (bn_seeds, cp_seeds, dl_seeds) = (corpus.bn, corpus.cp, corpus.dl);
     let mut rng = Rng(0xF022_1234_5678_9ABC);
 
@@ -111,6 +112,6 @@ fn main() {
         fuzz_stateful_lifecycle(&ops);
     }
     println!(
-        "KRISIX FUZZ SMOKE PASSED: {iters} mutations x 5 harnesses (KRISIXBN v2, KRISIXCP v2 + HTN_PLANNER_SET, KRISIXDL v2, checkpoint diff, stateful lifecycle) — 0 panics, 0 invariant violations."
+        "KRISIX FUZZ SMOKE PASSED: {iters} mutations x 5 harnesses (KRISIXBN v1, KRISIXCP v1 + HTN_PLANNER_SET, KRISIXDL v1, checkpoint diff, stateful lifecycle) — 0 panics, 0 invariant violations."
     );
 }

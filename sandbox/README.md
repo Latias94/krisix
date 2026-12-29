@@ -9,10 +9,11 @@ This isolated workspace contains three deliverables outside the published crate 
    - Build WASM:
      `RUSTFLAGS="-C target-feature=+simd128 --remap-path-prefix=$PWD=/krisix --remap-path-prefix=$HOME=/home" cargo build --manifest-path sandbox/Cargo.toml --target wasm32-unknown-unknown --release --lib`
 2. **Minimal Single-Component `KrisixAgent` Host/ECS Integration** (`src/bin/ecs_integration.rs`):
-   - Demonstrates `decode_bundle`, `krisix_htn::resolve_step_commit_outcome` joint Core + Spatial + HTN commit barriers with `FeedbackKey` settlement identity, all three `EffectDelivery` modes (`Continuous`, `DeduplicatedEdge` `EffectId` ledger, `DeferredUntilSettlement`), zero-copy `SectionWriter::push_with` `KRISIXCP v2` save/load, and `DebugSymbolTable` trace hydration.
+   - Loads a Wire v1 `KRISIXBN` bundle with `decode_bundle` and hydrates traces with `DebugSymbolTable`.
+   - Demonstrates joint Core + Spatial + HTN commit barriers with `krisix_htn::resolve_step_commit_outcome` and `FeedbackKey` settlement identity, all three `EffectDelivery` modes (`Continuous`, `DeduplicatedEdge` with an `EffectId` ledger, and `DeferredUntilSettlement`), and zero-copy `KRISIXCP v1` save/load with `SectionWriter::push_with`.
    - Run locally:
      `cargo run --manifest-path sandbox/Cargo.toml --bin ecs_integration`
 3. **Structural Checkpoint Diff CLI (`krisix_diff`)** (`src/bin/krisix_diff.rs`):
-   - Compares two `KRISIXCP v2` checkpoints structurally with optional `--bundle <path>` per-side `brain_hash`-verified symbol hydration, `--max-diffs`, and exit codes `0` (identical), `1` (different), `2` (error).
+   - Compares two `KRISIXCP v1` checkpoints structurally with optional `--bundle <path>` per-side `brain_hash`-verified symbol hydration, `--max-diffs`, and exit codes `0` (identical), `1` (different), `2` (error).
    - Run locally:
      `cargo run --manifest-path sandbox/Cargo.toml --bin krisix_diff -- left.krisixcp right.krisixcp`
