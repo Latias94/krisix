@@ -1309,20 +1309,25 @@ pub fn encode_htn_planner_set_owned(snaps: &[&HtnSnapshot<'_>]) -> Result<Vec<u8
     Ok(buf)
 }
 
-#[test]
-fn fact_errors_distinguish_invalid_scores_from_bad_framing() {
-    for value in [-0.0, f32::from_bits(1), 2.0, f32::INFINITY, f32::NAN] {
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fact_errors_distinguish_invalid_scores_from_bad_framing() {
+        for value in [-0.0, f32::from_bits(1), 2.0, f32::INFINITY, f32::NAN] {
+            assert_eq!(
+                read_score(&mut WireReader::new(&value.to_le_bytes())),
+                Err(HtnError::InvalidFact)
+            );
+        }
         assert_eq!(
-            read_score(&mut WireReader::new(&value.to_le_bytes())),
-            Err(HtnError::InvalidFact)
+            read_fact_value(&mut WireReader::new(&[2, 0, 0, 0])),
+            Err(HtnError::Wire(WireError::OutOfBounds))
+        );
+        assert_eq!(
+            read_fact_value(&mut WireReader::new(&[0, 2])),
+            Err(HtnError::Wire(WireError::InvalidFlags))
         );
     }
-    assert_eq!(
-        read_fact_value(&mut WireReader::new(&[2, 0, 0, 0])),
-        Err(HtnError::Wire(WireError::OutOfBounds))
-    );
-    assert_eq!(
-        read_fact_value(&mut WireReader::new(&[0, 2])),
-        Err(HtnError::Wire(WireError::InvalidFlags))
-    );
 }

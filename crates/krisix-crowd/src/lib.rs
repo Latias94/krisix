@@ -24,7 +24,7 @@
 //!
 //! | Feature | Default | Effect |
 //! | --- | --- | --- |
-//! | `alloc` | off | Enables `CrowdWorld::new_owned`, `CrowdWorld::new_shared` (`Send + Sync + 'static`), `CompiledCrowdConfig::bind_owned`, owned snapshots/outputs, and owned Wire v1 helpers (`encode_crowd_config_owned`, `encode_crowd_state_owned`, `decode_crowd_config_owned`). |
+//! | `alloc` | off | Enables `CrowdWorld::new_owned`, `CrowdWorld::new_shared` (`Send + Sync + 'static`), `CompiledCrowdConfig::bind_owned`, owned snapshots/outputs, and owned Wire v1 helpers (`encode_crowd_config_owned`, `encode_crowd_checkpoint_owned`, `decode_crowd_config_owned`). |
 //! | `std` | off | Implies `alloc` and forwards `verim/std` (runtime remains `#![no_std]`). |
 //!
 //! # Quick Example (Regiment Order, Tick & Microsecond CoW Rollback)
@@ -121,7 +121,7 @@ pub mod prelude {
     };
     #[cfg(feature = "alloc")]
     pub use crate::world::wire_section::{
-        decode_crowd_config_owned, encode_crowd_config_owned, encode_crowd_state_owned,
+        decode_crowd_config_owned, encode_crowd_checkpoint_owned, encode_crowd_config_owned,
     };
     pub use crate::world::{
         CrowdActionCount, CrowdBatchOutput, CrowdCommitReport, CrowdDecision, CrowdGroupCadence,
@@ -129,9 +129,9 @@ pub mod prelude {
         CrowdWorldBuffers, CrowdWorldConfig, CrowdWorldView, PreparedCrowdCommit,
         snapshot::{CrowdSnapshot, CrowdSnapshotBuffers, PreparedCrowdRestore},
         wire_section::{
-            CrowdConfigBuffers, PreparedCrowdWireRestore, crowd_config_payload_len,
-            crowd_state_payload_len, decode_crowd_config_payload, encode_crowd_config_payload,
-            encode_crowd_state_payload, prepare_crowd_wire_restore, publish_crowd_wire_restore,
+            CrowdConfigBuffers, PreparedCrowdWireRestore, crowd_checkpoint_len,
+            crowd_config_payload_len, decode_crowd_config_payload, encode_crowd_checkpoint,
+            encode_crowd_config_payload, prepare_crowd_wire_restore, publish_crowd_wire_restore,
             restore_crowd_wire,
         },
     };

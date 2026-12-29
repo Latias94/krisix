@@ -169,7 +169,7 @@ let decoded = decode_bundle(
       }
   }
   ```
-- **Asset decoding** requires `alloc` for `krisix::wire_codec::decode_brain_*_owned` and `krisix_cook::decode_bundle(bytes, limits, options)`. For Core-only assets use `decode_brain_envelope_owned` without the cooker. For the example above enable `alloc`, `spatial` and `htn` on `krisix-cook`. `DecodeOptions` supplies local layout and pool capacity, both excluded from digests. The compiled runtime assets (`CompiledBrain`, `CompiledDomain`, `CompiledCrowdConfig`) back owned tables with `Arc<[T]>` for `O(1)` `Clone` (note that `DecodedBundle::clone` also clones its optional `DebugSymbolTable` maps when symbols are present; wrap symbols or the bundle in `Arc` if sharing across threads). When building in-process, move tables directly into `Arc::new(...)` via `BuiltHtnDomain::into_domain()` / `BuiltCrowdConfig::into_config()` for `new_shared` runtimes.
+- **Asset decoding** requires `alloc` for `krisix::wire_codec::decode_brain_*_owned` and `krisix_cook::decode_bundle(bytes, limits, options)`. For Core-only assets use `decode_brain_envelope_owned` without the cooker. For the example above enable `alloc`, `spatial` and `htn` on `krisix-cook`. `DecodeOptions` supplies local layout and pool capacity, both excluded from digests. The compiled runtime assets (`CompiledBrain`, `CompiledDomain`, `CompiledCrowdConfig`) back owned tables with `Arc<[T]>` and `DecodedBundle.symbols` is `Option<Arc<DebugSymbolTable>>`, so `DecodedBundle::clone()` is `O(1)` across all fields (pass `decoded.symbols.as_deref()` to `diff_checkpoints`). When building in-process, move tables directly into `Arc::new(...)` via `BuiltHtnDomain::into_domain()` / `BuiltCrowdConfig::into_config()` for `new_shared` runtimes.
 - **Allocation-free checkpoint loading** works in `#![no_std]` with caller-provided storage. `EnvelopeView::parse_with_limits` supports required Core schema 1 (`CORE_SCHEMA_VERSION`). Use `EnvelopeView::parse_with_support` to admit the exact extension kinds and Wire v1 schemas your host can decode. See section 8 for payload decoders.
 - **Debug symbol hydration (14 tables)**: Keep `DEBUG_SYMBOLS` in dev/staging builds and hydrate structured `TraceEvent`, `IntentSlot`, and `IntentEvent` records with `DebugSymbolTable::{hydrate_trace, hydrate_intent_slot, hydrate_intent_event}` for readable logs, overlays, and desync diffs.
 
@@ -452,9 +452,23 @@ The example stores Core and grid only. Add every section that affects future dec
 
 On load, call `EnvelopeView::parse_with_support` with supported schema versions, check `cp_view.header().magic == KRISIXCP_MAGIC` and reject missing required payloads. With preallocated storage, `decode_snapshot_payload_into`, `decode_eqs_checkpoint_into` and `decode_htn_checkpoint_into` fill snapshots without allocating. Use `prepare_grid_wire_restore`, `prepare_flow_wire_restore`, and `prepare_crowd_wire_restore` when joining multiple participants in one restore barrier; for single-runtime recovery you can use the one-step wrappers `restore_grid_wire`, `restore_grid_delta`, `restore_flow_wire`, and `restore_crowd_wire`. Compare canonical digests after publishing, including `eqs.canonical_digest()`.
 
+### 7-Runtime Wire v1 Checkpoint Quick Reference
+
+All seven runtimes follow two symmetric Wire v1 patterns: **direct-snapshot runtimes** (`Kernel`, `TacticalGraphField`, `EqsPool`, `HtnPlanner`) encode/decode through a snapshot slot, while **Tile/Page-CoW runtimes** (`ChunkedGridField`, `FlowField`, `CrowdWorld`) encode directly from `&Runtime` and restore via two-phase `prepare_*_wire_restore` + `publish_*_wire_restore` (or one-step `restore_*_wire`):
+
+| Runtime (`SectionKind`) | Encode Input | Zero-Alloc Encoder (`#![no_std]`) | Owned Encoder (`alloc`) | Restore Path (Joint Barrier / Single) |
+| --- | --- | --- | --- | --- |
+| `Kernel` (`CORE`) | `&KrisixSnapshot` | `snapshot_payload_len`, `encode_snapshot_payload` | `encode_snapshot_payload_owned`, `encode_core_checkpoint_owned` | `decode_snapshot_payload_into` -> `prepare_restore` + `publish_restore` (`restore`) |
+| `ChunkedGridField` (`SPATIAL_GRID`) | `&ChunkedGridField` | `grid_checkpoint_len`, `encode_grid_checkpoint` | `encode_grid_checkpoint_owned` | `prepare_grid_wire_restore` + `publish_grid_wire_restore` (`restore_grid_wire`) |
+| `TacticalGraphField` (`SPATIAL_GRAPH`) | `&GraphSnapshot` | `graph_checkpoint_len`, `encode_graph_checkpoint` | `encode_graph_checkpoint_owned` | `decode_graph_checkpoint_into` -> `prepare_restore` + `publish_restore` (`restore`) |
+| `EqsPool` (`SPATIAL_EQS`) | `&EqsSnapshot` | `eqs_checkpoint_len`, `encode_eqs_checkpoint` | `encode_eqs_checkpoint_owned` | `decode_eqs_checkpoint_into` -> `prepare_restore` + `publish_restore` (`restore`) |
+| `FlowField` (`SPATIAL_FLOW_FIELD`) | `&FlowField` | `flow_checkpoint_len`, `encode_flow_checkpoint` | `encode_flow_checkpoint_owned` | `prepare_flow_wire_restore` + `publish_flow_wire_restore` (`restore_flow_wire`) |
+| `HtnPlanner` (`HTN_PLANNER` / `HTN_PLANNER_SET`) | `&HtnSnapshot` (`&[&HtnSnapshot]`) | `htn_checkpoint_len`, `encode_htn_checkpoint` (`encode_htn_planner_set`) | `encode_htn_checkpoint_owned` (`encode_htn_planner_set_owned`) | `decode_htn_checkpoint_into` (`decode_htn_planner_set_into`) -> `prepare_restore` + `publish_restore` (`restore`) |
+| `CrowdWorld` (`CROWD_STATE`) | `&CrowdWorld` | `crowd_checkpoint_len`, `encode_crowd_checkpoint` | `encode_crowd_checkpoint_owned` | `prepare_crowd_wire_restore` + `publish_crowd_wire_restore` (`restore_crowd_wire`) |
+
 ### One-Line Owned Wire Encoding (`alloc`) for Save/Net Callbacks
 
-When an engine's save-game or resource-checkpoint hook gives you `&R` (immutable borrow) and expects an owned `Vec<u8>`, use the `encode_*_owned` convenience wrappers instead of sizing and truncating manually: `encode_brain_payload_owned`, `encode_snapshot_payload_owned`, `encode_core_delta_owned`, `encode_core_delta_envelope_owned` (`krisix::wire_codec`), `encode_grid_config_owned`, `encode_grid_checkpoint_owned`, `encode_grid_delta_owned`, `encode_graph_checkpoint_owned`, `encode_eqs_checkpoint_owned`, `encode_flow_checkpoint_owned` (`krisix_spatial::wire_section`), `encode_domain_payload_owned`, `encode_htn_checkpoint_owned`, `encode_htn_planner_set_owned` (`krisix_htn::wire_section`), and `encode_crowd_config_owned`, `encode_crowd_state_owned` (`krisix_crowd::prelude`). For high-frequency local rollback rings (especially 50k-unit `CrowdWorld` or `256×256` `FlowField`), prefer an internal preallocated CoW snapshot ring (`capture` / `prepare_restore` / `recycle`) over byte serialization.
+When an engine's save-game or resource-checkpoint hook gives you `&R` (immutable borrow) and expects an owned `Vec<u8>`, use the `encode_*_owned` convenience wrappers instead of sizing and truncating manually: `encode_brain_payload_owned`, `encode_snapshot_payload_owned`, `encode_core_delta_owned`, `encode_core_delta_envelope_owned` (`krisix::wire_codec`), `encode_grid_config_owned`, `encode_grid_checkpoint_owned`, `encode_grid_delta_owned`, `encode_graph_checkpoint_owned`, `encode_eqs_checkpoint_owned`, `encode_flow_checkpoint_owned` (`krisix_spatial::wire_section`), `encode_domain_payload_owned`, `encode_htn_checkpoint_owned`, `encode_htn_planner_set_owned` (`krisix_htn::wire_section`), and `encode_crowd_config_owned`, `encode_crowd_checkpoint_owned` (`krisix_crowd::prelude`). For high-frequency local rollback rings (especially 50k-unit `CrowdWorld` or `256×256` `FlowField`), prefer an internal preallocated CoW snapshot ring (`capture` / `prepare_restore` / `recycle`) over byte serialization.
 
 ### Multiple HTN planners in one checkpoint
 
@@ -534,7 +548,7 @@ Compare two full Wire v1 `KRISIXCP` snapshots at the same tick (materializing an
 use krisix_cook::diff::diff_checkpoints;
 
 let options = decoded.diff_options()?;
-let report = diff_checkpoints(left_cp, right_cp, &limits, decoded.symbols.as_ref(), options)?;
+let report = diff_checkpoints(left_cp, right_cp, &limits, decoded.symbols.as_deref(), options)?;
 print!("{report}");
 ```
 

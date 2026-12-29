@@ -439,7 +439,7 @@ fn all_five_sections_in_wire_order() {
         .unwrap()
         .unwrap();
     assert_eq!(extracted.brain_hash, built.brain.hash());
-    assert_eq!(extracted.symbols, decoded.symbols.unwrap());
+    assert_eq!(extracted.symbols, *decoded.symbols.unwrap());
     grid.chunk_size = 0;
     assert!(diagnose_bundle(&built, &BundleExtras::new().with_spatial_grid(&grid)).has_errors());
 }

@@ -49,23 +49,24 @@ fn run() -> Result<bool, Box<dyn Error>> {
         options.max_entries_per_section = n;
         options.max_total_entries = options.max_total_entries.max(n);
     }
-    let symbols = if let Some(path) = bundle {
+    let (symbols, options) = if let Some(path) = bundle {
         let bytes = read(path.as_ref(), &limits)?;
         // Validate logical geometry without allocating runtime tile pages.
         let decode = DecodeOptions::new()
             .with_spatial(krisix_spatial::FieldLayoutSkew(0), u32::MAX as usize - 1);
         let decoded = decode_bundle(&bytes, &limits, decode)?;
-        options = options.with_symbols_brain_hash(decoded.brain.hash());
-        if let Some(cfg) = decoded.spatial_grid {
-            options = options.with_grid_config(&cfg)?;
+        let mut opts = decoded.diff_options()?;
+        if let Some(n) = max_diffs {
+            opts.max_entries_per_section = n;
+            opts.max_total_entries = opts.max_total_entries.max(n);
         }
-        decoded.symbols
+        (decoded.symbols, opts)
     } else {
-        None
+        (None, options)
     };
     let left = read(left.as_ref(), &limits)?;
     let right = read(right.as_ref(), &limits)?;
-    let report = diff_checkpoints(&left, &right, &limits, symbols.as_ref(), options)?;
+    let report = diff_checkpoints(&left, &right, &limits, symbols.as_deref(), options)?;
     write!(io::stdout().lock(), "{report}")?;
     Ok(report.is_identical())
 }

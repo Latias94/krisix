@@ -1006,10 +1006,10 @@ fn flow_shift_advances_overlap_sample_revision_before_republishing() {
     f.step_slice(Tick(0), 100).unwrap();
     f.commit(Tick(1)).unwrap();
     let mut snap = f.alloc_snapshot();
-    for x in [1, 0] {
+    for dx in [1, -1] {
         let previous = f.sample_flow(goal).unwrap();
         assert_eq!(previous.next, FlowNext::Goal);
-        f.shift_origin(x, 0).unwrap();
+        f.shift_origin(dx, 0).unwrap();
         let cleared = f.sample_flow(goal).unwrap();
         assert_eq!(cleared.next, FlowNext::Unreachable);
         assert_eq!(
@@ -1030,6 +1030,67 @@ fn flow_shift_advances_overlap_sample_revision_before_republishing() {
         f.commit(Tick(3)).unwrap();
         assert_eq!(peer.canonical_digest(), f.canonical_digest());
     }
+}
+
+#[test]
+fn grid_and_flow_origin_shift_and_set_origin_symmetry() {
+    // 1. FlowField: consecutive relative shift_origin accumulates; set_origin jumps absolutely
+    // and is a no-op when targeting the current origin.
+    let mut f = FlowField::new_owned(flow_cfg()).unwrap();
+    f.shift_origin(1, 0).unwrap();
+    assert_eq!(f.origin_chunk(), (1, 0));
+    f.shift_origin(1, -1).unwrap();
+    assert_eq!(f.origin_chunk(), (2, -1));
+    let rev = f.revision();
+    f.shift_origin(0, 0).unwrap();
+    f.set_origin(2, -1).unwrap();
+    assert_eq!(f.revision(), rev);
+    f.set_origin(-3, 4).unwrap();
+    assert_eq!(f.origin_chunk(), (-3, 4));
+    assert_eq!(f.revision(), FieldRevision(rev.0 + 1));
+
+    // Extreme i32 jump (i32::MIN -> 1 exceeds i32 delta range) succeeds without overflow.
+    let mut f_extreme = FlowField::new_owned(FlowConfig {
+        origin_chunk_x: i32::MIN,
+        ..flow_cfg()
+    })
+    .unwrap();
+    f_extreme.set_origin(1, 0).unwrap();
+    assert_eq!(f_extreme.origin_chunk(), (1, 0));
+    assert_eq!(
+        f_extreme.shift_origin(i32::MAX, 0),
+        Err(SpatialError::InvalidField)
+    );
+    assert_eq!(f_extreme.origin_chunk(), (1, 0));
+
+    // 2. ChunkedGridField: set_origin matches shift_origin cell-for-cell and handles extreme jumps.
+    let mut g_shift = ChunkedGridField::new_owned(grid_config()).unwrap();
+    let mut g_abs = ChunkedGridField::new_owned(grid_config()).unwrap();
+    let overlap = CellKey {
+        chunk_x: 1,
+        chunk_y: 0,
+        floor: 0,
+        local_x: 1,
+        local_y: 1,
+    };
+    g_shift.set_cell(0, overlap, value(3.5)).unwrap();
+    g_abs.set_cell(0, overlap, value(3.5)).unwrap();
+    g_shift.shift_origin(1, 0).unwrap();
+    g_abs.set_origin(1, 0).unwrap();
+    assert_eq!(g_shift.origin_chunk(), (1, 0));
+    assert_eq!(g_abs.origin_chunk(), (1, 0));
+    assert_eq!(g_shift.canonical_digest(), g_abs.canonical_digest());
+    let g_rev = g_abs.revision();
+    g_abs.set_origin(1, 0).unwrap();
+    assert_eq!(g_abs.revision(), g_rev);
+
+    let mut g_extreme = ChunkedGridField::new_owned(GridConfig {
+        origin_chunk_x: i32::MIN,
+        ..grid_config()
+    })
+    .unwrap();
+    g_extreme.set_origin(1, 0).unwrap();
+    assert_eq!(g_extreme.origin_chunk(), (1, 0));
 }
 
 #[test]

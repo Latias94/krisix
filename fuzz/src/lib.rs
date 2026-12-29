@@ -1029,7 +1029,7 @@ pub fn generate_seed_corpus() -> SeedCorpus {
         .tick_all(&world, Tick(0), SimdMode::Auto, &mut out)
         .unwrap();
     assert_eq!(crowd.min_next_tick(), ks_next.min_next_tick());
-    let p_crowd = encode_crowd_state_owned(&crowd).unwrap();
+    let p_crowd = encode_crowd_checkpoint_owned(&crowd).unwrap();
 
     let full_bundle = cook_bundle(
         &built,
@@ -1145,7 +1145,7 @@ mod tests {
                 &seeds.cp[0],
                 &seeds.cp[0],
                 &limits,
-                bundle.symbols.as_ref(),
+                bundle.symbols.as_deref(),
                 DiffOptions::new()
             )
             .unwrap()

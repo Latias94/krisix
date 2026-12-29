@@ -239,7 +239,7 @@ impl ChunkedGridField<'_> {
         }
         self.batch(!updates.is_empty(), |grid, pass| {
             for &(cell, blocked) in updates {
-                let loc = grid.cell_to_local(cell).unwrap();
+                let loc = grid.cell_to_local(cell).expect("prevalidated cell");
                 if blocked {
                     for layer in 0..grid.config.layers {
                         grid.edit(pass, layer, loc, 0.0, StampBlend::Replace);
@@ -272,7 +272,7 @@ impl ChunkedGridField<'_> {
                     grid.edit(
                         pass,
                         layer,
-                        grid.cell_to_local(c).unwrap(),
+                        grid.cell_to_local(c).expect("prevalidated cell"),
                         v,
                         StampBlend::Replace,
                     );
@@ -344,7 +344,7 @@ impl ChunkedGridField<'_> {
             specs.filter(|s| s.blend == StampBlend::Replace || canon_nonneg_f32(s.strength) > 0.0);
         self.batch(single && specs.clone().next().is_some(), |grid, pass| {
             for spec in specs.clone() {
-                let (f, y, x) = grid.cell_to_local(spec.center).unwrap();
+                let (f, y, x) = grid.cell_to_local(spec.center).expect("prevalidated cell");
                 for (gy, gx, value) in spec.cells(grid, y, x) {
                     if grid.open_mask[grid.mask_index(f, gy, gx)] != 0 {
                         grid.edit(pass, spec.layer, (f, gy, gx), value, spec.blend);

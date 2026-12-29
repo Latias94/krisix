@@ -1248,7 +1248,7 @@ impl<'s> EqsPool<'s> {
             } => {
                 let cells = work
                     .grid
-                    .unwrap()
+                    .expect("prevalidated grid generator")
                     .region_cells(GridRegion::Disk { center, radius }, open_only)
                     .expect("prevalidated region");
                 return self.score_iter(
@@ -1264,14 +1264,14 @@ impl<'s> EqsPool<'s> {
                 root_node,
                 max_hops,
             } => {
-                let graph = work.graph.unwrap();
+                let graph = work.graph.expect("prevalidated graph generator");
                 let limit = cursor.saturating_add(budget as usize).saturating_add(1);
                 let n =
                     bfs(graph, root_node, max_hops, work.queue, limit).expect("prevalidated queue");
                 let targets = work.queue[..n]
                     .iter()
                     .skip(cursor)
-                    .map(|&i| graph.node_key(i as usize).unwrap());
+                    .map(|&i| graph.node_key(i as usize).expect("prevalidated graph node"));
                 return self.score_iter(
                     slot_idx,
                     now,
@@ -1436,7 +1436,9 @@ fn bfs(
             break;
         }
         while head < end {
-            let (neighbors, weights) = graph.neighbors(queue[head] as usize).unwrap();
+            let (neighbors, weights) = graph
+                .neighbors(queue[head] as usize)
+                .expect("prevalidated graph node");
             head += 1;
             for (&v, &weight) in neighbors.iter().zip(weights) {
                 if weight == krisix::score::NormalizedScore::ZERO || !graph.is_node_open(v as usize)

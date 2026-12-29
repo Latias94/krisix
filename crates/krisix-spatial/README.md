@@ -130,10 +130,11 @@ and quadratic falloff, and add, maximum, replacement and subtraction blends.
 and 14 times the destination weight. Walls prevent corner cutting. A weighted
 goal adds its base cost to the route. `replace_goals` rejects duplicate locations.
 `sample_direction_smooth` normalizes the downhill gradient over legal grid steps.
-Use `sample_flow` to identify directed portal exits. `FlowField::shift_origin`
-takes absolute chunk coordinates, keeps overlapping terrain, goals and links,
-and opens new cells at cost one. Each shift advances the field revision and clears paths
-until the new solve publishes. `ChunkedGridField::shift_origin` takes relative chunk offsets.
+Use `sample_flow` to identify directed portal exits. Both `ChunkedGridField` and `FlowField`
+expose relative `shift_origin(delta_chunks_x, delta_chunks_y)` and absolute
+`set_origin(origin_chunk_x, origin_chunk_y)`. On `FlowField`, origin changes keep overlapping
+terrain, goals and links, open new cells at cost one, advance the field revision, and clear paths
+until the new solve publishes.
 
 ## Local queries and reservations
 

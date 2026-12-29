@@ -660,7 +660,7 @@ fn authoring_round_trip_preserves_order_bindings_and_cooked_bytes() {
     let names = decoded.symbols.unwrap();
     assert_eq!(
         DebugSymbolTable::deserialize(names.serialize(Probe).unwrap()).unwrap(),
-        names
+        *names
     );
     assert_eq!(names.events[&u32::MAX], "danger");
     assert_eq!(names.probes[&7], "cover");

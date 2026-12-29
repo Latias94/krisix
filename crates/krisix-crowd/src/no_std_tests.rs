@@ -139,8 +139,8 @@ fn borrowed_tick_snapshot_and_both_wire_sections() -> Result<(), CrowdError> {
         Some(CrowdActionId(0))
     );
     let digest = world.canonical_digest();
-    let n = encode_crowd_state_payload(&world, &mut bytes)?;
-    assert_eq!(n, crowd_state_payload_len(&world)?);
+    let n = encode_crowd_checkpoint(&world, &mut bytes)?;
+    assert_eq!(n, crowd_checkpoint_len(&world)?);
     world.despawn_unit(id)?;
     world.clear_all_group_orders();
     world.clear_group_cadence(group);

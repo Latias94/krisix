@@ -249,14 +249,22 @@ fn flow_origin_shift_advances_the_front_revision_once() {
     let before = field.sample_flow(goal).unwrap();
     let cfg = field.config();
     let origin = (cfg.origin_chunk_x - 1, cfg.origin_chunk_y);
-    field.shift_origin(origin.0, origin.1).unwrap();
+    field.set_origin(origin.0, origin.1).unwrap();
     let shifted = field.sample_flow(goal).unwrap();
     assert_eq!(shifted.next, FlowNext::Unreachable);
     assert_eq!(shifted.field_revision.0, before.field_revision.0 + 1);
     assert_eq!(shifted.field_revision, field.revision());
 
-    field.shift_origin(origin.0, origin.1).unwrap();
+    field.set_origin(origin.0, origin.1).unwrap();
+    field.shift_origin(0, 0).unwrap();
     assert_eq!(field.revision(), shifted.field_revision);
+
+    field.shift_origin(1, 0).unwrap();
+    assert_eq!(
+        field.origin_chunk(),
+        (cfg.origin_chunk_x, cfg.origin_chunk_y)
+    );
+    assert_eq!(field.revision().0, shifted.field_revision.0 + 1);
 }
 
 #[test]
@@ -647,8 +655,8 @@ fn order(action: u16, priority: u16, value: f32) -> CrowdGroupOrder {
 }
 
 fn crowd_bytes(w: &CrowdWorld<'_>) -> Vec<u8> {
-    let mut b = vec![0; crowd_state_payload_len(w).unwrap()];
-    assert_eq!(encode_crowd_state_payload(w, &mut b).unwrap(), b.len());
+    let mut b = vec![0; crowd_checkpoint_len(w).unwrap()];
+    assert_eq!(encode_crowd_checkpoint(w, &mut b).unwrap(), b.len());
     b
 }
 

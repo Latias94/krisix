@@ -702,32 +702,37 @@ fn check_condition(
     }
 }
 
-#[test]
-fn built_domain_exposes_lowered_tables_and_names() {
-    use krisix_htn::{EffectType, domain::FactEffectOp};
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    let mut builder = HtnDomainBuilder::new();
-    let ammo = builder.add_int_fact("ammo", 1);
-    let root = builder.add_compound("root");
-    let condition = FactCondition::IntGte {
-        key: ammo.0,
-        min: 1,
-    };
-    let effect = FactEffect {
-        key: ammo.0,
-        op: FactEffectOp::AddInt(-1),
-        effect_type: EffectType::PlanAndExecute,
-    };
-    let fire = builder.add_primitive("fire", PrimitiveDraft::new(ActionId(0)).effect(effect));
-    builder.add_method(root, [condition], [fire]).unwrap();
-    let built = builder.build().unwrap();
+    #[test]
+    fn built_domain_exposes_lowered_tables_and_names() {
+        use krisix_htn::{EffectType, domain::FactEffectOp};
 
-    assert_eq!(built.facts()[0].default, FactValue::Integer(1));
-    assert_eq!(built.tasks().len(), 2);
-    assert_eq!(built.methods()[0].subtask_len, 1);
-    assert_eq!(built.subtasks(), &[fire.0]);
-    assert_eq!(built.conditions(), &[condition]);
-    assert_eq!(built.effects(), &[effect]);
-    assert_eq!(built.fact_names()[&ammo.0], "ammo");
-    assert_eq!(built.task_names()[&fire.0], "fire");
+        let mut builder = HtnDomainBuilder::new();
+        let ammo = builder.add_int_fact("ammo", 1);
+        let root = builder.add_compound("root");
+        let condition = FactCondition::IntGte {
+            key: ammo.0,
+            min: 1,
+        };
+        let effect = FactEffect {
+            key: ammo.0,
+            op: FactEffectOp::AddInt(-1),
+            effect_type: EffectType::PlanAndExecute,
+        };
+        let fire = builder.add_primitive("fire", PrimitiveDraft::new(ActionId(0)).effect(effect));
+        builder.add_method(root, [condition], [fire]).unwrap();
+        let built = builder.build().unwrap();
+
+        assert_eq!(built.facts()[0].default, FactValue::Integer(1));
+        assert_eq!(built.tasks().len(), 2);
+        assert_eq!(built.methods()[0].subtask_len, 1);
+        assert_eq!(built.subtasks(), &[fire.0]);
+        assert_eq!(built.conditions(), &[condition]);
+        assert_eq!(built.effects(), &[effect]);
+        assert_eq!(built.fact_names()[&ammo.0], "ammo");
+        assert_eq!(built.task_names()[&fire.0], "fire");
+    }
 }

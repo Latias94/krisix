@@ -450,7 +450,7 @@ fn read_unit(r: &mut WireReader<'_>) -> Result<CrowdUnitState, CrowdError> {
 }
 
 /// Exact encoded length of the live state, independent of reserved capacity.
-pub fn crowd_state_payload_len(world: &CrowdWorld<'_>) -> Result<usize, CrowdError> {
+pub fn crowd_checkpoint_len(world: &CrowdWorld<'_>) -> Result<usize, CrowdError> {
     let units = world
         .live_count
         .checked_mul(UNIT_BYTES)
@@ -469,7 +469,7 @@ pub fn crowd_state_payload_len(world: &CrowdWorld<'_>) -> Result<usize, CrowdErr
 }
 
 /// Encode projected orders, group schedules and live units in strict identity order.
-pub fn encode_crowd_state_payload(
+pub fn encode_crowd_checkpoint(
     world: &CrowdWorld<'_>,
     dst: &mut [u8],
 ) -> Result<usize, CrowdError> {
@@ -639,10 +639,12 @@ pub fn encode_crowd_config_owned(
 
 /// Encode a `CROWD_STATE` checkpoint payload into a freshly allocated `Vec<u8>`.
 #[cfg(feature = "alloc")]
-pub fn encode_crowd_state_owned(world: &CrowdWorld<'_>) -> Result<alloc::vec::Vec<u8>, CrowdError> {
-    let len = crowd_state_payload_len(world)?;
+pub fn encode_crowd_checkpoint_owned(
+    world: &CrowdWorld<'_>,
+) -> Result<alloc::vec::Vec<u8>, CrowdError> {
+    let len = crowd_checkpoint_len(world)?;
     let mut buf = alloc::vec![0u8; len];
-    let written = encode_crowd_state_payload(world, &mut buf)?;
+    let written = encode_crowd_checkpoint(world, &mut buf)?;
     buf.truncate(written);
     Ok(buf)
 }

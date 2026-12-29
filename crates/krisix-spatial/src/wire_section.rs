@@ -1348,30 +1348,6 @@ pub fn publish_grid_delta_restore(
     debug_assert_eq!(field.canonical_digest(), prepared.target_digest);
 }
 
-#[test]
-fn spatial_floats_distinguish_invalid_values_from_truncation() {
-    for value in [-0.0, f32::from_bits(1), -1.0, f32::INFINITY, f32::NAN] {
-        let bytes = value.to_le_bytes();
-        assert_eq!(
-            read_utility(&mut WireReader::new(&bytes)),
-            Err(SpatialError::InvalidField)
-        );
-    }
-    let bytes = 2.0f32.to_le_bytes();
-    assert_eq!(
-        read_score(&mut WireReader::new(&bytes)),
-        Err(SpatialError::InvalidField)
-    );
-    assert_eq!(
-        read_utility(&mut WireReader::new(&bytes)).unwrap().get(),
-        2.0
-    );
-    assert_eq!(
-        read_score(&mut WireReader::new(&bytes[..3])),
-        Err(SpatialError::Wire(WireError::OutOfBounds))
-    );
-}
-
 // KRISIXCP — SPATIAL_FLOW_FIELD. Counts are bounded by the logical
 // configuration. No back cells or frontier bytes exist for an inactive pass.
 
@@ -1429,30 +1405,30 @@ impl FlowView for WireFlow<'_> {
         self.search
     }
     fn goal(&self, i: usize) -> (u32, u32) {
-        let g = self.goals[i];
+        let [a0, a1, a2, a3, b0, b1, b2, b3] = self.goals[i];
         (
-            u32::from_le_bytes(g[..4].try_into().unwrap()),
-            u32::from_le_bytes(g[4..].try_into().unwrap()),
+            u32::from_le_bytes([a0, a1, a2, a3]),
+            u32::from_le_bytes([b0, b1, b2, b3]),
         )
     }
     fn portal(&self, i: usize) -> FlowLink {
-        let p = &self.portals[i];
+        let [f0, f1, f2, f3, t0, t1, t2, t3, c0, c1] = self.portals[i];
         FlowLink {
-            from: u32::from_le_bytes(p[..4].try_into().unwrap()),
-            to: u32::from_le_bytes(p[4..8].try_into().unwrap()),
-            cost: u16::from_le_bytes(p[8..].try_into().unwrap()),
+            from: u32::from_le_bytes([f0, f1, f2, f3]),
+            to: u32::from_le_bytes([t0, t1, t2, t3]),
+            cost: u16::from_le_bytes([c0, c1]),
         }
     }
     fn cell(&self, i: u32, back: bool) -> FlowCell {
-        let p = if back {
-            &self.back[i as usize]
+        let [c0, c1, c2, c3, c4, c5, c6, c7, s0, s1, s2, s3, kind] = if back {
+            self.back[i as usize]
         } else {
-            &self.front[i as usize]
+            self.front[i as usize]
         };
         FlowCell {
-            cost: u64::from_le_bytes(p[..8].try_into().unwrap()),
-            succ: u32::from_le_bytes(p[8..12].try_into().unwrap()),
-            kind: p[12],
+            cost: u64::from_le_bytes([c0, c1, c2, c3, c4, c5, c6, c7]),
+            succ: u32::from_le_bytes([s0, s1, s2, s3]),
+            kind,
         }
     }
 }
@@ -1617,4 +1593,33 @@ pub fn encode_flow_checkpoint_owned(field: &FlowField<'_>) -> Result<Vec<u8>, Sp
     let written = encode_flow_checkpoint(field, &mut buf)?;
     buf.truncate(written);
     Ok(buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spatial_floats_distinguish_invalid_values_from_truncation() {
+        for value in [-0.0, f32::from_bits(1), -1.0, f32::INFINITY, f32::NAN] {
+            let bytes = value.to_le_bytes();
+            assert_eq!(
+                read_utility(&mut WireReader::new(&bytes)),
+                Err(SpatialError::InvalidField)
+            );
+        }
+        let bytes = 2.0f32.to_le_bytes();
+        assert_eq!(
+            read_score(&mut WireReader::new(&bytes)),
+            Err(SpatialError::InvalidField)
+        );
+        assert_eq!(
+            read_utility(&mut WireReader::new(&bytes)).unwrap().get(),
+            2.0
+        );
+        assert_eq!(
+            read_score(&mut WireReader::new(&bytes[..3])),
+            Err(SpatialError::Wire(WireError::OutOfBounds))
+        );
+    }
 }

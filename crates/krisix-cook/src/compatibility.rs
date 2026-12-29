@@ -83,72 +83,77 @@ pub fn classify_bundle_compatibility(
     }
 }
 
-#[test]
-fn borrowed_brain_compatibility_needs_no_allocator() {
-    use krisix::{
-        brain::{BrainSpec, ScopeDef, SlotValue},
-        identity::ScopeId,
-        intent::UnhandledCompletionPolicy,
-    };
-    let scopes = [ScopeDef {
-        id: ScopeId(0),
-        depth: 0,
-        parent: None,
-        actions: Default::default(),
-        transitions: Default::default(),
-        unhandled_completion: UnhandledCompletionPolicy::Stay,
-        failure_target: None,
-    }];
-    let bind = |channels, slots| {
-        CompiledBrain::bind(BrainSpec {
-            num_channels: channels,
-            default_cadence_period: 1,
-            root_scope: ScopeId(0),
-            scopes: &scopes,
-            scope_actions: &[],
-            actions: &[],
-            considerations: &[],
-            lut_table: &[],
-            transitions: &[],
-            slot_writes: &[],
-            transient_slots: &[],
-            persistent_slots: slots,
-            quota_pools: &[],
-        })
-        .unwrap()
-    };
-    let base = bind(
-        1,
-        &[SlotDef {
-            initial: SlotValue::Int(1),
-        }],
-    );
-    let tuning = bind(
-        1,
-        &[SlotDef {
-            initial: SlotValue::Int(2),
-        }],
-    );
-    let different = bind(
-        1,
-        &[SlotDef {
-            initial: SlotValue::Bool(true),
-        }],
-    );
-    assert_eq!(
-        classify_brain_compatibility(&base, &base),
-        AssetCompatibility::Unchanged
-    );
-    assert_eq!(
-        classify_brain_compatibility(&base, &tuning),
-        AssetCompatibility::ParametersOnly
-    );
-    assert_eq!(
-        classify_brain_compatibility(&base, &different),
-        AssetCompatibility::RebuildRequired
-    );
-    assert_eq!(
-        classify_brain_compatibility(&bind(1, &[]), &bind(2, &[])),
-        AssetCompatibility::RebuildRequired
-    );
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn borrowed_brain_compatibility_needs_no_allocator() {
+        use krisix::{
+            brain::{BrainSpec, ScopeDef, SlotValue},
+            identity::ScopeId,
+            intent::UnhandledCompletionPolicy,
+        };
+        let scopes = [ScopeDef {
+            id: ScopeId(0),
+            depth: 0,
+            parent: None,
+            actions: Default::default(),
+            transitions: Default::default(),
+            unhandled_completion: UnhandledCompletionPolicy::Stay,
+            failure_target: None,
+        }];
+        let bind = |channels, slots| {
+            CompiledBrain::bind(BrainSpec {
+                num_channels: channels,
+                default_cadence_period: 1,
+                root_scope: ScopeId(0),
+                scopes: &scopes,
+                scope_actions: &[],
+                actions: &[],
+                considerations: &[],
+                lut_table: &[],
+                transitions: &[],
+                slot_writes: &[],
+                transient_slots: &[],
+                persistent_slots: slots,
+                quota_pools: &[],
+            })
+            .unwrap()
+        };
+        let base = bind(
+            1,
+            &[SlotDef {
+                initial: SlotValue::Int(1),
+            }],
+        );
+        let tuning = bind(
+            1,
+            &[SlotDef {
+                initial: SlotValue::Int(2),
+            }],
+        );
+        let different = bind(
+            1,
+            &[SlotDef {
+                initial: SlotValue::Bool(true),
+            }],
+        );
+        assert_eq!(
+            classify_brain_compatibility(&base, &base),
+            AssetCompatibility::Unchanged
+        );
+        assert_eq!(
+            classify_brain_compatibility(&base, &tuning),
+            AssetCompatibility::ParametersOnly
+        );
+        assert_eq!(
+            classify_brain_compatibility(&base, &different),
+            AssetCompatibility::RebuildRequired
+        );
+        assert_eq!(
+            classify_brain_compatibility(&bind(1, &[]), &bind(2, &[])),
+            AssetCompatibility::RebuildRequired
+        );
+    }
 }

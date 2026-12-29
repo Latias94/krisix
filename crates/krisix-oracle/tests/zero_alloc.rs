@@ -1319,9 +1319,9 @@ fn steady_state_ticks_snapshots_and_error_paths_allocate_nothing() {
     assert_eq!(crowd.free_pages(), free_before_casualties);
     crowd.set_unit_sleep(CrowdUnitId(1), true).unwrap();
     let crowd_after_casualties = crowd.canonical_digest();
-    let crowd_wire_len = crowd_state_payload_len(&crowd).unwrap();
+    let crowd_wire_len = crowd_checkpoint_len(&crowd).unwrap();
     let crowd_written =
-        encode_crowd_state_payload(&crowd, &mut crowd_wire_buf[..crowd_wire_len]).unwrap();
+        encode_crowd_checkpoint(&crowd, &mut crowd_wire_buf[..crowd_wire_len]).unwrap();
     assert_eq!(crowd_written, crowd_wire_len);
     let cr = crowd.prepare_restore(&crowd_snap).unwrap();
     crowd.publish_restore(cr);

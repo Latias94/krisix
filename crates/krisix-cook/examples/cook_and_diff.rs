@@ -11,7 +11,7 @@ use krisix::wire::{KRISIXCP_MAGIC, SectionFlags, SectionKind, SectionWriter, Wir
 use krisix::wire_codec::{CORE_SCHEMA_VERSION, encode_snapshot_payload, snapshot_payload_len};
 use krisix_cook::prelude::*;
 use krisix_crowd::prelude::*;
-use krisix_crowd::wire_section::{crowd_state_payload_len, encode_crowd_state_payload};
+use krisix_crowd::wire_section::{crowd_checkpoint_len, encode_crowd_checkpoint};
 use krisix_spatial::prelude::*;
 use krisix_spatial::wire_section::{
     SPATIAL_SCHEMA_VERSION, encode_grid_checkpoint, grid_checkpoint_len,
@@ -54,7 +54,7 @@ fn encode_joint_checkpoint(
 ) -> Result<Vec<u8>, Box<dyn core::error::Error>> {
     let payload_len = snapshot_payload_len(core_snap)?
         + grid_checkpoint_len(grid)?
-        + crowd_state_payload_len(crowd)?;
+        + crowd_checkpoint_len(crowd)?;
     let total = SectionWriter::envelope_len(3, payload_len)?;
     let mut buf = vec![0u8; total];
     let mut writer = SectionWriter::new(&mut buf, KRISIXCP_MAGIC, 3)?;
@@ -74,7 +74,7 @@ fn encode_joint_checkpoint(
         SectionKind::CROWD_STATE,
         CROWD_SCHEMA_VERSION,
         SectionFlags::REQUIRED,
-        |out| encode_crowd_state_payload(crowd, out),
+        |out| encode_crowd_checkpoint(crowd, out),
     )?;
     let len = writer.finish()?.len();
     buf.truncate(len);
@@ -218,7 +218,7 @@ fn main() -> Result<(), Box<dyn core::error::Error>> {
         &left_cp,
         &right_cp,
         &limits,
-        decoded.symbols.as_ref(),
+        decoded.symbols.as_deref(),
         diff_opts,
     )?;
     assert!(!report.identical);

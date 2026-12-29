@@ -172,11 +172,8 @@ fn crowd_merges_identity_streams_and_checks_fixed_width_options() {
         ])
     };
     let encode = |world: &CrowdWorld<'_>| {
-        let mut raw = vec![0; crowd_state_payload_len(world).unwrap()];
-        assert_eq!(
-            encode_crowd_state_payload(world, &mut raw).unwrap(),
-            raw.len()
-        );
+        let mut raw = vec![0; crowd_checkpoint_len(world).unwrap()];
+        assert_eq!(encode_crowd_checkpoint(world, &mut raw).unwrap(), raw.len());
         raw
     };
     let mut builder = CrowdConfigBuilder::new();
@@ -358,8 +355,8 @@ fn inserting_an_earlier_cadence_only_reports_the_new_group() {
     let _fp = DeterministicFpGuard::enter();
     let (core, _) = core_payload(false, None);
     let checkpoint = |world: &CrowdWorld<'_>| {
-        let mut raw = vec![0; crowd_state_payload_len(world).unwrap()];
-        encode_crowd_state_payload(world, &mut raw).unwrap();
+        let mut raw = vec![0; crowd_checkpoint_len(world).unwrap()];
+        encode_crowd_checkpoint(world, &mut raw).unwrap();
         envelope(&[
             (Kind::CORE, 1, &core),
             (Kind::CROWD_STATE, CROWD_SCHEMA_VERSION, &raw),
@@ -490,8 +487,8 @@ fn shared_brain_does_not_authorize_foreign_domain_or_crowd_names() {
                 },
             )
             .unwrap();
-        let mut crowd = vec![0; crowd_state_payload_len(&world).unwrap()];
-        encode_crowd_state_payload(&world, &mut crowd).unwrap();
+        let mut crowd = vec![0; crowd_checkpoint_len(&world).unwrap()];
+        encode_crowd_checkpoint(&world, &mut crowd).unwrap();
         let cp = envelope(&[
             (Kind::CORE, 1, &core),
             (Kind::HTN_PLANNER, HTN_SCHEMA_VERSION, &htn),
@@ -513,7 +510,7 @@ fn shared_brain_does_not_authorize_foreign_domain_or_crowd_names() {
     let (left, local) = make(false);
     let (right, foreign) = make(true);
     let compare = |bundle: &DecodedBundle, opts| {
-        diff_checkpoints(&left, &right, &limits, bundle.symbols.as_ref(), opts).unwrap()
+        diff_checkpoints(&left, &right, &limits, bundle.symbols.as_deref(), opts).unwrap()
     };
     let report = compare(&local, local.diff_options().unwrap());
     let reverse = compare(&foreign, foreign.diff_options().unwrap());

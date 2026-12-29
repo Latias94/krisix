@@ -346,7 +346,7 @@ pub fn diff_checkpoints(
             silent: false,
         };
         if w.report.section == "OPTIONAL" {
-            write!(w.prefix, "kind[{}].", kind.0).unwrap();
+            let _ = write!(w.prefix, "kind[{}].", kind.0);
         }
         let supported = match kind {
             #[cfg(feature = "spatial")]
@@ -702,7 +702,7 @@ impl<'a> Walk<'a, '_, '_> {
     ) -> ResultWire {
         let len = self.prefix.len();
         for i in 0..self.extent(counts) {
-            write!(self.prefix, "{name}[{i}].").unwrap();
+            let _ = write!(self.prefix, "{name}[{i}].");
             self.branch(counts.map(|n| i < n), &mut body)?;
             self.prefix.truncate(len);
         }
@@ -742,7 +742,7 @@ impl<'a> Walk<'a, '_, '_> {
                 |out, _, v| write!(out, "{id_type}({v:?})"),
             );
             let len = self.prefix.len();
-            write!(self.prefix, "{name}[{id:?}].").unwrap();
+            let _ = write!(self.prefix, "{name}[{id:?}].");
             let silent = self.silent;
             self.silent |= ids[0] != ids[1];
             self.branch(take, &mut body)?;

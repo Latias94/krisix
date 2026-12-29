@@ -871,7 +871,7 @@ impl<'s> CrowdWorld<'s> {
         let actions = def
             .actions
             .slice(self.config.as_spec().archetype_actions)
-            .unwrap();
+            .expect("validated compiled crowd config");
         let reset = self.page(p).active_actions[i].is_some_and(|a| !actions.contains(&a));
         let page = self.writable_page(p);
         page.archetypes[i] = archetype;

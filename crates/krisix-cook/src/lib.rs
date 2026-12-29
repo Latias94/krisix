@@ -9,7 +9,8 @@
 //!    tables. Use [`validate`] for the cross-asset `diagnose_bundle` pass.
 //! 3. Call `cook_brain` or `cook_bundle` to emit `CookedBundle` (`AsRef<[u8]>`, `into_bytes`,
 //!    `From<CookedBundle> for Vec<u8>`). Both cooking and `decode_bundle` enforce the same HTN
-//!    action, target and quota contracts. Cloning a decoded bundle also copies its debug names.
+//!    action, target and quota contracts. Cloning a `DecodedBundle` is `O(1)` (`Arc`-backed tables
+//!    and debug symbols).
 //! 4. Use `DecodedBundle::diff_options` to bind [`symbols`] to each asset when comparing
 //!    `KRISIXCP v1` checkpoints. `extract_debug_symbols_with_hash` verifies only Core provenance.
 //!
@@ -444,8 +445,9 @@ pub struct DecodedBundle {
     /// Optional validated compiled crowd config.
     #[cfg(feature = "crowd")]
     pub crowd_config: Option<krisix_crowd::CompiledCrowdConfig<'static>>,
-    /// Optional offline debug symbol table (never affects simulation state).
-    pub symbols: Option<symbols::DebugSymbolTable>,
+    /// Optional offline debug symbol table (shared via `Arc` for `O(1)` `DecodedBundle::clone`;
+    /// never affects simulation state).
+    pub symbols: Option<alloc::sync::Arc<symbols::DebugSymbolTable>>,
 }
 
 #[cfg(feature = "alloc")]
@@ -730,9 +732,9 @@ pub fn decode_bundle(
         None => None,
     };
     let symbols = match view.section_entry(SectionKind::DEBUG_SYMBOLS) {
-        Some((e, payload)) if e.schema_version == SYMBOLS_SCHEMA_VERSION => {
-            Some(symbols::DebugSymbolTable::decode_payload(payload)?)
-        }
+        Some((e, payload)) if e.schema_version == SYMBOLS_SCHEMA_VERSION => Some(
+            alloc::sync::Arc::new(symbols::DebugSymbolTable::decode_payload(payload)?),
+        ),
         // `DEBUG_SYMBOLS` is OPTIONAL metadata: skip unknown future schema versions during
         // bundle decoding (explicit `extract_debug_symbols` remains strict).
         Some(_) | None => None,

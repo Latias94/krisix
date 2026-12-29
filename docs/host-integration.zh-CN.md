@@ -169,7 +169,7 @@ let decoded = decode_bundle(
       }
   }
   ```
-- **资产解码**需要为 `krisix::wire_codec::decode_brain_*_owned` 和 `krisix_cook::decode_bundle(bytes, limits, options)` 启用 `alloc`。仅加载 Core 资产时可直接调用 `decode_brain_envelope_owned`，无需依赖烘焙器。上例需为 `krisix-cook` 启用 `alloc`、`spatial` 和 `htn`。`DecodeOptions` 指定本地布局偏移和页池容量，两者均不进入摘要。编译态运行时资产（`CompiledBrain`、`CompiledDomain`、`CompiledCrowdConfig`）均以 `Arc<[T]>` 持有不可变表，支持 `O(1)` 零拷贝 `Clone`（注意 `DecodedBundle::clone` 在携带 `DebugSymbolTable` 时会克隆其中的符号映射，跨线程共享请用 `Arc` 包装）；进程内构建完成后可直接经由 `BuiltHtnDomain::into_domain()` / `BuiltCrowdConfig::into_config()` 移交所有权给 `Arc::new(...)` 与 `new_shared`。
+- **资产解码**需要为 `krisix::wire_codec::decode_brain_*_owned` 和 `krisix_cook::decode_bundle(bytes, limits, options)` 启用 `alloc`。仅加载 Core 资产时可直接调用 `decode_brain_envelope_owned`，无需依赖烘焙器。上例需为 `krisix-cook` 启用 `alloc`、`spatial` 和 `htn`。`DecodeOptions` 指定本地布局偏移和页池容量，两者均不进入摘要。编译态运行时资产（`CompiledBrain`、`CompiledDomain`、`CompiledCrowdConfig`）均以 `Arc<[T]>` 持有不可变表，且 `DecodedBundle.symbols` 包装为 `Option<Arc<DebugSymbolTable>>`，因此 `DecodedBundle::clone()` 全字段均为 `O(1)` 零拷贝（向 `diff_checkpoints` 传入 `decoded.symbols.as_deref()`）；进程内构建完成后可直接经由 `BuiltHtnDomain::into_domain()` / `BuiltCrowdConfig::into_config()` 移交所有权给 `Arc::new(...)` 与 `new_shared`。
 - **检查点零分配加载**可在 `#![no_std]` 下使用调用方提供的缓冲区。`EnvelopeView::parse_with_limits` 支持必需的 Core schema 1（`CORE_SCHEMA_VERSION`）。若还有必需的扩展段，用 `EnvelopeView::parse_with_support` 明确声明宿主支持的段类型和 Wire v1 版本。各段解码见第 8 节。
 - **调试符号水合（14 张符号表）**：开发与测试构建保留 `DEBUG_SYMBOLS`，配合 `DebugSymbolTable::{hydrate_trace, hydrate_intent_slot, hydrate_intent_event}` 可将纯数值 ID 还原为可读名称，便于日志排障、可视化叠加与不同步对比。
 
@@ -448,9 +448,23 @@ let cp_bytes = writer.finish()?;
 
 加载时用 `EnvelopeView::parse_with_support` 声明支持的版本，核对 `cp_view.header().magic == KRISIXCP_MAGIC`，缺少所需段时拒绝恢复。`decode_snapshot_payload_into`、`decode_eqs_checkpoint_into` 和 `decode_htn_checkpoint_into` 可零分配写入预分配的快照。多参与者联合恢复屏障中使用 `prepare_grid_wire_restore`、`prepare_flow_wire_restore` 与 `prepare_crowd_wire_restore`；单运行时恢复则可直接调用 `restore_grid_wire`、`restore_grid_delta`、`restore_flow_wire` 与 `restore_crowd_wire`。全部发布后比对规范摘要，包括 `eqs.canonical_digest()`。
 
+### 七大运行时 Wire v1 检查点编解码速查表
+
+七个运行时严格收敛为两套对称的 Wire v1 模式：**直连快照型运行时**（`Kernel`、`TacticalGraphField`、`EqsPool`、`HtnPlanner`）经由快照槽位编解码，而 **Tile/Page-CoW 型运行时**（`ChunkedGridField`、`FlowField`、`CrowdWorld`）直接由 `&Runtime` 编码并通过两阶段 `prepare_*_wire_restore` + `publish_*_wire_restore`（或单步 `restore_*_wire`）恢复：
+
+| 运行时（`SectionKind`） | 编码入参 | 零分配编码（`#![no_std]`） | Owned 编码（`alloc`） | 恢复路径（联合屏障 / 单运行时快捷） |
+| --- | --- | --- | --- | --- |
+| `Kernel`（`CORE`） | `&KrisixSnapshot` | `snapshot_payload_len`, `encode_snapshot_payload` | `encode_snapshot_payload_owned`, `encode_core_checkpoint_owned` | `decode_snapshot_payload_into` -> `prepare_restore` + `publish_restore`（`restore`） |
+| `ChunkedGridField`（`SPATIAL_GRID`） | `&ChunkedGridField` | `grid_checkpoint_len`, `encode_grid_checkpoint` | `encode_grid_checkpoint_owned` | `prepare_grid_wire_restore` + `publish_grid_wire_restore`（`restore_grid_wire`） |
+| `TacticalGraphField`（`SPATIAL_GRAPH`） | `&GraphSnapshot` | `graph_checkpoint_len`, `encode_graph_checkpoint` | `encode_graph_checkpoint_owned` | `decode_graph_checkpoint_into` -> `prepare_restore` + `publish_restore`（`restore`） |
+| `EqsPool`（`SPATIAL_EQS`） | `&EqsSnapshot` | `eqs_checkpoint_len`, `encode_eqs_checkpoint` | `encode_eqs_checkpoint_owned` | `decode_eqs_checkpoint_into` -> `prepare_restore` + `publish_restore`（`restore`） |
+| `FlowField`（`SPATIAL_FLOW_FIELD`） | `&FlowField` | `flow_checkpoint_len`, `encode_flow_checkpoint` | `encode_flow_checkpoint_owned` | `prepare_flow_wire_restore` + `publish_flow_wire_restore`（`restore_flow_wire`） |
+| `HtnPlanner`（`HTN_PLANNER` / `HTN_PLANNER_SET`） | `&HtnSnapshot`（`&[&HtnSnapshot]`） | `htn_checkpoint_len`, `encode_htn_checkpoint`（`encode_htn_planner_set`） | `encode_htn_checkpoint_owned`（`encode_htn_planner_set_owned`） | `decode_htn_checkpoint_into`（`decode_htn_planner_set_into`）-> `prepare_restore` + `publish_restore`（`restore`） |
+| `CrowdWorld`（`CROWD_STATE`） | `&CrowdWorld` | `crowd_checkpoint_len`, `encode_crowd_checkpoint` | `encode_crowd_checkpoint_owned` | `prepare_crowd_wire_restore` + `publish_crowd_wire_restore`（`restore_crowd_wire`） |
+
 ### 面向存档/网络 `&self` 回调的一行 Owned 编码（`alloc`）
 
-若引擎存档或网络检查点钩子仅传入 `&R` 不可变引用并期望返回 `Vec<u8>`，可直接调用对应的 `encode_*_owned` 便捷封装，免去手动算长与截断：`encode_brain_payload_owned`、`encode_snapshot_payload_owned`、`encode_core_delta_owned`、`encode_core_delta_envelope_owned`（`krisix::wire_codec`）、`encode_grid_config_owned`、`encode_grid_checkpoint_owned`、`encode_grid_delta_owned`、`encode_graph_checkpoint_owned`、`encode_eqs_checkpoint_owned`、`encode_flow_checkpoint_owned`（`krisix_spatial::wire_section`）、`encode_domain_payload_owned`、`encode_htn_checkpoint_owned`、`encode_htn_planner_set_owned`（`krisix_htn::wire_section`），以及 `encode_crowd_config_owned`、`encode_crowd_state_owned`（`krisix_crowd::prelude`）。高频本机回滚环（尤其是 5 万单位 `CrowdWorld` 或 `256×256` `FlowField`）仍建议在引擎内维护预分配 CoW 快照环（`capture` / `prepare_restore` / `recycle`），避免每帧字节序列化开销。
+若引擎存档或网络检查点钩子仅传入 `&R` 不可变引用并期望返回 `Vec<u8>`，可直接调用对应的 `encode_*_owned` 便捷封装，免去手动算长与截断：`encode_brain_payload_owned`、`encode_snapshot_payload_owned`、`encode_core_delta_owned`、`encode_core_delta_envelope_owned`（`krisix::wire_codec`）、`encode_grid_config_owned`、`encode_grid_checkpoint_owned`、`encode_grid_delta_owned`、`encode_graph_checkpoint_owned`、`encode_eqs_checkpoint_owned`、`encode_flow_checkpoint_owned`（`krisix_spatial::wire_section`）、`encode_domain_payload_owned`、`encode_htn_checkpoint_owned`、`encode_htn_planner_set_owned`（`krisix_htn::wire_section`），以及 `encode_crowd_config_owned`、`encode_crowd_checkpoint_owned`（`krisix_crowd::prelude`）。高频本机回滚环（尤其是 5 万单位 `CrowdWorld` 或 `256×256` `FlowField`）仍建议在引擎内维护预分配 CoW 快照环（`capture` / `prepare_restore` / `recycle`），避免每帧字节序列化开销。
 
 ### 在一个检查点中保存多个 HTN 规划器
 
@@ -530,7 +544,7 @@ KRISIX_RELAY_VERIFY="$PWD/relay-packet" cargo test --locked -p krisix-oracle --t
 use krisix_cook::diff::diff_checkpoints;
 
 let options = decoded.diff_options()?;
-let report = diff_checkpoints(left_cp, right_cp, &limits, decoded.symbols.as_ref(), options)?;
+let report = diff_checkpoints(left_cp, right_cp, &limits, decoded.symbols.as_deref(), options)?;
 print!("{report}");
 ```
 

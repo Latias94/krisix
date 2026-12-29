@@ -1060,8 +1060,8 @@ impl<'s> ChunkedGridField<'s> {
         })
     }
 
-    /// Shift the logical chunk origin by `(delta_chunks_x, delta_chunks_y)` while keeping every
-    /// overlapping cell's logical [CellKey] and influence values invariant (ADR-0009).
+    /// Shift the logical chunk origin by relative offsets `(delta_chunks_x, delta_chunks_y)` while
+    /// keeping every overlapping cell's logical [CellKey] and influence values invariant (ADR-0009).
     ///
     /// Cells shifted out of the active window are dropped; newly exposed cells start open and zero.
     /// Fails closed with zero mutation if origin arithmetic overflows or CoW pages are exhausted.
@@ -1070,9 +1070,6 @@ impl<'s> ChunkedGridField<'s> {
         delta_chunks_x: i32,
         delta_chunks_y: i32,
     ) -> Result<(), SpatialError> {
-        if delta_chunks_x == 0 && delta_chunks_y == 0 {
-            return Ok(());
-        }
         let new_ox = self
             .origin_chunk_x
             .checked_add(delta_chunks_x)
@@ -1081,6 +1078,25 @@ impl<'s> ChunkedGridField<'s> {
             .origin_chunk_y
             .checked_add(delta_chunks_y)
             .ok_or(SpatialError::InvalidField)?;
+        self.set_origin(new_ox, new_oy)
+    }
+
+    /// Move the logical chunk origin to absolute coordinates `(origin_chunk_x, origin_chunk_y)`
+    /// while keeping every overlapping cell's logical [CellKey] and influence values invariant.
+    ///
+    /// No-op when the origin is unchanged. Cells outside the new window are dropped; newly exposed
+    /// cells start open and zero. Fails closed with zero mutation if the window overflows `i32`
+    /// coordinates or CoW pages are exhausted.
+    pub fn set_origin(
+        &mut self,
+        origin_chunk_x: i32,
+        origin_chunk_y: i32,
+    ) -> Result<(), SpatialError> {
+        if origin_chunk_x == self.origin_chunk_x && origin_chunk_y == self.origin_chunk_y {
+            return Ok(());
+        }
+        let new_ox = origin_chunk_x;
+        let new_oy = origin_chunk_y;
         if new_ox
             .checked_add(i32::from(self.config.chunks_x - 1))
             .is_none()
@@ -1090,6 +1106,9 @@ impl<'s> ChunkedGridField<'s> {
         {
             return Err(SpatialError::InvalidField);
         }
+
+        let delta_chunks_x = i64::from(new_ox) - i64::from(self.origin_chunk_x);
+        let delta_chunks_y = i64::from(new_oy) - i64::from(self.origin_chunk_y);
 
         let next_revision = self.revision.checked_next()?;
         // Pre-check exact CoW page availability for all back tiles before mutating anything.
@@ -1113,8 +1132,8 @@ impl<'s> ChunkedGridField<'s> {
                 let base = (layer * floors + floor) * self.config.tiles_per_floor();
                 for ny in 0..cy_n {
                     for nx in 0..cx_n {
-                        let old_cx = (nx as i64) + i64::from(delta_chunks_x);
-                        let old_cy = (ny as i64) + i64::from(delta_chunks_y);
+                        let old_cx = (nx as i64) + delta_chunks_x;
+                        let old_cy = (ny as i64) + delta_chunks_y;
                         let dst_slot = base + ny * cx_n + nx;
                         let dst_page = self.ensure_unique_back_page(dst_slot)?;
                         let dst_off = (dst_page as usize) * self.tile_stride;
@@ -1144,8 +1163,8 @@ impl<'s> ChunkedGridField<'s> {
             self.back_pages[t] = tmp;
         }
 
-        let dy_cells = i64::from(delta_chunks_y) * (cs as i64);
-        let dx_cells = i64::from(delta_chunks_x) * (cs as i64);
+        let dy_cells = delta_chunks_y * (cs as i64);
+        let dx_cells = delta_chunks_x * (cs as i64);
         for floor in 0..floors {
             let fbase = floor * width * height;
             let y_forward = dy_cells >= 0;

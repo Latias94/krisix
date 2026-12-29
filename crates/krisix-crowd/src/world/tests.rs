@@ -611,9 +611,9 @@ fn invalid_lanes_incomplete_overlap_stale_and_deadline_overflow() {
 }
 
 fn encode_state(world: &CrowdWorld<'_>) -> Vec<u8> {
-    let mut bytes = vec![0; crowd_state_payload_len(world).unwrap()];
+    let mut bytes = vec![0; crowd_checkpoint_len(world).unwrap()];
     assert_eq!(
-        encode_crowd_state_payload(world, &mut bytes).unwrap(),
+        encode_crowd_checkpoint(world, &mut bytes).unwrap(),
         bytes.len()
     );
     bytes

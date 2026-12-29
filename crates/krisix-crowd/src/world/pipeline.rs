@@ -289,9 +289,16 @@ impl<W: CrowdWorldView + ?Sized> Worker<'_, '_, '_, W> {
         let mut keys = [InputKey(0); CACHE_SIZE];
         let mut samples = [[0.0; LANES]; CACHE_SIZE];
         let mut cached = 0;
-        for &id in archetype.actions.slice(spec.archetype_actions).unwrap() {
+        for &id in archetype
+            .actions
+            .slice(spec.archetype_actions)
+            .expect("validated compiled crowd config")
+        {
             let action = &spec.actions[id.0 as usize];
-            let axes = action.considerations.slice(spec.considerations).unwrap();
+            let axes = action
+                .considerations
+                .slice(spec.considerations)
+                .expect("validated compiled crowd config");
             let mut acc = [s.splat_f32(1.0); LANES / 4];
             for c in axes {
                 let raw = if let Some(i) = keys[..cached].iter().position(|&key| key == c.input) {
@@ -460,14 +467,24 @@ impl CrowdWorld<'_> {
         let i = slot % PAGE;
         let commit = match d.current {
             Some(id) => tick
-                .checked_add(self.config.action(id).unwrap().min_commit_ticks)
+                .checked_add(
+                    self.config
+                        .action(id)
+                        .expect("validated crowd action")
+                        .min_commit_ticks,
+                )
                 .ok_or(InvalidState)?,
             None => Tick(0),
         };
         let cooldown = match d.previous {
             Some(id) => {
                 let exit_cd = tick
-                    .checked_add(self.config.action(id).unwrap().cooldown_ticks)
+                    .checked_add(
+                        self.config
+                            .action(id)
+                            .expect("validated crowd action")
+                            .cooldown_ticks,
+                    )
                     .ok_or(InvalidState)?;
                 if exit_cd > page.cooldown_until[i] {
                     exit_cd

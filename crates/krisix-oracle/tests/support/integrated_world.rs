@@ -428,8 +428,8 @@ impl<'a> World<'a> {
         encode_htn_planner_set(&snaps.each_ref(), &mut h).unwrap();
         let mut fl = vec![0; flow_checkpoint_len(&self.flow).unwrap()];
         encode_flow_checkpoint(&self.flow, &mut fl).unwrap();
-        let mut cr = vec![0; crowd_state_payload_len(&self.crowd).unwrap()];
-        encode_crowd_state_payload(&self.crowd, &mut cr).unwrap();
+        let mut cr = vec![0; crowd_checkpoint_len(&self.crowd).unwrap()];
+        encode_crowd_checkpoint(&self.crowd, &mut cr).unwrap();
         fixture::envelope(
             magic,
             &[

@@ -195,6 +195,10 @@ fn compiled_assets_and_decoded_bundle_support_clone_and_ownership_transfer() {
         decoded_clone.crowd_config.as_ref().unwrap().config_hash()
     );
     assert_eq!(decoded.symbols, decoded_clone.symbols);
+    assert!(Arc::ptr_eq(
+        decoded.symbols.as_ref().unwrap(),
+        decoded_clone.symbols.as_ref().unwrap()
+    ));
 
     // BuiltHtnDomain Clone + into_domain + into_parts -> Arc::new -> HtnPlanner::new_shared.
     let htn_clone = built_htn.clone();
@@ -273,7 +277,7 @@ fn crowd_world_view_from_krisix_error_and_group_orders_and_restore() {
     let mut snap = world.alloc_snapshot();
     world.capture_with_digest(&mut snap).unwrap();
     let before_digest = world.canonical_digest();
-    let state_wire = encode_crowd_state_owned(&world).unwrap();
+    let state_wire = encode_crowd_checkpoint_owned(&world).unwrap();
     let cfg_wire = encode_crowd_config_owned(&shared).unwrap();
     let decoded_cfg = decode_crowd_config_owned(&cfg_wire).unwrap();
     assert_eq!(decoded_cfg.config_hash(), shared.config_hash());

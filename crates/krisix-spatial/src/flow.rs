@@ -905,7 +905,7 @@ impl<'s> FlowField<'s> {
         let i = c.index(cell)?;
         match self
             .goals()
-            .binary_search_by_key(&i, |g| c.index(g.cell).unwrap())
+            .binary_search_by_key(&i, |g| c.index(g.cell).expect("validated goal"))
         {
             Ok(pos) => {
                 if self.state.goals[pos].base_cost != base_cost {
@@ -981,7 +981,7 @@ impl<'s> FlowField<'s> {
         let i = self.config().index(cell)?;
         let Ok(pos) = self
             .goals()
-            .binary_search_by_key(&i, |g| self.config().index(g.cell).unwrap())
+            .binary_search_by_key(&i, |g| self.config().index(g.cell).expect("validated goal"))
         else {
             return Ok(false);
         };
@@ -1050,17 +1050,44 @@ impl<'s> FlowField<'s> {
         Ok(true)
     }
 
-    /// Move to an absolute chunk origin. Preserve overlapping topology, open new terrain
-    /// at cost one and clear obsolete paths under a new front revision until publication.
+    /// Shift the logical chunk origin by relative offsets `(delta_chunks_x, delta_chunks_y)`.
+    /// Preserve overlapping topology, open new terrain at cost one and clear obsolete paths under
+    /// a new front revision until publication.
+    ///
+    /// Matches [`crate::grid::ChunkedGridField::shift_origin`] semantics; use [`Self::set_origin`]
+    /// to jump directly to an absolute chunk origin.
     pub fn shift_origin(
         &mut self,
-        new_origin_x: i32,
-        new_origin_y: i32,
+        delta_chunks_x: i32,
+        delta_chunks_y: i32,
+    ) -> Result<(), SpatialError> {
+        let new_origin_x = self
+            .state
+            .meta
+            .origin_chunk_x
+            .checked_add(delta_chunks_x)
+            .ok_or(InvalidField)?;
+        let new_origin_y = self
+            .state
+            .meta
+            .origin_chunk_y
+            .checked_add(delta_chunks_y)
+            .ok_or(InvalidField)?;
+        self.set_origin(new_origin_x, new_origin_y)
+    }
+
+    /// Move to an absolute chunk origin `(origin_chunk_x, origin_chunk_y)`. Preserve overlapping
+    /// topology, open new terrain at cost one and clear obsolete paths under a new front revision
+    /// until publication. No-op when the origin is unchanged.
+    pub fn set_origin(
+        &mut self,
+        origin_chunk_x: i32,
+        origin_chunk_y: i32,
     ) -> Result<(), SpatialError> {
         let old = self.config();
         let new = FlowConfig {
-            origin_chunk_x: new_origin_x,
-            origin_chunk_y: new_origin_y,
+            origin_chunk_x,
+            origin_chunk_y,
             ..old
         };
         if old == new {
@@ -1097,8 +1124,8 @@ impl<'s> FlowField<'s> {
             }
         }
         self.state.meta.portals = kept as u16;
-        self.state.meta.origin_chunk_x = new_origin_x;
-        self.state.meta.origin_chunk_y = new_origin_y;
+        self.state.meta.origin_chunk_x = origin_chunk_x;
+        self.state.meta.origin_chunk_y = origin_chunk_y;
         self.state.meta.revision = revision;
         self.detach_for_overwrite(false);
         // Detaching the front may have consumed space reserved for shared back tiles.
@@ -1262,7 +1289,7 @@ impl<'s> FlowField<'s> {
         self.state.meta.status = FlowStatus::Searching;
         for g in 0..self.state.meta.goals as usize {
             let goal = self.state.goals[g];
-            let i = c.index(goal.cell).unwrap();
+            let i = c.index(goal.cell).expect("validated goal");
             if self.state.terrain_cost[i as usize] == 0 {
                 continue;
             }
@@ -1808,7 +1835,11 @@ impl FlowView for LiveView<'_, '_> {
     fn goal(&self, i: usize) -> (u32, u32) {
         let g = self.state.goals[i];
         (
-            self.field.config.at(self.state.meta).index(g.cell).unwrap(),
+            self.field
+                .config
+                .at(self.state.meta)
+                .index(g.cell)
+                .expect("validated goal"),
             g.base_cost,
         )
     }
