@@ -13,8 +13,8 @@ use krisix::{
 
 /// Number of physical slots per copy-on-write page.
 pub const CROWD_PAGE_UNITS: usize = 256;
-/// Schema for both crowd sections in Wire v1.
-pub const CROWD_SCHEMA_VERSION: u16 = 1;
+/// Schema for both crowd sections in Wire v2.
+pub const CROWD_SCHEMA_VERSION: u16 = 2;
 /// Stable unit identity. Zero is valid.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CrowdUnitId(pub u64);

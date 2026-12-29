@@ -11,6 +11,7 @@ use verim::simd::{
 const WORKERS: usize = 16;
 
 /// Immutable per-tick inputs. Each batch contains one archetype and group.
+/// Repeated keys may reuse raw samples within a logical block of up to eight units.
 pub trait CrowdWorldView {
     /// Sample an input for one unit.
     fn read_unit_input(
@@ -64,11 +65,16 @@ impl CrowdPlan {
 /// A changed action in a single plan. Physical slots expire at publication.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct CrowdDecision {
-    /// Plan-local slot.
-    pub slot: u32,
-    /// Winning action or idle.
-    pub action: Option<CrowdActionId>,
-    /// Always true in completed output.
+    pub(crate) slot: u32,
+    /// Stable unit identity.
+    pub unit: CrowdUnitId,
+    /// Unit's regiment or independent group.
+    pub group: CrowdGroup,
+    /// Action active before this tick's commit.
+    pub previous: Option<CrowdActionId>,
+    /// Action committed by this tick.
+    pub current: Option<CrowdActionId>,
+    /// Whether the committed action changed (`previous != current`).
     pub changed: bool,
 }
 
@@ -106,13 +112,18 @@ impl<'s> CrowdBatchOutput<'s> {
         Self::init(MutBuf::owned_filled(capacity, Default::default()))
     }
 
-    /// Changed slots, in ascending order. Failed runs expose no proposals.
+    /// Changed units in physical traversal order. Failed runs expose no proposals.
     pub fn decisions(&self) -> &[CrowdDecision] {
         if self.completed.is_some() {
             &self.decisions[..self.len]
         } else {
             &[]
         }
+    }
+
+    /// Iterate changed units. Consume these proposals after successful publication.
+    pub fn transitions(&self) -> impl Iterator<Item = CrowdDecision> + '_ {
+        self.decisions().iter().copied().filter(|d| d.changed)
     }
 
     /// Whether the most recent run completed successfully.
@@ -142,7 +153,7 @@ impl PreparedCrowdCommit {
 pub struct CrowdCommitReport {
     /// Committed simulation tick.
     pub tick: Tick,
-    /// Awake live units scored.
+    /// Awake live units scored on this tick, excluding skipped groups.
     pub evaluated_units: usize,
     /// Units entering, switching or leaving an action.
     pub changed_units: usize,
@@ -211,11 +222,14 @@ impl<W: CrowdWorldView + ?Sized> SimdDispatch for Worker<'_, '_, '_, W> {
                     awake &= awake - 1;
                 }
             }
-            self.out.evaluated += len;
             for run in slots[..len].chunk_by(|&i, &j| {
                 page.groups[i] == page.groups[j] && page.archetypes[i] == page.archetypes[j]
             }) {
                 let group = page.groups[run[0]];
+                if !self.world.group_due(group, self.tick) {
+                    continue;
+                }
+                self.out.evaluated += run.len();
                 let order = match group {
                     CrowdGroup::Independent => None,
                     CrowdGroup::Regiment(id) => self.world.group_order(id),
@@ -257,15 +271,30 @@ impl<W: CrowdWorldView + ?Sized> Worker<'_, '_, '_, W> {
                 best: None,
             };
         }
+        // Cache raw samples only. Keep validation and curve evaluation in authored order.
+        const CACHE_SIZE: usize = 16;
+        let mut keys = [InputKey(0); CACHE_SIZE];
+        let mut samples = [[0.0; LANES]; CACHE_SIZE];
+        let mut cached = 0;
         for &id in archetype.actions.slice(spec.archetype_actions).unwrap() {
             let action = &spec.actions[id.0 as usize];
             let axes = action.considerations.slice(spec.considerations).unwrap();
             let mut acc = [s.splat_f32(1.0); LANES / 4];
             for c in axes {
-                let mut raw = [0.0; LANES];
-                raw[..n].fill(f32::NAN);
-                self.view
-                    .read_unit_input_batch(&ids[..n], group, c.input, &mut raw[..n])?;
+                let raw = if let Some(i) = keys[..cached].iter().position(|&key| key == c.input) {
+                    samples[i]
+                } else {
+                    let mut raw = [0.0; LANES];
+                    raw[..n].fill(f32::NAN);
+                    self.view
+                        .read_unit_input_batch(&ids[..n], group, c.input, &mut raw[..n])?;
+                    if cached < CACHE_SIZE {
+                        keys[cached] = c.input;
+                        samples[cached] = raw;
+                        cached += 1;
+                    }
+                    raw
+                };
                 let mut off = 0usize;
                 let mut vec_idx = 0usize;
                 while off < n {
@@ -325,7 +354,10 @@ impl<W: CrowdWorldView + ?Sized> Worker<'_, '_, '_, W> {
                     .get_mut(self.out.len)
                     .ok_or(CapacityExceeded)? = CrowdDecision {
                     slot: (p * PAGE + i) as u32,
-                    action,
+                    unit: page.ids[i],
+                    group,
+                    previous: lane.incumbent,
+                    current: action,
                     changed: true,
                 };
                 self.out.len += 1;
@@ -413,13 +445,13 @@ impl CrowdWorld<'_> {
         let slot = d.slot as usize;
         let page = self.page(slot / PAGE);
         let i = slot % PAGE;
-        let commit = match d.action {
+        let commit = match d.current {
             Some(id) => tick
                 .checked_add(self.config.action(id).unwrap().min_commit_ticks)
                 .ok_or(InvalidState)?,
             None => Tick(0),
         };
-        let cooldown = match page.active_actions[i] {
+        let cooldown = match d.previous {
             Some(id) => {
                 let exit_cd = tick
                     .checked_add(self.config.action(id).unwrap().cooldown_ticks)
@@ -528,7 +560,7 @@ impl CrowdWorld<'_> {
                 let slot = d.slot as usize;
                 let page = self.writable_page(slot / PAGE);
                 let i = slot % PAGE;
-                page.active_actions[i] = d.action;
+                page.active_actions[i] = d.current;
                 page.commit_until[i] = commit;
                 page.cooldown_until[i] = cooldown;
             }

@@ -332,7 +332,7 @@ fn five_hundred_scattered_casualties_share_all_196_pages() {
         w.spawn_units(&units).unwrap();
         w.set_unit_sleep(CrowdUnitId(0), true).unwrap();
     }
-    let mut snap = bulk.alloc_snapshot().unwrap();
+    let mut snap = bulk.alloc_snapshot();
     bulk.capture(&mut snap).unwrap();
     let handles = bulk.unit_pages.to_vec();
     let index = bulk.current_index_handle;
@@ -355,7 +355,7 @@ fn five_hundred_scattered_casualties_share_all_196_pages() {
     bulk.publish_restore(restore);
     assert_eq!(bulk.current_index_handle, index);
     assert!(bulk.unit_state(CrowdUnitId(0)).unwrap().sleeping);
-    bulk.try_recycle(&mut snap).unwrap();
+    bulk.recycle(&mut snap).unwrap();
     assert_eq!(bulk.free_pages(), 196);
 }
 
@@ -378,7 +378,7 @@ fn retained_versions_rollback_eight_frames_and_replay() {
         w.tick_all(&Full, Tick(t), SimdMode::Auto, out).unwrap();
     };
     for t in 0..8 {
-        let mut snap = w.alloc_snapshot().unwrap();
+        let mut snap = w.alloc_snapshot();
         w.capture_with_digest(&mut snap).unwrap();
         ring.push(snap);
         advance(&mut w, t, &mut out);
@@ -396,9 +396,9 @@ fn retained_versions_rollback_eight_frames_and_replay() {
     );
     let mut other = make(cfg);
     assert!(other.prepare_restore(&ring[0]).is_err());
-    assert_eq!(other.try_recycle(&mut ring[0]), Err(RestoreFailed));
+    assert_eq!(other.recycle(&mut ring[0]), Err(RestoreFailed));
     for slot in &mut ring {
-        w.try_recycle(slot).unwrap();
+        w.recycle(slot).unwrap();
         assert!(!slot.is_valid());
         assert!(w.prepare_restore(slot).is_err());
     }
@@ -418,7 +418,7 @@ fn exhausted_pools_and_invalid_edits_preserve_the_plan() {
     let mut w = make(cfg);
     w.spawn_units(&[unit(0), unit(1)]).unwrap();
     w.set_group_order(AgentId(0), order(A, 1)).unwrap();
-    let mut slot = w.alloc_snapshot().unwrap();
+    let mut slot = w.alloc_snapshot();
     w.capture(&mut slot).unwrap();
     let plan = w.plan_tick(Tick(0)).unwrap();
     let digest = w.canonical_digest();
@@ -463,7 +463,7 @@ fn exhausted_pools_and_invalid_edits_preserve_the_plan() {
     assert_eq!(w.free_pages(), 0);
     w.set_unit_sleep(CrowdUnitId(1), true).unwrap();
     assert_eq!(w.free_pages(), 0);
-    w.try_recycle(&mut slot).unwrap();
+    w.recycle(&mut slot).unwrap();
     w.pages.refs[0] = MAX_REFS;
     assert_eq!(w.capture(&mut slot), Err(CapacityExceeded));
     assert!(!slot.is_valid());
@@ -482,13 +482,13 @@ fn full_page_preflight_and_unchanged_renewals() {
     let mut cfg = CrowdWorldConfig::new(257, 0, 0);
     cfg.page_pool_slots = 3;
     let mut w = make(cfg);
-    let mut snap = w.alloc_snapshot().unwrap();
+    let mut snap = w.alloc_snapshot();
     let mut out = w.alloc_batch_output(2);
     let units: Vec<_> = (0..257).map(unit).collect();
     w.capture(&mut snap).unwrap();
     assert_eq!(w.spawn_units(&units), Err(CapacityExceeded));
     assert_eq!((w.live_count(), w.free_pages()), (0, 1));
-    w.try_recycle(&mut snap).unwrap();
+    w.recycle(&mut snap).unwrap();
     w.spawn_units(&units).unwrap();
     w.capture(&mut snap).unwrap();
     assert_eq!(
@@ -515,7 +515,7 @@ fn full_page_preflight_and_unchanged_renewals() {
     );
     assert_eq!(&*w.unit_pages, &handles);
     assert_eq!(w.unit_state(CrowdUnitId(0)).unwrap().commit_until, Tick(3));
-    w.try_recycle(&mut snap).unwrap();
+    w.recycle(&mut snap).unwrap();
 }
 
 struct Bad(f32);
@@ -669,18 +669,21 @@ fn config_wire_all_curves_and_malformed_payloads() {
 // Recompute the advertised digest after changing records, so structural validation
 // must reject noncanonical order and tags independently of digest verification.
 fn rehash_fixture(bytes: &mut [u8]) {
-    let mut h = krisix::snapshot::CanonicalHasher::new(b"crowd.state.v1");
+    let mut h = krisix::snapshot::CanonicalHasher::new(b"crowd.state.v2");
     for field in [
         &bytes[..32],
         &bytes[64..72],
         &bytes[72..76],
         &bytes[76..80],
-        &bytes[80..96],
-        &bytes[96..112],
+        &bytes[80..84],
+        &bytes[84..100],
+        &bytes[100..116],
+        &bytes[116..133],
+        &bytes[133..150],
     ] {
         h.update(field);
     }
-    for record in bytes[112..].as_chunks::<39>().0 {
+    for record in bytes[150..].as_chunks::<39>().0 {
         h.update(record);
     }
     bytes[32..64].copy_from_slice(&h.finalize());
@@ -697,6 +700,24 @@ fn wire_repacking_order_tags_hash_and_rollback_retention() {
     source.set_group_order(AgentId(42), order(A, 7)).unwrap();
     source.set_group_order(AgentId(0), order(B, 2)).unwrap();
     source
+        .set_group_cadence(
+            REG,
+            CrowdGroupCadence {
+                period: 3,
+                phase: 1,
+            },
+        )
+        .unwrap();
+    source
+        .set_group_cadence(
+            IND,
+            CrowdGroupCadence {
+                period: 2,
+                phase: 0,
+            },
+        )
+        .unwrap();
+    source
         .tick_all(
             &Full,
             Tick(23),
@@ -710,7 +731,7 @@ fn wire_repacking_order_tags_hash_and_rollback_retention() {
     assert_eq!(bytes, check);
     let mut w = make(CrowdWorldConfig::new(4, 3, 1));
     w.spawn_units(&[unit(9)]).unwrap();
-    let mut snap = w.alloc_snapshot().unwrap();
+    let mut snap = w.alloc_snapshot();
     w.capture(&mut snap).unwrap();
     let before = w.canonical_digest();
     let plan = w.plan_tick(Tick(0)).unwrap();
@@ -723,16 +744,22 @@ fn wire_repacking_order_tags_hash_and_rollback_retention() {
         assert!(prepare_crowd_wire_restore(&w, &bad).is_err(), "byte {i}");
     }
     for (i, v) in [
-        (80, 43),
-        (96, 0),
-        (112, 43),
-        (151, 0),
-        (120, 2),
-        (121, 1),
-        (129, 7),
-        (131, 2),
-        (133, 9),
-        (172, 1),
+        (84, 43),
+        (100, 0),
+        (116, 2), // Invalid group tag.
+        (117, 1), // Independent group with a nonzero payload.
+        (125, 0), // Zero period.
+        (125, 1), // Explicit default.
+        (129, 2), // Phase equal to period.
+        (133, 0), // Duplicate independent group.
+        (150, 43),
+        (189, 0),
+        (158, 2),
+        (159, 1),
+        (167, 7),
+        (169, 2),
+        (171, 9),
+        (210, 1),
     ] {
         let mut bad = bytes.clone();
         bad[i] = v;
@@ -751,10 +778,12 @@ fn wire_repacking_order_tags_hash_and_rollback_retention() {
     assert_eq!(w.find(CrowdUnitId(0)), Some(0));
     assert!(w.units_by_id().eq(source.units_by_id()));
     assert_eq!(w.group_order(AgentId(0)), Some(order(B, 2)));
+    assert_eq!(w.group_cadences(), source.group_cadences());
     let restore = w.prepare_restore(&snap).unwrap();
     w.publish_restore(restore);
+    assert!(w.group_cadences().is_empty());
     assert!(w.unit_state(CrowdUnitId(9)).is_some());
-    w.try_recycle(&mut snap).unwrap();
+    w.recycle(&mut snap).unwrap();
 }
 
 #[test]
@@ -780,7 +809,7 @@ fn prepared_commit_rejects_replaced_output() {
 fn local_restore_rejects_changed_pool_epoch() {
     let _fp = DeterministicFpGuard::enter();
     let mut w = make(CrowdWorldConfig::new(1, 0, 1));
-    let mut snap = w.alloc_snapshot().unwrap();
+    let mut snap = w.alloc_snapshot();
     w.capture(&mut snap).unwrap();
     let token = w.prepare_restore(&snap).unwrap();
     w.spawn_units(&[unit(3)]).unwrap();
@@ -794,7 +823,7 @@ fn wire_restore_rejects_changed_pool_epoch() {
     let mut w = make(CrowdWorldConfig::new(1, 0, 1));
     let bytes = encode_state(&w);
     let token = prepare_crowd_wire_restore(&w, &bytes).unwrap();
-    let mut snap = w.alloc_snapshot().unwrap();
+    let mut snap = w.alloc_snapshot();
     w.capture(&mut snap).unwrap();
     publish_crowd_wire_restore(&mut w, token);
 }
@@ -844,7 +873,7 @@ fn stable_index_across_commits_and_wire_headroom_preflight() {
         w.tick_all(&Full, Tick(0), SimdMode::Auto, &mut out)
             .unwrap();
         let bytes = encode_state(&w);
-        let mut snap = w.alloc_snapshot().unwrap();
+        let mut snap = w.alloc_snapshot();
         w.capture_with_digest(&mut snap).unwrap();
         let index = w.current_index_handle;
         for tick in 1..9 {
@@ -859,7 +888,7 @@ fn stable_index_across_commits_and_wire_headroom_preflight() {
             CapacityExceeded
         );
         assert_eq!(before, encode_state(&w));
-        w.try_recycle(&mut snap).unwrap();
+        w.recycle(&mut snap).unwrap();
         let prepared = prepare_crowd_wire_restore(&w, &bytes).unwrap();
         publish_crowd_wire_restore(&mut w, prepared);
         assert_eq!(encode_state(&w), bytes);
@@ -943,4 +972,501 @@ fn multi_error_view_returns_identical_error_across_simd_widths() {
             assert!(!out.completed());
         }
     }
+}
+
+#[test]
+fn transitions_keep_stable_identity_through_slot_reuse_and_idle() -> Result<(), CrowdError> {
+    let _fp = DeterministicFpGuard::enter();
+    let mut w = make(CrowdWorldConfig::new(3, 1, 0));
+    let mut out = w.alloc_batch_output(1);
+    let id = CrowdUnitId(u64::MAX);
+    w.spawn_units(&[unit(7), unit(11)])?;
+    w.despawn_unit(CrowdUnitId(7))?;
+    w.spawn_unit(id, REG, ARCH.id)?;
+    w.set_unit_sleep(CrowdUnitId(11), true)?;
+    w.tick_all(&Full, Tick(0), SimdMode::Auto, &mut out)?;
+    let first = out.transitions().next().unwrap();
+    assert_eq!(
+        (first.unit, first.group, first.previous, first.current),
+        (id, REG, None, Some(A))
+    );
+    assert!(first.changed);
+    w.tick_all(&Full, Tick(1), SimdMode::Auto, &mut out)?;
+    assert_eq!(out.transitions().count(), 0);
+    w.set_group_order(AgentId(0), order(B, 4))?;
+    w.tick_all(&Full, Tick(2), SimdMode::Auto, &mut out)?;
+    let switch = out.transitions().next().unwrap();
+    assert_eq!(
+        (switch.unit, switch.previous, switch.current),
+        (id, Some(A), Some(B))
+    );
+    w.clear_all_group_orders();
+    w.tick_all(&Bad(0.0), Tick(3), SimdMode::Auto, &mut out)?;
+    w.despawn_unit(id)?;
+    w.spawn_unit(CrowdUnitId(0), IND, ARCH.id)?;
+    let exit = out.transitions().next().unwrap();
+    assert_eq!(
+        (exit.unit, exit.group, exit.previous, exit.current),
+        (id, REG, Some(B), None)
+    );
+    assert_eq!(
+        w.tick_all(&Bad(f32::NAN), Tick(4), SimdMode::Auto, &mut out),
+        Err(InvalidInput)
+    );
+    assert_eq!(out.transitions().count(), 0);
+    Ok(())
+}
+
+#[test]
+fn feedback_is_canonical_including_idle_sleepers_and_excluding_casualties() -> Result<(), CrowdError>
+{
+    let _fp = DeterministicFpGuard::enter();
+    let mut w = make(CrowdWorldConfig::new(7, 0, 0));
+    assert_eq!(w.action_counts_into(&mut []), Ok(0));
+    assert_eq!(w.group_summaries_into(&mut []), Ok(0));
+    let other = CrowdGroup::Regiment(AgentId(91));
+    w.spawn_units(&[
+        (CrowdUnitId(4), REG, ARCH.id),
+        unit(5),
+        (CrowdUnitId(3), REG, CrowdArchetypeId(1)),
+        (CrowdUnitId(1), other, ARCH.id),
+        (CrowdUnitId(8), REG, ARCH.id),
+        (CrowdUnitId(6), REG, ARCH.id),
+        unit(7),
+    ])?;
+    w.set_units_sleep(&[CrowdUnitId(1), CrowdUnitId(6)], true)?;
+    w.tick_all(&Full, Tick(0), SimdMode::Auto, &mut w.alloc_batch_output(1))?;
+    w.set_unit_sleep(CrowdUnitId(4), true)?;
+    w.despawn_unit(CrowdUnitId(7))?;
+    let mut counts = [CrowdActionCount::default(); 5];
+    let mut summaries = [CrowdGroupSummary::default(); 3];
+    assert_eq!(w.action_counts_into(&mut counts)?, 5);
+    assert_eq!(
+        counts.map(|row| (row.group, row.action, row.count)),
+        [
+            (IND, Some(A), 1),
+            (REG, None, 1),
+            (REG, Some(A), 2),
+            (REG, Some(B), 1),
+            (other, None, 1)
+        ]
+    );
+    assert_eq!(w.group_summaries_into(&mut summaries)?, 3);
+    assert_eq!(
+        summaries.map(|row| (row.group, row.live_count, row.awake_count)),
+        [(IND, 1, 1), (REG, 4, 2), (other, 1, 0)]
+    );
+    assert_eq!(
+        w.action_counts_into(&mut counts[..4]),
+        Err(CapacityExceeded)
+    );
+    assert_eq!(
+        w.group_summaries_into(&mut summaries[..2]),
+        Err(CapacityExceeded)
+    );
+    assert_eq!(counts[..4], [CrowdActionCount::default(); 4]);
+    assert_eq!(summaries[..2], [CrowdGroupSummary::default(); 2]);
+    Ok(())
+}
+
+#[test]
+fn bulk_controls_preflight_all_ids_and_only_changed_shared_pages() -> Result<(), CrowdError> {
+    let _fp = DeterministicFpGuard::enter();
+    let mut cfg = CrowdWorldConfig::new(259, 0, 0);
+    cfg.page_pool_slots += 1;
+    let mut w = make(cfg);
+    w.spawn_units(&(0..259).map(unit).collect::<Vec<_>>())?;
+    w.set_unit_group(CrowdUnitId(258), REG)?;
+    w.despawn_unit(CrowdUnitId(12))?;
+    let mut snap = w.alloc_snapshot();
+    w.capture(&mut snap)?;
+    let plan = w.plan_tick(Tick(0))?;
+    let old = encode_state(&w);
+    let handles = w.unit_pages.to_vec();
+    let missing = [CrowdUnitId(2), CrowdUnitId(12)];
+    assert_eq!(w.set_units_group(&missing, REG), Err(InvalidInput));
+    assert_eq!(w.set_units_sleep(&missing, true), Err(InvalidInput));
+    assert_eq!(
+        w.set_units_group(&[CrowdUnitId(256), CrowdUnitId(31)], REG),
+        Err(CapacityExceeded)
+    );
+    assert_eq!(encode_state(&w), old);
+    assert_eq!(w.planned_tick, Some(plan.tick));
+    let selection = [31, 32, 63, 64, 129, 256, 256].map(CrowdUnitId);
+    w.set_units_sleep(&selection, true)?;
+    assert_eq!(w.planned_tick, None);
+    assert_eq!(w.units_by_id().filter(|u| u.sleeping).count(), 6);
+    assert_eq!(w.set_group_sleep(IND, true), 251);
+    assert_eq!(w.set_group_sleep(IND, true), 0);
+    w.set_units_sleep(&selection, false)?;
+    assert_eq!(w.set_group_sleep(IND, false), 251);
+    assert_eq!(w.set_group_sleep(REG, true), 1);
+    assert_eq!(&*w.unit_pages, &handles);
+    assert_eq!(w.free_pages(), 1);
+    w.set_units_group(&[258, 1, 31, 64, 1].map(CrowdUnitId), REG)?;
+    assert_eq!(w.free_pages(), 0);
+    assert_eq!(w.unit_pages[1], handles[1]);
+    assert_eq!(w.units_by_id().filter(|u| u.group == REG).count(), 4);
+    assert_eq!(w.set_group_sleep(REG, false), 1);
+    assert_eq!(
+        w.set_unit_archetype(CrowdUnitId(258), CrowdArchetypeId(1)),
+        Err(CapacityExceeded)
+    );
+    w.restore(&snap)?;
+    assert_eq!(encode_state(&w), old);
+    w.recycle(&mut snap)
+}
+
+#[test]
+fn order_batches_merge_at_capacity_or_publish_nothing() -> Result<(), CrowdError> {
+    let _fp = DeterministicFpGuard::enter();
+    let mut w = make(CrowdWorldConfig::new(1, 5, 0));
+    let old = |id| (AgentId(id), order(A, 1));
+    let new = |id| (AgentId(id), order(B, 3));
+    w.set_group_orders(&[old(9), old(1), old(4)])?;
+    w.set_group_orders(&[new(4), new(6), new(0)])?;
+    let expected = [new(0), old(1), new(4), new(6), old(9)];
+    assert_eq!(w.group_orders(), expected);
+    let plan = w.plan_tick(Tick(0))?;
+    assert_eq!(w.set_group_orders(&[new(1), new(5)]), Err(CapacityExceeded));
+    assert_eq!(w.set_group_orders(&[new(1), old(1)]), Err(InvalidInput));
+    assert_eq!(
+        w.set_group_orders(&[new(1), (AgentId(0), CrowdGroupOrder::default())]),
+        Err(InvalidInput)
+    );
+    w.set_group_orders(&[])?;
+    assert_eq!(w.planned_tick, Some(plan.tick));
+    assert_eq!(w.group_orders(), expected);
+    w.set_group_orders(&[new(1), new(9)])?;
+    assert_eq!(w.group_orders(), [0, 1, 4, 6, 9].map(new));
+    assert_eq!(w.planned_tick, None);
+    w.clear_all_group_orders();
+    assert!(w.group_orders().is_empty());
+    Ok(())
+}
+
+#[test]
+fn archetype_change_preserves_eligible_timers_and_clears_invalid_lock() -> Result<(), CrowdError> {
+    let _fp = DeterministicFpGuard::enter();
+    let mut w = make(CrowdWorldConfig::new(2, 1, 1));
+    let mut out = w.alloc_batch_output(1);
+    let (id, other) = (CrowdUnitId(0), CrowdUnitId(1));
+    let only_b = CrowdArchetypeId(1);
+    w.spawn_units(&[(id, REG, ARCH.id), (other, IND, only_b)])?;
+    w.tick_all(&Full, Tick(0), SimdMode::Auto, &mut out)?;
+    w.set_group_order(AgentId(0), order(B, 5))?;
+    w.tick_all(&Full, Tick(1), SimdMode::Auto, &mut out)?;
+    let mut snap = w.alloc_snapshot();
+    w.capture(&mut snap)?;
+    let before = w.unit_state(id).unwrap();
+    assert_eq!(
+        (
+            before.active_action,
+            before.commit_until,
+            before.cooldown_until
+        ),
+        (Some(B), Tick(4), Tick(3))
+    );
+    assert_eq!(
+        w.set_unit_archetype(id, CrowdArchetypeId(9)),
+        Err(InvalidInput)
+    );
+    assert_eq!(
+        w.set_unit_archetype(CrowdUnitId(9), only_b),
+        Err(InvalidInput)
+    );
+    w.set_unit_archetype(id, ARCH.id)?;
+    assert_eq!(w.free_pages(), 1);
+    w.set_unit_archetype(id, only_b)?;
+    assert_eq!(w.free_pages(), 0);
+    assert_eq!(
+        w.unit_state(id).unwrap(),
+        CrowdUnitState {
+            archetype: only_b,
+            ..before
+        }
+    );
+    w.restore(&snap)?;
+    assert_eq!(w.unit_state(id).unwrap(), before);
+    w.recycle(&mut snap)?;
+    w.set_group_order(AgentId(0), order(A, 5))?;
+    w.tick_all(&Full, Tick(3), SimdMode::Auto, &mut out)?;
+    assert_eq!(active(&w, 0), Some(A));
+    w.set_unit_archetype(id, only_b)?;
+    let reset = w.unit_state(id).unwrap();
+    assert_eq!(
+        (
+            reset.active_action,
+            reset.commit_until,
+            reset.cooldown_until
+        ),
+        (None, Tick(0), Tick(5))
+    );
+    Ok(())
+}
+
+#[test]
+fn cadence_is_canonical_and_skips_whole_runs_across_repacking() -> Result<(), CrowdError> {
+    let _fp = DeterministicFpGuard::enter();
+    let mut w = make(CrowdWorldConfig::new(270, 2, 1));
+    let mut out = w.alloc_batch_output(2);
+    let mut units: Vec<_> = (0..270)
+        .map(|i| {
+            (
+                CrowdUnitId(269 - i),
+                if i % 3 == 0 { IND } else { REG },
+                CrowdArchetypeId((i % 2) as u16),
+            )
+        })
+        .collect();
+    w.spawn_units(&units)?;
+    w.set_group_order(AgentId(0), order(B, 9))?;
+    let unscheduled = w.canonical_digest();
+    let odd = CrowdGroupCadence {
+        period: 2,
+        phase: 1,
+    };
+    let third = CrowdGroupCadence {
+        period: 3,
+        phase: 1,
+    };
+    let plan = w.plan_tick(Tick(0))?;
+    for (period, phase) in [(0, 0), (1, 1), (2, 2), (3, u32::MAX)] {
+        assert_eq!(
+            w.set_group_cadence(REG, CrowdGroupCadence { period, phase }),
+            Err(InvalidInput)
+        );
+    }
+    assert_eq!(w.planned_tick, Some(plan.tick));
+    w.set_group_cadence(REG, third)?;
+    assert_ne!(w.canonical_digest(), unscheduled);
+    assert_eq!(
+        w.run_batch(&plan, 0..2, &Full, SimdMode::Auto, &mut out),
+        Err(InvalidState)
+    );
+    w.set_group_cadence(REG, CrowdGroupCadence::default())?;
+    assert_eq!(w.canonical_digest(), unscheduled);
+    w.set_group_cadence(REG, third)?;
+    w.set_group_cadence(IND, third)?;
+    w.set_group_cadence(REG, odd)?;
+    assert_eq!(
+        w.set_group_cadence(CrowdGroup::Regiment(AgentId(42)), odd),
+        Err(CapacityExceeded)
+    );
+    assert_eq!(w.group_cadences(), &[(IND, third), (REG, odd)]);
+    let mut snap: snapshot::CrowdSnapshot<'static> = w.alloc_snapshot();
+    w.capture_with_digest(&mut snap)?;
+    let bytes = encode_state(&w);
+    let mut packed = make(w.config());
+    restore_crowd_wire(&mut packed, &bytes)?;
+    assert_ne!(packed.find(CrowdUnitId(0)), w.find(CrowdUnitId(0)));
+    for (t, expected) in [(0, 0), (1, 180), (2, 90), (3, 180), (4, 0), (5, 270)] {
+        let view: &dyn CrowdWorldView = if expected == 0 { &Bad(f32::NAN) } else { &Full };
+        for world in [&mut w, &mut packed] {
+            let report = world.tick_all(view, Tick(t), SimdMode::Auto, &mut out)?;
+            assert_eq!(report.evaluated_units, expected);
+            if t == 1 {
+                assert_eq!(
+                    out.transitions()
+                        .filter(|d| d.group == REG && d.current == Some(B))
+                        .count(),
+                    180
+                );
+            }
+        }
+        assert_eq!(encode_state(&w), encode_state(&packed));
+    }
+    w.clear_group_cadence(IND);
+    w.clear_group_cadence(REG);
+    let restore = w.prepare_restore(&snap)?;
+    assert_eq!(restore.canonical_digest(), snap.canonical_digest());
+    w.publish_restore(restore);
+    assert_eq!(encode_state(&w), bytes);
+    w.recycle(&mut snap)?;
+    units.reverse();
+    let mut small = make(CrowdWorldConfig::new(270, 1, 0));
+    small.spawn_units(&units)?;
+    let before = encode_state(&small);
+    assert_eq!(
+        restore_crowd_wire(&mut small, &bytes),
+        Err(CapacityExceeded)
+    );
+    assert_eq!(encode_state(&small), before);
+    Ok(())
+}
+
+#[test]
+fn independent_cadence_wraps_and_lazy_recycle_checks_ownership() -> Result<(), CrowdError> {
+    const fn valid(snap: &snapshot::CrowdSnapshot<'_>) -> bool {
+        snap.is_valid()
+    }
+    const fn digest(prepared: &snapshot::PreparedCrowdRestore<'_, '_>) -> Option<[u8; 32]> {
+        prepared.canonical_digest()
+    }
+    let _fp = DeterministicFpGuard::enter();
+    let mut w = make(CrowdWorldConfig::new(1, 0, 1));
+    let mut foreign = make(w.config());
+    let mut snap = w.alloc_snapshot();
+    assert!(!valid(&snap));
+    w.recycle(&mut snap)?;
+    w.spawn_units(&[unit(3)])?;
+    let cadence = CrowdGroupCadence {
+        period: 3,
+        phase: 2,
+    };
+    w.set_group_cadence(IND, cadence)?;
+    w.capture(&mut snap)?;
+    w.clear_group_cadence(IND);
+    assert_eq!(foreign.recycle(&mut snap), Err(RestoreFailed));
+    assert!(valid(&snap));
+    let prepared = w.prepare_restore(&snap)?;
+    assert_eq!(digest(&prepared), None);
+    w.publish_restore(prepared);
+    let mut out = w.alloc_batch_output(1);
+    let plan = w.plan_tick(Tick(u64::MAX - 1))?;
+    w.run_batch(&plan, 0..1, &Full, SimdMode::Scalar4, &mut out)?;
+    assert_eq!(out.transitions().count(), 1);
+    w.recycle(&mut snap)?;
+    assert!(!valid(&snap));
+    w.recycle(&mut snap)
+}
+
+#[test]
+fn shared_inputs_are_read_once_per_logical_chunk_in_first_use_order() -> Result<(), CrowdError> {
+    use core::cell::RefCell;
+    #[derive(Default)]
+    struct Reads(RefCell<Vec<(CrowdUnitId, usize, InputKey)>>);
+    impl CrowdWorldView for Reads {
+        fn read_unit_input(
+            &self,
+            _: CrowdUnitId,
+            _: CrowdGroup,
+            _: InputKey,
+        ) -> Result<NormalizedScore, CrowdError> {
+            unreachable!()
+        }
+        fn read_unit_input_batch(
+            &self,
+            ids: &[CrowdUnitId],
+            _: CrowdGroup,
+            input: InputKey,
+            out: &mut [f32],
+        ) -> Result<(), CrowdError> {
+            self.0.borrow_mut().push((ids[0], ids.len(), input));
+            for (v, id) in out.iter_mut().zip(ids) {
+                *v = match (input.0, id.0 % 5) {
+                    (2, _) => 1.0,
+                    (_, 0) => f32::from_bits(1),
+                    (_, 1) => -0.0,
+                    (_, 2) => 0.25,
+                    (_, 3) => 0.75,
+                    _ => 1.0,
+                };
+            }
+            Ok(())
+        }
+    }
+    let _fp = DeterministicFpGuard::enter();
+    let mut baseline = None;
+    for mode in [SimdMode::Scalar4, SimdMode::Wide4, SimdMode::Auto] {
+        for shared in [false, true] {
+            let mut s = spec();
+            s.considerations[2].curve = ResponseCurve::Linear {
+                y0: NormalizedScore::ONE,
+                y1: NormalizedScore::ZERO,
+            };
+            if shared {
+                s.considerations[0].input = InputKey(1);
+            }
+            let config = CompiledCrowdConfig::bind_owned(s)?;
+            let mut w = CrowdWorld::new_owned(&config, CrowdWorldConfig::new(19, 0, 0))?;
+            w.spawn_units(&(0..19).map(unit).collect::<Vec<_>>())?;
+            let reads = Reads::default();
+            let mut out = w.alloc_batch_output(1);
+            let report = w.tick_all(&reads, Tick(0), mode, &mut out)?;
+            let keys: &[u16] = if shared { &[1, 2] } else { &[1, 0, 2] };
+            let expected: Vec<_> = [(0, 8), (8, 8), (16, 3)]
+                .into_iter()
+                .flat_map(|(first, n)| {
+                    keys.iter()
+                        .map(move |&k| (CrowdUnitId(first), n, InputKey(k)))
+                })
+                .collect();
+            assert_eq!(reads.0.into_inner(), expected);
+            // Distinct authored keys change the config hash. Compare every logical unit record.
+            let result = (
+                report,
+                out.decisions().to_vec(),
+                encode_state(&w)[64..].to_vec(),
+            );
+            assert_eq!(baseline.get_or_insert_with(|| result.clone()), &result);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn full_input_cache_preserves_first_error_and_retains_earlier_samples() -> Result<(), CrowdError> {
+    use core::cell::Cell;
+    struct Inputs {
+        calls: Cell<usize>,
+        invalid: bool,
+    }
+    impl CrowdWorldView for Inputs {
+        fn read_unit_input(
+            &self,
+            _: CrowdUnitId,
+            _: CrowdGroup,
+            _: InputKey,
+        ) -> Result<NormalizedScore, CrowdError> {
+            unreachable!()
+        }
+        fn read_unit_input_batch(
+            &self,
+            _: &[CrowdUnitId],
+            _: CrowdGroup,
+            input: InputKey,
+            out: &mut [f32],
+        ) -> Result<(), CrowdError> {
+            let calls = self.calls.get();
+            assert_eq!(usize::from(input.0), calls);
+            self.calls.set(calls + 1);
+            if input == InputKey(17) {
+                return Err(InvalidState);
+            }
+            out.fill(1.0);
+            if input == InputKey(16) && self.invalid {
+                out[6] = f32::NAN;
+            }
+            Ok(())
+        }
+    }
+    let _fp = DeterministicFpGuard::enter();
+    let mut s = spec();
+    s.considerations = (0..=16)
+        .chain([0, 17])
+        .map(|k| CrowdConsideration {
+            input: InputKey(k),
+            ..AXIS
+        })
+        .collect();
+    s.actions[1].considerations = IndexRange::new(0, 17);
+    s.actions[0].considerations = IndexRange::new(17, 2);
+    let config = CompiledCrowdConfig::bind_owned(s)?;
+    let mut w = CrowdWorld::new_owned(&config, CrowdWorldConfig::new(7, 0, 0))?;
+    w.spawn_units(&(0..7).map(unit).collect::<Vec<_>>())?;
+    let mut out = w.alloc_batch_output(1);
+    let plan = w.plan_tick(Tick(0))?;
+    for mode in [SimdMode::Scalar4, SimdMode::Wide4, SimdMode::Auto] {
+        for (invalid, error, expected) in [(true, InvalidInput, 17), (false, InvalidState, 18)] {
+            let view = Inputs {
+                calls: Cell::new(0),
+                invalid,
+            };
+            assert_eq!(w.run_batch(&plan, 0..1, &view, mode, &mut out), Err(error));
+            assert_eq!(view.calls.get(), expected);
+            assert!(!out.completed());
+        }
+    }
+    Ok(())
 }

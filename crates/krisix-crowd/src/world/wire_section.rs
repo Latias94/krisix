@@ -102,7 +102,7 @@ fn config_records(
     Ok(())
 }
 pub(crate) fn config_hash(spec: CrowdConfigSpec<'_>) -> Result<[u8; 32], CrowdError> {
-    let mut h = CanonicalHasher::new(b"crowd.config.v1");
+    let mut h = CanonicalHasher::new(b"crowd.config.v2");
     config_records(spec, |field| {
         h.update(field);
         Ok(())
@@ -124,7 +124,7 @@ pub fn crowd_config_payload_len(config: &CompiledCrowdConfig<'_>) -> Result<usiz
     write_config(config, WireWriter::sizing())
 }
 
-/// Write a schema 1 configuration payload.
+/// Write a schema 2 configuration payload.
 pub fn encode_crowd_config_payload(
     config: &CompiledCrowdConfig<'_>,
     dst: &mut [u8],
@@ -335,18 +335,21 @@ pub fn decode_crowd_config_owned(
 }
 
 const ORDER_BYTES: usize = 16;
+const CADENCE_BYTES: usize = 17;
 const UNIT_BYTES: usize = 39;
 pub(super) fn state_hasher(
     config: [u8; 32],
     tick: Tick,
     live: usize,
     orders: usize,
+    cadences: usize,
 ) -> CanonicalHasher {
-    let mut h = CanonicalHasher::new(b"crowd.state.v1");
+    let mut h = CanonicalHasher::new(b"crowd.state.v2");
     h.update(&config);
     h.update(&tick.0.to_le_bytes());
     h.update(&(live as u32).to_le_bytes());
     h.update(&(orders as u32).to_le_bytes());
+    h.update(&(cadences as u32).to_le_bytes());
     h
 }
 pub(super) fn order_record((id, o): (AgentId, CrowdGroupOrder)) -> [u8; ORDER_BYTES] {
@@ -357,19 +360,33 @@ pub(super) fn order_record((id, o): (AgentId, CrowdGroupOrder)) -> [u8; ORDER_BY
         w.u32(o.utility.to_bits())
     })
 }
+fn write_group(w: &mut WireWriter<'_>, group: CrowdGroup) -> Result<(), WireError> {
+    match group {
+        CrowdGroup::Independent => {
+            w.bool(false)?;
+            w.u64(0)
+        }
+        CrowdGroup::Regiment(id) => {
+            w.bool(true)?;
+            w.u64(id.0)
+        }
+    }
+}
+
+pub(super) fn cadence_record(
+    (group, cadence): (CrowdGroup, CrowdGroupCadence),
+) -> [u8; CADENCE_BYTES] {
+    record(|w| {
+        write_group(w, group)?;
+        w.u32(cadence.period)?;
+        w.u32(cadence.phase)
+    })
+}
+
 pub(super) fn unit_record(u: CrowdUnitState) -> [u8; UNIT_BYTES] {
     record(|w| {
         w.u64(u.id.0)?;
-        match u.group {
-            CrowdGroup::Independent => {
-                w.bool(false)?;
-                w.u64(0)?;
-            }
-            CrowdGroup::Regiment(id) => {
-                w.bool(true)?;
-                w.u64(id.0)?;
-            }
-        }
+        write_group(w, u.group)?;
         w.u16(u.archetype.0)?;
         w.bool(u.sleeping)?;
         w.bool(u.active_action.is_some())?;
@@ -390,13 +407,27 @@ fn read_order(r: &mut WireReader<'_>) -> Result<(AgentId, CrowdGroupOrder), Crow
     ))
 }
 
+fn read_group(r: &mut WireReader<'_>) -> Result<CrowdGroup, CrowdError> {
+    match (r.bool()?, r.u64()?) {
+        (true, n) => Ok(CrowdGroup::Regiment(AgentId(n))),
+        (false, 0) => Ok(CrowdGroup::Independent),
+        _ => Err(RestoreFailed),
+    }
+}
+
+fn read_cadence(r: &mut WireReader<'_>) -> Result<(CrowdGroup, CrowdGroupCadence), CrowdError> {
+    Ok((
+        read_group(r)?,
+        CrowdGroupCadence {
+            period: r.u32()?,
+            phase: r.u32()?,
+        },
+    ))
+}
+
 fn read_unit(r: &mut WireReader<'_>) -> Result<CrowdUnitState, CrowdError> {
     let id = CrowdUnitId(r.u64()?);
-    let group = match (r.bool()?, r.u64()?) {
-        (true, n) => CrowdGroup::Regiment(AgentId(n)),
-        (false, 0) => CrowdGroup::Independent,
-        _ => return Err(RestoreFailed),
-    };
+    let group = read_group(r)?;
     let archetype = CrowdArchetypeId(r.u16()?);
     let sleeping = r.bool()?;
     let active_action = match (r.bool()?, r.u16()?) {
@@ -421,15 +452,20 @@ pub fn crowd_state_payload_len(world: &CrowdWorld<'_>) -> Result<usize, CrowdErr
         .live_count
         .checked_mul(UNIT_BYTES)
         .ok_or(WireError::Overflow)?;
+    let cadences = world
+        .cadence_count
+        .checked_mul(CADENCE_BYTES)
+        .ok_or(WireError::Overflow)?;
     world
         .order_count
         .checked_mul(ORDER_BYTES)
-        .and_then(|n| n.checked_add(80))
+        .and_then(|n| n.checked_add(84))
+        .and_then(|n| n.checked_add(cadences))
         .and_then(|n| n.checked_add(units))
         .ok_or(WireError::Overflow.into())
 }
 
-/// Encode live units and projected orders in strict identity order.
+/// Encode projected orders, group schedules and live units in strict identity order.
 pub fn encode_crowd_state_payload(
     world: &CrowdWorld<'_>,
     dst: &mut [u8],
@@ -440,8 +476,12 @@ pub fn encode_crowd_state_payload(
     w.u64(world.min_next_tick.0)?;
     w.count(world.live_count)?;
     w.count(world.order_count)?;
+    w.count(world.cadence_count)?;
     for &order in &world.group_orders[..world.order_count] {
         w.bytes(&order_record(order))?;
+    }
+    for &entry in world.group_cadences() {
+        w.bytes(&cadence_record(entry))?;
     }
     for u in world.units_by_id() {
         w.bytes(&unit_record(u))?;
@@ -458,6 +498,7 @@ pub struct PreparedCrowdWireRestore<'a> {
     tick: Tick,
     live: usize,
     orders: usize,
+    cadences: usize,
     digest: [u8; 32],
 }
 
@@ -472,14 +513,18 @@ pub fn prepare_crowd_wire_restore<'a>(
     let tick = Tick(r.u64()?);
     let live = r.count()?;
     let orders = r.count()?;
+    let cadences = r.count()?;
     if config != world.config.config_hash() {
         return Err(RestoreFailed);
     }
-    if live > world.cfg.max_units || orders > world.cfg.max_group_orders {
+    if live > world.cfg.max_units
+        || orders > world.cfg.max_group_orders
+        || cadences > world.group_cadences.len()
+    {
         return Err(CapacityExceeded);
     }
     let records = &payload[r.pos()..];
-    let mut h = state_hasher(config, tick, live, orders);
+    let mut h = state_hasher(config, tick, live, orders, cadences);
     let mut prev = None;
     for _ in 0..orders {
         let start = r.pos();
@@ -488,6 +533,16 @@ pub fn prepare_crowd_wire_restore<'a>(
             return Err(RestoreFailed);
         }
         prev = Some(id);
+        h.update(&payload[start..r.pos()]);
+    }
+    let mut prev = None;
+    for _ in 0..cadences {
+        let start = r.pos();
+        let (group, cadence) = read_cadence(&mut r)?;
+        if prev.is_some_and(|p| p >= group) || !cadence.canonical() {
+            return Err(RestoreFailed);
+        }
+        prev = Some(group);
         h.update(&payload[start..r.pos()]);
     }
     let mut last = None;
@@ -520,6 +575,7 @@ pub fn prepare_crowd_wire_restore<'a>(
         tick,
         live,
         orders,
+        cadences,
         digest,
     })
 }
@@ -535,6 +591,9 @@ pub fn publish_crowd_wire_restore(
     for order in &mut world.group_orders[..prepared.orders] {
         *order = read_order(&mut r).expect("validated order");
     }
+    for entry in &mut world.group_cadences[..prepared.cadences] {
+        *entry = read_cadence(&mut r).expect("validated cadence");
+    }
     world.alive_bits.fill(0);
     world.sleep_bits.fill(0);
     if prepared.live != 0 {
@@ -549,6 +608,7 @@ pub fn publish_crowd_wire_restore(
     }
     world.live_count = prepared.live;
     world.order_count = prepared.orders;
+    world.cadence_count = prepared.cadences;
     world.min_next_tick = prepared.tick;
     world.invalidate();
     world.digest = Some(prepared.digest);
