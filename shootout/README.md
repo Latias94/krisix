@@ -6,6 +6,8 @@ world-outcome judge per subtask (see `bench/README.md` and `docs/adr/0010-indepe
 ## Rules
 
 - Identical frozen fixtures, seeds, input sequences and work budgets for every adapter.
+- Task B measures in-memory snapshots. The [fuzz workspace](../fuzz/README.md)
+  checks portable Wire v1 checkpoints and deltas separately.
 - Common independent world-outcome judge runs before timing is reported; failed adapters are
   excluded from speed rankings.
 - Separate rankings per shared subtask:

@@ -108,7 +108,7 @@ fn checkpoint_for_group(built: &BuiltBrain, input: InputKey, group: GroupId) -> 
 }
 
 #[test]
-fn wire_v2_group_is_compared_structurally() {
+fn wire_v1_group_is_compared_structurally() {
     let _fp = DeterministicFpGuard::enter();
     let dir = TempDir::new();
     let built = brain(1);

@@ -2,12 +2,12 @@
 //!
 //! Demonstrates clean zero-ECS-coupling host integration:
 //! - Single lightweight component (`KrisixAgent { id, phase }`) stored in any ECS or world array.
-//! - Offline-cooked `KRISIXBN v2` bundle decoded in one pass via `krisix_cook::decode_bundle`.
+//! - Offline-cooked `KRISIXBN v1` bundle decoded in one pass via `krisix_cook::decode_bundle`.
 //! - Start-of-tick spatial publication and joint Core/HTN arbitration with `resolve_step_commit_outcome`.
 //! - Four-party Core, grid, EQS and HTN checkpoint restore.
 //! - Host reconciliation of all three `EffectDelivery` modes (`Continuous`, `DeduplicatedEdge`
 //!   with `EffectId` ledger, and `DeferredUntilSettlement`).
-//! - Zero-copy portable `KRISIXCP v2` save/load via `SectionWriter::push_with` +
+//! - Zero-copy portable `KRISIXCP v1` save/load via `SectionWriter::push_with` +
 //!   `DebugSymbolTable` trace/intent hydration.
 #![forbid(unsafe_code)]
 
@@ -115,7 +115,7 @@ impl TraceSink for VecTrace {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _guard = DeterministicFpGuard::enter();
 
-    // 1. Offline cooking phase -> emit a unified `KRISIXBN v2` bundle with optional debug symbols.
+    // 1. Offline cooking phase -> emit a unified `KRISIXBN v1` bundle with optional debug symbols.
     let mut b = BrainBuilder::new(3, 1);
     b.name_channel(ChannelId(0), "movement");
     b.name_channel(ChannelId(1), "radio");
@@ -456,7 +456,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(effects.deferred_len(), 0);
     assert!(fired_edges > 0);
 
-    // 5. Zero-copy portable `KRISIXCP v2` save via `SectionWriter::push_with` + cross-skew restore!
+    // 5. Zero-copy portable `KRISIXCP v1` save via `SectionWriter::push_with` + cross-skew restore!
     let mut ks = kernel.alloc_snapshot();
     let mut es = eqs.alloc_snapshot();
     let mut hs = htn.alloc_snapshot();

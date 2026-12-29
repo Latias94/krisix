@@ -1,7 +1,7 @@
-//! Structured fuzz harnesses for Krisix (`KRISIXBN v2`, `KRISIXCP v2`, and stateful lifecycle).
+//! Structured fuzz harnesses for Wire v1 assets, checkpoints, deltas, diffs and stateful lifecycle.
 //!
 //! Each entrypoint accepts arbitrary untrusted bytes and enforces zero panics, fail-closed
-//! rejection of hostile inputs, and structural/rollback invariants across all six subsystems.
+//! rejection of hostile inputs, and structural/rollback invariants across all participating subsystems.
 #![forbid(unsafe_code)]
 
 use krisix::{
@@ -22,7 +22,7 @@ use krisix::{
     tick::{Tick, TickDelta},
     wire::{
         EnvelopeView, KRISIXBN_MAGIC, KRISIXCP_MAGIC, KRISIXDL_MAGIC, SectionFlags, SectionKind,
-        SectionWriter, WireLimits,
+        SectionWriter, WireLimits, WireReader,
     },
     wire_codec::{
         CORE_SCHEMA_VERSION, apply_core_delta_into, core_delta_len, decode_brain_envelope_owned,
@@ -56,13 +56,15 @@ use krisix_htn::{
 use krisix_spatial::{
     FieldLayoutSkew, UpdatePolicy,
     eqs::{EqsGenerator, EqsPool, EqsRequest},
+    flow::{FlowConfig, FlowField},
     graph::{GraphConfig, TacticalGraphField},
     grid::{ChunkedGridField, GridConfig},
     wire_section::{
         SPATIAL_SCHEMA_VERSION, decode_eqs_checkpoint_into, decode_graph_checkpoint_into,
-        decode_grid_config, encode_eqs_checkpoint, encode_graph_checkpoint, encode_grid_checkpoint,
-        encode_grid_delta, eqs_checkpoint_len, graph_checkpoint_len, grid_checkpoint_len,
-        grid_delta_len, prepare_grid_delta_restore, prepare_grid_wire_restore,
+        decode_grid_config, encode_eqs_checkpoint, encode_flow_checkpoint_owned,
+        encode_graph_checkpoint, encode_grid_checkpoint, encode_grid_delta, eqs_checkpoint_len,
+        graph_checkpoint_len, grid_checkpoint_len, grid_delta_len, prepare_flow_wire_restore,
+        prepare_grid_delta_restore, prepare_grid_wire_restore, publish_flow_wire_restore,
         publish_grid_delta_restore, publish_grid_wire_restore,
     },
 };
@@ -71,6 +73,17 @@ use verim::{fp_guard::DeterministicFpGuard, simd::SimdMode};
 struct FuzzWorld {
     seed: u64,
     tick: u64,
+}
+
+impl CrowdWorldView for FuzzWorld {
+    fn read_unit_input(
+        &self,
+        _: CrowdUnitId,
+        _: CrowdGroup,
+        _: InputKey,
+    ) -> Result<NormalizedScore, CrowdError> {
+        Ok(NormalizedScore::ONE)
+    }
 }
 
 impl WorldView for FuzzWorld {
@@ -151,7 +164,7 @@ pub fn fuzz_brain() -> BuiltBrain {
     b.build().unwrap()
 }
 
-/// Target 1: Fuzz `KRISIXBN v2` envelope & section payloads (Core brain, Spatial config, HTN domain, Symbols).
+/// Target 1: Fuzz `KRISIXBN v1` envelope & section payloads (Core brain, Spatial config, HTN domain, Symbols).
 pub fn fuzz_wire_krisixbn(data: &[u8]) {
     let _guard = DeterministicFpGuard::enter();
     let limits = WireLimits {
@@ -288,167 +301,358 @@ fn fuzz_graph() -> TacticalGraphField<'static> {
     .unwrap()
 }
 
-/// Target 2: Fuzz `KRISIXCP v2` portable checkpoint decoders & prepare/publish atomic barriers across all six subsystems!
+fn fuzz_flow() -> FlowField<'static> {
+    FlowField::new_owned(FlowConfig {
+        chunk_size: 2,
+        chunks_x: 1,
+        chunks_y: 1,
+        floors: 1,
+        origin_chunk_x: 0,
+        origin_chunk_y: 0,
+        max_goals: 2,
+        max_portals: 2,
+        layout_skew: FieldLayoutSkew(0),
+        tile_pool_pages: 8,
+    })
+    .unwrap()
+}
+
+const DELTA_SECTIONS: &[(SectionKind, u16)] = &[
+    (SectionKind::CORE, CORE_SCHEMA_VERSION),
+    (SectionKind::SPATIAL_GRID, SPATIAL_SCHEMA_VERSION),
+];
+const CHECKPOINT_SECTIONS: &[(SectionKind, u16)] = &[
+    (SectionKind::CORE, CORE_SCHEMA_VERSION),
+    (SectionKind::SPATIAL_GRID, SPATIAL_SCHEMA_VERSION),
+    (SectionKind::SPATIAL_GRAPH, SPATIAL_SCHEMA_VERSION),
+    (SectionKind::SPATIAL_EQS, SPATIAL_SCHEMA_VERSION),
+    (SectionKind::HTN_PLANNER, HTN_SCHEMA_VERSION),
+    (SectionKind::HTN_PLANNER_SET, HTN_SCHEMA_VERSION),
+    (SectionKind::SPATIAL_FLOW_FIELD, SPATIAL_SCHEMA_VERSION),
+    (SectionKind::CROWD_STATE, CROWD_SCHEMA_VERSION),
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Digests {
+    core: [u8; 32],
+    grid: [u8; 32],
+    graph: [u8; 32],
+    eqs: [u8; 32],
+    planners: [[u8; 32]; 2],
+    flow: [u8; 32],
+    crowd: [u8; 32],
+}
+
+struct Receivers {
+    core: Kernel<'static, 'static>,
+    grid: ChunkedGridField<'static>,
+    graph: TacticalGraphField<'static>,
+    eqs: EqsPool<'static>,
+    planners: [HtnPlanner<'static, 'static>; 2],
+    flow: FlowField<'static>,
+    crowd: CrowdWorld<'static>,
+}
+
+// Grid, Flow and Crowd Wire v1 tokens hide their target digest. Read it from
+// the validated payload, after the config hash and (for deltas) the base hash.
+fn wire_target(payload: &[u8], delta: bool) -> [u8; 32] {
+    let mut reader = WireReader::new(payload);
+    reader.hash32().unwrap();
+    if delta {
+        reader.hash32().unwrap();
+    }
+    reader.hash32().unwrap()
+}
+
+impl Receivers {
+    fn new() -> Self {
+        let mut core =
+            Kernel::new_shared(fuzz_brain().brain.into(), KernelConfig::uniform(4, 8)).unwrap();
+        core.spawn_agent(AgentId(1), PhaseSlot(0)).unwrap();
+        let domain = std::sync::Arc::new(fuzz_domain().into_domain());
+        Self {
+            core,
+            grid: ChunkedGridField::new_owned(fuzz_grid_config()).unwrap(),
+            graph: fuzz_graph(),
+            eqs: EqsPool::new_owned(2, 2).unwrap(),
+            planners: [AgentId(1), AgentId(2)].map(|agent| {
+                HtnPlanner::new_shared(domain.clone(), planner_limits(), agent).unwrap()
+            }),
+            flow: fuzz_flow(),
+            crowd: CrowdWorld::new_shared(
+                fuzz_crowd().into_config().into(),
+                CrowdWorldConfig::new(8, 4, 1),
+            )
+            .unwrap(),
+        }
+    }
+
+    fn digests(&self) -> Digests {
+        Digests {
+            core: self.core.canonical_digest(),
+            grid: self.grid.canonical_digest(),
+            graph: self.graph.canonical_digest(),
+            eqs: self.eqs.canonical_digest(),
+            planners: self.planners.each_ref().map(HtnPlanner::canonical_digest),
+            flow: self.flow.canonical_digest(),
+            crowd: self.crowd.canonical_digest(),
+        }
+    }
+
+    fn free_pages(&self) -> [usize; 3] {
+        [
+            self.grid.free_pages(),
+            self.flow.free_pages(),
+            self.crowd.free_pages(),
+        ]
+    }
+
+    fn restore<'a>(
+        &mut self,
+        delta: bool,
+        section: impl Fn(SectionKind) -> Option<&'a [u8]>,
+    ) -> Result<usize, SectionKind> {
+        let before = self.digests();
+        let pages = self.free_pages();
+        let mut expected = before;
+        let result = self.prepare_and_publish(delta, section, &mut expected);
+        if result.is_err() {
+            assert_eq!(self.digests(), before);
+            assert_eq!(self.free_pages(), pages);
+        } else {
+            // Absent participants must also keep their original digest.
+            assert_eq!(self.digests(), expected);
+        }
+        result
+    }
+
+    fn prepare_and_publish<'a>(
+        &mut self,
+        delta: bool,
+        section: impl Fn(SectionKind) -> Option<&'a [u8]>,
+        expected: &mut Digests,
+    ) -> Result<usize, SectionKind> {
+        let mut ks = self.core.alloc_snapshot();
+        let core = if let Some(p) = section(SectionKind::CORE) {
+            if delta {
+                let mut base = self.core.alloc_snapshot();
+                self.core.capture(&mut base).unwrap();
+                apply_core_delta_into(&base, p, &mut ks)
+            } else {
+                decode_snapshot_payload_into(p, &mut ks)
+            }
+            .map_err(|_| SectionKind::CORE)?;
+            let token = self
+                .core
+                .prepare_restore(&ks)
+                .map_err(|_| SectionKind::CORE)?;
+            expected.core = token.canonical_digest().unwrap();
+            Some(token)
+        } else {
+            None
+        };
+
+        let mut grid = None;
+        let mut grid_delta = None;
+        if let Some(p) = section(SectionKind::SPATIAL_GRID) {
+            if delta {
+                grid_delta = Some(
+                    prepare_grid_delta_restore(&self.grid, p)
+                        .map_err(|_| SectionKind::SPATIAL_GRID)?,
+                );
+            } else {
+                grid = Some(
+                    prepare_grid_wire_restore(&self.grid, p)
+                        .map_err(|_| SectionKind::SPATIAL_GRID)?,
+                );
+            }
+            expected.grid = wire_target(p, delta);
+        }
+
+        let mut grs = self.graph.alloc_snapshot();
+        let graph = if let Some(p) = section(SectionKind::SPATIAL_GRAPH) {
+            decode_graph_checkpoint_into(p, &mut grs).map_err(|_| SectionKind::SPATIAL_GRAPH)?;
+            let token = self
+                .graph
+                .prepare_restore(&grs)
+                .map_err(|_| SectionKind::SPATIAL_GRAPH)?;
+            expected.graph = token.canonical_digest().unwrap();
+            Some(token)
+        } else {
+            None
+        };
+        let mut es = self.eqs.alloc_snapshot();
+        let eqs = if let Some(p) = section(SectionKind::SPATIAL_EQS) {
+            decode_eqs_checkpoint_into(p, &mut es).map_err(|_| SectionKind::SPATIAL_EQS)?;
+            let token = self
+                .eqs
+                .prepare_restore(&es)
+                .map_err(|_| SectionKind::SPATIAL_EQS)?;
+            expected.eqs = token.canonical_digest().unwrap();
+            Some(token)
+        } else {
+            None
+        };
+
+        let mut snapshots = self.planners.each_ref().map(HtnPlanner::alloc_snapshot);
+        let single = if let Some(p) = section(SectionKind::HTN_PLANNER) {
+            decode_htn_checkpoint_into(p, &mut snapshots[0])
+                .map_err(|_| SectionKind::HTN_PLANNER)?;
+            1
+        } else {
+            0
+        };
+        let mut count = single;
+        if let Some(p) = section(SectionKind::HTN_PLANNER_SET) {
+            count += decode_htn_planner_set_into(p, &mut snapshots.each_mut()[single..])
+                .map_err(|_| SectionKind::HTN_PLANNER_SET)?;
+        }
+        // prepare_restore checks AgentId, so a singleton can target either planner.
+        let mut planners = [None, None];
+        for (index, snap) in snapshots[..count].iter().enumerate() {
+            let kind = if index < single {
+                SectionKind::HTN_PLANNER
+            } else {
+                SectionKind::HTN_PLANNER_SET
+            };
+            let (i, token) = self
+                .planners
+                .iter()
+                .enumerate()
+                .find_map(|(i, planner)| planner.prepare_restore(snap).ok().map(|token| (i, token)))
+                .ok_or(kind)?;
+            if planners[i].is_some() {
+                return Err(kind);
+            }
+            expected.planners[i] = token.canonical_digest().unwrap();
+            planners[i] = Some(token);
+        }
+        let flow = if let Some(p) = section(SectionKind::SPATIAL_FLOW_FIELD) {
+            let token = prepare_flow_wire_restore(&self.flow, p)
+                .map_err(|_| SectionKind::SPATIAL_FLOW_FIELD)?;
+            expected.flow = wire_target(p, false);
+            Some(token)
+        } else {
+            None
+        };
+        let crowd = if let Some(p) = section(SectionKind::CROWD_STATE) {
+            let token =
+                prepare_crowd_wire_restore(&self.crowd, p).map_err(|_| SectionKind::CROWD_STATE)?;
+            expected.crowd = wire_target(p, false);
+            Some(token)
+        } else {
+            None
+        };
+
+        // No fallible operations past the joint barrier.
+        let mut published = 0;
+        if let Some(token) = core {
+            self.core.publish_restore(token);
+            assert_snapshot(&self.core, &ks);
+            published += 1;
+        }
+        if let Some(token) = grid {
+            publish_grid_wire_restore(&mut self.grid, token);
+            published += 1;
+        }
+        if let Some(token) = grid_delta {
+            publish_grid_delta_restore(&mut self.grid, token);
+            published += 1;
+        }
+        if let Some(token) = graph {
+            self.graph.publish_restore(token);
+            published += 1;
+        }
+        if let Some(token) = eqs {
+            self.eqs.publish_restore(token);
+            published += 1;
+        }
+        for (planner, token) in self.planners.iter_mut().zip(planners) {
+            if let Some(token) = token {
+                planner.publish_restore(token);
+                published += 1;
+            }
+        }
+        if let Some(token) = flow {
+            publish_flow_wire_restore(&mut self.flow, token);
+            published += 1;
+        }
+        if let Some(token) = crowd {
+            publish_crowd_wire_restore(&mut self.crowd, token);
+            published += 1;
+        }
+        Ok(published)
+    }
+}
+
+const RESTORE_LIMITS: WireLimits = WireLimits {
+    max_bytes: 256 * 1024,
+    max_sections: 32,
+    max_section_bytes: 128 * 1024,
+};
+
+fn parse_restore(data: &[u8], delta: bool) -> Option<EnvelopeView<'_>> {
+    let sections = if delta {
+        DELTA_SECTIONS
+    } else {
+        CHECKPOINT_SECTIONS
+    };
+    let view = EnvelopeView::parse_with_support(data, &RESTORE_LIMITS, |kind, version| {
+        sections.contains(&(kind, version))
+    })
+    .ok()?;
+    let magic = if delta {
+        KRISIXDL_MAGIC
+    } else {
+        KRISIXCP_MAGIC
+    };
+    (view.header().magic == magic).then_some(view)
+}
+
+fn exercise_restore(data: &[u8], delta: bool) -> Option<usize> {
+    let _guard = DeterministicFpGuard::enter();
+    let mut receivers = Receivers::new();
+    if !delta {
+        let _ = decode_core_checkpoint_into(
+            data,
+            &RESTORE_LIMITS,
+            &mut receivers.core.alloc_snapshot(),
+        );
+    }
+    if let Some(view) = parse_restore(data, delta) {
+        return receivers
+            .restore(delta, |kind| view.section(kind))
+            .ok()
+            .filter(|&n| n > 0);
+    }
+    // Raw sections still exercise their decoders and the same rollback checks.
+    let sections = if delta {
+        DELTA_SECTIONS
+    } else {
+        CHECKPOINT_SECTIONS
+    };
+    for &(kind, _) in sections {
+        let _ = receivers.restore(delta, |k| (k == kind).then_some(data));
+    }
+    None
+}
+
+/// Target 2: Fuzz Wire v1 checkpoint payloads and joint restore.
 pub fn fuzz_wire_krisixcp(data: &[u8]) {
     let _ = exercise_checkpoint(data);
 }
 
-fn exercise_checkpoint(data: &[u8]) -> Option<()> {
-    let _guard = DeterministicFpGuard::enter();
-    let built = fuzz_brain();
-    let h_dom = fuzz_domain().into_domain();
-    let h_lim = planner_limits();
-    let config = fuzz_crowd();
-    let mut crowd = CrowdWorld::new_owned(config.config(), CrowdWorldConfig::new(8, 4, 1)).unwrap();
-    let mut k = Kernel::new_owned(&built.brain, KernelConfig::uniform(4, 8)).unwrap();
-    k.spawn_agent(AgentId(1), PhaseSlot(0)).unwrap();
-    let mut grid = ChunkedGridField::new_owned(fuzz_grid_config()).unwrap();
-    let mut graph = fuzz_graph();
-    let mut eqs = EqsPool::new_owned(2, 2).unwrap();
-    let mut htn = HtnPlanner::new_owned(&h_dom, h_lim, AgentId(1)).unwrap();
-    let mut htn2 = HtnPlanner::new_owned(&h_dom, h_lim, AgentId(2)).unwrap();
-
-    let mut ks = k.alloc_snapshot();
-    let mut grs = graph.alloc_snapshot();
-    let mut eqs_s = eqs.alloc_snapshot();
-    let mut hs = htn.alloc_snapshot();
-    let mut hs_set = [htn.alloc_snapshot(), htn2.alloc_snapshot()];
-
-    let limits = WireLimits {
-        max_bytes: 256 * 1024,
-        max_sections: 32,
-        max_section_bytes: 128 * 1024,
-    };
-    let _ = decode_core_checkpoint_into(data, &limits, &mut ks);
-
-    // Exercise raw section payloads independently of envelope parsing.
-    if let Ok(pc) = prepare_crowd_wire_restore(&crowd, data) {
-        publish_crowd_wire_restore(&mut crowd, pc);
-    }
-    if decode_snapshot_payload_into(data, &mut ks).is_ok()
-        && let Ok(pk) = k.prepare_restore(&ks)
-    {
-        k.publish_restore(pk);
-        assert_snapshot(&k, &ks);
-    }
-    if let Ok(pg) = prepare_grid_wire_restore(&grid, data) {
-        publish_grid_wire_restore(&mut grid, pg);
-    }
-    if decode_graph_checkpoint_into(data, &mut grs).is_ok()
-        && let Ok(pgr) = graph.prepare_restore(&grs)
-    {
-        graph.publish_restore(pgr);
-    }
-    if decode_eqs_checkpoint_into(data, &mut eqs_s).is_ok()
-        && let Ok(pe) = eqs.prepare_restore(&eqs_s)
-    {
-        eqs.publish_restore(pe);
-    }
-    if decode_htn_checkpoint_into(data, &mut hs).is_ok()
-        && let Ok(ph) = htn.prepare_restore(&hs)
-    {
-        htn.publish_restore(ph);
-    }
-    if let Ok(count) = decode_htn_planner_set_into(data, &mut hs_set.each_mut()) {
-        for (planner, snap) in [&mut htn, &mut htn2].into_iter().zip(&hs_set).take(count) {
-            if let Ok(ph) = planner.prepare_restore(snap) {
-                planner.publish_restore(ph);
-            }
-        }
-    }
-
-    // The full fixture has two planners. Validate all sections before publication.
-    let view = EnvelopeView::parse_with_support(data, &limits, |k, v| {
-        matches!(
-            (k, v),
-            (
-                SectionKind::SPATIAL_GRID | SectionKind::SPATIAL_GRAPH | SectionKind::SPATIAL_EQS,
-                SPATIAL_SCHEMA_VERSION
-            ) | (SectionKind::HTN_PLANNER_SET, HTN_SCHEMA_VERSION)
-                | (SectionKind::CROWD_STATE, CROWD_SCHEMA_VERSION)
-        )
-    })
-    .ok()?;
-    if view.header().magic != KRISIXCP_MAGIC {
-        return None;
-    }
-    decode_snapshot_payload_into(view.section(SectionKind::CORE)?, &mut ks).ok()?;
-    decode_graph_checkpoint_into(view.section(SectionKind::SPATIAL_GRAPH)?, &mut grs).ok()?;
-    decode_eqs_checkpoint_into(view.section(SectionKind::SPATIAL_EQS)?, &mut eqs_s).ok()?;
-    let count = decode_htn_planner_set_into(
-        view.section(SectionKind::HTN_PLANNER_SET)?,
-        &mut hs_set.each_mut(),
-    )
-    .ok()?;
-    if count != hs_set.len() {
-        return None;
-    }
-    let pk = k.prepare_restore(&ks).ok()?;
-    let pg = prepare_grid_wire_restore(&grid, view.section(SectionKind::SPATIAL_GRID)?).ok()?;
-    let pgr = graph.prepare_restore(&grs).ok()?;
-    let pe = eqs.prepare_restore(&eqs_s).ok()?;
-    let ph = htn.prepare_restore(&hs_set[0]).ok()?;
-    let ph2 = htn2.prepare_restore(&hs_set[1]).ok()?;
-    let pc = prepare_crowd_wire_restore(&crowd, view.section(SectionKind::CROWD_STATE)?).ok()?;
-    k.publish_restore(pk);
-    publish_grid_wire_restore(&mut grid, pg);
-    graph.publish_restore(pgr);
-    eqs.publish_restore(pe);
-    htn.publish_restore(ph);
-    htn2.publish_restore(ph2);
-    publish_crowd_wire_restore(&mut crowd, pc);
-    assert_snapshot(&k, &ks);
-    Some(())
+fn exercise_checkpoint(data: &[u8]) -> Option<usize> {
+    exercise_restore(data, false)
 }
 
-/// Target 4: Fuzz `KRISIXDL v2` Core & Grid delta decoders and atomic prepare/publish barriers.
+/// Target 4: Fuzz Wire v1 Core and Grid deltas and joint restore.
 pub fn fuzz_wire_krisixdl(data: &[u8]) {
     let _ = exercise_delta(data);
 }
 
-fn exercise_delta(data: &[u8]) -> Option<()> {
-    let _guard = DeterministicFpGuard::enter();
-    let built = fuzz_brain();
-    let mut k = Kernel::new_owned(&built.brain, KernelConfig::uniform(4, 8)).unwrap();
-    k.spawn_agent(AgentId(1), PhaseSlot(0)).unwrap();
-    let mut base_k = k.alloc_snapshot();
-    k.capture(&mut base_k).unwrap();
-    let mut dst_k = k.alloc_snapshot();
-
-    let mut grid = ChunkedGridField::new_owned(fuzz_grid_config()).unwrap();
-
-    let limits = WireLimits {
-        max_bytes: 256 * 1024,
-        max_sections: 32,
-        max_section_bytes: 128 * 1024,
-    };
-
-    // Raw Core & Grid delta decoders.
-    if apply_core_delta_into(&base_k, data, &mut dst_k).is_ok()
-        && let Ok(pk) = k.prepare_restore(&dst_k)
-    {
-        k.publish_restore(pk);
-        assert_snapshot(&k, &dst_k);
-    }
-    if let Ok(pg) = prepare_grid_delta_restore(&grid, data) {
-        publish_grid_delta_restore(&mut grid, pg);
-    }
-
-    // Prepare both targets against the same base before publishing either.
-    let view = EnvelopeView::parse_with_support(data, &limits, |k, v| {
-        k == SectionKind::SPATIAL_GRID && v == SPATIAL_SCHEMA_VERSION
-    })
-    .ok()?;
-    if view.header().magic != KRISIXDL_MAGIC {
-        return None;
-    }
-    apply_core_delta_into(&base_k, view.section(SectionKind::CORE)?, &mut dst_k).ok()?;
-    let pk = k.prepare_restore(&dst_k).ok()?;
-    let pg = prepare_grid_delta_restore(&grid, view.section(SectionKind::SPATIAL_GRID)?).ok()?;
-    k.publish_restore(pk);
-    publish_grid_delta_restore(&mut grid, pg);
-    assert_snapshot(&k, &dst_k);
-    Some(())
+fn exercise_delta(data: &[u8]) -> Option<usize> {
+    exercise_restore(data, true)
 }
 
 /// Target 5: Fuzz `krisix_cook::diff::diff_checkpoints` on arbitrary checkpoint pairs.
@@ -658,12 +862,28 @@ pub fn fuzz_stateful_lifecycle(ops: &[u8]) {
 
 /// Valid seed corpus payloads (full envelopes + raw sections) for deterministic smoke & libFuzzer.
 pub struct SeedCorpus {
-    /// `KRISIXBN v2` bundle and raw asset payloads.
+    /// `KRISIXBN v1` bundle and raw asset payloads.
     pub bn: Vec<Vec<u8>>,
-    /// `KRISIXCP v2` full six-section checkpoint and raw section payloads.
+    /// `KRISIXCP v1` full and partial checkpoints followed by raw sections.
     pub cp: Vec<Vec<u8>>,
-    /// `KRISIXDL v2` Core+Grid delta envelope and raw delta payloads.
+    /// `KRISIXDL v1` joint and single-participant deltas followed by raw sections.
     pub dl: Vec<Vec<u8>>,
+}
+
+impl SeedCorpus {
+    /// Check the expected publication count for each valid envelope. The full checkpoint has two planners.
+    pub fn assert_publication(&self) {
+        for (i, count) in [8, 1, 2, 1, 1].into_iter().enumerate() {
+            assert_eq!(
+                exercise_checkpoint(&self.cp[i]),
+                Some(count),
+                "checkpoint seed {i}"
+            );
+        }
+        for (i, count) in [2, 1, 1].into_iter().enumerate() {
+            assert_eq!(exercise_delta(&self.dl[i]), Some(count), "delta seed {i}");
+        }
+    }
 }
 
 /// Produce rich valid seed corpus payloads (full envelopes + raw sections) for deterministic smoke
@@ -685,16 +905,15 @@ pub fn generate_seed_corpus() -> SeedCorpus {
     let mut grid = ChunkedGridField::new_owned(gcfg).unwrap();
     let mut g_base = grid.alloc_snapshot();
     grid.capture_with_digest(&mut g_base).unwrap();
-    let mut p_g = vec![0u8; grid_checkpoint_len(&grid).unwrap()];
-    encode_grid_checkpoint(&grid, &mut p_g).unwrap();
 
     // Advance Core + Grid to produce valid KRISIXDL delta payloads!
     k.spawn_agent(AgentId(2), PhaseSlot(1)).unwrap();
     let mut ks_next = k.alloc_snapshot();
     k.set_agent_group(AgentId(2), GroupId(7)).unwrap();
     let mut batch = k.alloc_batch_output(false);
+    let world = FuzzWorld { seed: 7, tick: 0 };
     k.tick_all(
-        &FuzzWorld { seed: 7, tick: 0 },
+        &world,
         Tick(0),
         2,
         SimdMode::Auto,
@@ -725,6 +944,22 @@ pub fn generate_seed_corpus() -> SeedCorpus {
     let mut d_g = vec![0u8; grid_delta_len(&g_base, &grid).unwrap()];
     encode_grid_delta(&g_base, &grid, &mut d_g).unwrap();
     grid.recycle(&mut g_base).unwrap();
+    let p_g = krisix_spatial::wire_section::encode_grid_checkpoint_owned(&grid).unwrap();
+
+    let mut flow = fuzz_flow();
+    let revision = flow.revision();
+    flow.shift_origin(1, 0).unwrap();
+    assert_eq!(flow.revision().0, revision.0 + 1);
+    flow.set_goal(CellKey {
+        chunk_x: 1,
+        chunk_y: 0,
+        floor: 0,
+        local_x: 0,
+        local_y: 0,
+    })
+    .unwrap();
+    flow.step_slice(Tick(0), 1).unwrap();
+    let p_flow = encode_flow_checkpoint_owned(&flow).unwrap();
 
     let mut graph = fuzz_graph();
     graph
@@ -759,10 +994,12 @@ pub fn generate_seed_corpus() -> SeedCorpus {
     let h_dom = h_built.domain();
     let h_lim = planner_limits();
     let mut htn1 = HtnPlanner::new_owned(h_dom, h_lim, AgentId(1)).unwrap();
-    let htn2 = HtnPlanner::new_owned(h_dom, h_lim, AgentId(2)).unwrap();
+    let mut htn2 = HtnPlanner::new_owned(h_dom, h_lim, AgentId(2)).unwrap();
     htn1.begin_plan(TaskId(0), Tick(0), TickDelta(5), ReplanMode::Replace)
         .unwrap();
     let _ = htn1.step_plan(Tick(0), 1);
+    htn2.begin_plan(TaskId(0), Tick(0), TickDelta(5), ReplanMode::Replace)
+        .unwrap();
     let mut hs1 = htn1.alloc_snapshot();
     let mut hs2 = htn2.alloc_snapshot();
     htn1.capture(&mut hs1).unwrap();
@@ -787,6 +1024,11 @@ pub fn generate_seed_corpus() -> SeedCorpus {
             },
         )
         .unwrap();
+    let mut out = crowd.alloc_batch_output(crowd.page_count());
+    crowd
+        .tick_all(&world, Tick(0), SimdMode::Auto, &mut out)
+        .unwrap();
+    assert_eq!(crowd.min_next_tick(), ks_next.min_next_tick());
     let p_crowd = encode_crowd_state_owned(&crowd).unwrap();
 
     let full_bundle = cook_bundle(
@@ -811,24 +1053,24 @@ pub fn generate_seed_corpus() -> SeedCorpus {
     };
 
     let p_next = krisix::wire_codec::encode_snapshot_payload_owned(&ks_next).unwrap();
-    let full_cp_env = wrap_env(
-        KRISIXCP_MAGIC,
-        &[
-            (SectionKind::CORE, CORE_SCHEMA_VERSION, &p_next),
-            (SectionKind::SPATIAL_GRID, SPATIAL_SCHEMA_VERSION, &p_g),
-            (SectionKind::SPATIAL_GRAPH, SPATIAL_SCHEMA_VERSION, &p_gr),
-            (SectionKind::SPATIAL_EQS, SPATIAL_SCHEMA_VERSION, &p_eq),
-            (SectionKind::HTN_PLANNER_SET, HTN_SCHEMA_VERSION, &p_hset),
-            (SectionKind::CROWD_STATE, CROWD_SCHEMA_VERSION, &p_crowd),
-        ],
+    let flow_section = (
+        SectionKind::SPATIAL_FLOW_FIELD,
+        SPATIAL_SCHEMA_VERSION,
+        p_flow.as_slice(),
     );
-    let full_dl_env = wrap_env(
-        KRISIXDL_MAGIC,
-        &[
-            (SectionKind::CORE, CORE_SCHEMA_VERSION, &d_k),
-            (SectionKind::SPATIAL_GRID, SPATIAL_SCHEMA_VERSION, &d_g),
-        ],
-    );
+    let checkpoints: &[(SectionKind, u16, &[u8])] = &[
+        (SectionKind::CORE, CORE_SCHEMA_VERSION, &p_next),
+        (SectionKind::SPATIAL_GRID, SPATIAL_SCHEMA_VERSION, &p_g),
+        (SectionKind::SPATIAL_GRAPH, SPATIAL_SCHEMA_VERSION, &p_gr),
+        (SectionKind::SPATIAL_EQS, SPATIAL_SCHEMA_VERSION, &p_eq),
+        (SectionKind::HTN_PLANNER_SET, HTN_SCHEMA_VERSION, &p_hset),
+        flow_section,
+        (SectionKind::CROWD_STATE, CROWD_SCHEMA_VERSION, &p_crowd),
+    ];
+    let deltas: &[(SectionKind, u16, &[u8])] = &[
+        (SectionKind::CORE, CORE_SCHEMA_VERSION, &d_k),
+        (SectionKind::SPATIAL_GRID, SPATIAL_SCHEMA_VERSION, &d_g),
+    ];
 
     let bn_seeds = vec![
         full_bundle,
@@ -840,7 +1082,15 @@ pub fn generate_seed_corpus() -> SeedCorpus {
         built.symbols.encode_payload().unwrap(),
     ];
     let cp_seeds = vec![
-        full_cp_env,
+        wrap_env(KRISIXCP_MAGIC, checkpoints),
+        wrap_env(KRISIXCP_MAGIC, &checkpoints[..1]),
+        wrap_env(KRISIXCP_MAGIC, &checkpoints[..2]),
+        wrap_env(
+            KRISIXCP_MAGIC,
+            &[(SectionKind::HTN_PLANNER, HTN_SCHEMA_VERSION, &p_h)],
+        ),
+        wrap_env(KRISIXCP_MAGIC, &[flow_section]),
+        p_flow,
         p_k,
         p_g,
         p_gr,
@@ -850,7 +1100,13 @@ pub fn generate_seed_corpus() -> SeedCorpus {
         p_crowd,
         p_next,
     ];
-    let dl_seeds = vec![full_dl_env, d_k, d_g];
+    let dl_seeds = vec![
+        wrap_env(KRISIXDL_MAGIC, deltas),
+        wrap_env(KRISIXDL_MAGIC, &deltas[..1]),
+        wrap_env(KRISIXDL_MAGIC, &deltas[1..]),
+        d_k,
+        d_g,
+    ];
     SeedCorpus {
         bn: bn_seeds,
         cp: cp_seeds,
@@ -863,7 +1119,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn wire_v2_seeds_reach_joint_publication() {
+    fn wire_v1_seeds_reach_joint_publication() {
         let _guard = DeterministicFpGuard::enter();
         assert_eq!(
             [
@@ -872,7 +1128,7 @@ mod tests {
                 HTN_SCHEMA_VERSION,
                 CROWD_SCHEMA_VERSION
             ],
-            [2; 4]
+            [1; 4]
         );
         let seeds = generate_seed_corpus();
         let limits = WireLimits::default();
@@ -883,8 +1139,7 @@ mod tests {
         )
         .unwrap();
         assert!(bundle.crowd_config.is_some());
-        assert!(exercise_checkpoint(&seeds.cp[0]).is_some());
-        assert!(exercise_delta(&seeds.dl[0]).is_some());
+        seeds.assert_publication();
         assert!(
             diff_checkpoints(
                 &seeds.cp[0],
@@ -896,6 +1151,109 @@ mod tests {
             .unwrap()
             .is_identical()
         );
+    }
+
+    #[test]
+    fn wire_v1_partial_seeds_publish_only_the_requested_participants() {
+        let _guard = DeterministicFpGuard::enter();
+        let seeds = generate_seed_corpus();
+        let restored = |data: &[u8], delta| {
+            let mut dst = Receivers::new();
+            let view = parse_restore(data, delta).unwrap();
+            dst.restore(delta, |kind| view.section(kind)).unwrap();
+            dst.digests()
+        };
+        let base = Receivers::new().digests();
+        let full = restored(&seeds.cp[0], false);
+        assert_ne!(full.core, base.core);
+        assert_ne!(full.grid, base.grid);
+        assert_ne!(full.graph, base.graph);
+        assert_ne!(full.eqs, base.eqs);
+        assert_ne!(full.planners[0], base.planners[0]);
+        assert_ne!(full.planners[1], base.planners[1]);
+        assert_ne!(full.flow, base.flow);
+        assert_ne!(full.crowd, base.crowd);
+
+        let core = Digests {
+            core: full.core,
+            ..base
+        };
+        let joint = Digests {
+            grid: full.grid,
+            ..core
+        };
+        assert_eq!(restored(&seeds.cp[1], false), core);
+        assert_eq!(restored(&seeds.cp[2], false), joint);
+        assert_eq!(
+            restored(&seeds.cp[3], false),
+            Digests {
+                planners: [full.planners[0], base.planners[1]],
+                ..base
+            }
+        );
+        assert_eq!(
+            restored(&seeds.cp[4], false),
+            Digests {
+                flow: full.flow,
+                ..base
+            }
+        );
+        assert_eq!(restored(&seeds.dl[0], true), joint);
+        assert_eq!(restored(&seeds.dl[1], true), core);
+        assert_eq!(
+            restored(&seeds.dl[2], true),
+            Digests {
+                grid: full.grid,
+                ..base
+            }
+        );
+    }
+
+    #[test]
+    fn wire_v1_last_participant_failure_preserves_state_and_pages_for_retry() {
+        let _guard = DeterministicFpGuard::enter();
+        let seeds = generate_seed_corpus();
+        for (valid, delta, last, count) in [
+            (&seeds.cp[0], false, SectionKind::CROWD_STATE, 8),
+            (&seeds.dl[0], true, SectionKind::SPATIAL_GRID, 2),
+        ] {
+            let mut dst = Receivers::new();
+            // Retain all three pools so premature publication must detach pages.
+            let mut grid = dst.grid.alloc_snapshot();
+            let mut flow = dst.flow.alloc_snapshot();
+            let mut crowd = dst.crowd.alloc_snapshot();
+            dst.grid.capture(&mut grid).unwrap();
+            dst.flow.capture(&mut flow).unwrap();
+            dst.crowd.capture(&mut crowd).unwrap();
+            let before = dst.digests();
+            let pages = dst.free_pages();
+            let view = parse_restore(valid, delta).unwrap();
+            assert_eq!(view.entries().last().unwrap().kind, last);
+            // Preserve framing and damage one payload at a time, including the last.
+            for entry in view.entries() {
+                let mut corrupt = valid.clone();
+                corrupt[(entry.offset + entry.length - 1) as usize] ^= 1;
+                let bad = parse_restore(&corrupt, delta).unwrap();
+                assert_eq!(
+                    dst.restore(delta, |kind| bad.section(kind)),
+                    Err(entry.kind)
+                );
+                assert_eq!(dst.digests(), before);
+                assert_eq!(dst.free_pages(), pages);
+            }
+            assert_eq!(dst.restore(delta, |kind| view.section(kind)), Ok(count));
+            assert_ne!(dst.core.canonical_digest(), before.core);
+            assert!(dst.grid.free_pages() < pages[0]);
+            if !delta {
+                assert_eq!(dst.core.min_next_tick(), dst.crowd.min_next_tick());
+                assert!(dst.flow.free_pages() < pages[1]);
+                assert!(dst.crowd.free_pages() < pages[2]);
+            }
+            dst.grid.recycle(&mut grid).unwrap();
+            dst.flow.recycle(&mut flow).unwrap();
+            dst.crowd.recycle(&mut crowd).unwrap();
+            assert_eq!(dst.free_pages(), pages);
+        }
     }
 
     #[test]

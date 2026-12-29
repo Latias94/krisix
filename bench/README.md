@@ -76,10 +76,11 @@ bit differences. A compilation check alone supplies no execution evidence.
 | D8 | Repeat the zero-allocation check at pool exhaustion, ring wrap, failed plans and EQS restarts. Verify typed capacity errors and intact state. |
 | D9 | Remove, recreate and reorder agents. Replay reused execution IDs across branches. Reject abandoned callbacks and accept rebound surviving callbacks once. |
 | D10 | Require `TraceOff == On`, `Pruned == Exhaustive`, `Sliced == Full`, `Builder == BN` and `Direct == CP` at equivalent logical boundaries. |
-| D11 | Run small models under Miri and fuzz both wire envelopes. Inject failures into each participant's validation and preparation. Require intact state, feedback and leases. |
+| D11 | Run small models under Miri and fuzz all three Wire v1 envelopes (`KRISIXBN`, `KRISIXCP` and `KRISIXDL`). Inject failures into each participant's validation and preparation. Require intact state, feedback, leases and CoW free-page counts. |
 
 For D10, compare completed sliced work at equal input revisions. Check F+1
-visibility separately. For D11, retain malformed and historical fixtures,
+visibility separately. For D11, run the [restore and mutation checks](../fuzz/README.md)
+and retain malformed and historical fixtures,
 including unaligned input, overlapping ranges and unknown required sections.
 
 ## Synthetic Playtester arenas

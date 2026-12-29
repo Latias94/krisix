@@ -1,4 +1,4 @@
-//! Compare two Wire v2 checkpoints offline.
+//! Compare two Wire v1 checkpoints offline.
 #![forbid(unsafe_code)]
 
 use std::{
