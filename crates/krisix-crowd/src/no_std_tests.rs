@@ -107,7 +107,7 @@ fn borrowed_tick_snapshot_and_both_wire_sections() -> Result<(), CrowdError> {
         (CrowdUnitId(99), CrowdGroup::Independent, ARCH.id),
         (id, group, ARCH.id),
     ])?;
-    assert_eq!(CROWD_SCHEMA_VERSION, 2);
+    assert_eq!(CROWD_SCHEMA_VERSION, 1);
     let cadence = CrowdGroupCadence {
         period: 3,
         phase: 1,
@@ -118,10 +118,10 @@ fn borrowed_tick_snapshot_and_both_wire_sections() -> Result<(), CrowdError> {
     assert!(!snap.is_valid());
     world.capture_with_digest(&mut snap)?;
     let view: &dyn CrowdWorldView = &Full;
-    let skipped = world.tick_all(view, Tick(1), SimdMode::Scalar4, &mut out)?;
+    let skipped = world.tick_all(view, Tick(0), SimdMode::Scalar4, &mut out)?;
     assert_eq!(skipped.evaluated_units, 0);
     assert_eq!(out.transitions().count(), 0);
-    let report = world.tick_all(view, Tick(2), SimdMode::Scalar4, &mut out)?;
+    let report = world.tick_all(view, Tick(1), SimdMode::Scalar4, &mut out)?;
     assert_eq!((report.changed_units, report.evaluated_units), (1, 1));
     let d = out.transitions().next().unwrap();
     assert_eq!(
@@ -157,7 +157,7 @@ fn borrowed_tick_snapshot_and_both_wire_sections() -> Result<(), CrowdError> {
     assert_eq!(world.group_cadences(), &[(group, cadence)]);
     assert_eq!(world.canonical_digest(), digest);
     assert!(world.unit_state(CrowdUnitId(99)).unwrap().sleeping);
-    assert_eq!(world.unit_state(id).unwrap().commit_until, Tick(5));
+    assert_eq!(world.unit_state(id).unwrap().commit_until, Tick(4));
     world.prepare_restore(&snap)?;
     world.recycle(&mut snap)?;
     world.recycle(&mut snap)?;

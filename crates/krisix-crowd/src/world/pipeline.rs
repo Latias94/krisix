@@ -62,8 +62,9 @@ impl CrowdPlan {
     }
 }
 
-/// A changed action in a single plan. Physical slots expire at publication.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+/// A changed action in a single plan. Equality ignores the physical slot,
+/// which expires at publication and may change on wire restore.
+#[derive(Debug, Default, Clone, Copy)]
 pub struct CrowdDecision {
     pub(crate) slot: u32,
     /// Stable unit identity.
@@ -77,6 +78,18 @@ pub struct CrowdDecision {
     /// Whether the committed action changed (`previous != current`).
     pub changed: bool,
 }
+
+impl PartialEq for CrowdDecision {
+    fn eq(&self, other: &Self) -> bool {
+        self.unit == other.unit
+            && self.group == other.group
+            && self.previous == other.previous
+            && self.current == other.current
+            && self.changed == other.changed
+    }
+}
+
+impl Eq for CrowdDecision {}
 
 /// Reusable worker-local output. Reserve one decision per assigned slot for worst-case churn.
 #[derive(Debug)]

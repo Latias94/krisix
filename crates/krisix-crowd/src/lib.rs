@@ -16,7 +16,7 @@
 //! - [`world`]: [`CrowdWorld`] runtime, [`CrowdWorldView`] input trait (fixed 8-lane logical input
 //!   blocks feeding 4-lane or 8-lane SIMD), `plan_tick -> run_batch -> prepare_commit / publish_commit`
 //!   pipeline, [`CrowdSnapshot`] Page-CoW rollback (`capture`, `capture_with_digest`, `prepare_restore`,
-//!   `restore`, `recycle`), and Wire v2 `CROWD_CONFIG` / `CROWD_STATE` codecs including
+//!   `restore`, `recycle`), and Wire v1 `CROWD_CONFIG` / `CROWD_STATE` codecs including
 //!   [`restore_crowd_wire`].
 //! - [`prelude`]: Commonly imported types for rapid integration.
 //!
@@ -24,7 +24,7 @@
 //!
 //! | Feature | Default | Effect |
 //! | --- | --- | --- |
-//! | `alloc` | off | Enables `CrowdWorld::new_owned`, `CrowdWorld::new_shared` (`Send + Sync + 'static`), `CompiledCrowdConfig::bind_owned`, owned snapshots/outputs, and owned Wire v2 helpers (`encode_crowd_config_owned`, `encode_crowd_state_owned`, `decode_crowd_config_owned`). |
+//! | `alloc` | off | Enables `CrowdWorld::new_owned`, `CrowdWorld::new_shared` (`Send + Sync + 'static`), `CompiledCrowdConfig::bind_owned`, owned snapshots/outputs, and owned Wire v1 helpers (`encode_crowd_config_owned`, `encode_crowd_state_owned`, `decode_crowd_config_owned`). |
 //! | `std` | off | Implies `alloc` and forwards `verim/std` (runtime remains `#![no_std]`). |
 //!
 //! # Quick Example (Regiment Order, Tick & Microsecond CoW Rollback)

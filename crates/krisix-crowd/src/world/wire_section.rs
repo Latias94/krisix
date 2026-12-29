@@ -10,6 +10,9 @@ use krisix::{
     wire::{WireError, WireReader, WireWriter},
 };
 
+/// Schema for both crowd sections in Wire v1.
+pub const CROWD_SCHEMA_VERSION: u16 = 1;
+
 // A record is one canonical hash field and one fixed-width wire record. Only
 // internal encoders with a statically known record size use this helper.
 fn record<const N: usize>(
@@ -102,7 +105,7 @@ fn config_records(
     Ok(())
 }
 pub(crate) fn config_hash(spec: CrowdConfigSpec<'_>) -> Result<[u8; 32], CrowdError> {
-    let mut h = CanonicalHasher::new(b"crowd.config.v2");
+    let mut h = CanonicalHasher::new(b"crowd.config.v1");
     config_records(spec, |field| {
         h.update(field);
         Ok(())
@@ -124,7 +127,7 @@ pub fn crowd_config_payload_len(config: &CompiledCrowdConfig<'_>) -> Result<usiz
     write_config(config, WireWriter::sizing())
 }
 
-/// Write a schema 2 configuration payload.
+/// Write a Wire v1 configuration payload.
 pub fn encode_crowd_config_payload(
     config: &CompiledCrowdConfig<'_>,
     dst: &mut [u8],
@@ -344,7 +347,7 @@ pub(super) fn state_hasher(
     orders: usize,
     cadences: usize,
 ) -> CanonicalHasher {
-    let mut h = CanonicalHasher::new(b"crowd.state.v2");
+    let mut h = CanonicalHasher::new(b"crowd.state.v1");
     h.update(&config);
     h.update(&tick.0.to_le_bytes());
     h.update(&(live as u32).to_le_bytes());

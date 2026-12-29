@@ -6,7 +6,8 @@ use crate::{
 use alloc::{sync::Arc, vec, vec::Vec};
 use krisix::{
     brain::{Aggregation, IndexRange, ResponseCurve},
-    identity::InputKey,
+    identity::{InputKey, PhaseSlot},
+    scheduler::phase_matches,
     score::NormalizedScore,
     tick::TickDelta,
 };
@@ -669,7 +670,7 @@ fn config_wire_all_curves_and_malformed_payloads() {
 // Recompute the advertised digest after changing records, so structural validation
 // must reject noncanonical order and tags independently of digest verification.
 fn rehash_fixture(bytes: &mut [u8]) {
-    let mut h = krisix::snapshot::CanonicalHasher::new(b"crowd.state.v2");
+    let mut h = krisix::snapshot::CanonicalHasher::new(b"crowd.state.v1");
     for field in [
         &bytes[..32],
         &bytes[64..72],
@@ -704,7 +705,7 @@ fn wire_repacking_order_tags_hash_and_rollback_retention() {
             REG,
             CrowdGroupCadence {
                 period: 3,
-                phase: 1,
+                phase: 2,
             },
         )
         .unwrap();
@@ -743,6 +744,11 @@ fn wire_repacking_order_tags_hash_and_rollback_retention() {
         bad[i] ^= 128;
         assert!(prepare_crowd_wire_restore(&w, &bad).is_err(), "byte {i}");
     }
+    // The third record is unit 77, awake and active at tick 23.
+    let unit_77 = 150 + 2 * 39;
+    assert_eq!(&bytes[unit_77..unit_77 + 8], &77u64.to_le_bytes());
+    assert_eq!(bytes[unit_77 + 19], 0);
+    assert_eq!(bytes[unit_77 + 20], 1);
     for (i, v) in [
         (84, 43),
         (100, 0),
@@ -758,8 +764,8 @@ fn wire_repacking_order_tags_hash_and_rollback_retention() {
         (159, 1),
         (167, 7),
         (169, 2),
-        (171, 9),
-        (210, 1),
+        (unit_77 + 21, 9), // Out-of-range active action ID.
+        (210, 1),          // Nonzero payload for an absent action on unit 42.
     ] {
         let mut bad = bytes.clone();
         bad[i] = v;
@@ -972,6 +978,29 @@ fn multi_error_view_returns_identical_error_across_simd_widths() {
             assert!(!out.completed());
         }
     }
+}
+
+#[test]
+fn transitions_compare_by_logical_fields_after_wire_repacking() -> Result<(), CrowdError> {
+    let _fp = DeterministicFpGuard::enter();
+    let mut source = make(CrowdWorldConfig::new(2, 1, 0));
+    source.spawn_units(&[unit(7), unit(1)])?;
+    let mut packed = make(source.config());
+    restore_crowd_wire(&mut packed, &encode_state(&source))?;
+
+    let mut out = source.alloc_batch_output(1);
+    let mut transitions = |world: &mut CrowdWorld<'_>| -> Result<Vec<_>, CrowdError> {
+        world.tick_all(&Full, Tick(0), SimdMode::Auto, &mut out)?;
+        let mut events: Vec<_> = out.transitions().collect();
+        events.sort_unstable_by_key(|d| d.unit);
+        Ok(events)
+    };
+    let original = transitions(&mut source)?;
+    let restored = transitions(&mut packed)?;
+    assert_eq!(original.len(), 2);
+    assert_ne!(original[0].slot, restored[0].slot);
+    assert_eq!(original, restored);
+    Ok(())
 }
 
 #[test]
@@ -1206,6 +1235,29 @@ fn archetype_change_preserves_eligible_timers_and_clears_invalid_lock() -> Resul
 }
 
 #[test]
+fn group_cadence_matches_core_through_the_last_tick() -> Result<(), CrowdError> {
+    let _fp = DeterministicFpGuard::enter();
+    let mut w = make(CrowdWorldConfig::new(1, 0, 0));
+    for phase in 0..3 {
+        w.set_group_cadence(IND, CrowdGroupCadence { period: 3, phase })?;
+        for tick in (0..9).chain(u64::MAX - 4..=u64::MAX) {
+            let due = w.group_due(IND, Tick(tick));
+            assert_eq!(due, phase_matches(Tick(tick), PhaseSlot(phase), 3));
+            if phase == 1 && tick < 9 {
+                assert_eq!(due, matches!(tick, 1 | 4 | 7));
+            }
+        }
+        for tick in [u64::MAX - 1, u64::MAX] {
+            assert_eq!(
+                w.group_due(IND, Tick(tick)),
+                w.group_due(IND, Tick(tick - 3))
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn cadence_is_canonical_and_skips_whole_runs_across_repacking() -> Result<(), CrowdError> {
     let _fp = DeterministicFpGuard::enter();
     let mut w = make(CrowdWorldConfig::new(270, 2, 1));
@@ -1260,7 +1312,7 @@ fn cadence_is_canonical_and_skips_whole_runs_across_repacking() -> Result<(), Cr
     let mut packed = make(w.config());
     restore_crowd_wire(&mut packed, &bytes)?;
     assert_ne!(packed.find(CrowdUnitId(0)), w.find(CrowdUnitId(0)));
-    for (t, expected) in [(0, 0), (1, 180), (2, 90), (3, 180), (4, 0), (5, 270)] {
+    for (t, expected) in [(0, 0), (1, 270), (2, 0), (3, 180), (4, 90), (5, 180)] {
         let view: &dyn CrowdWorldView = if expected == 0 { &Bad(f32::NAN) } else { &Full };
         for world in [&mut w, &mut packed] {
             let report = world.tick_all(view, Tick(t), SimdMode::Auto, &mut out)?;
@@ -1296,7 +1348,7 @@ fn cadence_is_canonical_and_skips_whole_runs_across_repacking() -> Result<(), Cr
 }
 
 #[test]
-fn independent_cadence_wraps_and_lazy_recycle_checks_ownership() -> Result<(), CrowdError> {
+fn lazy_restore_preserves_cadence_and_checks_ownership() -> Result<(), CrowdError> {
     const fn valid(snap: &snapshot::CrowdSnapshot<'_>) -> bool {
         snap.is_valid()
     }
