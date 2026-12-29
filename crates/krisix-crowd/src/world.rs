@@ -35,6 +35,52 @@ pub struct CrowdGroupOrder {
     pub utility: UtilityValue,
 }
 
+/// Number of live units sharing a group and action, including sleepers.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CrowdActionCount {
+    /// Commander link.
+    pub group: CrowdGroup,
+    /// Active action or idle.
+    pub action: Option<CrowdActionId>,
+    /// Units in this bucket.
+    pub count: u32,
+}
+
+/// Group membership for next-frame commander feedback.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CrowdGroupSummary {
+    /// Commander link.
+    pub group: CrowdGroup,
+    /// All surviving units.
+    pub live_count: u32,
+    /// Surviving units with the sleep bit clear, regardless of cadence.
+    pub awake_count: u32,
+}
+
+/// Evaluation schedule shared by every archetype in a group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CrowdGroupCadence {
+    /// Positive evaluation period in ticks.
+    pub period: u32,
+    /// Stable phase offset strictly below the period.
+    pub phase: u32,
+}
+
+impl Default for CrowdGroupCadence {
+    fn default() -> Self {
+        Self {
+            period: 1,
+            phase: 0,
+        }
+    }
+}
+
+impl CrowdGroupCadence {
+    fn canonical(self) -> bool {
+        self.period > 1 && self.phase < self.period
+    }
+}
+
 /// Logical state of one live unit.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CrowdUnitState {
@@ -106,7 +152,7 @@ impl CrowdPage {
 pub struct CrowdWorldConfig {
     /// Maximum live units.
     pub max_units: usize,
-    /// Maximum simultaneous orders.
+    /// Maximum simultaneous orders. Cadences have a separate table of at least one entry.
     pub max_group_orders: usize,
     /// Physical pages including active pages and rollback headroom.
     pub page_pool_slots: usize,
@@ -137,6 +183,16 @@ impl CrowdWorldConfig {
         self.max_units.div_ceil(64)
     }
 
+    /// Number of non-default group schedules that fit in this world.
+    pub fn cadence_capacity(self) -> usize {
+        self.max_group_orders.max(1)
+    }
+
+    /// Required length of the shared membership and order permutation scratch.
+    pub fn scratch_len(self) -> usize {
+        self.max_units.max(self.max_group_orders)
+    }
+
     /// Total number of u32 slots across index versions.
     pub fn index_len(self) -> Result<usize, CrowdError> {
         if self.max_units == 0
@@ -158,6 +214,8 @@ impl CrowdWorldConfig {
             .map_err(|_| CapacityExceeded)?;
         core::alloc::Layout::array::<(AgentId, CrowdGroupOrder)>(self.max_group_orders)
             .map_err(|_| CapacityExceeded)?;
+        core::alloc::Layout::array::<(CrowdGroup, CrowdGroupCadence)>(self.cadence_capacity())
+            .map_err(|_| CapacityExceeded)?;
         Ok(n)
     }
 }
@@ -173,6 +231,8 @@ pub struct CrowdWorldBuffers<'s> {
     pub unit_pages: &'s mut [u32],
     /// Sorted projected orders.
     pub group_orders: &'s mut [(AgentId, CrowdGroupOrder)],
+    /// Sorted overrides, sized by [CrowdWorldConfig::cadence_capacity].
+    pub group_cadences: &'s mut [(CrowdGroup, CrowdGroupCadence)],
     /// Physical pages.
     pub page_pool: &'s mut [CrowdPage],
     /// Page counts and free list.
@@ -181,7 +241,7 @@ pub struct CrowdWorldBuffers<'s> {
     pub index_pool: &'s mut [u32],
     /// Index counts and free list.
     pub index_refs: &'s mut [u32],
-    /// Temporary spawn permutation and casualty marks.
+    /// Permutations and casualty marks, sized by [CrowdWorldConfig::scratch_len].
     pub membership_scratch: &'s mut [u32],
 }
 
@@ -191,6 +251,7 @@ struct Storage<'s> {
     sleep_bits: MutBuf<'s, u64>,
     unit_pages: MutBuf<'s, u32>,
     group_orders: MutBuf<'s, (AgentId, CrowdGroupOrder)>,
+    group_cadences: MutBuf<'s, (CrowdGroup, CrowdGroupCadence)>,
     page_pool: MutBuf<'s, CrowdPage>,
     page_refs: MutBuf<'s, u32>,
     index_pool: MutBuf<'s, u32>,
@@ -301,11 +362,13 @@ pub struct CrowdWorld<'s> {
     current_index_handle: u32,
     live_count: usize,
     order_count: usize,
+    cadence_count: usize,
     digest: Option<[u8; 32]>,
     alive_bits: MutBuf<'s, u64>,
     sleep_bits: MutBuf<'s, u64>,
     unit_pages: MutBuf<'s, u32>,
     group_orders: MutBuf<'s, (AgentId, CrowdGroupOrder)>,
+    group_cadences: MutBuf<'s, (CrowdGroup, CrowdGroupCadence)>,
     page_pool: MutBuf<'s, CrowdPage>,
     index_pool: MutBuf<'s, u32>,
     membership_scratch: MutBuf<'s, u32>,
@@ -334,11 +397,12 @@ impl<'s> CrowdWorld<'s> {
                 sleep_bits: borrow(b.sleep_bits, words)?,
                 unit_pages: borrow(b.unit_pages, pages)?,
                 group_orders: borrow(b.group_orders, cfg.max_group_orders)?,
+                group_cadences: borrow(b.group_cadences, cfg.cadence_capacity())?,
                 page_pool: borrow(b.page_pool, cfg.page_pool_slots)?,
                 page_refs: borrow(b.page_refs, cfg.page_pool_slots)?,
                 index_pool: borrow(b.index_pool, indices)?,
                 index_refs: borrow(b.index_refs, cfg.index_pool_slots)?,
-                membership_scratch: borrow(b.membership_scratch, cfg.max_units)?,
+                membership_scratch: borrow(b.membership_scratch, cfg.scratch_len())?,
             },
         )
     }
@@ -367,11 +431,13 @@ impl<'s> CrowdWorld<'s> {
             current_index_handle: 0,
             live_count: 0,
             order_count: 0,
+            cadence_count: 0,
             digest: None,
             alive_bits: b.alive_bits,
             sleep_bits: b.sleep_bits,
             unit_pages: b.unit_pages,
             group_orders: b.group_orders,
+            group_cadences: b.group_cadences,
             page_pool: b.page_pool,
             index_pool: b.index_pool,
             membership_scratch: b.membership_scratch,
@@ -391,11 +457,12 @@ impl<'s> CrowdWorld<'s> {
                 sleep_bits: MutBuf::owned_filled(words, Default::default()),
                 unit_pages: MutBuf::owned_filled(pages, Default::default()),
                 group_orders: MutBuf::owned_filled(cfg.max_group_orders, Default::default()),
+                group_cadences: MutBuf::owned_filled(cfg.cadence_capacity(), Default::default()),
                 page_pool: MutBuf::owned_filled(cfg.page_pool_slots, Default::default()),
                 page_refs: MutBuf::owned_filled(cfg.page_pool_slots, Default::default()),
                 index_pool: MutBuf::owned_filled(indices, Default::default()),
                 index_refs: MutBuf::owned_filled(cfg.index_pool_slots, Default::default()),
-                membership_scratch: MutBuf::owned_filled(cfg.max_units, Default::default()),
+                membership_scratch: MutBuf::owned_filled(cfg.scratch_len(), Default::default()),
             },
         )
     }
@@ -624,19 +691,8 @@ impl<'s> CrowdWorld<'s> {
 
     /// Mark unique live slots in scratch, then compact the canonical index once.
     pub fn despawn_units(&mut self, ids: &[CrowdUnitId]) -> Result<usize, CrowdError> {
-        if ids.is_empty() {
+        if self.mark_units(ids, true)? == 0 {
             return Ok(0);
-        }
-        let words = self.cfg.max_units.div_ceil(32);
-        self.membership_scratch[..words].fill(0);
-        for &id in ids {
-            let s = self.find(id).ok_or(InvalidInput)?;
-            let mark = &mut self.membership_scratch[s / 32];
-            let mask = 1 << (s % 32);
-            if *mark & mask != 0 {
-                return Err(InvalidInput);
-            }
-            *mark |= mask;
         }
         self.index_available()?;
         // A shared source stays retained by its snapshots. Stream survivors
@@ -669,6 +725,76 @@ impl<'s> CrowdWorld<'s> {
         Ok(())
     }
 
+    /// Set sleep bits atomically. Repeated IDs are harmless.
+    pub fn set_units_sleep(
+        &mut self,
+        ids: &[CrowdUnitId],
+        sleeping: bool,
+    ) -> Result<(), CrowdError> {
+        let words = self.mark_units(ids, false)?;
+        let mut changed = false;
+        for i in 0..words {
+            let mask = u64::from(self.membership_scratch[i]) << (32 * (i % 2));
+            let bits = &mut self.sleep_bits[i / 2];
+            let next = if sleeping {
+                *bits | mask
+            } else {
+                *bits & !mask
+            };
+            changed |= *bits != next;
+            *bits = next;
+        }
+        if changed {
+            self.invalidate();
+        }
+        Ok(())
+    }
+
+    /// Toggle matching live units in one scan, returning the number of changed bits.
+    pub fn set_group_sleep(&mut self, group: CrowdGroup, sleeping: bool) -> usize {
+        let mut toggled = 0;
+        for (i, &alive) in self.alive_bits.iter().enumerate() {
+            let bits = &mut self.sleep_bits[i];
+            let mut candidates = alive & if sleeping { !*bits } else { *bits };
+            let page = &self.page_pool[self.unit_pages[i / WORDS_PER_PAGE] as usize];
+            while candidates != 0 {
+                let lane = candidates.trailing_zeros() as usize;
+                if page.groups[i % WORDS_PER_PAGE * 64 + lane] == group {
+                    *bits ^= 1 << lane;
+                    toggled += 1;
+                }
+                candidates &= candidates - 1;
+            }
+        }
+        if toggled != 0 {
+            self.invalidate();
+        }
+        toggled
+    }
+
+    // Validate before mutation and deduplicate in slot order. Only despawn requires unique IDs.
+    fn mark_units(
+        &mut self,
+        ids: &[CrowdUnitId],
+        require_unique: bool,
+    ) -> Result<usize, CrowdError> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let words = self.cfg.max_units.div_ceil(32);
+        self.membership_scratch[..words].fill(0);
+        for &id in ids {
+            let s = self.find(id).ok_or(InvalidInput)?;
+            let mark = &mut self.membership_scratch[s / 32];
+            let mask = 1 << (s % 32);
+            if require_unique && *mark & mask != 0 {
+                return Err(InvalidInput);
+            }
+            *mark |= mask;
+        }
+        Ok(words)
+    }
+
     /// Reassign a commander, copying at most one shared page.
     pub fn set_unit_group(&mut self, id: CrowdUnitId, group: CrowdGroup) -> Result<(), CrowdError> {
         let s = self.find(id).ok_or(InvalidInput)?;
@@ -680,6 +806,78 @@ impl<'s> CrowdWorld<'s> {
             self.writable_page(p).groups[s % PAGE] = group;
             self.invalidate();
         }
+        Ok(())
+    }
+
+    /// Reassign live units atomically, charging each changed shared page once.
+    pub fn set_units_group(
+        &mut self,
+        ids: &[CrowdUnitId],
+        group: CrowdGroup,
+    ) -> Result<(), CrowdError> {
+        let words = self.mark_units(ids, false)?;
+        let mut needed = 0;
+        let mut last = None;
+        // Prune unchanged slots before counting pages. Marks are in physical order.
+        for i in 0..words {
+            let mut marks = self.membership_scratch[i];
+            while marks != 0 {
+                let lane = marks.trailing_zeros() as usize;
+                let s = i * 32 + lane;
+                let p = s / PAGE;
+                if self.page(p).groups[s % PAGE] == group {
+                    self.membership_scratch[i] &= !(1 << lane);
+                } else if last != Some(p) {
+                    needed += usize::from(self.shared(p));
+                    last = Some(p);
+                }
+                marks &= marks - 1;
+            }
+        }
+        if needed > self.free_pages() {
+            return Err(CapacityExceeded);
+        }
+        if last.is_some() {
+            for i in 0..words {
+                let mut marks = self.membership_scratch[i];
+                while marks != 0 {
+                    let s = i * 32 + marks.trailing_zeros() as usize;
+                    self.writable_page(s / PAGE).groups[s % PAGE] = group;
+                    marks &= marks - 1;
+                }
+            }
+            self.invalidate();
+        }
+        Ok(())
+    }
+
+    /// Change local actions while preserving cooldown. An ineligible incumbent loses its lock.
+    pub fn set_unit_archetype(
+        &mut self,
+        id: CrowdUnitId,
+        archetype: CrowdArchetypeId,
+    ) -> Result<(), CrowdError> {
+        let def = self.config.archetype(archetype).ok_or(InvalidInput)?;
+        let s = self.find(id).ok_or(InvalidInput)?;
+        let (p, i) = (s / PAGE, s % PAGE);
+        if self.page(p).archetypes[i] == archetype {
+            return Ok(());
+        }
+        if self.shared(p) && self.free_pages() == 0 {
+            return Err(CapacityExceeded);
+        }
+        let actions = def
+            .actions
+            .slice(self.config.as_spec().archetype_actions)
+            .unwrap();
+        let reset = self.page(p).active_actions[i].is_some_and(|a| !actions.contains(&a));
+        let page = self.writable_page(p);
+        page.archetypes[i] = archetype;
+        if reset {
+            page.active_actions[i] = None;
+            page.commit_until[i] = Tick(0);
+        }
+        self.invalidate();
         Ok(())
     }
 
@@ -716,6 +914,66 @@ impl<'s> CrowdWorld<'s> {
         Ok(())
     }
 
+    /// Atomically upsert orders in any order. Duplicate commander IDs are invalid.
+    pub fn set_group_orders(
+        &mut self,
+        orders: &[(AgentId, CrowdGroupOrder)],
+    ) -> Result<(), CrowdError> {
+        if orders.is_empty() {
+            return Ok(());
+        }
+        if orders.len() > self.group_orders.len() {
+            return Err(CapacityExceeded);
+        }
+        let mut total = self.order_count;
+        for (i, &(id, order)) in orders.iter().enumerate() {
+            if !self.valid_order(order) {
+                return Err(InvalidInput);
+            }
+            total += usize::from(self.order_position(id).is_err());
+            self.membership_scratch[i] = i as u32;
+        }
+        let permutation = &mut self.membership_scratch[..orders.len()];
+        let key = |&i: &u32| orders[i as usize].0;
+        permutation.sort_unstable_by_key(key);
+        if permutation
+            .windows(2)
+            .any(|pair| key(&pair[0]) == key(&pair[1]))
+        {
+            return Err(InvalidInput);
+        }
+        if total > self.group_orders.len() {
+            return Err(CapacityExceeded);
+        }
+        // Merge backwards so unread entries survive replacements at full capacity.
+        let mut old = self.order_count;
+        let mut dst = total;
+        for &i in permutation.iter().rev() {
+            let next = orders[i as usize];
+            while old > 0 && self.group_orders[old - 1].0 > next.0 {
+                old -= 1;
+                dst -= 1;
+                self.group_orders[dst] = self.group_orders[old];
+            }
+            if old > 0 && self.group_orders[old - 1].0 == next.0 {
+                old -= 1;
+            }
+            dst -= 1;
+            self.group_orders[dst] = next;
+        }
+        self.order_count = total;
+        self.invalidate();
+        Ok(())
+    }
+
+    /// Remove every commander order while keeping all group schedules.
+    pub fn clear_all_group_orders(&mut self) {
+        if self.order_count != 0 {
+            self.order_count = 0;
+            self.invalidate();
+        }
+    }
+
     /// Clear a projected order, returning whether it existed.
     pub fn clear_group_order(&mut self, regiment: AgentId) -> bool {
         let Ok(i) = self.order_position(regiment) else {
@@ -737,6 +995,67 @@ impl<'s> CrowdWorld<'s> {
     /// Borrow all active projected regiment orders in ascending commander `AgentId` order.
     pub fn group_orders(&self) -> &[(AgentId, CrowdGroupOrder)] {
         &self.group_orders[..self.order_count]
+    }
+
+    /// Non-default schedules in ascending group order.
+    pub fn group_cadences(&self) -> &[(CrowdGroup, CrowdGroupCadence)] {
+        &self.group_cadences[..self.cadence_count]
+    }
+
+    fn cadence_position(&self, group: CrowdGroup) -> Result<usize, usize> {
+        self.group_cadences()
+            .binary_search_by_key(&group, |entry| entry.0)
+    }
+
+    fn group_due(&self, group: CrowdGroup, tick: Tick) -> bool {
+        let Ok(i) = self.cadence_position(group) else {
+            return true;
+        };
+        let cadence = self.group_cadences[i].1;
+        tick.0
+            .wrapping_add(u64::from(cadence.phase))
+            .is_multiple_of(u64::from(cadence.period))
+    }
+
+    /// Set a positive period and phase below the period. A period of one removes the override.
+    pub fn set_group_cadence(
+        &mut self,
+        group: CrowdGroup,
+        cadence: CrowdGroupCadence,
+    ) -> Result<(), CrowdError> {
+        if cadence == CrowdGroupCadence::default() {
+            self.clear_group_cadence(group);
+            return Ok(());
+        }
+        if !cadence.canonical() {
+            return Err(InvalidInput);
+        }
+        let i = match self.cadence_position(group) {
+            Ok(i) if self.group_cadences[i].1 == cadence => return Ok(()),
+            Ok(i) => i,
+            Err(i) => {
+                if self.cadence_count == self.group_cadences.len() {
+                    return Err(CapacityExceeded);
+                }
+                self.group_cadences
+                    .copy_within(i..self.cadence_count, i + 1);
+                self.cadence_count += 1;
+                i
+            }
+        };
+        self.group_cadences[i] = (group, cadence);
+        self.invalidate();
+        Ok(())
+    }
+
+    /// Restore evaluation on every tick.
+    pub fn clear_group_cadence(&mut self, group: CrowdGroup) {
+        if let Ok(i) = self.cadence_position(group) {
+            self.group_cadences
+                .copy_within(i + 1..self.cadence_count, i);
+            self.cadence_count -= 1;
+            self.invalidate();
+        }
     }
 }
 
@@ -760,6 +1079,63 @@ impl CrowdWorld<'_> {
                 let s = s as usize;
                 self.page(s / PAGE).get(s % PAGE, bit(&self.sleep_bits, s))
             })
+    }
+
+    /// Count all live units by ascending group and then action (idle first).
+    /// Returns the written prefix length. Insufficient capacity clears the partial result.
+    pub fn action_counts_into(&self, out: &mut [CrowdActionCount]) -> Result<usize, CrowdError> {
+        self.histogram(
+            out,
+            |u| (u.group, u.active_action),
+            |row| (row.group, row.action),
+            |row, u| {
+                row.group = u.group;
+                row.action = u.active_action;
+                row.count += 1;
+            },
+        )
+    }
+
+    /// Report live and awake counts by ascending group, including groups with no awake units.
+    /// Returns the written prefix length. Insufficient capacity clears the partial result.
+    pub fn group_summaries_into(&self, out: &mut [CrowdGroupSummary]) -> Result<usize, CrowdError> {
+        self.histogram(
+            out,
+            |u| u.group,
+            |row| row.group,
+            |row, u| {
+                row.group = u.group;
+                row.live_count += 1;
+                row.awake_count += u32::from(!u.sleeping);
+            },
+        )
+    }
+
+    fn histogram<T: Copy + Default, K: Ord>(
+        &self,
+        out: &mut [T],
+        unit_key: impl Fn(CrowdUnitState) -> K,
+        row_key: impl Fn(&T) -> K,
+        add: impl Fn(&mut T, CrowdUnitState),
+    ) -> Result<usize, CrowdError> {
+        let mut len = 0;
+        for unit in self.units_by_id() {
+            let i = match out[..len].binary_search_by_key(&unit_key(unit), &row_key) {
+                Ok(i) => i,
+                Err(i) => {
+                    if len == out.len() {
+                        out.fill(T::default());
+                        return Err(CapacityExceeded);
+                    }
+                    out.copy_within(i..len, i + 1);
+                    out[i] = T::default();
+                    len += 1;
+                    i
+                }
+            };
+            add(&mut out[i], unit);
+        }
+        Ok(len)
     }
 
     fn valid_unit(&self, u: CrowdUnitState) -> bool {

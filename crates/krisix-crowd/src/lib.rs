@@ -16,7 +16,7 @@
 //! - [`world`]: [`CrowdWorld`] runtime, [`CrowdWorldView`] input trait (fixed 8-lane logical input
 //!   blocks feeding 4-lane or 8-lane SIMD), `plan_tick -> run_batch -> prepare_commit / publish_commit`
 //!   pipeline, [`CrowdSnapshot`] Page-CoW rollback (`capture`, `capture_with_digest`, `prepare_restore`,
-//!   `restore`, `recycle`), and Wire v1 `CROWD_CONFIG` / `CROWD_STATE` codecs including
+//!   `restore`, `recycle`), and Wire v2 `CROWD_CONFIG` / `CROWD_STATE` codecs including
 //!   [`restore_crowd_wire`].
 //! - [`prelude`]: Commonly imported types for rapid integration.
 //!
@@ -24,7 +24,7 @@
 //!
 //! | Feature | Default | Effect |
 //! | --- | --- | --- |
-//! | `alloc` | off | Enables `CrowdWorld::new_owned`, `CrowdWorld::new_shared` (`Send + Sync + 'static`), `CompiledCrowdConfig::bind_owned`, owned snapshots/outputs, and owned Wire v1 helpers (`encode_crowd_config_owned`, `encode_crowd_state_owned`, `decode_crowd_config_owned`). |
+//! | `alloc` | off | Enables `CrowdWorld::new_owned`, `CrowdWorld::new_shared` (`Send + Sync + 'static`), `CompiledCrowdConfig::bind_owned`, owned snapshots/outputs, and owned Wire v2 helpers (`encode_crowd_config_owned`, `encode_crowd_state_owned`, `decode_crowd_config_owned`). |
 //! | `std` | off | Implies `alloc` and forwards `verim/std` (runtime remains `#![no_std]`). |
 //!
 //! # Quick Example (Regiment Order, Tick & Microsecond CoW Rollback)
@@ -76,17 +76,21 @@
 //! let config = CompiledCrowdConfig::bind(spec)?;
 //! let mut world = CrowdWorld::new_owned(&config, CrowdWorldConfig::new(256, 4, 4))?;
 //! let mut out = world.alloc_batch_output(world.page_count());
-//! let mut saved = world.alloc_snapshot()?;
+//! let mut saved = world.alloc_snapshot();
 //!
 //! world.spawn_unit(CrowdUnitId(0), CrowdGroup::Regiment(AgentId(0)), CrowdArchetypeId(0))?;
 //! world.capture(&mut saved)?;
 //! world.tick_all(&Inputs, Tick(0), SimdMode::Auto, &mut out)?;
+//! let change = out.transitions().next().unwrap();
+//! assert_eq!(change.unit, CrowdUnitId(0));
+//! assert_eq!((change.previous, change.current), (None, Some(CrowdActionId(0))));
 //! assert_eq!(world.unit_state(CrowdUnitId(0)).unwrap().active_action, Some(CrowdActionId(0)));
 //!
 //! let restore = world.prepare_restore(&saved)?;
+//! assert_eq!(restore.canonical_digest(), None);
 //! world.publish_restore(restore);
 //! assert_eq!(world.unit_state(CrowdUnitId(0)).unwrap().active_action, None);
-//! world.try_recycle(&mut saved)?;
+//! world.recycle(&mut saved)?;
 //! # Ok(())
 //! # }
 //! # #[cfg(not(feature = "alloc"))]
@@ -120,9 +124,9 @@ pub mod prelude {
         decode_crowd_config_owned, encode_crowd_config_owned, encode_crowd_state_owned,
     };
     pub use crate::world::{
-        CrowdBatchOutput, CrowdCommitReport, CrowdDecision, CrowdGroupOrder, CrowdPage, CrowdPlan,
-        CrowdUnitState, CrowdWorld, CrowdWorldBuffers, CrowdWorldConfig, CrowdWorldView,
-        PreparedCrowdCommit,
+        CrowdActionCount, CrowdBatchOutput, CrowdCommitReport, CrowdDecision, CrowdGroupCadence,
+        CrowdGroupOrder, CrowdGroupSummary, CrowdPage, CrowdPlan, CrowdUnitState, CrowdWorld,
+        CrowdWorldBuffers, CrowdWorldConfig, CrowdWorldView, PreparedCrowdCommit,
         snapshot::{CrowdSnapshot, CrowdSnapshotBuffers, PreparedCrowdRestore},
         wire_section::{
             CrowdConfigBuffers, PreparedCrowdWireRestore, crowd_config_payload_len,

@@ -163,12 +163,16 @@ fn run_parallel_tick(
     })?;
 
     let prepared = world.prepare_commit(&plan, &outputs)?;
-    Ok(world.publish_commit(prepared, &outputs))
+    let report = world.publish_commit(prepared, &outputs);
+    // Drive host animation only after publication. Stable IDs survive slot reuse.
+    let transitions = outputs.iter().flat_map(CrowdBatchOutput::transitions);
+    assert_eq!(transitions.count(), report.changed_units);
+    Ok(report)
 }
 
 fn main() -> Result<(), Box<dyn core::error::Error>> {
     let _fp = DeterministicFpGuard::enter();
-    let soldiers: u64 = 10_000;
+    let soldiers: u64 = 50_000;
     let regiments: u64 = 40;
 
     let config = build_crowd_config()?;
@@ -178,14 +182,17 @@ fn main() -> Result<(), Box<dyn core::error::Error>> {
     )?;
 
     // Spawn soldiers contiguously by regiment for full-width homogeneous SIMD runs.
-    for i in 0..soldiers {
-        let reg = (i * regiments) / soldiers;
-        world.spawn_unit(
-            CrowdUnitId(i),
-            CrowdGroup::Regiment(AgentId(reg)),
-            CrowdArchetypeId(0),
-        )?;
-    }
+    let units: Vec<_> = (0..soldiers)
+        .map(|i| {
+            let reg = (i * regiments) / soldiers;
+            (
+                CrowdUnitId(i),
+                CrowdGroup::Regiment(AgentId(reg)),
+                CrowdArchetypeId(0),
+            )
+        })
+        .collect();
+    world.spawn_units(&units)?;
 
     // Project committed F-frame commander orders for half the regiments (effective at F+1).
     let charge_order = CrowdGroupOrder {
@@ -193,12 +200,24 @@ fn main() -> Result<(), Box<dyn core::error::Error>> {
         priority: 25,
         utility: UtilityValue::try_new(0.92)?,
     };
-    for reg in (0..regiments).step_by(2) {
-        world.set_group_order(AgentId(reg), charge_order)?;
+    let orders: Vec<_> = (0..regiments)
+        .step_by(2)
+        .map(|reg| (AgentId(reg), charge_order))
+        .collect();
+    world.set_group_orders(&orders)?;
+    // Reserve odd ticks for the distant regiments.
+    for reg in (1..regiments).step_by(2) {
+        world.set_group_cadence(
+            CrowdGroup::Regiment(AgentId(reg)),
+            CrowdGroupCadence {
+                period: 2,
+                phase: 1,
+            },
+        )?;
     }
 
     let inputs = BattlefieldInputs { regiments };
-    let mut snap = world.alloc_snapshot()?;
+    let mut snap = world.alloc_snapshot();
     world.capture(&mut snap)?;
 
     // 1. Run with 1 worker thread.
@@ -211,15 +230,38 @@ fn main() -> Result<(), Box<dyn core::error::Error>> {
     let rep_4t = run_parallel_tick(&mut world, &inputs, Tick(0), 4)?;
     let digest_4t = world.canonical_digest();
     assert_eq!(digest_1t, digest_4t);
-    assert_eq!(rep_1t.changed_units, rep_4t.changed_units);
+    assert_eq!(rep_1t, rep_4t);
+    assert_eq!(rep_4t.evaluated_units, soldiers as usize / 2);
 
     // 3. Retain a snapshot and inflict 250 scattered casualties -> 0 CrowdPage CoW copies.
     world.capture(&mut snap)?;
     let free_before = world.free_pages();
-    let casualties: Vec<CrowdUnitId> = (0..250).map(|k| CrowdUnitId(k * 37)).collect();
+    let casualties: Vec<CrowdUnitId> = (0..250).map(|k| CrowdUnitId(k * 197)).collect();
     world.despawn_units(&casualties)?;
+    let asleep = world.set_group_sleep(CrowdGroup::Regiment(AgentId(1)), true);
     let free_after = world.free_pages();
     assert_eq!(free_before, free_after);
+
+    // Feed live and action counts back to commanders for F+1. Include idle units.
+    let mut summaries = vec![CrowdGroupSummary::default(); regiments as usize];
+    let mut counts = vec![CrowdActionCount::default(); regiments as usize * 4];
+    let groups = world.group_summaries_into(&mut summaries)?;
+    let buckets = world.action_counts_into(&mut counts)?;
+    let awake: usize = summaries[..groups]
+        .iter()
+        .map(|g| g.awake_count as usize)
+        .sum();
+    assert_eq!(awake + asleep, world.live_count());
+    assert_eq!(
+        counts[..buckets]
+            .iter()
+            .map(|a| a.count as usize)
+            .sum::<usize>(),
+        world.live_count()
+    );
+    println!(
+        "Commander feedback for {groups} regiments covers {awake} awake units and {buckets} action buckets."
+    );
 
     println!(
         "crowd: {} soldiers / {} regiments | changed={} | 1T == 4T digest={}",
@@ -236,6 +278,6 @@ fn main() -> Result<(), Box<dyn core::error::Error>> {
         world.live_count(),
     );
 
-    world.try_recycle(&mut snap)?;
+    world.recycle(&mut snap)?;
     Ok(())
 }
