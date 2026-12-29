@@ -967,3 +967,347 @@ fn eqs_restart_binds_new_revision_and_validates_generator_before_scoring() {
     );
     assert_eq!(p.canonical_digest(), before);
 }
+
+#[test]
+fn flow_shift_rechecks_shared_back_pages_after_detaching_front() {
+    let mut f = FlowField::new_owned(FlowConfig {
+        chunk_size: 2,
+        chunks_x: 1,
+        tile_pool_pages: 3,
+        ..flow_cfg()
+    })
+    .unwrap();
+    f.set_goal(cell(0, 0)).unwrap();
+    f.step_slice(Tick(0), 1).unwrap();
+    let mut snap = f.alloc_snapshot();
+    f.capture(&mut snap).unwrap();
+    f.step_slice(Tick(0), 1).unwrap();
+    f.shift_origin(1, 0).unwrap();
+    assert_eq!(f.free_pages(), 0);
+    let before = f.canonical_digest();
+    assert_eq!(
+        f.step_slice(Tick(1), 1),
+        Err(SpatialError::CapacityExceeded)
+    );
+    assert_eq!(f.canonical_digest(), before);
+    f.recycle(&mut snap).unwrap();
+    assert_eq!(
+        f.step_slice(Tick(1), 1).unwrap().status,
+        FlowStatus::StagedForNextTick
+    );
+}
+
+#[test]
+fn flow_shift_advances_overlap_sample_revision_before_republishing() {
+    let mut f = FlowField::new_owned(flow_cfg()).unwrap();
+    let mut peer = FlowField::new_owned(flow_cfg()).unwrap();
+    let goal = cell(4, 1);
+    f.set_goal(goal).unwrap();
+    f.step_slice(Tick(0), 100).unwrap();
+    f.commit(Tick(1)).unwrap();
+    let mut snap = f.alloc_snapshot();
+    for x in [1, 0] {
+        let previous = f.sample_flow(goal).unwrap();
+        assert_eq!(previous.next, FlowNext::Goal);
+        f.shift_origin(x, 0).unwrap();
+        let cleared = f.sample_flow(goal).unwrap();
+        assert_eq!(cleared.next, FlowNext::Unreachable);
+        assert_eq!(
+            cleared.field_revision,
+            FieldRevision(previous.field_revision.0 + 1)
+        );
+        assert_eq!(cleared.topology_revision, previous.topology_revision);
+        f.capture_with_digest(&mut snap).unwrap();
+        f.step_slice(Tick(2), 100).unwrap();
+        f.commit(Tick(3)).unwrap();
+        assert_eq!(f.revision(), FieldRevision(cleared.field_revision.0 + 1));
+        restore_flow_wire(&mut peer, &encode_flow_checkpoint_owned(&f).unwrap()).unwrap();
+        assert_eq!(peer.sample_flow(goal), f.sample_flow(goal));
+        f.restore(&snap).unwrap();
+        assert_eq!(f.sample_flow(goal), Some(cleared));
+        f.recycle(&mut snap).unwrap();
+        f.step_slice(Tick(2), 100).unwrap();
+        f.commit(Tick(3)).unwrap();
+        assert_eq!(peer.canonical_digest(), f.canonical_digest());
+    }
+}
+
+#[test]
+fn scrolled_out_disk_does_not_block_deadline_wakes() {
+    let mut g = ChunkedGridField::new_owned(grid_config()).unwrap();
+    let mut pool = EqsPool::new_owned(2, 4).unwrap();
+    let q1 = pool
+        .submit(
+            EqsRequest {
+                restart_policy: EqsRestartPolicy::RestartOnChange { max_restarts: 1 },
+                ..request(EqsGenerator::GridRadius {
+                    center: cell(1, 1),
+                    radius: 1,
+                    open_only: false,
+                })
+            },
+            g.source_stamp(),
+            Tick(0),
+        )
+        .unwrap();
+    pool.step_queries_on_grid(Tick(0), 1, &g, |_, _| Some(UtilityValue::ONE), &mut [])
+        .unwrap();
+    assert_eq!(pool.query_state(q1).unwrap().top_k_len, 1);
+    let q2 = pool
+        .submit(
+            EqsRequest {
+                agent: AgentId(10),
+                timeout: TickDelta(1),
+                ..request(EqsGenerator::FullSource)
+            },
+            g.source_stamp(),
+            Tick(0),
+        )
+        .unwrap();
+    g.shift_origin(1, 0).unwrap();
+    let mut wakes = [ExtensionMandatoryItem {
+        agent: AgentId(0),
+        tag: 0,
+    }];
+    assert_eq!(
+        pool.step_queries_on_grid(Tick(1), 2, &g, |_, _| panic!(), &mut wakes),
+        Ok((0, 1))
+    );
+    let first = pool.query_state(q1).unwrap();
+    assert_eq!((first.status, first.top_k_len), (EqsStatus::Stale, 0));
+    assert_eq!((wakes[0].agent, wakes[0].tag), (AgentId(10), q2.0 as u32));
+    roundtrip(&mut pool);
+}
+
+#[test]
+fn graph_hops_redistributes_unused_shares_until_all_queries_finish() {
+    let g = TacticalGraphField::new_owned(
+        graph_config(),
+        &[0, 1, 2, 3, 4].map(TargetKey::Entity),
+        &[0, 1, 2, 3, 4, 4],
+        &[1, 2, 3, 4],
+        &[NormalizedScore::ONE; 4],
+    )
+    .unwrap();
+    let mut pool = EqsPool::new_owned(3, 4).unwrap();
+    let ids = [0, 3, 4].map(|max_hops| {
+        pool.submit(
+            request(EqsGenerator::GraphHops {
+                root_node: 0,
+                max_hops,
+            }),
+            g.source_stamp(),
+            Tick(0),
+        )
+        .unwrap()
+    });
+    assert_eq!(
+        pool.step_queries_budgeted(
+            Tick(0),
+            10,
+            10,
+            &g,
+            |_, _| EqsCandidateVerdict::Score(UtilityValue::ONE),
+            &mut []
+        ),
+        Ok((10, 10, 0))
+    );
+    assert_eq!(
+        ids.map(|id| pool.query_state(id).unwrap().cursor),
+        [1, 4, 5]
+    );
+    for id in ids {
+        assert_eq!(pool.query_state(id).unwrap().status, EqsStatus::Ready);
+    }
+}
+
+#[test]
+fn cones_include_diagonal_rays_and_respect_obtuse_angles() {
+    let _guard = DeterministicFpGuard::enter();
+    for (dir_x, dir_y, cos_half_angle, inside, outside) in [
+        (1.0, 1.0, 1.0, cell(4, 4), cell(2, 2)),
+        (-1.0, -1.0, 1.0, cell(2, 2), cell(4, 4)),
+        (1.0, 0.0, -0.5, cell(2, 5), cell(2, 4)),
+    ] {
+        let mut g = ChunkedGridField::new_owned(grid_config()).unwrap();
+        let center = cell(3, 3);
+        g.splat_stamp_ex(StampSpec {
+            layer: 0,
+            center,
+            radius: 3,
+            strength: 1.0,
+            shape: StampShape::Cone {
+                dir_x,
+                dir_y,
+                cos_half_angle,
+            },
+            falloff: StampFalloff::Constant,
+            blend: StampBlend::Replace,
+        })
+        .unwrap();
+        assert_eq!(read(&g, 0, center), 1.0);
+        assert_eq!(read(&g, 0, inside), 1.0);
+        assert_eq!(read(&g, 0, outside), 0.0);
+    }
+}
+
+#[test]
+fn eqs_rejects_impossible_generator_results_even_with_matching_digest() {
+    let mut pool = EqsPool::new_owned(1, 4).unwrap();
+    let center = cell(0, 0);
+    let disk = |radius| EqsGenerator::GridRadius {
+        center,
+        radius,
+        open_only: false,
+    };
+    pool.submit(request(disk(1)), stamp(1), Tick(0)).unwrap();
+    let mut snap = pool.alloc_snapshot();
+    pool.capture(&mut snap).unwrap();
+    snap.slots[0].top_k_len = 1;
+    for (generator, cursor, target) in [
+        (disk(1), 1, TargetKey::Entity(1)),
+        (disk(1), 1, TargetKey::Cell(CellKey { floor: 1, ..center })),
+        (disk(0), 1, TargetKey::Cell(cell(1, 0))),
+        (disk(1), 1, TargetKey::Cell(cell(1, 1))),
+        (disk(1), 1, TargetKey::Cell(cell(4, 0))),
+        (
+            disk(u16::MAX),
+            1,
+            TargetKey::Cell(CellKey {
+                chunk_x: i32::MIN,
+                chunk_y: i32::MAX,
+                ..center
+            }),
+        ),
+        (
+            EqsGenerator::GraphHops {
+                root_node: 0,
+                max_hops: 0,
+            },
+            2,
+            TargetKey::Entity(1),
+        ),
+    ] {
+        snap.slots[0].generator = generator;
+        snap.slots[0].cursor = cursor;
+        snap.results[0] = EqsResult {
+            target,
+            score: UtilityValue::ONE,
+        };
+        snap.canonical_digest = Some(snap.compute_digest().unwrap());
+        assert_eq!(
+            pool.prepare_restore(&snap).unwrap_err(),
+            SpatialError::InvalidField
+        );
+        let bytes = encode_eqs_checkpoint_owned(&snap).unwrap();
+        let mut dst = pool.alloc_snapshot();
+        assert_eq!(
+            decode_eqs_checkpoint_into(&bytes, &mut dst),
+            Err(SpatialError::InvalidField)
+        );
+        assert!(!dst.is_valid());
+    }
+}
+
+#[test]
+fn zero_flux_layer_rejects_nonzero_pending_portal_sum() {
+    let _guard = DeterministicFpGuard::enter();
+    for (diffusion, decay) in [(0.0, 0.25), (0.5, 1.0)] {
+        let cfg = grid_config().with_layer_diffusion(1, diffusion, decay);
+        let mut g = ChunkedGridField::new_owned(cfg).unwrap();
+        for from in [cell(1, 1), cell(2, 2)] {
+            g.add_portal(FloorPortal {
+                from,
+                to: cell(6, 6),
+                weight: NormalizedScore::ONE,
+            })
+            .unwrap();
+        }
+        let mut base = g.alloc_snapshot();
+        g.capture(&mut base).unwrap();
+        let mut peer = ChunkedGridField::new_owned(cfg).unwrap();
+        restore_grid_wire(&mut peer, &encode_grid_checkpoint_owned(&g).unwrap()).unwrap();
+        // Finish 128 stencil cells, both first-layer portals and one second-layer portal.
+        g.step_slice(Tick(0), 131, SimdMode::Auto).unwrap();
+        let mut meta = g.metadata();
+        assert_eq!(meta.portal_cursor, 3);
+        assert_eq!(meta.portal_net.to_bits(), 0);
+        prepare_grid_delta_restore(&peer, &delta_bytes(&base, &g)).unwrap();
+        meta.portal_net = 1.0;
+        g.install_wire_metadata(meta, None, 2);
+        let mut snap = g.alloc_snapshot();
+        g.capture_with_digest(&mut snap).unwrap();
+        assert!(matches!(
+            g.prepare_restore(&snap),
+            Err(SpatialError::InvalidField)
+        ));
+        let bytes = encode_grid_checkpoint_owned(&g).unwrap();
+        assert!(matches!(
+            prepare_grid_wire_restore(&peer, &bytes),
+            Err(SpatialError::InvalidField)
+        ));
+        assert!(matches!(
+            prepare_grid_delta_restore(&peer, &delta_bytes(&base, &g)),
+            Err(SpatialError::InvalidField)
+        ));
+        g.recycle(&mut snap).unwrap();
+        g.recycle(&mut base).unwrap();
+    }
+}
+
+#[test]
+fn wrong_grid_source_and_out_of_range_graph_root_fail_before_scoring() {
+    let g = network(NormalizedScore::ONE);
+    for generator in [
+        EqsGenerator::GridRadius {
+            center: cell(0, 0),
+            radius: 0,
+            open_only: false,
+        },
+        EqsGenerator::GraphHops {
+            root_node: g.node_count() as u32,
+            max_hops: 0,
+        },
+    ] {
+        let mut pool = EqsPool::new_owned(2, 4).unwrap();
+        for query in [EqsGenerator::FullSource, generator] {
+            pool.submit(request(query), g.source_stamp(), Tick(0))
+                .unwrap();
+        }
+        let before = pool.canonical_digest();
+        assert_eq!(
+            pool.step_queries_on_graph(Tick(0), 2, &g, |_, _| panic!(), &mut []),
+            Err(SpatialError::InvalidField)
+        );
+        assert_eq!(before, pool.canonical_digest());
+    }
+}
+
+#[test]
+fn disk_finalists_on_chunk_seams_survive_restore() {
+    let mut grid = ChunkedGridField::new_owned(grid_config()).unwrap();
+    grid.shift_origin(-1, -1).unwrap();
+    let center = cell(0, 0);
+    let mut pool = EqsPool::new_owned(1, 4).unwrap();
+    let id = pool
+        .submit(
+            request(EqsGenerator::GridRadius {
+                center,
+                radius: 1,
+                open_only: false,
+            }),
+            grid.source_stamp(),
+            Tick(0),
+        )
+        .unwrap();
+    pool.step_queries_on_grid(
+        Tick(0),
+        5,
+        &grid,
+        |_, target| (target != TargetKey::Cell(center)).then_some(UtilityValue::ONE),
+        &mut [],
+    )
+    .unwrap();
+    roundtrip(&mut pool);
+    assert_eq!(pool.ready_results(id, Tick(1)).unwrap().len(), 4);
+}

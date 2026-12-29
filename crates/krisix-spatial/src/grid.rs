@@ -27,6 +27,7 @@ const NO_PAGE: u32 = u32::MAX;
 pub(crate) const FREE_PAGE_BIT: u32 = 1 << 31;
 const NO_FREE_PAGE: u32 = u32::MAX;
 pub(crate) const MAX_REFS: u32 = FREE_PAGE_BIT - 1;
+pub(crate) const MAX_CHUNK_SIZE: u16 = 256;
 
 // All live tile handles are distinct, including across the two buffers. CoW
 // replaces one handle at a time with an exclusive page from the free stack.
@@ -258,7 +259,7 @@ impl GridConfig {
     /// Validate geometry, numerical parameters, origin range, and update cadence.
     pub fn validate_logical(&self) -> Result<(), SpatialError> {
         if self.chunk_size < 2
-            || self.chunk_size > 256
+            || self.chunk_size > MAX_CHUNK_SIZE
             || self.chunks_x == 0
             || self.chunks_y == 0
             || self.floors == 0
@@ -509,8 +510,11 @@ impl GridMetadata {
                 return Err(SpatialError::InvalidField);
             }
             let index = self.portal_cursor % count;
+            let rates = cfg.layer_diffusion((self.portal_cursor / count) as u8);
             if self.portal_net.to_bits() != 0
                 && (index == 0
+                    || rates.diffusion == 0.0
+                    || rates.decay == 1.0
                     || !same_destination(index)
                     || !self.portal_net.is_normal()
                     || self.portal_net.abs() > f64::from(f32::MAX) * index as f64)
@@ -529,7 +533,7 @@ impl GridMetadata {
         mask: &[u8],
         total: usize,
     ) -> CanonicalHasher {
-        let mut h = CanonicalHasher::new(b"spatial.grid.v2");
+        let mut h = CanonicalHasher::new(b"spatial.grid.v1");
         h.update(config_hash);
         h.update(&self.revision.0.to_le_bytes());
         h.update(&self.origin.0.to_le_bytes());
@@ -825,15 +829,16 @@ impl ChunkedGridField<'static> {
         field.rebuild_candidate_keys();
         Ok(field)
     }
+}
 
+impl<'s> ChunkedGridField<'s> {
+    #[cfg(feature = "alloc")]
     /// Allocate a matching reusable Tile-CoW snapshot slot.
     #[must_use = "call ChunkedGridField::recycle and check its result before dropping a captured slot"]
     pub fn alloc_snapshot(&self) -> GridSnapshot<'static> {
         GridSnapshot::new_owned(self.config).expect("validated field configuration")
     }
-}
 
-impl<'s> ChunkedGridField<'s> {
     /// Construct a pure `#![no_std]` zero-`alloc` [ChunkedGridField] from caller-owned slices.
     pub fn from_buffers(
         config: GridConfig,
@@ -2574,7 +2579,7 @@ impl SimdDispatch for NeumannRowKernel<'_> {
 
 /// Hash logical grid geometry and physics parameters ONLY (strictly excludes `layout_skew`!).
 fn compute_grid_config_hash(c: &GridConfig) -> [u8; 32] {
-    let mut h = CanonicalHasher::new(b"spatial.grid.cfg.v2");
+    let mut h = CanonicalHasher::new(b"spatial.grid.cfg.v1");
     h.update(&c.chunk_size.to_le_bytes());
     h.update(&c.chunks_x.to_le_bytes());
     h.update(&c.chunks_y.to_le_bytes());

@@ -163,7 +163,7 @@ impl GraphConfig {
     /// Hash canonical layer parameters and cadence independently of topology and weights.
     pub fn logical_config_hash(&self) -> Result<[u8; 32], SpatialError> {
         self.validate()?;
-        let mut h = CanonicalHasher::new(b"spatial.graph.cfg.v2");
+        let mut h = CanonicalHasher::new(b"spatial.graph.cfg.v1");
         h.update(&[self.layers]);
         match self.update_policy {
             UpdatePolicy::EveryTick => h.update(&[0]),
@@ -535,15 +535,16 @@ impl TacticalGraphField<'static> {
             back_values: MutBuf::owned_filled(req.values, 0.0_f32),
         })
     }
+}
 
+impl<'s> TacticalGraphField<'s> {
+    #[cfg(feature = "alloc")]
     /// Allocate a matching reusable [GraphSnapshot].
     pub fn alloc_snapshot(&self) -> GraphSnapshot<'static> {
         GraphSnapshot::new_owned(self.config, self.node_count, self.edge_weights.len())
             .expect("validated graph dimensions")
     }
-}
 
-impl<'s> TacticalGraphField<'s> {
     fn changed(&mut self) {
         self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
     }
@@ -1059,7 +1060,7 @@ impl<'s> TacticalGraphField<'s> {
 
         // Validate every cell float bit pattern + zero-on-blocked invariant AND recompute
         // canonical BLAKE3 digest with zero allocation!
-        let mut h = CanonicalHasher::new(b"spatial.graph.v2");
+        let mut h = CanonicalHasher::new(b"spatial.graph.v1");
         h.update(&slot.topology_hash);
         for w in slot.edge_weights.iter() {
             h.update(&w.to_bits().to_le_bytes());
@@ -1159,7 +1160,7 @@ impl<'s> TacticalGraphField<'s> {
 
     /// Canonical BLAKE3 digest of all authoritative CSR graph state.
     pub fn canonical_digest(&self) -> [u8; 32] {
-        let mut h = CanonicalHasher::new(b"spatial.graph.v2");
+        let mut h = CanonicalHasher::new(b"spatial.graph.v1");
         h.update(&self.topology_hash);
         for w in self.edge_weights.iter() {
             h.update(&w.to_bits().to_le_bytes());
@@ -1235,7 +1236,7 @@ fn compute_topology_hash(
     row_offsets: &[u32],
     col_indices: &[u32],
 ) -> [u8; 32] {
-    let mut h = CanonicalHasher::new(b"spatial.graph.topo.v2");
+    let mut h = CanonicalHasher::new(b"spatial.graph.topo.v1");
     h.update(&cfg.logical_config_hash().expect("validated configuration"));
     h.update(&(nodes.len() as u64).to_le_bytes());
     for &tk in nodes {

@@ -1,8 +1,8 @@
-//! Wire v2 section codecs for Spatial configs (`KRISIXBN`) and portable checkpoints
+//! Wire v1 section codecs for Spatial configs (`KRISIXBN`) and portable checkpoints
 //! (`KRISIXCP`) across `FlowField`, `ChunkedGridField`, `TacticalGraphField`, and `EqsPool`, plus incremental
 //! grid checkpoints (`KRISIXDL`).
 //!
-//! Hosts use version 1 envelope framing and check section schema 2 before decoding.
+//! Hosts use version 1 envelope framing and check section schema 1 before decoding.
 //! Pure `#![no_std]` and zero-allocation. Strictly excludes `FieldLayoutSkew`, physical Tile-CoW
 //! page indices, `pool_id`, and `cow_copy_count` so checkpoints restore bit-exact across arbitrary
 //! memory layouts and ISAs.
@@ -30,7 +30,7 @@ use crate::{
 };
 
 /// Frozen schema version shared by the spatial wire sections.
-pub const SPATIAL_SCHEMA_VERSION: u16 = 2;
+pub const SPATIAL_SCHEMA_VERSION: u16 = 1;
 
 fn write_cell(w: &mut WireWriter<'_>, c: CellKey) -> Result<(), WireError> {
     w.i32(c.chunk_x)?;
@@ -183,7 +183,7 @@ pub fn decode_grid_config(
 // KRISIXCP — ChunkedGridField portable checkpoint (layout-skew independent!)
 // =========================================================================
 
-// In both v2 payloads a full in-progress back prefix uniquely identifies the
+// In both v1 payloads a full in-progress back prefix uniquely identifies the
 // portal pass. Only that state adds two little-endian words after back_count.
 fn write_portal_progress(
     w: &mut WireWriter<'_>,
@@ -929,7 +929,7 @@ pub fn decode_eqs_checkpoint_into(
                 score: read_utility(&mut r)?,
             };
         }
-        validate_finalists(items)?;
+        validate_finalists(generator, items)?;
     }
     r.finish()?;
 

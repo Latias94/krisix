@@ -20,7 +20,7 @@
 //! - [`eqs::EqsPool`]: Bounded sliced environment query pool with revision/deadline tracking,
 //!   deterministic Top-K revalidation, and [`eqs::EqsSnapshot`] capture/restore.
 //! - [`reservation`]: Helpers that turn spatial slots or EQS results into core [`krisix::quota::ActionProposal`]s.
-//! - [`wire_section`]: Frozen Wire v2 `SPATIAL_GRID`, `SPATIAL_GRAPH`, `SPATIAL_EQS`, and
+//! - [`wire_section`]: Frozen Wire v1 `SPATIAL_GRID`, `SPATIAL_GRAPH`, `SPATIAL_EQS`, and
 //!   `SPATIAL_FLOW_FIELD` codecs, including single-runtime [`wire_section::restore_grid_wire`],
 //!   [`wire_section::restore_grid_delta`], and [`wire_section::restore_flow_wire`].
 //!

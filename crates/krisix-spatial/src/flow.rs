@@ -159,7 +159,7 @@ pub struct FlowSample {
     pub next: FlowNext,
     /// Topology used to compute this sample.
     pub topology_revision: FieldRevision,
-    /// Publication revision.
+    /// Front revision, advanced by both publication and origin shifts.
     pub field_revision: FieldRevision,
 }
 
@@ -261,7 +261,7 @@ impl FlowConfig {
     /// Logical identity shared by all physical layouts of this field.
     pub fn logical_config_hash(self) -> Result<[u8; 32], SpatialError> {
         self.validate_logical()?;
-        let mut h = CanonicalHasher::new(b"spatial.flow.config.v2");
+        let mut h = CanonicalHasher::new(b"spatial.flow.config.v1");
         h.update(&self.chunk_size.to_le_bytes());
         h.update(&self.chunks_x.to_le_bytes());
         h.update(&self.chunks_y.to_le_bytes());
@@ -484,6 +484,17 @@ pub(crate) struct FlowMeta {
     pub(crate) portals: u16,
 }
 
+impl FlowMeta {
+    fn valid_revisions(self) -> bool {
+        // Each topology change can clear the front once (a shift), and each
+        // topology through the last solved one can publish at most once.
+        self.published <= self.topology
+            && (self.status == FlowStatus::Clean) == (self.published == self.topology)
+            && (self.published.0 == 0 || self.revision.0 != 0)
+            && self.revision.0 <= self.topology.0.saturating_add(self.published.0)
+    }
+}
+
 impl Default for FlowMeta {
     fn default() -> Self {
         Self {
@@ -612,7 +623,7 @@ impl<'s> FlowFieldSnapshot<'s> {
         if self.is_valid() { self.digest } else { None }
     }
 
-    /// Publication revision at capture.
+    /// Front revision at capture.
     pub const fn revision(&self) -> FieldRevision {
         self.state.meta.revision
     }
@@ -786,7 +797,7 @@ impl<'s> FlowField<'s> {
         self.state.meta.topology
     }
 
-    /// Topology behind committed samples.
+    /// Last solved topology. Clearing paths on a shift leaves this unchanged.
     pub const fn published_topology_revision(&self) -> FieldRevision {
         self.state.meta.published
     }
@@ -1040,7 +1051,7 @@ impl<'s> FlowField<'s> {
     }
 
     /// Move to an absolute chunk origin. Preserve overlapping topology, open new terrain
-    /// at cost one and clear obsolete paths until the next publication.
+    /// at cost one and clear obsolete paths under a new front revision until publication.
     pub fn shift_origin(
         &mut self,
         new_origin_x: i32,
@@ -1059,6 +1070,7 @@ impl<'s> FlowField<'s> {
         if self.shared(&self.state.front_pages) > self.free_count {
             return Err(CapacityExceeded);
         }
+        let revision = self.revision().checked_next()?;
         self.invalidate()?;
         // Invalidation releases the search scratch. Remap by stable key without aliasing rows.
         for (i, v) in self.state.search_state.iter_mut().enumerate() {
@@ -1087,7 +1099,10 @@ impl<'s> FlowField<'s> {
         self.state.meta.portals = kept as u16;
         self.state.meta.origin_chunk_x = new_origin_x;
         self.state.meta.origin_chunk_y = new_origin_y;
+        self.state.meta.revision = revision;
         self.detach_for_overwrite(false);
+        // Detaching the front may have consumed space reserved for shared back tiles.
+        self.needs_back_check = true;
         for &page in self.state.front_pages.iter() {
             let start = page as usize * new.stride();
             self.page_data[start..start + new.tile_cells()].fill(FlowCell::default());
@@ -1338,7 +1353,7 @@ impl<'s> FlowField<'s> {
                 return Err(CapacityExceeded);
             }
             // Only back writes can consume headroom until another snapshot,
-            // publication or restore. Each such write also unshares one tile.
+            // publication, origin shift or restore. Each write also unshares one tile.
             self.needs_back_check = false;
         }
         if self.status() == FlowStatus::Dirty {
@@ -1607,8 +1622,7 @@ impl<'s> FlowField<'s> {
         self.config.at(m).validate_logical()?;
         if m.goals > self.config.max_goals
             || m.portals > self.config.max_portals
-            || m.revision > m.published
-            || m.published > m.topology
+            || !m.valid_revisions()
         {
             return Err(InvalidField);
         }
@@ -1860,7 +1874,7 @@ pub(crate) fn emit_body<E>(
 }
 
 pub(crate) fn digest(config_hash: &[u8; 32], view: &impl FlowView) -> [u8; 32] {
-    let mut h = CanonicalHasher::new(b"spatial.flow.v2");
+    let mut h = CanonicalHasher::new(b"spatial.flow.v1");
     h.update(config_hash);
     let Ok(()) = emit_body(view, |bytes| {
         h.update(bytes);
@@ -1876,7 +1890,9 @@ fn validate_front(c: FlowConfig, view: &impl FlowView, i: u32) -> Result<(), Spa
     if cell == FlowCell::default() {
         return Ok(());
     }
-    if view.meta().revision.0 == 0 {
+    // A reachable path requires a solved front and no subsequent shift.
+    let m = view.meta();
+    if m.published.0 == 0 || m.revision.0 > m.published.0.saturating_mul(2) {
         return Err(InvalidField);
     }
     if cell.kind == GOAL && cell.succ == NONE && cell.cost <= u64::from(u32::MAX) {
@@ -1913,10 +1929,7 @@ fn validate(c: FlowConfig, view: &impl FlowView) -> Result<(), SpatialError> {
     let back = m.status.has_back();
     if m.goals > c.max_goals
         || m.portals > c.max_portals
-        || m.revision > m.published
-        || m.published > m.topology
-        || (m.published.0 == 0) != (m.revision.0 == 0)
-        || (m.status == FlowStatus::Clean) != (m.published == m.topology)
+        || !m.valid_revisions()
         || (m.status != FlowStatus::StagedForNextTick && m.completed != 0)
         || (m.active == NONE && m.cursor != 0)
         || (m.active != NONE

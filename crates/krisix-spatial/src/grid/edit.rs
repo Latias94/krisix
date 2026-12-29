@@ -105,11 +105,8 @@ impl StampSpec {
         {
             let a = f64::from(canon_signed_f32(dir_x));
             let b = f64::from(canon_signed_f32(dir_y));
-            Some((
-                a,
-                b,
-                sqrt_f64(a * a + b * b) * f64::from(canon_signed_f32(cos_half_angle)),
-            ))
+            let c = f64::from(canon_signed_f32(cos_half_angle));
+            Some((a, b, a * a + b * b, c))
         } else {
             None
         };
@@ -130,14 +127,23 @@ impl StampSpec {
                         if d2 > (r as u64).pow(2) {
                             return None;
                         }
-                        let d = sqrt_f64(d2 as f64);
-                        if let Some((a, b, threshold)) = cone
-                            && a * (gx as f64 - x as f64) + b * (gy as f64 - y as f64)
-                                < threshold * d
+                        if let Some((a, b, dir2, c)) = cone
+                            && d2 != 0
                         {
-                            return None;
+                            let dx_s = gx as f64 - x as f64;
+                            let dy_s = gy as f64 - y as f64;
+                            let dot = a * dx_s + b * dy_s;
+                            let bound = (dir2 * d2 as f64) * (c * c);
+                            let inside = if c >= 0.0 {
+                                dot >= 0.0 && dot * dot >= bound
+                            } else {
+                                dot >= 0.0 || dot * dot <= bound
+                            };
+                            if !inside {
+                                return None;
+                            }
                         }
-                        d as f32
+                        sqrt_f64(d2 as f64) as f32
                     }
                 };
                 let t = 1.0 - dist * inv;
