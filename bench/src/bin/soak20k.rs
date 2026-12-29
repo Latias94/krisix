@@ -42,7 +42,7 @@ mod soak {
     #![forbid(unsafe_code)]
     use super::{ALLOC_CALLS, Ordering};
     use krisix::{
-        brain::{ActionDeliveryPolicy, InputSource, ResponseCurve},
+        brain::{ActionDeliveryPolicy, InputSource, QuotaKeying, ResponseCurve},
         error::KrisixError,
         iaus::ScoringMode,
         identity::{ActionId, AgentId, CellKey, ChannelId, InputKey, PhaseSlot, SlotId, TargetKey},
@@ -50,7 +50,6 @@ mod soak {
         pipeline::{BatchOutput, Kernel, KernelConfig},
         scheduler::ExtensionMandatoryItem,
         score::{NormalizedScore, UtilityValue},
-        snapshot::SnapshotContract,
         tick::{Tick, TickDelta},
         world::{Candidate, CandidateBatch, NoopTrace, WorldView},
     };
@@ -62,11 +61,11 @@ mod soak {
     use krisix_htn::{
         EffectType, FactValue, PlanOutcome, PlannerLimits,
         domain::{FactEffect, FactEffectOp},
-        planner::{HtnPlanner, StepCommitOutcome},
+        planner::{HtnPlanner, ReplanMode, StepCommitOutcome},
     };
     use krisix_spatial::{
         EqsQueryId, FieldLayoutSkew, UpdatePolicy,
-        eqs::{EqsPool, EqsRequest, EqsRestartPolicy},
+        eqs::{EqsGenerator, EqsPool, EqsRequest, EqsRestartPolicy},
         graph::{GraphConfig, TacticalGraphField},
         grid::{ChunkedGridField, GridConfig},
     };
@@ -186,6 +185,8 @@ mod soak {
                     self.eqs
                         .submit(
                             EqsRequest {
+                                query_tag: 0,
+                                generator: EqsGenerator::FullSource,
                                 agent: AgentId(1),
                                 top_k: 2,
                                 restart_policy: EqsRestartPolicy::FailOnChange,
@@ -203,7 +204,7 @@ mod soak {
                     )
                     .unwrap();
                 self.htn
-                    .begin_plan(self.root, tick, TickDelta(5), false)
+                    .begin_plan(self.root, tick, TickDelta(5), ReplanMode::Replace)
                     .unwrap();
                 assert_eq!(self.htn.step_plan(tick, 8).0, PlanOutcome::Ready);
             }
@@ -264,7 +265,7 @@ mod soak {
         println!("ticks={ticks} early=[20%,40%] late=[80%,100%]");
 
         let mut b = BrainBuilder::new(1, 2);
-        let cover = b.add_quota_pool("cover", 2, true);
+        let cover = b.add_quota_pool("cover", 2, QuotaKeying::ByTargetSlot);
         let root = b.add_scope("soak", None, UnhandledCompletionPolicy::Stay);
         let act = b.add_action(
             "take_cover",
@@ -323,6 +324,7 @@ mod soak {
             update_policy: UpdatePolicy::EveryTick,
             diffusion: 0.5,
             decay: 0.05,
+            layer_params: Default::default(),
             layout_skew: FieldLayoutSkew(0),
             max_portals: 2,
             tile_pool_pages: 16, // Two live tile tables and one fully detached snapshot.
@@ -334,6 +336,7 @@ mod soak {
                 update_policy: UpdatePolicy::DirtyEvent,
                 diffusion: 0.4,
                 decay: 0.05,
+                layer_params: Default::default(),
             },
             &[
                 TargetKey::Slot(SlotId(1)),
@@ -357,8 +360,8 @@ mod soak {
         let eqs = EqsPool::new_owned(8, 2).unwrap();
         let htn = HtnPlanner::new_owned(h_dom, h_lim, AgentId(1)).unwrap();
 
-        let mut k_snap = k.alloc_snapshot().unwrap();
-        let mut g_snap = grid.alloc_snapshot().unwrap();
+        let mut k_snap = k.alloc_snapshot();
+        let mut g_snap = grid.alloc_snapshot();
         let mut graph_snap = graph.alloc_snapshot();
         let mut e_snap = eqs.alloc_snapshot();
         let mut h_snap = htn.alloc_snapshot();
@@ -463,7 +466,7 @@ mod soak {
                 sim.query = anchor_query;
                 assert_eq!(sim.digests(), anchor_digests, "restore at {anchor}");
             }
-            sim.grid.try_recycle(&mut g_snap).unwrap();
+            sim.grid.recycle(&mut g_snap).unwrap();
             assert!(!g_snap.is_valid());
             assert_eq!(
                 sim.grid.retained_snapshot_pages(),

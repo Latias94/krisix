@@ -7,7 +7,7 @@
 use std::time::Instant;
 
 use krisix::{
-    brain::{ActionDeliveryPolicy, Aggregation, InputSource, ResponseCurve},
+    brain::{ActionDeliveryPolicy, Aggregation, InputSource, QuotaKeying, ResponseCurve},
     error::KrisixError,
     iaus::ScoringMode,
     identity::{ActionId, AgentId, CellKey, ChannelId, InputKey, PhaseSlot, SlotId, TargetKey},
@@ -18,7 +18,6 @@ use krisix::{
     pipeline::{BatchOutput, Kernel, KernelConfig},
     scheduler::{AgentEvent, ExtensionMandatoryItem, MandatoryLimits},
     score::{NormalizedScore, UtilityValue},
-    snapshot::SnapshotContract,
     tick::{Tick, TickDelta},
     world::{Candidate, CandidateBatch, NoopTrace, WorldView},
 };
@@ -31,11 +30,11 @@ use krisix_crowd::prelude::*;
 use krisix_htn::{
     EffectType, FactValue, PlanOutcome, PlannerLimits,
     domain::{FactCondition, FactEffect, FactEffectOp},
-    planner::{HtnPlanner, StepCommitOutcome},
+    planner::{HtnPlanner, ReplanMode, StepCommitOutcome},
 };
 use krisix_spatial::{
     EqsStatus, FieldLayoutSkew, UpdatePolicy,
-    eqs::{EqsPool, EqsRequest, EqsRestartPolicy},
+    eqs::{EqsGenerator, EqsPool, EqsRequest, EqsRestartPolicy},
     flow::{FlowConfig, FlowField, FlowNext, FlowPortal, FlowStatus},
     graph::{GraphConfig, TacticalGraphField},
     grid::{ChunkedGridField, FloorPortal, GridConfig},
@@ -202,7 +201,7 @@ fn bench_b1_b2(quick: bool) {
         let w = BenchWorld { tick: t };
         let t0 = Instant::now();
         let plan = k_pruned
-            .plan_tick(&w, Tick(t), agents as u32, &mut trace, None)
+            .plan_tick(&w, Tick(t), agents as u32, false)
             .unwrap();
         let t1 = Instant::now();
         b_pruned.clear(false);
@@ -221,8 +220,7 @@ fn bench_b1_b2(quick: bool) {
             .prepare_commit(&plan, std::slice::from_ref(&b_pruned))
             .unwrap();
         let t3 = Instant::now();
-        let rep =
-            k_pruned.publish_commit(prepared, std::slice::from_ref(&b_pruned), &mut trace, None);
+        let rep = k_pruned.publish_commit(prepared, &mut trace, None);
         let t4 = Instant::now();
         if t != 0 {
             nanos.push(t4.duration_since(t0).as_nanos() as u64);
@@ -354,9 +352,7 @@ fn bench_b1_b2(quick: bool) {
     for t in 0..=(ticks as u64) {
         let w = BatchBenchWorld { tick: t };
         let t0 = Instant::now();
-        let plan = k_bw
-            .plan_tick(&w, Tick(t), agents as u32, &mut trace, None)
-            .unwrap();
+        let plan = k_bw.plan_tick(&w, Tick(t), agents as u32, false).unwrap();
         let tb0 = Instant::now();
         b_bw.clear(false);
         k_bw.run_batch(
@@ -372,7 +368,7 @@ fn bench_b1_b2(quick: bool) {
         let prepared = k_bw
             .prepare_commit(&plan, std::slice::from_ref(&b_bw))
             .unwrap();
-        let _ = k_bw.publish_commit(prepared, std::slice::from_ref(&b_bw), &mut trace, None);
+        let _ = k_bw.publish_commit(prepared, &mut trace, None);
         let t_end = Instant::now();
 
         let to0 = Instant::now();
@@ -436,9 +432,7 @@ fn bench_b1_b2(quick: bool) {
         for t in 0..=(scale_ticks as u64) {
             let w = BatchBenchWorld { tick: t };
             let t0 = Instant::now();
-            let plan = kw
-                .plan_tick(&w, Tick(t), agents as u32, &mut trace, None)
-                .unwrap();
+            let plan = kw.plan_tick(&w, Tick(t), agents as u32, false).unwrap();
             let tb0 = Instant::now();
             if workers == 1 {
                 batches[0].clear(false);
@@ -478,7 +472,7 @@ fn bench_b1_b2(quick: bool) {
             }
             let tb1 = Instant::now();
             let prepared = kw.prepare_commit(&plan, &batches).unwrap();
-            let _ = kw.publish_commit(prepared, &batches, &mut trace, None);
+            let _ = kw.publish_commit(prepared, &mut trace, None);
             let t_end = Instant::now();
             if t != 0 {
                 s_total_ns.push(t_end.duration_since(t0).as_nanos() as u64);
@@ -581,7 +575,7 @@ fn bench_b3_b4(quick: bool) {
 fn bench_b5_mandatory_burst(quick: bool) {
     let agents = if quick { 1_000 } else { 10_000 };
     let mut b = BrainBuilder::new(1, 1);
-    let pool = b.add_quota_pool("q", 512, false);
+    let pool = b.add_quota_pool("q", 512, QuotaKeying::Global);
     let root = b.add_scope("root", None, UnhandledCompletionPolicy::Stay);
     let act = b.add_action(
         "run",
@@ -820,7 +814,7 @@ fn bench_b6_b7(quick: bool) {
     // B7: Scarce quota contention (10k workers in full mode, 1k in quick)
     let workers = if quick { 1_000 } else { 10_000 };
     let mut b7 = BrainBuilder::new(1, 1);
-    let pool = b7.add_quota_pool("mine", 16, false);
+    let pool = b7.add_quota_pool("mine", 16, QuotaKeying::Global);
     let r7 = b7.add_scope("work", None, UnhandledCompletionPolicy::Stay);
     let mine = b7.add_action(
         "mine",
@@ -894,6 +888,7 @@ fn ring_graph(n_nodes: usize) -> TacticalGraphField<'static> {
             update_policy: UpdatePolicy::DirtyEvent,
             diffusion: 0.4,
             decay: 0.05,
+            layer_params: Default::default(),
         },
         &nodes,
         &ro,
@@ -917,6 +912,7 @@ fn bench_b8_b9(quick: bool) {
         update_policy: UpdatePolicy::EveryTick,
         diffusion: 0.5,
         decay: 0.05,
+        layer_params: Default::default(),
         layout_skew: FieldLayoutSkew(0),
         max_portals: 4,
         tile_pool_pages: usize::from(chunks) * usize::from(chunks) * 2 * 2 * 2 + 8,
@@ -1049,6 +1045,8 @@ fn bench_b10(mut graph: TacticalGraphField<'_>) {
         let id = eqs
             .submit(
                 EqsRequest {
+                    query_tag: 0,
+                    generator: EqsGenerator::FullSource,
                     agent: AgentId(q + 1),
                     top_k: 4,
                     restart_policy: EqsRestartPolicy::RestartOnChange { max_restarts: 2 },
@@ -1072,10 +1070,11 @@ fn bench_b10(mut graph: TacticalGraphField<'_>) {
                 Tick(t),
                 2_048,
                 &graph,
-                |a, tgt| {
+                |ctx, tgt| {
                     let s = match tgt {
                         TargetKey::Slot(SlotId(x)) => {
-                            (((u64::from(x) ^ a.0.wrapping_mul(17)) % 97) + 1) as f32 / 100.0
+                            (((u64::from(x) ^ ctx.agent.0.wrapping_mul(17)) % 97) + 1) as f32
+                                / 100.0
                         }
                         _ => 0.1,
                     };
@@ -1107,6 +1106,8 @@ fn bench_b10(mut graph: TacticalGraphField<'_>) {
         assert!(eqs.release(id));
     }
     let request = |agent, restart_policy, timeout| EqsRequest {
+        query_tag: 0,
+        generator: EqsGenerator::FullSource,
         agent: AgentId(agent),
         top_k: 4,
         restart_policy,
@@ -1238,7 +1239,8 @@ fn bench_b11_b12(quick: bool) {
         for p in &mut planners {
             if !p.is_search_active() {
                 p.cancel_plan();
-                p.begin_plan(root.0, Tick(t), TickDelta(5), false).unwrap();
+                p.begin_plan(root.0, Tick(t), TickDelta(5), ReplanMode::Replace)
+                    .unwrap();
             }
             let before = p.expansions_used();
             let (outcome, wake) = p.step_plan(Tick(t), 64);
@@ -1297,6 +1299,7 @@ fn bench_b11_b12(quick: bool) {
         update_policy: UpdatePolicy::EveryTick,
         diffusion: 0.5,
         decay: 0.05,
+        layer_params: Default::default(),
         layout_skew: FieldLayoutSkew(0),
         max_portals: 0,
         // Live double buffer and room for all ten retained versions.
@@ -1313,8 +1316,8 @@ fn bench_b11_b12(quick: bool) {
     let mut batch = colony.core.alloc_batch_output(false);
     let mut ring: Vec<_> = (0..10)
         .map(|_| ColonySnapshot {
-            core: colony.core.alloc_snapshot().unwrap(),
-            grid: colony.grid.alloc_snapshot().unwrap(),
+            core: colony.core.alloc_snapshot(),
+            grid: colony.grid.alloc_snapshot(),
             graph: colony.graph.alloc_snapshot(),
             eqs: colony.eqs.alloc_snapshot(),
             htn: colony.htn.alloc_snapshot(),
@@ -1334,6 +1337,8 @@ fn bench_b11_b12(quick: bool) {
         c.eqs
             .submit(
                 EqsRequest {
+                    query_tag: 0,
+                    generator: EqsGenerator::FullSource,
                     agent: AgentId(t + 1),
                     top_k: 2,
                     restart_policy: EqsRestartPolicy::RestartOnChange { max_restarts: 1 },
@@ -1358,7 +1363,9 @@ fn bench_b11_b12(quick: bool) {
         c.htn
             .set_fact(f_depth.0, FactValue::Integer(c.eqs.active_count() as i32))
             .unwrap();
-        c.htn.begin_plan(root.0, tick, TickDelta(5), false).unwrap();
+        c.htn
+            .begin_plan(root.0, tick, TickDelta(5), ReplanMode::Replace)
+            .unwrap();
         assert_eq!(c.htn.step_plan(tick, 128).0, PlanOutcome::Ready);
         c.core
             .tick_all(
@@ -1413,7 +1420,7 @@ fn bench_b11_b12(quick: bool) {
         assert_eq!(colony.digests(), history[t], "B12 restored frame {t}");
     }
     for slot in &mut ring {
-        colony.grid.try_recycle(&mut slot.grid).unwrap();
+        colony.grid.recycle(&mut slot.grid).unwrap();
     }
     println!(
         "[B12/D5] agents={agents} Core+Grid+Graph+EQS+HTN 8-frame rollback burst (1 restore + 8 ticks + 8 captures) bit-exact=OK capture_p99={:.2}us restore_p99={:.2}us | {}",
@@ -1551,7 +1558,7 @@ fn bench_b13_flow_field(quick: bool) {
 
     // Verify mid-slice snapshot + breach + rollback + resume bit-exactness.
     flow.set_traversal_cost(gate_cell, 2).unwrap();
-    let mut snap = flow.alloc_snapshot().unwrap();
+    let mut snap = flow.alloc_snapshot();
     let slice_budget = ((side * side) / 4) as u32;
     let first = flow.step_slice(Tick(100), slice_budget).unwrap();
     assert_eq!(first.status, FlowStatus::Searching);
@@ -1565,7 +1572,7 @@ fn bench_b13_flow_field(quick: bool) {
     let restore_us = r0.elapsed().as_nanos() as f64 / 1000.0;
     let _ = flow.step_slice(Tick(100), u32::MAX).unwrap();
     assert_eq!(flow.canonical_digest(), expected_digest);
-    flow.try_recycle(&mut snap).unwrap();
+    flow.recycle(&mut snap).unwrap();
 
     println!(
         "[B13] FlowField {}x{}x{} ({} cells) full_solve={} | 1024-sample_batch={} | mid_slice_restore={restore_us:.1}us bit-exact=OK",
@@ -1725,6 +1732,7 @@ fn bench_b14_total_war_crowd(quick: bool) {
         update_policy: UpdatePolicy::DirtyEvent,
         diffusion: 0.25,
         decay: 0.05,
+        layer_params: Default::default(),
         layout_skew: FieldLayoutSkew(0),
         max_portals: 0,
         tile_pool_pages: grid_tiles * 3 + 64,
@@ -1781,9 +1789,8 @@ fn bench_b14_total_war_crowd(quick: bool) {
 
     let mut t1_nanos = Vec::with_capacity(ticks as usize);
     let mut t4_nanos = Vec::with_capacity(ticks as usize);
-    let mut snap_ring: Vec<CrowdSnapshot<'static>> = (0..10)
-        .map(|_| crowd_4t.alloc_snapshot().unwrap())
-        .collect();
+    let mut snap_ring: Vec<CrowdSnapshot<'static>> =
+        (0..10).map(|_| crowd_4t.alloc_snapshot()).collect();
     let mut snap_capture_nanos = Vec::new();
     let mut digest_ring = [[0u8; 32]; 10];
 
@@ -1882,7 +1889,7 @@ fn bench_b14_total_war_crowd(quick: bool) {
     let restore_us = r0.elapsed().as_nanos() as f64 / 1000.0;
     assert_eq!(crowd_4t.canonical_digest(), digest_ring[0]);
     for slot in &mut snap_ring {
-        crowd_4t.try_recycle(slot).unwrap();
+        crowd_4t.recycle(slot).unwrap();
     }
 
     println!(

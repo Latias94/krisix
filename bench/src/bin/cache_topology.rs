@@ -68,6 +68,7 @@ fn make_grid(skew_bytes: u32, chunk_size: u16, chunks: u16) -> ChunkedGridField<
         update_policy: UpdatePolicy::EveryTick,
         diffusion: 0.5,
         decay: 0.05,
+        layer_params: Default::default(),
         layout_skew: FieldLayoutSkew(skew_bytes),
         max_portals: 4,
         tile_pool_pages: usize::from(chunks) * usize::from(chunks) * 2 * 2 * 2 + 8,

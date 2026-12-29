@@ -38,9 +38,9 @@ pub const COVER_COORDS_MILLI: [(i32, i32); 4] = [
 ];
 
 /// Locked native canonical digests for the default deterministic 12-tick squad run and 2-tick 10k RTS.
-pub const EXPECTED_SQUAD_CORE_DIGEST: u64 = 0x99ea10d5_7df767bd;
-pub const EXPECTED_SQUAD_GRID_DIGEST: u64 = 0x0587151e_d99ce967;
-pub const EXPECTED_RTS2_CORE_DIGEST: u64 = 0xbd3b1b01_f0b72b0a;
+pub const EXPECTED_SQUAD_CORE_DIGEST: u64 = 0xdf7fd3bb_266d7e38;
+pub const EXPECTED_SQUAD_GRID_DIGEST: u64 = 0x2038e6e8_0ac084e7;
+pub const EXPECTED_RTS2_CORE_DIGEST: u64 = 0x66054e3d_2eecea21;
 
 // Action IDs inside the interactive tactical brain:
 // Ch0 (Movement / Position, bit 0b01):
@@ -290,7 +290,7 @@ pub struct SandboxFrame {
 /// preemption (`ResourceMask(0b11)`), and exclusive cover leases (`QuotaPool` cap=1 per slot).
 pub fn build_demo_brain() -> BuiltBrain {
     let mut b = BrainBuilder::new(2, 1);
-    let cover_pool = b.add_quota_pool("cover_slots", 1, true);
+    let cover_pool = b.add_quota_pool("cover_slots", 1, QuotaKeying::ByTargetSlot);
     let root = b.add_scope("tactical_engagement", None, UnhandledCompletionPolicy::Stay);
 
     // Action 0: Take Cover (Ch0, bit 0b01, targeted C1..C4, exclusive QuotaPool cap=1, hysteresis!)
@@ -391,6 +391,10 @@ pub fn build_demo_brain() -> BuiltBrain {
     for act in [a_cover, a_retreat, a_patrol, a_med, a_suppress, a_hold] {
         b.scope_action(root, act);
     }
+    b.name_channel(ChannelId(0), "movement");
+    b.name_channel(ChannelId(1), "weapon");
+    b.name_resource_bit(0, "movement");
+    b.name_resource_bit(1, "weapon");
     b.add_input_name(InputKey(IN_COVER_DESIRABILITY), "cover_safety_proximity");
     b.add_input_name(InputKey(IN_LOCAL_DANGER), "local_danger_heat");
     b.add_input_name(InputKey(IN_PATROL_DRIVE), "calm_patrol_drive");
@@ -423,6 +427,7 @@ fn build_demo_grid() -> ChunkedGridField<'static> {
         update_policy: UpdatePolicy::EveryTick,
         diffusion: 0.45,
         decay: 0.08,
+        layer_params: Default::default(),
         layout_skew: FieldLayoutSkew(0),
         max_portals: 2,
         tile_pool_pages: 1,
@@ -618,8 +623,8 @@ impl SquadSession {
         for _ in 0..ROLLBACK_RING_SLOTS {
             ring.push(RollbackSlot {
                 tick: None,
-                core: kernel.alloc_snapshot().unwrap(),
-                grid: grid.alloc_snapshot().unwrap(),
+                core: kernel.alloc_snapshot(),
+                grid: grid.alloc_snapshot(),
                 units,
                 drone,
                 last_events: 0,
@@ -701,7 +706,7 @@ impl SquadSession {
         self.last_rollback_status = 0;
         let result = self.apply_action(action);
         self.refresh_unit_perceptions();
-        self.refresh_exports();
+        self.refresh_preview_exports();
         match result {
             Ok(()) => {
                 self.last_step_ok = true;
@@ -743,10 +748,12 @@ impl SquadSession {
         let slot = &mut self.ring[self.tick as usize % ROLLBACK_RING_SLOTS];
         if slot.tick.is_some() {
             slot.tick = None;
-            self.grid.try_recycle(&mut slot.grid)?;
+            self.grid.recycle(&mut slot.grid)?;
         }
-        self.kernel.capture(&mut slot.core)?;
-        self.grid.capture(&mut slot.grid)?;
+        self.kernel.capture_with_digest(&mut slot.core)?;
+        self.grid.capture_with_digest(&mut slot.grid)?;
+        self.core_digest = slot.core.canonical_digest().expect("captured core digest");
+        self.grid_digest = slot.grid.canonical_digest().expect("captured grid digest");
         slot.tick = Some(self.tick);
         slot.units = self.units;
         slot.drone = self.drone;
@@ -942,7 +949,7 @@ impl SquadSession {
             let recovery = self.restore_preview(t, &actions);
             self.pending_actions = actions;
             self.last_step_ok = false;
-            self.refresh_exports();
+            self.refresh_preview_exports();
             let msg = format!("Step failed: {err}. Recovery: {recovery:?}");
             self.trace_utf8 = msg.as_bytes().to_vec();
             return Err(msg);
@@ -1006,7 +1013,7 @@ impl SquadSession {
         self.last_rollback_status = if matched && restored.is_ok() { 1 } else { 2 };
         self.last_rollback_from = cur_tick as u32;
         self.last_rollback_to = anchor_tick as u32;
-        self.refresh_exports();
+        self.refresh_preview_exports();
         if let Err(err) = replay.and(restored) {
             self.trace_utf8 = format!("Replay failed: {err}").into_bytes();
         }
@@ -1057,6 +1064,13 @@ impl SquadSession {
             grid_digest_prefix: self.grid_digest_prefix(),
             trace_lines,
         }
+    }
+
+    // A preview may differ from the captured frame. Normal steps reuse both stored hashes.
+    fn refresh_preview_exports(&mut self) {
+        self.core_digest = self.kernel.canonical_digest();
+        self.grid_digest = self.grid.canonical_digest();
+        self.refresh_exports();
     }
 
     fn refresh_exports(&mut self) {
@@ -1113,8 +1127,6 @@ impl SquadSession {
             self.units_flat[base + 12] = u.cover_scores_milli[3].max(0) as u32;
         }
 
-        self.core_digest = self.kernel.canonical_digest();
-        self.grid_digest = self.grid.canonical_digest();
         self.summary = [
             self.tick as u32,
             self.kernel.live_agents() as u32,
@@ -1134,8 +1146,7 @@ impl SquadSession {
             self.trace_utf8.push(b'\n');
         }
         for &ev in self.trace.events.iter().take(8) {
-            // Stage traces carry no channel or action. Intent edges above carry both.
-            let line = symbols.hydrate_trace(ev, None, None).summary;
+            let line = symbols.hydrate_trace(ev).summary;
             self.trace_utf8.extend_from_slice(line.as_bytes());
             self.trace_utf8.push(b'\n');
         }
@@ -1205,7 +1216,7 @@ pub fn run_sandbox_scenario_with_mode(
         .events
         .iter()
         .take(12)
-        .map(|&ev| symbols.hydrate_trace(ev, None, None).summary)
+        .map(|&ev| symbols.hydrate_trace(ev).summary)
         .collect();
 
     SandboxFrame {
@@ -1253,6 +1264,16 @@ mod tests {
         let sq_scalar =
             run_sandbox_scenario_with_mode(SQUAD_AGENT_COUNT, 12, 16, SimdMode::Scalar4);
         let sq_auto = run_sandbox_scenario_with_mode(SQUAD_AGENT_COUNT, 12, 16, SimdMode::Auto);
+        assert!(
+            sq_auto
+                .trace_lines
+                .iter()
+                .any(|line| line.contains("stage=")
+                    && line.contains("action=")
+                    && line.contains("channel=")),
+            "{:?}",
+            sq_auto.trace_lines
+        );
         assert_eq!(sq_scalar.core_digest, sq_auto.core_digest);
         assert_eq!(sq_scalar.grid_digest, sq_auto.grid_digest);
         assert!(

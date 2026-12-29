@@ -111,6 +111,6 @@ fn main() {
         fuzz_stateful_lifecycle(&ops);
     }
     println!(
-        "KRISIX FUZZ SMOKE PASSED: {iters} mutations x 5 harnesses (KRISIXBN v1, KRISIXCP v1 + HTN_PLANNER_SET, KRISIXDL v1, checkpoint diff, stateful lifecycle) — 0 panics, 0 invariant violations."
+        "KRISIX FUZZ SMOKE PASSED: {iters} mutations x 5 harnesses (KRISIXBN v2, KRISIXCP v2 + HTN_PLANNER_SET, KRISIXDL v2, checkpoint diff, stateful lifecycle) — 0 panics, 0 invariant violations."
     );
 }
