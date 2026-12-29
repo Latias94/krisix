@@ -58,11 +58,13 @@ pub struct CrowdGroupSummary {
 }
 
 /// Evaluation schedule shared by every archetype in a group.
+/// A group is due when `(tick.0 % u64::from(cadence.period)) == u64::from(cadence.phase)`,
+/// matching [`krisix::scheduler::phase_matches`] even at `u64::MAX`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CrowdGroupCadence {
     /// Positive evaluation period in ticks.
     pub period: u32,
-    /// Stable phase offset strictly below the period.
+    /// Tick remainder strictly below the period.
     pub phase: u32,
 }
 
@@ -1012,9 +1014,7 @@ impl<'s> CrowdWorld<'s> {
             return true;
         };
         let cadence = self.group_cadences[i].1;
-        tick.0
-            .wrapping_add(u64::from(cadence.phase))
-            .is_multiple_of(u64::from(cadence.period))
+        (tick.0 % u64::from(cadence.period)) == u64::from(cadence.phase)
     }
 
     /// Set a positive period and phase below the period. A period of one removes the override.

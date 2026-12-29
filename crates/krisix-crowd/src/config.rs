@@ -1,5 +1,6 @@
 //! Immutable archetypes, action tables and stable identities.
 use crate::buf::RoBuf;
+pub use crate::world::wire_section::CROWD_SCHEMA_VERSION;
 #[cfg(feature = "alloc")]
 use alloc::{sync::Arc, vec::Vec};
 use core::{fmt, ops::Deref};
@@ -13,8 +14,6 @@ use krisix::{
 
 /// Number of physical slots per copy-on-write page.
 pub const CROWD_PAGE_UNITS: usize = 256;
-/// Schema for both crowd sections in Wire v2.
-pub const CROWD_SCHEMA_VERSION: u16 = 2;
 /// Stable unit identity. Zero is valid.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CrowdUnitId(pub u64);

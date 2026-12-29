@@ -97,6 +97,7 @@ world.recycle(&mut saved)?;
    time proportional to changed units. Use `unit` and `group` to route changes
    from `previous` to `current`. Both actions use `None` for idle. Output order
    follows the worker's physical traversal and can change after wire restore.
+   Sort by `unit` to compare transitions across worlds. Equality ignores physical slots.
 
 Local actions compete by final utility, priority, incumbency and lowest action
 ID. A zero score vetoes a local candidate even with additive hysteresis. An
@@ -114,9 +115,11 @@ retains absolute deadlines.
 ## Group schedules and commander feedback
 
 `set_group_cadence` schedules every homogeneous run in a group, including
-`Independent`. A run is due when the wrapping 64-bit sum of tick and phase is
-divisible by the period. Require `period > 0` and `phase < period`. Skipped runs
-retain their actions and deadlines and perform no input reads. The default
+`Independent`. A run is due when
+`(tick.0 % u64::from(cadence.period)) == u64::from(cadence.phase)`.
+This matches Core's `phase_matches` for `period > 0` and `phase < period`.
+For example, period 3 and phase 1 select ticks 1, 4, 7 and so on. Skipped
+runs retain their actions and deadlines and perform no input reads. The default
 `(1, 0)` removes an override, as does `clear_group_cadence`.
 
 `set_units_sleep` validates the entire ID list before touching the bitmap.
@@ -155,14 +158,14 @@ is `None`, and `prepare_restore()` checks ownership, refcounts, bitmaps and grou
 invariants in microsecond time). `capture_with_digest()` additionally computes and
 stores the canonical BLAKE3 digest (`Some([u8; 32])`), causing `prepare_restore()`
 to re-verify every live unit and full digest. Commits keep the canonical digest
-lazy until `canonical_digest()`, `capture_with_digest()`, or Wire v2 encoding is
+lazy until `canonical_digest()`, `capture_with_digest()`, or Wire v1 encoding is
 called. Reuse a ring slot by capturing into it again, or call `recycle` before
 dropping it. Recycling an empty slot succeeds. A different world returns
 `RestoreFailed` for a retained slot and leaves its references intact.
 
-## Wire v2
+## Wire v1
 
-Use Core's required section flags and `CROWD_SCHEMA_VERSION` (2). Payloads use
+Use Core's required section flags and `CROWD_SCHEMA_VERSION` (1). Payloads use
 little-endian integers, 32-bit counts and canonical binary32 score bits.
 
 | Section | Payload in order |
@@ -172,10 +175,10 @@ little-endian integers, 32-bit counts and canonical binary32 score bits.
 
 Orders are sorted by commander ID and units by unit ID. Cadences are sorted by
 group and store the group tag and ID, then 32-bit period and phase. Only
-non-default schedules are accepted. The hash domains are `crowd.config.v2` and
-`crowd.state.v2`. Group and action
-presence use explicit one-byte tags with zero-filled absent values. Physical
-slots, page handles, epochs and worker assignments are excluded. State restore
+non-default schedules are accepted. The hash domains are `crowd.config.v1` and
+`crowd.state.v1`. Group and action presence use explicit one-byte tags with
+zero-filled absent values. Physical slots, page handles, epochs and worker
+assignments are excluded. State restore
 validates the entire stream and pool headroom before densely packing units in
 ID order. The input bytes must remain available until publication.
 
