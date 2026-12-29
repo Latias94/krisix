@@ -123,6 +123,11 @@ use krisix::{
 /// Maximum number of independently simulated influence layers.
 pub const MAX_LAYERS: usize = 16;
 
+// Keep `GridConfig`/`GraphConfig` array fields using literal `16` in sync with `MAX_LAYERS`
+// (named const lengths in public struct fields trigger a rustc 1.88 MIR borrowck ICE on
+// downstream disjoint closure captures with `..cfg`).
+const _: () = assert!(MAX_LAYERS == 16);
+
 /// Per-layer override for the field's global rates.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LayerDiffusion {
@@ -132,7 +137,7 @@ pub struct LayerDiffusion {
     pub decay: f32,
 }
 
-type LayerParams = [Option<LayerDiffusion>; MAX_LAYERS];
+type LayerParams = [Option<LayerDiffusion>; 16];
 
 fn validate_layers(layers: u8, params: &LayerParams) -> Result<(), SpatialError> {
     for (i, entry) in params.iter().enumerate() {

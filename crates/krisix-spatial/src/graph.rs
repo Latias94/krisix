@@ -73,8 +73,8 @@ pub struct GraphConfig {
     pub diffusion: f32,
     /// Per-step decay rate in `[0.0, 1.0]`.
     pub decay: f32,
-    /// Optional overrides indexed by layer. Initialize with [None; MAX_LAYERS].
-    pub layer_params: [Option<LayerDiffusion>; MAX_LAYERS],
+    /// Optional overrides indexed by layer. Initialize with `[None; MAX_LAYERS]`.
+    pub layer_params: [Option<LayerDiffusion>; 16],
 }
 
 /// Exact buffer lengths for pure `#![no_std]` [TacticalGraphField::from_buffers].

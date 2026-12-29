@@ -137,8 +137,8 @@ pub struct GridConfig {
     pub diffusion: f32,
     /// Per-step decay rate in `[0.0, 1.0]`.
     pub decay: f32,
-    /// Optional overrides indexed by layer. Initialize with [None; MAX_LAYERS].
-    pub layer_params: [Option<LayerDiffusion>; MAX_LAYERS],
+    /// Optional overrides indexed by layer. Initialize with `[None; MAX_LAYERS]`.
+    pub layer_params: [Option<LayerDiffusion>; 16],
     /// Physical stride skew in bytes (rounded up to 4-byte `f32` words; excluded from wire/digest).
     pub layout_skew: FieldLayoutSkew,
     /// Maximum registered 2.5D portals.
