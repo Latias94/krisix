@@ -289,6 +289,15 @@ fn pure_no_std_grid_graph_eqs_and_grid_delta_roundtrip() {
             .is_some()
     );
 
+    #[cfg(feature = "alloc")]
+    {
+        let mut owned_grid = grid.alloc_snapshot();
+        grid.capture(&mut owned_grid).unwrap();
+        grid.recycle(&mut owned_grid).unwrap();
+        graph.capture(&mut graph.alloc_snapshot()).unwrap();
+        eqs.capture(&mut eqs.alloc_snapshot()).unwrap();
+    }
+
     let mut ses = [EqsQuerySlot::default(); 2];
     let mut ser = [EqsResult::default(); 4];
     let mut eqs_snap = EqsSnapshot::from_buffers(

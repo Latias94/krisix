@@ -79,7 +79,15 @@ fn finalist_hash(target: TargetKey) -> u64 {
 
 /// Shared by wire decoding and immutable snapshot preparation. Each slot holds a
 /// finalist index (K <= u16::MAX), keeping the stack table small even for cell keys.
-pub(crate) fn validate_finalists(items: &[EqsResult]) -> Result<(), SpatialError> {
+pub(crate) fn validate_finalists(
+    generator: EqsGenerator,
+    items: &[EqsResult],
+) -> Result<(), SpatialError> {
+    if let EqsGenerator::GridRadius { center, radius, .. } = generator
+        && !items.is_empty()
+    {
+        validate_disk(center, radius, items)?;
+    }
     if items.iter().any(|r| r.score == UtilityValue::ZERO)
         || items
             .windows(2)
@@ -98,6 +106,42 @@ pub(crate) fn validate_finalists(items: &[EqsResult]) -> Result<(), SpatialError
     } else {
         unique_targets::<4096>(items)
     }
+}
+
+fn validate_disk(center: CellKey, radius: u16, items: &[EqsResult]) -> Result<(), SpatialError> {
+    // EQS stores no grid geometry. The smallest chunk fitting every local
+    // coordinate minimizes both axis distances, including across chunk seams.
+    let max_local =
+        items.iter().fold(
+            center.local_x.max(center.local_y).max(1),
+            |max, item| match item.target {
+                TargetKey::Cell(c) => max.max(c.local_x).max(c.local_y),
+                _ => max,
+            },
+        );
+    if max_local >= crate::grid::MAX_CHUNK_SIZE {
+        return Err(SpatialError::InvalidField);
+    }
+    let side = i64::from(max_local) + 1;
+    let coord = |chunk: i32, local: u16| i64::from(chunk) * side + i64::from(local);
+    let x = coord(center.chunk_x, center.local_x);
+    let y = coord(center.chunk_y, center.local_y);
+    let r = u64::from(radius);
+    for item in items {
+        let TargetKey::Cell(c) = item.target else {
+            return Err(SpatialError::InvalidField);
+        };
+        if c.floor != center.floor || (radius == 0 && c != center) {
+            return Err(SpatialError::InvalidField);
+        }
+        let dx = x.abs_diff(coord(c.chunk_x, c.local_x));
+        let dy = y.abs_diff(coord(c.chunk_y, c.local_y));
+        // Reject distant chunks before squaring to keep the sum in u64.
+        if dx > r || dy > r || dx * dx + dy * dy > r * r {
+            return Err(SpatialError::InvalidField);
+        }
+    }
+    Ok(())
 }
 
 fn unique_targets<const SLOTS: usize>(items: &[EqsResult]) -> Result<(), SpatialError> {
@@ -284,6 +328,8 @@ impl EqsQuerySlot {
             || usize::from(self.top_k_cap) > max_top_k
             || self.top_k_len > self.top_k_cap
             || usize::from(self.top_k_len) > self.cursor
+            || (matches!(self.generator, EqsGenerator::GraphHops { max_hops: 0, .. })
+                && self.cursor > 1)
         {
             return Err(SpatialError::InvalidField);
         }
@@ -382,6 +428,24 @@ pub struct EqsSnapshot<'s> {
 impl<'s> EqsSnapshot<'s> {
     pub(crate) fn active_count(&self) -> usize {
         self.slots.iter().filter(|s| s.active).count()
+    }
+
+    pub(crate) fn compute_digest(&self) -> Result<[u8; 32], SpatialError> {
+        let mut h = eqs_hasher(
+            self.max_queries,
+            self.max_top_k,
+            self.next_query_id,
+            self.round_robin_after_id,
+        );
+        self.for_each_ordered(self.active_count(), |idx| {
+            hash_slot(
+                &self.slots[idx],
+                &self.results[idx * self.max_top_k..],
+                &mut h,
+            );
+            Ok(())
+        })?;
+        Ok(h.finalize())
     }
 
     // Captures and decoded checkpoints are already packed in ascending ID order.
@@ -535,23 +599,15 @@ impl EqsPool<'static> {
             active_len: 0,
         })
     }
-
-    /// Allocate a matching reusable [EqsSnapshot].
-    pub fn alloc_snapshot(&self) -> EqsSnapshot<'static> {
-        EqsSnapshot {
-            valid: false,
-            max_queries: self.max_queries,
-            max_top_k: self.max_top_k,
-            next_query_id: 1,
-            round_robin_after_id: 0,
-            canonical_digest: None,
-            slots: MutBuf::owned_filled(self.max_queries, EqsQuerySlot::default()),
-            results: MutBuf::owned_filled(self.results.len(), EqsResult::default()),
-        }
-    }
 }
 
 impl<'s> EqsPool<'s> {
+    #[cfg(feature = "alloc")]
+    /// Allocate a matching reusable [EqsSnapshot].
+    pub fn alloc_snapshot(&self) -> EqsSnapshot<'static> {
+        EqsSnapshot::new_owned(self.max_queries, self.max_top_k).expect("validated pool dimensions")
+    }
+
     fn changed(&mut self) {
         self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
     }
@@ -760,7 +816,7 @@ impl<'s> EqsPool<'s> {
     ///    closed with zero state mutation if `mandatory_wakes` is too small).
     /// 2. Unconsumed `Ready` queries past deadline or on a superseded revision transition to `Stale`.
     /// 3. Revision changes on `InProgress` queries apply `RestartOnChange` (preserving original
-    ///    deadline) or transition to `Stale`.
+    ///    deadline) or transition to `Stale`. A disk whose center left the grid goes stale directly.
     /// 4. Optional `candidate_budget` is distributed fairly across eligible `InProgress` queries
     ///    (eliminating head-of-line starvation) in rotating query ID order.
     /// 5. Successful and failed scores both have strict `F+1` visibility (`now > completed_at_tick`).
@@ -935,6 +991,18 @@ impl<'s> EqsPool<'s> {
                         wakes_written += 1;
                         continue;
                     }
+                    // A scrolled-out center cannot restart on this window. Keep
+                    // deadline wakes and unrelated queries on the same source live.
+                    if let EqsGenerator::GridRadius { center, .. } = s.generator
+                        && work
+                            .grid
+                            .is_some_and(|grid| grid.cell_to_local(center).is_none())
+                    {
+                        changed = true;
+                        s.status = EqsStatus::Stale;
+                        s.top_k_len = 0;
+                        continue;
+                    }
                     if source_stamp.revision != s.source_revision {
                         if !s.can_restart() {
                             s.status = EqsStatus::Stale;
@@ -957,72 +1025,53 @@ impl<'s> EqsPool<'s> {
         }
         // Rotate only optional scoring. Deadline wakes remain ordered by ID.
         let initial_budget = candidate_budget;
-        if eligible_count > 0 && candidate_budget > 0 {
-            let mut remaining = eligible_count;
-            for round in 0..2 {
-                if candidate_budget == 0 || work.probes == 0 || remaining == 0 {
+        let mut remaining = eligible_count;
+        while candidate_budget > 0 && work.probes > 0 && remaining > 0 {
+            let before = (candidate_budget, remaining);
+            let start = self.active_order[..self.active_len]
+                .partition_point(|&idx| self.slots[idx as usize].id.0 <= self.round_robin_after_id);
+            // When either budget is scarce, give one candidate to the least advanced
+            // query. Rotating ID breaks ties even when sources share the pool.
+            let (start, count, share) = if candidate_budget < remaining || work.probes < remaining {
+                let Some(pos) = (start..self.active_len)
+                    .chain(0..start)
+                    .filter(|&pos| {
+                        let s = &self.slots[self.active_order[pos] as usize];
+                        s.source_id == source_stamp.source_id && s.status == EqsStatus::InProgress
+                    })
+                    .min_by_key(|&pos| self.slots[self.active_order[pos] as usize].cursor)
+                else {
+                    break;
+                };
+                (pos, 1, 1)
+            } else if remaining == 1 {
+                // Filtered candidates can use the whole candidate budget without a probe.
+                (start, self.active_len, candidate_budget)
+            } else {
+                (
+                    start,
+                    self.active_len,
+                    candidate_budget.min(work.probes) / remaining,
+                )
+            };
+            for pos in (start..self.active_len).chain(0..start).take(count) {
+                let idx = self.active_order[pos] as usize;
+                let s = &self.slots[idx];
+                if s.source_id != source_stamp.source_id || s.status != EqsStatus::InProgress {
+                    continue;
+                }
+                self.round_robin_after_id = s.id.0;
+                candidate_budget -= self.advance_slot(idx, now, share, &mut work);
+                if self.slots[idx].status != EqsStatus::InProgress {
+                    remaining -= 1;
+                }
+                if candidate_budget == 0 || work.probes == 0 {
                     break;
                 }
-                let start = self.active_order[..self.active_len].partition_point(|&idx| {
-                    self.slots[idx as usize].id.0 <= self.round_robin_after_id
-                });
-                if candidate_budget < remaining {
-                    // Scarce budget (or odd remainder in round 1): grant 1 candidate at a time
-                    // to the least-progressed eligible query on this source (breaking ties by
-                    // rotating ID after `round_robin_after_id`). This prevents starvation when
-                    // multiple candidate sources share one pool and balances odd budgets 1:1.
-                    while candidate_budget > 0 && work.probes > 0 && remaining > 0 {
-                        let rr_start =
-                            self.active_order[..self.active_len].partition_point(|&idx| {
-                                self.slots[idx as usize].id.0 <= self.round_robin_after_id
-                            });
-                        let mut best: Option<(usize, usize)> = None;
-                        for pos in (rr_start..self.active_len).chain(0..rr_start) {
-                            let idx = self.active_order[pos] as usize;
-                            let s = &self.slots[idx];
-                            if s.source_id != source_stamp.source_id
-                                || s.status != EqsStatus::InProgress
-                            {
-                                continue;
-                            }
-                            if best.is_none_or(|(_, best_cur)| s.cursor < best_cur) {
-                                best = Some((idx, s.cursor));
-                            }
-                        }
-                        let Some((idx, _)) = best else {
-                            break;
-                        };
-                        self.round_robin_after_id = self.slots[idx].id.0;
-                        let scored = self.advance_slot(idx, now, 1, &mut work);
-                        candidate_budget -= scored;
-                        if self.slots[idx].status != EqsStatus::InProgress {
-                            remaining -= 1;
-                        }
-                    }
-                    break;
-                }
-                let share = (candidate_budget / remaining).max(1);
-                // Every surviving query on this source receives a fair share in rotating order.
-                for pos in (start..self.active_len).chain(0..start) {
-                    if candidate_budget == 0 || work.probes == 0 {
-                        break;
-                    }
-                    let idx = self.active_order[pos] as usize;
-                    if self.slots[idx].source_id != source_stamp.source_id
-                        || self.slots[idx].status != EqsStatus::InProgress
-                    {
-                        continue;
-                    }
-                    let grant = candidate_budget.min(share);
-                    let scored = self.advance_slot(idx, now, grant, &mut work);
-                    if scored > 0 || round == 0 {
-                        self.round_robin_after_id = self.slots[idx].id.0;
-                    }
-                    candidate_budget -= scored;
-                    if round == 1 || self.slots[idx].status != EqsStatus::InProgress {
-                        remaining -= 1;
-                    }
-                }
+            }
+            // Each round must spend candidates or finish at least one query.
+            if before == (candidate_budget, remaining) {
+                break;
             }
         }
         let total_scored = initial_budget - candidate_budget;
@@ -1106,23 +1155,9 @@ impl<'s> EqsPool<'s> {
             s.validate(self.max_top_k)?;
             let base = i * self.max_top_k;
             let klen = usize::from(s.top_k_len);
-            validate_finalists(&slot.results[base..base + klen])?;
+            validate_finalists(s.generator, &slot.results[base..base + klen])?;
         }
-        let mut h = eqs_hasher(
-            slot.max_queries,
-            slot.max_top_k,
-            slot.next_query_id,
-            slot.round_robin_after_id,
-        );
-        slot.for_each_ordered(slot.active_count(), |idx| {
-            hash_slot(
-                &slot.slots[idx],
-                &slot.results[idx * slot.max_top_k..],
-                &mut h,
-            );
-            Ok(())
-        })?;
-        if Some(h.finalize()) != slot.canonical_digest {
+        if Some(slot.compute_digest()?) != slot.canonical_digest {
             return Err(SpatialError::InvalidField);
         }
 
@@ -1343,10 +1378,8 @@ impl QueryWork<'_> {
     fn validate(&mut self, generator: EqsGenerator) -> Result<(), SpatialError> {
         match generator {
             EqsGenerator::FullSource => {}
-            EqsGenerator::GridRadius { center, .. } => {
-                self.grid
-                    .and_then(|g| g.cell_to_local(center))
-                    .ok_or(SpatialError::InvalidField)?;
+            EqsGenerator::GridRadius { .. } => {
+                self.grid.ok_or(SpatialError::InvalidField)?;
             }
             EqsGenerator::GraphHops {
                 root_node,
@@ -1463,7 +1496,7 @@ fn eqs_hasher(
     next_id: u64,
     after_id: u64,
 ) -> CanonicalHasher {
-    let mut h = CanonicalHasher::new(b"spatial.eqs.v2");
+    let mut h = CanonicalHasher::new(b"spatial.eqs.v1");
     h.update(&(max_queries as u64).to_le_bytes());
     h.update(&(max_top_k as u64).to_le_bytes());
     h.update(&next_id.to_le_bytes());

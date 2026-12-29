@@ -316,7 +316,7 @@ fn graph_reflects_blocked_neighbors_and_blends_before_decay() {
 // Recompute the test digest so a mismatch cannot mask missing cursor validation.
 fn rehash_unstaged_graph(s: &mut GraphSnapshot<'_>) {
     assert!(!s.has_staged_commit);
-    let mut h = CanonicalHasher::new(b"spatial.graph.v2");
+    let mut h = CanonicalHasher::new(b"spatial.graph.v1");
     h.update(&s.topology_hash);
     for w in s.edge_weights.iter() {
         h.update(&w.to_bits().to_le_bytes());
@@ -1249,10 +1249,10 @@ fn eqs_maximum_top_k_checks_full_keys_and_the_last_index() {
         local_x: 0,
         local_y: 0,
     });
-    crate::eqs::validate_finalists(&items).unwrap();
+    crate::eqs::validate_finalists(EqsGenerator::FullSource, &items).unwrap();
     items.last_mut().unwrap().target = TargetKey::Entity(0);
     assert_eq!(
-        crate::eqs::validate_finalists(&items),
+        crate::eqs::validate_finalists(EqsGenerator::FullSource, &items),
         Err(SpatialError::InvalidField)
     );
 }
@@ -1351,8 +1351,7 @@ fn eqs_multi_source_and_odd_budget_fairness_avoid_starvation() {
     let src_a = TaggedSource { id: 10, targets };
     let src_b = TaggedSource { id: 20, targets };
 
-    // Case 1: Two sources sharing one pool with budget=1 per source per tick must NOT starve Q2.
-    let mut pool = EqsPool::new_owned(4, 2).unwrap();
+    // Either budget can limit the first source to one score per tick.
     let req = |agent| EqsRequest {
         query_tag: 0,
         generator: Default::default(),
@@ -1361,18 +1360,28 @@ fn eqs_multi_source_and_odd_budget_fairness_avoid_starvation() {
         restart_policy: EqsRestartPolicy::FailOnChange,
         timeout: TickDelta(20),
     };
-    let q1 = pool.submit(req(1), src_a.candidates().0, Tick(0)).unwrap();
-    let q2 = pool.submit(req(2), src_a.candidates().0, Tick(0)).unwrap();
-    let q3 = pool.submit(req(3), src_b.candidates().0, Tick(0)).unwrap();
-    for t in 0..6 {
-        pool.step_queries(Tick(t), 1, &src_a, |_, _| Some(UtilityValue::ONE), &mut [])
+    for (candidate_budget, probe_budget) in [(1, 1), (2, 1)] {
+        let mut pool = EqsPool::new_owned(4, 2).unwrap();
+        let q1 = pool.submit(req(1), src_a.candidates().0, Tick(0)).unwrap();
+        let q2 = pool.submit(req(2), src_a.candidates().0, Tick(0)).unwrap();
+        let q3 = pool.submit(req(3), src_b.candidates().0, Tick(0)).unwrap();
+        for t in 0..6 {
+            pool.step_queries_budgeted(
+                Tick(t),
+                candidate_budget,
+                probe_budget,
+                &src_a,
+                |_, _| EqsCandidateVerdict::Score(UtilityValue::ONE),
+                &mut [],
+            )
             .unwrap();
-        pool.step_queries(Tick(t), 1, &src_b, |_, _| Some(UtilityValue::ONE), &mut [])
-            .unwrap();
+            pool.step_queries(Tick(t), 1, &src_b, |_, _| Some(UtilityValue::ONE), &mut [])
+                .unwrap();
+        }
+        assert_eq!(pool.query_state(q1).unwrap().cursor, 3);
+        assert_eq!(pool.query_state(q2).unwrap().cursor, 3);
+        assert_eq!(pool.query_state(q3).unwrap().cursor, 6);
     }
-    assert_eq!(pool.query_state(q1).unwrap().cursor, 3);
-    assert_eq!(pool.query_state(q2).unwrap().cursor, 3);
-    assert_eq!(pool.query_state(q3).unwrap().cursor, 6);
 
     // Case 2: Odd budget=3 across 2 long-running queries stays 1:1 balanced across ticks.
     let mut odd_pool = EqsPool::new_owned(2, 2).unwrap();
@@ -1831,7 +1840,7 @@ mod flow_tests {
     #[test]
     fn wire_roundtrip_at_every_frontier_and_publication_state() {
         assert_eq!(FLOW_CHECKPOINT_KIND.0, 8);
-        assert_eq!(SPATIAL_SCHEMA_VERSION, 2);
+        assert_eq!(SPATIAL_SCHEMA_VERSION, 1);
         let mut src = scene(0);
         let mut dst = FlowField::new_owned(FlowConfig {
             tile_pool_pages: 16,
@@ -2049,7 +2058,7 @@ mod flow_tests {
         let mut src = scene(0);
         src.step_slice(Tick(7), 6).unwrap();
         let dst = scene(64);
-        // The v2 header is followed by a single goal and thirty directed links.
+        // The v1 header is followed by a single goal and thirty directed links.
         let goal = 115;
         let links = goal + 8;
         let terrain = links + 30 * 10;
@@ -2069,7 +2078,7 @@ mod flow_tests {
             let mut payload = bytes(&src);
             assert_ne!(payload[offset], value);
             payload[offset] = value;
-            let mut h = CanonicalHasher::new(b"spatial.flow.v2");
+            let mut h = CanonicalHasher::new(b"spatial.flow.v1");
             h.update(&payload[..32]);
             let mut start = 64;
             emit_body(&src.view(), |field| {

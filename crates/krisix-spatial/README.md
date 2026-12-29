@@ -132,8 +132,8 @@ goal adds its base cost to the route. `replace_goals` rejects duplicate location
 `sample_direction_smooth` normalizes the downhill gradient over legal grid steps.
 Use `sample_flow` to identify directed portal exits. `FlowField::shift_origin`
 takes absolute chunk coordinates, keeps overlapping terrain, goals and links,
-and opens new cells at cost one. Paths become unreachable until the new solve
-publishes. `ChunkedGridField::shift_origin` takes relative chunk offsets.
+and opens new cells at cost one. Each shift advances the field revision and clears paths
+until the new solve publishes. `ChunkedGridField::shift_origin` takes relative chunk offsets.
 
 ## Local queries and reservations
 
@@ -148,7 +148,8 @@ for breadth-first traversal over open nodes and positive edges. Scorers receive
 `EqsScoreContext` with the query ID, agent, current source stamp and host tag.
 `step_queries_budgeted` charges one candidate per call and one probe only for
 `Score` or `ProbeDenied`. Scoring stops when either budget runs out. Mandatory
-timeouts still run with zero budget. The inline BFS queue holds 1,024 reached
+timeouts still run with zero budget. A disk whose center leaves the grid window
+becomes stale without interrupting other queries. The inline BFS queue holds 1,024 reached
 nodes. For larger neighborhoods pass a preallocated `u32` slice with one entry
 per graph node to `step_queries_budgeted_with_scratch`.
 
@@ -157,16 +158,17 @@ and a live eligibility callback to `reservation_proposals_into`. Submit the retu
 prefix to `Kernel::push_external_proposals` as one ranked batch. The kernel owns
 quota arbitration.
 
-## Snapshots and Wire v2
+## Snapshots and Wire v1
 
-With `alloc`, each runtime's `alloc_snapshot()` returns a reusable slot directly.
+With `alloc`, each runtime's `alloc_snapshot()` returns a reusable slot,
+including on runtimes constructed with `from_buffers`.
 Grid and Flow retain shared pages. Release them with `recycle(&mut slot)?` on the
 owning field. Lazy captures have no cached digest. `capture_with_digest` enables
 independent verification during restore. Graph and EQS copy into fixed buffers
 and support `mark_recycled()`. Always publish prepared restores before mutating
 the runtime again.
 
-Use section schema 2 for `SPATIAL_GRID` (including deltas), `SPATIAL_GRAPH`,
+Use section schema 1 for `SPATIAL_GRID` (including deltas), `SPATIAL_GRAPH`,
 `SPATIAL_EQS` and `SPATIAL_FLOW_FIELD`. The host checks each section schema inside the v1 envelope.
 Borrowed graph snapshots require one `NormalizedScore` per CSR edge. Flow runtime
 and snapshot goal buffers hold `FlowGoal` entries. Physical page handles, layout
@@ -176,7 +178,7 @@ skew, scratch queues and mutation epochs stay outside logical digests.
 
 | Feature | Default | Effect |
 | --- | --- | --- |
-| `alloc` | off | Enables `new_owned` field/pool/snapshot constructors and owned Wire v2 encoding helpers. |
+| `alloc` | off | Enables `new_owned` field/pool/snapshot constructors and owned Wire v1 encoding helpers. |
 | `std` | off | Implies `alloc` and forwards `verim/std` (runtime remains `#![no_std]`). |
 
 ## License
