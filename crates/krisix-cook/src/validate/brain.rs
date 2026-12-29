@@ -6,7 +6,9 @@ use crate::{
 use Code::InvalidBrainStructure as Invalid;
 use alloc::{format, vec, vec::Vec};
 use krisix::{
-    brain::{MAX_CHANNELS, SlotValue, SlotWriteOp, TransitionTrigger},
+    brain::{
+        InputSource, MAX_CHANNELS, QuotaKeying, SlotKey, SlotValue, SlotWriteOp, TransitionTrigger,
+    },
     identity::{ActionId, ScopeId},
     intent::UnhandledCompletionPolicy,
     score::UtilityValue,
@@ -99,7 +101,7 @@ impl BrainBuilder {
             let mut hops = 0usize;
             while let Some(cur) = cursor {
                 let ci = usize::from(cur.0);
-                if ci >= self.scopes.len() || hops > self.scopes.len() {
+                if ci >= self.scopes.len() || hops >= krisix::brain::MAX_SCOPE_DEPTH {
                     break;
                 }
                 let anc = &self.scopes[ci];
@@ -141,12 +143,30 @@ impl BrainBuilder {
                 let index = usize::from(id.0);
                 if let Some(pool) = self.quota_pools.get(index) {
                     pools[index] = true;
-                    if pool.keyed_by_target_slot && !a.targeted {
-                        out.error(Invalid, name, "Slot quota requires a targeted action");
+                    if !matches!(pool.keying, QuotaKeying::Global | QuotaKeying::ByGroup)
+                        && !a.targeted
+                    {
+                        out.error(
+                            Invalid,
+                            name,
+                            "Target-keyed quota requires a targeted action",
+                        );
                     }
                 }
             }
             for (index, c) in a.considerations.iter().enumerate() {
+                if let InputSource::Slot { key } = c.source
+                    && !matches!(
+                        self.initial(key),
+                        Some(SlotValue::Bool(_) | SlotValue::Score(_))
+                    )
+                {
+                    out.error(
+                        Invalid,
+                        name,
+                        format!("consideration[{index}] requires a Bool or Score slot"),
+                    );
+                }
                 if krisix::iaus::eval_consideration_scalar(c.domain_min, c, &self.lut_table)
                     .is_err()
                 {
@@ -169,6 +189,13 @@ impl BrainBuilder {
         }
     }
 
+    fn initial(&self, key: SlotKey) -> Option<SlotValue> {
+        match key {
+            SlotKey::Persistent(i) => self.persistent_slots.get(usize::from(i)),
+            SlotKey::Transient(i) => self.transient_slots.get(usize::from(i)),
+        }
+        .map(|s| s.initial)
+    }
     fn check_transition(
         &self,
         scope: &ScopeDraft,
@@ -179,14 +206,6 @@ impl BrainBuilder {
             "{} transition[{}]",
             self.symbols.scopes[&scope.id], tr.declaration_order
         );
-        let slot = |persistent, index: u16| {
-            let slots = if persistent {
-                &self.persistent_slots
-            } else {
-                &self.transient_slots
-            };
-            slots.get(usize::from(index)).map(|s| s.initial)
-        };
         if tr.from != scope.id || usize::from(tr.to.0) >= self.scopes.len() {
             out.error(Invalid, &subject, "Invalid transition endpoint");
         }
@@ -207,11 +226,12 @@ impl BrainBuilder {
                     out.error(Invalid, &subject, "Invalid completion channel or action");
                 }
             }
-            TransitionTrigger::OnSlotEquals {
-                persistent,
-                slot_index,
-                expected,
-            } if slot(persistent, slot_index).is_none_or(|v| !v.same_kind(expected)) => {
+            TransitionTrigger::OnSlotEquals { key, expected }
+            | TransitionTrigger::OnSlotCompare { key, expected, .. }
+                if self.initial(key).is_none_or(|v| !v.same_kind(expected))
+                    || (matches!(tr.trigger, TransitionTrigger::OnSlotCompare { .. })
+                        && !matches!(expected, SlotValue::Int(_) | SlotValue::Score(_))) =>
+            {
                 out.error(Invalid, &subject, "Unknown slot or incompatible comparison")
             }
             _ => {}
@@ -221,7 +241,7 @@ impl BrainBuilder {
                 SlotWriteOp::Set(value) => value,
                 SlotWriteOp::AddInt(_) => SlotValue::Int(0),
             };
-            if slot(w.persistent, w.slot_index).is_none_or(|v| !v.same_kind(expected)) {
+            if self.initial(w.key).is_none_or(|v| !v.same_kind(expected)) {
                 out.error(Invalid, &subject, format!("Invalid slot write[{i}]"));
             }
         }

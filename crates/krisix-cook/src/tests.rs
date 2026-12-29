@@ -17,7 +17,7 @@ fn errors_and_warnings_survive_independent_failures() {
     let root = ScopeHandle(ScopeId(0));
     b.scope_action(root, ActionHandle(ActionId(0)));
     b.add_scope("island", None, UnhandledCompletionPolicy::FailScope);
-    b.add_quota_pool("vacant", 0, false);
+    b.add_quota_pool("vacant", 0, krisix::brain::QuotaKeying::Global);
     b.add_action(
         "lost",
         ActionDraft::new(ChannelId(7))
@@ -166,7 +166,7 @@ fn required_crowd_config_fails_closed() {
     let mut buf = alloc::vec![0;SectionWriter::envelope_len(2,0).unwrap()];
     let mut writer = SectionWriter::new(&mut buf, KRISIXBN_MAGIC, 2).unwrap();
     for kind in [SectionKind::CORE, SectionKind::CROWD_CONFIG] {
-        writer.push(kind, 1, SectionFlags::REQUIRED, &[]).unwrap();
+        writer.push(kind, 2, SectionFlags::REQUIRED, &[]).unwrap();
     }
     assert_eq!(
         decode_bundle(
@@ -216,7 +216,7 @@ fn htn_handles_and_fact_types() {
 fn cross_asset_pass_names_every_writer_and_consumer() {
     use krisix_htn::prelude::*;
     let mut b = brain();
-    let pool = b.add_quota_pool("cover", 2, true);
+    let pool = b.add_quota_pool("cover", 2, krisix::brain::QuotaKeying::ByTargetSlot);
     let hold = b.add_action(
         "reserve",
         ActionDraft::new(ChannelId(0))
@@ -229,6 +229,7 @@ fn cross_asset_pass_names_every_writer_and_consumer() {
     h.add_primitive("missing", PrimitiveDraft::new(ActionId(99)));
     h.add_primitive("idle", PrimitiveDraft::new(ActionId(0)).target_fact(target));
     h.add_primitive("hold", PrimitiveDraft::new(hold.0).target_fact(target));
+    h.add_primitive("keep", PrimitiveDraft::new(hold.0).target_fact(target));
     for name in ["move", "retreat"] {
         h.add_primitive(
             name,
@@ -245,13 +246,14 @@ fn cross_asset_pass_names_every_writer_and_consumer() {
     assert!(core::ptr::eq(domain.tasks(), domain.domain().tasks()));
     let extras = BundleExtras::new().with_htn_domain(&domain);
     let d = diagnose_bundle(&built, &extras);
-    assert_eq!(d.errors().count(), 5, "{d}");
+    assert_eq!(d.errors().count(), 6, "{d}");
     for name in [
         "missing",
         "ActionId(99)",
         "idle",
         "wait",
         "hold",
+        "keep",
         "reserve",
         "destination",
         "move",
@@ -345,7 +347,7 @@ fn crowd_validation_and_roundtrip() {
 fn all_five_sections_in_wire_order() {
     let _fp = DeterministicFpGuard::enter();
     let built = brain().build().unwrap();
-    let mut grid = crate::target_fact_tests::grid_config();
+    let mut grid = crate::target_fact_tests::grid_config().with_layer_diffusion(1, 0.125, 0.25);
     let mut h = HtnDomainBuilder::new();
     h.add_bool_fact("done", false);
     h.add_primitive("pause", PrimitiveDraft::new(ActionId(0)));
@@ -369,7 +371,7 @@ fn all_five_sections_in_wire_order() {
         [1, 2, 5, 9, 100]
     );
     for e in view.entries() {
-        assert_eq!(e.schema_version, 1);
+        assert_eq!(e.schema_version, 2);
         assert_eq!(
             e.flags,
             if e.kind == SectionKind::DEBUG_SYMBOLS {
@@ -386,6 +388,10 @@ fn all_five_sections_in_wire_order() {
     )
     .unwrap();
     assert_eq!(decoded.brain.hash(), built.brain.hash());
+    assert_eq!(
+        decoded.spatial_grid.unwrap().layer_params,
+        grid.layer_params
+    );
     assert_eq!(decoded.htn_domain.as_ref().unwrap().hash(), domain.hash());
     assert_eq!(
         decoded.crowd_config.as_ref().unwrap().config_hash(),
@@ -452,13 +458,11 @@ fn invalid_slots_and_curves_are_independent() {
         1,
         1,
         TransitionTrigger::OnSlotEquals {
-            persistent: false,
-            slot_index: flag.0,
+            key: krisix::brain::SlotKey::Transient(flag.0),
             expected: SlotValue::Int(1),
         },
         &[SlotWrite {
-            persistent: false,
-            slot_index: flag.0,
+            key: krisix::brain::SlotKey::Transient(flag.0),
             op: SlotWriteOp::AddInt(1),
         }],
     );
@@ -507,4 +511,195 @@ fn capacity_and_lut_limits_are_checked_before_append() {
     let report = b.diagnose();
     assert!(report.errors().any(|d| d.code == Code::CapacityExceeded));
     assert_eq!(b.build().unwrap_err(), CookError::CapacityExceeded);
+}
+
+#[test]
+fn bundle_reload_distinguishes_symbols_tuning_and_structure() {
+    use AssetCompatibility::*;
+    let compile = |name: &str, capacity, keying, delivery| {
+        let mut b = brain();
+        b.name_channel(ChannelId(0), name);
+        let pool = b.add_quota_pool("supply", capacity, keying);
+        let action = b.add_action(
+            "claim",
+            ActionDraft::new(ChannelId(0))
+                .quota(pool, TickDelta(2))
+                .delivery(delivery)
+                .priority(capacity as u16)
+                .cooldown(TickDelta(capacity)),
+        );
+        b.scope_action(ScopeHandle(ScopeId(0)), action);
+        let bytes = cook_brain(&b.build().unwrap(), true).unwrap();
+        decode_bundle(
+            bytes.as_bytes(),
+            &WireLimits::default(),
+            DecodeOptions::new(),
+        )
+        .unwrap()
+    };
+    let make = |name, n| {
+        compile(
+            name,
+            n,
+            QuotaKeying::Global,
+            ActionDeliveryPolicy::Continuous,
+        )
+    };
+    let old = make("hands", 1);
+    for (new, expected) in [
+        (make("hands", 1), Unchanged),
+        (make("arms", 1), SymbolsOnly),
+        (make("arms", 2), ParametersOnly),
+        (
+            compile(
+                "hands",
+                1,
+                QuotaKeying::ByGroup,
+                ActionDeliveryPolicy::Continuous,
+            ),
+            RebuildRequired,
+        ),
+        (
+            compile(
+                "hands",
+                1,
+                QuotaKeying::Global,
+                ActionDeliveryPolicy::DeferredUntilSettlement,
+            ),
+            RebuildRequired,
+        ),
+    ] {
+        assert_eq!(classify_bundle_compatibility(&old, &new), expected);
+    }
+    #[cfg(feature = "crowd")]
+    {
+        let mut new = old.clone();
+        new.crowd_config = Some(crowd().into_config());
+        assert_eq!(classify_bundle_compatibility(&old, &new), RebuildRequired);
+    }
+}
+
+#[test]
+fn trace_uses_only_structured_details_and_resolves_conflict_bits_in_order() {
+    let mut b = brain();
+    let pool = b.add_quota_pool("supply", 2, QuotaKeying::ByGroup);
+    let dest = b.add_scope("field", None, UnhandledCompletionPolicy::Stay);
+    let channel = ChannelId(0);
+    let action = ActionId(0);
+    b.name_channel(channel, "movement");
+    b.name_resource_bit(31, "legs");
+    b.name_resource_bit(1, "hands");
+    let symbols = b.build().unwrap().symbols;
+    let hydrate = |detail| {
+        symbols.hydrate_trace(TraceEvent {
+            tick: Tick(3),
+            agent: AgentId(5),
+            stage_id: StageId::ChannelAndResourceArbitration,
+            detail,
+        })
+    };
+    let tr = hydrate(TraceDetail::ScopeTransition {
+        from: ScopeId(0),
+        to: dest.0,
+    });
+    assert_eq!(tr.from_scope_name.as_deref(), Some("camp"));
+    assert_eq!(tr.scope_name.as_deref(), Some("field"));
+    let blocked = hydrate(TraceDetail::LocalBlocked {
+        channel,
+        action,
+        target: TargetKey::None,
+        conflict_mask: ResourceMask(0x80000002),
+    });
+    assert_eq!(blocked.resource_names, ["hands", "legs"]);
+    assert_eq!(blocked.action_name.as_deref(), Some("wait"));
+    assert_eq!(blocked.channel_name.as_deref(), Some("movement"));
+    let denied = hydrate(TraceDetail::QuotaDenied {
+        channel,
+        action,
+        pool: pool.0,
+        waiting_age: 4,
+    });
+    assert_eq!(denied.pool_name.as_deref(), Some("supply"));
+    assert!(denied.summary.contains("waiting_age: 4"));
+}
+
+#[test]
+fn typed_slot_rules_match_runtime_binding() {
+    let mut b = brain();
+    let root = ScopeHandle(ScopeId(0));
+    let ready = b.add_transient_slot("ready", SlotValue::Bool(true));
+    let count = b.add_persistent_slot("count", SlotValue::Int(2));
+    let a = b.add_action(
+        "run",
+        ActionDraft::new(ChannelId(0)).consideration(ready.as_input(), ResponseCurve::identity()),
+    );
+    b.scope_action(root, a);
+    b.add_transition(
+        root,
+        root,
+        0,
+        1,
+        count.compare(CompareOp::Gt, SlotValue::Int(1)),
+        &[count.add_int(-1), ready.set(SlotValue::Bool(false))],
+    );
+    assert!(b.diagnose().is_empty());
+    assert!(b.clone().build().is_ok());
+    b.add_transition(
+        root,
+        root,
+        0,
+        2,
+        ready.compare(CompareOp::Lt, SlotValue::Bool(true)),
+        &[],
+    );
+    b.add_action(
+        "bad",
+        ActionDraft::new(ChannelId(0)).consideration(count.as_input(), ResponseCurve::identity()),
+    );
+    assert_eq!(b.diagnose().errors().count(), 2);
+    assert!(b.build().is_err());
+}
+
+#[cfg(feature = "htn")]
+#[test]
+fn target_partition_rules_follow_indirect_copies() {
+    for (keying, slot_only) in [
+        (QuotaKeying::ByTarget, false),
+        (QuotaKeying::ByGroupAndTarget, false),
+        (QuotaKeying::ByTargetSlot, true),
+        (QuotaKeying::ByGroupAndSlot, true),
+    ] {
+        let mut b = brain();
+        let pool = b.add_quota_pool("pool", 1, keying);
+        let draft = ActionDraft::new(ChannelId(0)).quota(pool, TickDelta(1));
+        let mut invalid = b.clone();
+        invalid.add_action("untargeted", draft.clone());
+        assert!(invalid.diagnose().has_errors());
+        assert!(invalid.build().is_err());
+        let action = b.add_action("seek", draft.targeted(true));
+        let built = b.build().unwrap();
+        let check = |draft| {
+            let mut h = HtnDomainBuilder::new();
+            let dst = h.add_target_fact("dst", TargetKey::None);
+            let src = h.add_target_fact("src", TargetKey::Entity(5));
+            let mid = h.add_target_fact("mid", TargetKey::None);
+            let step = PrimitiveDraft::new(action.0)
+                .effect(dst.copy_from(mid))
+                .effect(mid.copy_from(src))
+                .effect(src.copy_from(dst));
+            h.add_primitive(
+                "seek",
+                match draft {
+                    Some(target) => step.target(target),
+                    None => step.target_fact(dst),
+                },
+            );
+            let domain = h.build().unwrap();
+            cook_bundle(&built, BundleExtras::new().with_htn_domain(&domain)).is_ok()
+        };
+        assert!(!check(Some(TargetKey::None)));
+        assert!(check(Some(TargetKey::Slot(SlotId(1)))));
+        assert_eq!(check(Some(TargetKey::Entity(7))), !slot_only);
+        assert_eq!(check(None), !slot_only);
+    }
 }

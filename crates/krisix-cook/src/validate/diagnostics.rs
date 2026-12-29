@@ -142,6 +142,10 @@ impl CookDiagnostics {
     pub fn len(&self) -> usize {
         self.entries.len()
     }
+    #[cfg(feature = "serde")]
+    pub(crate) fn extend(&mut self, other: Self) {
+        self.entries.extend(other.entries);
+    }
     pub(crate) fn error(
         &mut self,
         code: DiagnosticCode,

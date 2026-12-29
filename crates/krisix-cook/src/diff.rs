@@ -1,4 +1,4 @@
-//! Structural comparison of KRISIXCP v1 without runtime instances.
+//! Structural comparison of KRISIXCP v2 without runtime instances.
 //!
 //! Checks framing, field encodings and record order without enforcing restore
 //! invariants. A stale simulation digest must never hide a changed field.
@@ -261,10 +261,10 @@ fn directory(bytes: &[u8], limits: &WireLimits) -> ResultWire<Vec<SectionEntry>>
     Ok(entries)
 }
 
-/// Compare full `KRISIXCP v1` checkpoints without instantiating runtime engines.
+/// Compare full `KRISIXCP v2` checkpoints without instantiating runtime engines.
 ///
 /// Each checkpoint requires `SectionKind::CORE`; unknown required sections fail parsing.
-/// Supported v1 payloads are validated even when presence or version differs. Grid v1 stores only
+/// Supported v2 payloads are validated even when presence or version differs. Grid v2 stores only
 /// a configuration hash: supply a matching grid config in `options` (for example via
 /// [`crate::DecodedBundle::diff_options`]) for floor/row/column labels, otherwise paths use linear
 /// indices per layer.
@@ -330,10 +330,17 @@ pub fn diff_checkpoints(
         }
         let supported = match kind {
             #[cfg(feature = "spatial")]
-            Kind::SPATIAL_FLOW_FIELD => krisix_spatial::wire_section::SPATIAL_SCHEMA_VERSION,
+            Kind::SPATIAL_GRID
+            | Kind::SPATIAL_GRAPH
+            | Kind::SPATIAL_EQS
+            | Kind::SPATIAL_FLOW_FIELD => krisix_spatial::wire_section::SPATIAL_SCHEMA_VERSION,
             #[cfg(feature = "crowd")]
             Kind::CROWD_STATE => krisix_crowd::CROWD_SCHEMA_VERSION,
-            _ => 1,
+            #[cfg(feature = "htn")]
+            Kind::HTN_PLANNER | Kind::HTN_PLANNER_SET => {
+                krisix_htn::wire_section::HTN_SCHEMA_VERSION
+            }
+            _ => krisix::wire_codec::CORE_SCHEMA_VERSION,
         };
         if versions[0] != versions[1] {
             if versions.contains(&None) {
@@ -531,7 +538,7 @@ impl<'a> Walk<'a, '_, '_> {
             |out, _, n| write!(out, "{n}"),
         );
         self.compare("blake3", payloads, |out, _, p| {
-            let mut hash = CanonicalHasher::new(b"checkpoint.diff.raw.v1");
+            let mut hash = CanonicalHasher::new(b"checkpoint.diff.raw.v2");
             hash.update(p);
             write!(out, "{:?}", Digest(hash.finalize()))
         });
@@ -609,11 +616,31 @@ impl<'a> Walk<'a, '_, '_> {
             .field(path, Reader::count)?
             .map(Option::unwrap_or_default))
     }
+    fn symbol<T: Copy + fmt::Debug + Eq>(
+        &mut self,
+        path: impl fmt::Display,
+        decode: impl Fn(&mut Reader<'a>) -> ResultWire<T>,
+        lookup: impl Fn(&DebugSymbolTable, T) -> Option<&str>,
+    ) -> ResultWire {
+        let symbols = self.symbols;
+        let pair = self.read(decode)?;
+        self.compare(path, pair, |out, side, v| {
+            named(out, v, symbols[side].and_then(|s| lookup(s, v)))
+        });
+        Ok(())
+    }
     fn action(&mut self) -> ResultWire {
+        self.channel_action(None)
+    }
+    fn channel_action(&mut self, channel: Option<u8>) -> ResultWire {
         let symbols = self.symbols;
         let pair = self.read(|r| Ok(ActionId(r.u16()?)))?;
         self.compare("action", pair, |out, side, v| {
-            named(out, v, symbols[side].and_then(|s| s.action_name(v)))
+            named(out, v, symbols[side].and_then(|s| s.action_name(v)))?;
+            if let Some(label) = channel.and_then(|id| symbols[side]?.channels.get(&id)) {
+                write!(out, " on {label:?}")?;
+            }
+            Ok(())
         });
         Ok(())
     }
@@ -787,7 +814,10 @@ mod tests {
     ) -> (Vec<u8>, crate::builder::BuiltBrain) {
         let _fp = DeterministicFpGuard::enter();
         let mut b = BrainBuilder::new(1, cadence);
-        let pool = b.add_quota_pool("positions", 3, false);
+        b.name_channel(ChannelId(0), "movement");
+        b.name_resource_bit(3, "legs");
+        b.name_event(11, "reinforce");
+        let pool = b.add_quota_pool("positions", 3, krisix::brain::QuotaKeying::ByGroup);
         b.add_transient_slot("alert", SlotValue::Bool(false));
         b.add_persistent_slot("visits", SlotValue::Int(7));
         let idle = b.add_scope("idle", None, UnhandledCompletionPolicy::Stay);
@@ -796,6 +826,7 @@ mod tests {
             let action = b.add_action(
                 name,
                 ActionDraft::new(ChannelId(0))
+                    .resources(krisix::intent::ResourceMask(if ticks == 9 { 8 } else { 0 }))
                     .quota(pool, TickDelta(ticks))
                     .max_duration(TickDelta(12))
                     .delivery(ActionDeliveryPolicy::DeduplicatedEdge)
@@ -811,13 +842,11 @@ mod tests {
             TransitionTrigger::OnEvent(42),
             &[
                 SlotWrite {
-                    persistent: true,
-                    slot_index: 0,
+                    key: krisix::brain::SlotKey::Persistent(0),
                     op: SlotWriteOp::AddInt(2),
                 },
                 SlotWrite {
-                    persistent: false,
-                    slot_index: 0,
+                    key: krisix::brain::SlotKey::Transient(0),
                     op: SlotWriteOp::Set(SlotValue::Bool(true)),
                 },
             ],
@@ -826,7 +855,16 @@ mod tests {
         let mut k =
             Kernel::new_owned(&built.brain, KernelConfig::for_brain(&built.brain, 4, 4)).unwrap();
         let agent = AgentId(73);
-        k.spawn_agent(agent, PhaseSlot(0)).unwrap();
+        k.spawn_agent_with_options(
+            agent,
+            krisix::pipeline::SpawnOptions {
+                group: krisix::identity::GroupId(u32::from(combat)),
+                phase_slot: PhaseSlot(0),
+                cadence_period: None,
+                initial_scope: None,
+            },
+        )
+        .unwrap();
         if combat {
             k.push_event(AgentEvent {
                 agent,
@@ -876,8 +914,8 @@ mod tests {
             })
             .unwrap();
         }
-        let mut snap = k.alloc_snapshot().unwrap();
-        k.capture_snapshot(&mut snap).unwrap();
+        let mut snap = k.alloc_snapshot();
+        k.capture(&mut snap).unwrap();
         let mut bytes = vec![0; snapshot_payload_len(&snap).unwrap()];
         encode_snapshot_payload(&snap, &mut bytes).unwrap();
         (bytes, built)
@@ -886,13 +924,13 @@ mod tests {
     #[test]
     fn identical_sections_and_id_merge() {
         let (core, _) = core_payload(true, Some(12));
-        let a = envelope(&[(Kind::CORE, 1, &core), (Kind::DEBUG_SYMBOLS, 1, b"meta")]);
+        let a = envelope(&[(Kind::CORE, 2, &core), (Kind::DEBUG_SYMBOLS, 1, b"meta")]);
         let same = diff(&a, &a);
         assert!(same.is_identical());
         assert_eq!(same.sections.len(), 2);
         assert_eq!(same.total_diffs(), 0);
         let (other, _) = core_payload(true, Some(99));
-        let b = envelope(&[(Kind::CORE, 1, &other)]);
+        let b = envelope(&[(Kind::CORE, 2, &other)]);
         let d = diff(&a, &b);
         let report = d.format_report();
         assert!(
@@ -912,8 +950,8 @@ mod tests {
     fn core_hydration_and_budget() {
         let (idle, symbols) = core_payload(false, None);
         let (combat, _) = core_payload(true, None);
-        let a = envelope(&[(Kind::CORE, 1, &idle)]);
-        let b = envelope(&[(Kind::CORE, 1, &combat)]);
+        let a = envelope(&[(Kind::CORE, 2, &idle)]);
+        let b = envelope(&[(Kind::CORE, 2, &combat)]);
         let compare = |max| {
             let mut opts = DiffOptions::new();
             opts.max_entries_per_section = max;
@@ -923,9 +961,14 @@ mod tests {
         let report = all.format_report();
         for expected in [
             r#"agent[73].scope: ScopeId(0) ("idle") -> ScopeId(1) ("combat")"#,
-            r#"agent[73].channel[0].action: ActionId(0) ("patrol") -> ActionId(1) ("take_cover")"#,
+            r#"agent[73].channel[0].action: ActionId(0) ("patrol") on "movement" -> ActionId(1) ("take_cover") on "movement""#,
             r#"agent[73].persistent[0]: Int(7) ("visits") -> Int(9) ("visits")"#,
             "leases[1].expires_at: 5 -> 10",
+            "agent[73].group: 0 -> 1",
+            "leases[1].group: Some(0) -> Some(1)",
+            "movement",
+            "legs",
+            "reinforce",
             "pending_feedback[0].status",
             "pending_events[0].event_code",
             "pending_invalidations[0].channel",
@@ -947,8 +990,8 @@ mod tests {
     #[test]
     fn unknown_optional_payloads_report_raw_comparison() {
         let (core, _) = core_payload(false, None);
-        let left = envelope(&[(Kind::CORE, 1, &core), (Kind(101), 1, b"old")]);
-        let right = envelope(&[(Kind::CORE, 1, &core), (Kind(101), 1, b"new")]);
+        let left = envelope(&[(Kind::CORE, 2, &core), (Kind(101), 1, b"old")]);
+        let right = envelope(&[(Kind::CORE, 2, &core), (Kind(101), 1, b"new")]);
         let report = diff(&left, &right);
         assert_eq!(report.sections[1].comparison, SectionComparison::RawBytes);
         assert_eq!(report.sections[1].diffs[0].path, "kind[101].blake3");
@@ -958,7 +1001,7 @@ mod tests {
     #[test]
     fn full_checkpoints_require_core_on_both_sides() {
         let (core, _) = core_payload(false, None);
-        let valid = envelope(&[(Kind::CORE, 1, &core)]);
+        let valid = envelope(&[(Kind::CORE, 2, &core)]);
         for missing in [
             envelope(&[]),
             envelope(&[(Kind::DEBUG_SYMBOLS, 1, b"extra")]),
@@ -974,9 +1017,9 @@ mod tests {
 
     #[cfg(any(feature = "htn", feature = "spatial"))]
     #[test]
-    fn corrupt_v1_extensions_fail_even_without_a_matching_peer() {
+    fn corrupt_v2_extensions_fail_even_without_a_matching_peer() {
         let (core, _) = core_payload(false, None);
-        let base = envelope(&[(Kind::CORE, 1, &core)]);
+        let base = envelope(&[(Kind::CORE, 2, &core)]);
         for kind in [
             #[cfg(feature = "spatial")]
             Kind::SPATIAL_GRID,
@@ -989,8 +1032,8 @@ mod tests {
             #[cfg(feature = "htn")]
             Kind::HTN_PLANNER_SET,
         ] {
-            let bad = envelope(&[(Kind::CORE, 1, &core), (kind, 1, &[0; 3])]);
-            let future = envelope(&[(Kind::CORE, 1, &core), (kind, 2, b"future")]);
+            let bad = envelope(&[(Kind::CORE, 2, &core), (kind, 2, &[0; 3])]);
+            let future = envelope(&[(Kind::CORE, 2, &core), (kind, 3, b"future")]);
             for peer in [&base, &future] {
                 for (a, b) in [(&bad, peer), (peer, &bad)] {
                     assert_eq!(
@@ -1008,8 +1051,8 @@ mod tests {
         let (idle, a) = snapshot(false, None, 1);
         let (combat, b) = snapshot(true, None, 2);
         assert_ne!(a.brain.hash(), b.brain.hash());
-        let left = envelope(&[(Kind::CORE, 1, &idle)]);
-        let right = envelope(&[(Kind::CORE, 1, &combat)]);
+        let left = envelope(&[(Kind::CORE, 2, &idle)]);
+        let right = envelope(&[(Kind::CORE, 2, &combat)]);
         let compare = |l: &[u8], r: &[u8], opts| {
             diff_checkpoints(l, r, &WireLimits::default(), Some(&a.symbols), opts).unwrap()
         };
@@ -1041,8 +1084,8 @@ mod tests {
     fn global_limits_keep_exact_counts_across_sections() {
         let (idle, _) = core_payload(false, None);
         let (combat, _) = core_payload(true, None);
-        let left = envelope(&[(Kind::CORE, 1, &idle), (Kind::DEBUG_SYMBOLS, 1, b"a")]);
-        let right = envelope(&[(Kind::CORE, 1, &combat), (Kind::DEBUG_SYMBOLS, 1, b"bc")]);
+        let left = envelope(&[(Kind::CORE, 2, &idle), (Kind::DEBUG_SYMBOLS, 1, b"a")]);
+        let right = envelope(&[(Kind::CORE, 2, &combat), (Kind::DEBUG_SYMBOLS, 1, b"bc")]);
         let all = diff(&left, &right);
         assert_eq!(all.sections[0].comparison, SectionComparison::Structural);
         assert_eq!(all.sections[1].comparison, SectionComparison::RawBytes);
@@ -1092,8 +1135,8 @@ mod tests {
         let (idle, mut symbols) = core_payload(false, None);
         let (combat, _) = core_payload(true, None);
         symbols.actions.insert(ActionId(0), "巡逻".repeat(1000));
-        let a = envelope(&[(Kind::CORE, 1, &idle)]);
-        let b = envelope(&[(Kind::CORE, 1, &combat)]);
+        let a = envelope(&[(Kind::CORE, 2, &idle)]);
+        let b = envelope(&[(Kind::CORE, 2, &combat)]);
         for (limit, expected) in [
             (0, ""),
             (1, "."),
@@ -1127,8 +1170,8 @@ mod tests {
     #[test]
     fn schema_limits_wrong_magic_and_truncated_payloads() {
         let (core, _) = core_payload(true, None);
-        let a = envelope(&[(Kind::CORE, 1, &core)]);
-        let b = envelope(&[(Kind::CORE, 2, b"future")]);
+        let a = envelope(&[(Kind::CORE, 2, &core)]);
+        let b = envelope(&[(Kind::CORE, 3, b"future")]);
         let mismatch = diff(&a, &b);
         assert_eq!(
             mismatch.sections[0].comparison,
@@ -1140,7 +1183,7 @@ mod tests {
             diff(&b, &b).sections[0].comparison,
             SectionComparison::RawBytes
         );
-        let bad = envelope(&[(Kind::CORE, 1, &core[..core.len() - 1])]);
+        let bad = envelope(&[(Kind::CORE, 2, &core[..core.len() - 1])]);
         for (left, right) in [(&bad, &b), (&b, &bad)] {
             assert_eq!(
                 diff_checkpoints(
@@ -1171,7 +1214,7 @@ mod tests {
             Err(CookError::Wire(WireError::LimitExceeded))
         );
         for n in 0..core.len() {
-            let bad = envelope(&[(Kind::CORE, 1, &core[..n])]);
+            let bad = envelope(&[(Kind::CORE, 2, &core[..n])]);
             assert!(
                 compare(&bad, &WireLimits::default()).is_err(),
                 "accepted prefix {n}"
@@ -1184,8 +1227,8 @@ mod tests {
     fn disabled_extensions_compare_raw_bytes() {
         let (core, _) = core_payload(false, None);
         let check = |kind| {
-            let a = envelope(&[(Kind::CORE, 1, &core), (kind, 1, b"abc")]);
-            let b = envelope(&[(Kind::CORE, 1, &core), (kind, 1, b"abd")]);
+            let a = envelope(&[(Kind::CORE, 2, &core), (kind, 2, b"abc")]);
+            let b = envelope(&[(Kind::CORE, 2, &core), (kind, 2, b"abd")]);
             let d = diff(&a, &b);
             assert_eq!(d.total_diffs(), 1);
             assert_eq!(d.sections[1].comparison, SectionComparison::RawBytes);
@@ -1227,7 +1270,7 @@ mod tests {
             grid.step_slice(Tick(1), 64, SimdMode::Auto).unwrap();
             let mut payload = vec![0; grid_checkpoint_len(&grid).unwrap()];
             encode_grid_checkpoint(&grid, &mut payload).unwrap();
-            envelope(&[(Kind::CORE, 1, &core), (Kind::SPATIAL_GRID, 1, &payload)])
+            envelope(&[(Kind::CORE, 2, &core), (Kind::SPATIAL_GRID, 2, &payload)])
         };
         let a = make(false);
         let b = make(true);
@@ -1245,7 +1288,7 @@ mod tests {
         let mut payload = vec![0; grid_config_payload_len(&cfg).unwrap()];
         encode_grid_config(&cfg, &mut payload).unwrap();
         writer
-            .push(Kind::SPATIAL_GRID, 1, SectionFlags::REQUIRED, &payload)
+            .push(Kind::SPATIAL_GRID, 2, SectionFlags::REQUIRED, &payload)
             .unwrap();
         let limits = WireLimits::default();
         let options = DiffOptions::new()
@@ -1285,6 +1328,7 @@ mod tests {
             origin_chunk_x: -1,
             origin_chunk_y: 0,
             update_policy: UpdatePolicy::EveryTick,
+            layer_params: [None; krisix_spatial::MAX_LAYERS],
             diffusion: 0.0,
             decay: 0.0,
             max_portals: 2,
@@ -1307,7 +1351,7 @@ mod tests {
                 .unwrap();
             let mut payload = vec![0; grid_checkpoint_len(&grid).unwrap()];
             encode_grid_checkpoint(&grid, &mut payload).unwrap();
-            envelope(&[(Kind::CORE, 1, &core), (Kind::SPATIAL_GRID, 1, &payload)])
+            envelope(&[(Kind::CORE, 2, &core), (Kind::SPATIAL_GRID, 2, &payload)])
         };
         let periodic = GridConfig {
             update_policy: UpdatePolicy::Periodic { period: 3 },
@@ -1344,6 +1388,16 @@ mod tests {
             let cfg = GraphConfig {
                 layers: 1,
                 update_policy: UpdatePolicy::EveryTick,
+                layer_params: {
+                    let mut rates = [None; krisix_spatial::MAX_LAYERS];
+                    if changed {
+                        rates[0] = Some(krisix_spatial::LayerDiffusion {
+                            diffusion: 0.0,
+                            decay: 0.0,
+                        });
+                    }
+                    rates
+                },
                 diffusion: 0.0,
                 decay: 0.0,
             };
@@ -1356,6 +1410,9 @@ mod tests {
             )
             .unwrap();
             let value = UtilityValue::try_new(if changed { 2.0 } else { 1.0 }).unwrap();
+            if changed {
+                graph.set_edge_weight(0, 0, NormalizedScore::ZERO).unwrap();
+            }
             graph.set_node_value(0, 0, value).unwrap();
             graph.set_node_blocked(1, changed).unwrap();
             graph.step_slice(Tick(0), 10).unwrap();
@@ -1367,6 +1424,15 @@ mod tests {
             };
             pool.submit(
                 EqsRequest {
+                    generator: if changed {
+                        krisix_spatial::eqs::EqsGenerator::GraphHops {
+                            root_node: 0,
+                            max_hops: 1,
+                        }
+                    } else {
+                        krisix_spatial::eqs::EqsGenerator::FullSource
+                    },
+                    query_tag: u32::from(changed),
                     agent: AgentId(7),
                     top_k: 1,
                     restart_policy,
@@ -1393,9 +1459,9 @@ mod tests {
             encode_graph_checkpoint(&g, &mut graph_bytes).unwrap();
             encode_eqs_checkpoint(&e, &mut eqs_bytes).unwrap();
             envelope(&[
-                (Kind::CORE, 1, &core),
-                (Kind::SPATIAL_GRAPH, 1, &graph_bytes),
-                (Kind::SPATIAL_EQS, 1, &eqs_bytes),
+                (Kind::CORE, 2, &core),
+                (Kind::SPATIAL_GRAPH, 2, &graph_bytes),
+                (Kind::SPATIAL_EQS, 2, &eqs_bytes),
             ])
         };
         let a = make(false);
@@ -1414,6 +1480,10 @@ mod tests {
         let report = full.format_report();
         for expected in [
             "open_nodes[1]: true -> false",
+            "edge_weights[0]",
+            "query[1].query_tag",
+            "query[1].generator.root_node",
+            "layer_params[0].diffusion",
             "front[0]: 0x3f800000 (1) -> 0x40000000 (2)",
             "back[0]",
             "query[1].restart_policy",
@@ -1433,7 +1503,14 @@ mod tests {
         let flag = b.add_bool_fact("ready", false);
         let root = b.add_compound("move");
         let step = b.add_primitive("walk", PrimitiveDraft::new(ActionId(9)));
-        b.add_method(root, vec![], [step, step]).unwrap();
+        b.add_method_draft(
+            root,
+            crate::htn_builder::MethodDraft::new()
+                .exec_condition(flag.equals(FactValue::Bool(true)))
+                .subtask(step)
+                .subtask(step),
+        )
+        .unwrap();
         let built = b.build().unwrap();
         let domain = built.domain();
         let limits = PlannerLimits {
@@ -1447,7 +1524,13 @@ mod tests {
         let make = |id, phase| {
             let mut p = HtnPlanner::new_owned(domain, limits, AgentId(id)).unwrap();
             p.set_fact(flag.0, FactValue::Bool(phase != 0)).unwrap();
-            p.begin_plan(root.0, Tick(1), TickDelta(9), false).unwrap();
+            p.begin_plan(
+                root.0,
+                Tick(1),
+                TickDelta(9),
+                krisix_htn::planner::ReplanMode::Replace,
+            )
+            .unwrap();
             p.step_plan(Tick(1), if phase == 0 { 1 } else { 12 });
             if phase == 2 {
                 p.commit(Tick(2), StepCommitOutcome::None).unwrap();
@@ -1460,12 +1543,12 @@ mod tests {
         let single = |s: &HtnSnapshot<'_>| {
             let mut raw = vec![0; htn_checkpoint_len(s).unwrap()];
             encode_htn_checkpoint(s, &mut raw).unwrap();
-            envelope(&[(Kind::CORE, 1, &core), (Kind::HTN_PLANNER, 1, &raw)])
+            envelope(&[(Kind::CORE, 2, &core), (Kind::HTN_PLANNER, 2, &raw)])
         };
         let set = |ss: &[&HtnSnapshot<'_>]| {
             let mut raw = vec![0; htn_planner_set_len(ss).unwrap()];
             encode_htn_planner_set(ss, &mut raw).unwrap();
-            envelope(&[(Kind::CORE, 1, &core), (Kind::HTN_PLANNER_SET, 1, &raw)])
+            envelope(&[(Kind::CORE, 2, &core), (Kind::HTN_PLANNER_SET, 2, &raw)])
         };
         let (search, staged, active) = (make(8, 0), make(8, 1), make(8, 2));
         let report = diff(&single(&search), &single(&staged)).format_report();
@@ -1479,6 +1562,21 @@ mod tests {
         ] {
             assert!(report.contains(expected), "missing {expected} in {report}");
         }
+        let mut symbols = DebugSymbolTable::default();
+        symbols.htn_tasks.insert(step.0.0, "walk".into());
+        symbols.htn_facts.insert(flag.0.0, "ready".into());
+        let hydrated = diff_checkpoints(
+            &single(&search),
+            &single(&staged),
+            &WireLimits::default(),
+            Some(&symbols),
+            DiffOptions::new(),
+        )
+        .unwrap()
+        .format_report();
+        for name in ["walk", "ready", "staged_monitors[0].method[0]"] {
+            assert!(hydrated.contains(name), "{hydrated}");
+        }
         let a = set(&[&make(3, 0), &staged]);
         let b = set(&[&active, &make(10, 2)]);
         let report = diff(&a, &b).format_report();
@@ -1490,7 +1588,7 @@ mod tests {
         ] {
             assert!(report.contains(expected), "missing {expected} in {report}");
         }
-        let base = envelope(&[(Kind::CORE, 1, &core)]);
+        let base = envelope(&[(Kind::CORE, 2, &core)]);
         let only_set = diff(&base, &a);
         assert_eq!(only_set.total_diffs(), 1);
         assert_eq!(

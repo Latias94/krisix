@@ -1,4 +1,4 @@
-//! Author and validate Krisix assets offline, emit Wire v1 bundles, and inspect checkpoints.
+//! Author and validate Krisix assets offline, emit Wire v2 bundles, and inspect checkpoints.
 //!
 //! # Compilation passes
 //!
@@ -9,9 +9,9 @@
 //!    tables. Use [`validate`] for the cross-asset `diagnose_bundle` pass.
 //! 3. Call `cook_brain` or `cook_bundle` to emit `CookedBundle` (`AsRef<[u8]>`, `into_bytes`,
 //!    `From<CookedBundle> for Vec<u8>`). Both cooking and `decode_bundle` enforce the same HTN
-//!    action, target and quota contracts; `DecodedBundle` supports `O(1)` `Arc`-backed `Clone`.
+//!    action, target and quota contracts. Cloning a decoded bundle also copies its debug names.
 //! 4. Use `extract_debug_symbols_with_hash` or `DecodedBundle::diff_options` to associate
-//!    [`symbols`] with the correct Core brain when comparing `KRISIXCP v1` checkpoints.
+//!    [`symbols`] with the correct Core brain when comparing `KRISIXCP v2` checkpoints.
 //!
 //! # Features
 //!
@@ -22,7 +22,7 @@
 //! | `spatial` | Grid assets and structural grid, graph, EQS and flow checkpoint comparison. |
 //! | `htn` | HTN domain authoring, cross-asset validation and planner checkpoint comparison. |
 //! | `crowd` | Crowd configuration authoring and keyed crowd state comparison. |
-//! | `serde` | Round trips for bundles, symbols and diagnostics, plus trace and diff serialization. |
+//! | `serde` | Name-referenced authoring documents and round trips for bundles, symbols and diagnostics, plus trace and diff serialization. |
 //!
 //! # Quick Example (Build, Cook, Decode, Run & Hydrate)
 //!
@@ -54,7 +54,7 @@
 //! let step = hb.add_primitive("patrol_step", PrimitiveDraft::new(patrol.0));
 //! let htn_dom = hb.build()?;
 //!
-//! // 2. Cross-validate and cook into a frozen KRISIXBN v1 bundle (with debug symbols).
+//! // 2. Cross-validate and cook into a frozen KRISIXBN v2 bundle (with debug symbols).
 //! let cooked = cook_bundle(
 //!     &built,
 //!     BundleExtras::new()
@@ -102,18 +102,19 @@
 //!     },
 //!     AgentId(1),
 //! )?;
-//! planner.begin_plan(step.0, Tick(0), TickDelta(4), false)?;
+//! planner.begin_plan(step.0, Tick(0), TickDelta(4), krisix_htn::planner::ReplanMode::Replace)?;
 //! assert_eq!(planner.step_plan(Tick(0), 8).0, PlanOutcome::Ready);
 //! planner.commit(Tick(1), StepCommitOutcome::None)?;
 //!
-//! if let Some(prop) =
+//! let proposed = if let Some(prop) =
 //!     planner.propose_current_step(&decoded.brain.actions()[0], UtilityValue::ONE, false)?
 //! {
 //!     kernel.push_external_proposal(prop)?;
-//! }
+//!     planner.current_step()
+//! } else { None };
 //! let mut batch = kernel.alloc_batch_output(false);
 //! let mut trace = NoopTrace;
-//! let plan = kernel.plan_tick(&World, Tick(1), 8, &mut trace, None)?;
+//! let plan = kernel.plan_tick(&World, Tick(1), 8, false)?;
 //! kernel.run_batch(
 //!     &plan,
 //!     plan.worker_range(0, 1),
@@ -123,18 +124,9 @@
 //!     &mut batch,
 //! )?;
 //! let prepared_k = kernel.prepare_commit(&plan, core::slice::from_ref(&batch))?;
-//! let verdict = kernel
-//!     .prepared_verdict(&prepared_k, AgentId(1), ChannelId(0))?
-//!     .expect("proposal verdict available before publish");
-//! let outcome = if verdict.accepted {
-//!     StepCommitOutcome::AcceptedInFlight(
-//!         verdict.feedback_key.expect("accepted verdict carries feedback key"),
-//!     )
-//! } else {
-//!     StepCommitOutcome::Rejected
-//! };
+//! let outcome = planner.resolve_step_commit_outcome(&kernel, &prepared_k, proposed)?;
 //! let prepared_h = planner.prepare_commit(Tick(1), outcome)?;
-//! let _report = kernel.publish_commit(prepared_k, core::slice::from_ref(&batch), &mut trace, None);
+//! let _report = kernel.publish_commit(prepared_k, &mut trace, None);
 //! planner.publish_commit(prepared_h);
 //! assert!(planner.is_active_step_in_flight());
 //! Ok(())
@@ -251,19 +243,19 @@ impl core::error::Error for CookError {
     }
 }
 
-/// Owned asset bundle bytes (`KRISIXBN v1`). Binding still validates all required sections.
+/// Owned asset bundle bytes (`KRISIXBN v2`). Binding still validates all required sections.
 #[cfg(feature = "alloc")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CookedBundle(pub Vec<u8>);
 
 #[cfg(feature = "alloc")]
 impl CookedBundle {
-    /// Borrow the entire Wire v1 envelope.
+    /// Borrow the entire Wire v2 envelope.
     pub fn as_bytes(&self) -> &[u8] {
         &self.0
     }
 
-    /// Consume the bundle and return the owned Wire v1 bytes.
+    /// Consume the bundle and return the owned Wire v2 bytes.
     pub fn into_bytes(self) -> Vec<u8> {
         self.0
     }
@@ -283,7 +275,14 @@ impl From<CookedBundle> for Vec<u8> {
     }
 }
 
+#[cfg(feature = "serde")]
+pub mod authoring;
 pub mod builder;
+mod compatibility;
+#[cfg(feature = "alloc")]
+pub use compatibility::classify_bundle_compatibility;
+pub use compatibility::{AssetCompatibility, classify_brain_compatibility};
+pub use symbols::SYMBOLS_SCHEMA_VERSION;
 #[cfg(all(feature = "alloc", feature = "crowd"))]
 pub mod crowd_builder;
 #[cfg(feature = "alloc")]
@@ -296,7 +295,14 @@ pub mod validate;
 
 /// Commonly imported types for authoring and cooking Krisix assets offline.
 pub mod prelude {
-    pub use crate::CookError;
+    #[cfg(all(feature = "serde", feature = "crowd"))]
+    pub use crate::authoring::CrowdDocument;
+    #[cfg(all(feature = "serde", feature = "htn"))]
+    pub use crate::authoring::HtnDocument;
+    #[cfg(feature = "serde")]
+    pub use crate::authoring::{BrainDocument, BundleDocument, CompiledAuthoring};
+    #[cfg(feature = "alloc")]
+    pub use crate::classify_bundle_compatibility;
     #[cfg(all(feature = "alloc", feature = "crowd"))]
     pub use crate::crowd_builder::{
         BuiltCrowdConfig, CrowdActionDraft, CrowdActionHandle, CrowdArchetypeHandle,
@@ -304,8 +310,9 @@ pub mod prelude {
     };
     #[cfg(all(feature = "alloc", feature = "htn"))]
     pub use crate::htn_builder::{
-        BuiltHtnDomain, FactHandle, HtnDomainBuilder, PrimitiveDraft, TaskHandle,
+        BuiltHtnDomain, FactHandle, HtnDomainBuilder, MethodDraft, PrimitiveDraft, TaskHandle,
     };
+    pub use crate::{AssetCompatibility, CookError, classify_brain_compatibility};
     #[cfg(feature = "alloc")]
     pub use crate::{
         BundleExtras, CookedBundle, DecodeOptions, DecodedBundle, ExtractedSymbols,
@@ -326,10 +333,10 @@ pub mod prelude {
     };
 }
 
-/// Cook a validated [builder::BuiltBrain] into a frozen `KRISIXBN v1` envelope.
+/// Cook a validated [builder::BuiltBrain] into a frozen `KRISIXBN v2` envelope.
 ///
-/// Always emits `SectionKind::CORE` (`SectionFlags::REQUIRED`, schema 1).
-/// When `include_symbols` is `true`, appends `SectionKind::DEBUG_SYMBOLS` (`SectionFlags::OPTIONAL`, schema 1).
+/// Always emits `SectionKind::CORE` (`SectionFlags::REQUIRED`, schema 2).
+/// When `include_symbols` is `true`, appends `SectionKind::DEBUG_SYMBOLS` (`SectionFlags::OPTIONAL`, schema 2).
 #[cfg(feature = "alloc")]
 pub fn cook_brain(
     built: &builder::BuiltBrain,
@@ -338,7 +345,7 @@ pub fn cook_brain(
     cook_bundle(built, BundleExtras::new().with_symbols(include_symbols))
 }
 
-/// Optional extension sections bundled into a unified `KRISIXBN v1` envelope.
+/// Optional extension sections bundled into a unified `KRISIXBN v2` envelope.
 #[cfg(feature = "alloc")]
 #[derive(Debug, Default)]
 #[non_exhaustive]
@@ -421,7 +428,7 @@ impl<'a> BundleExtras<'a> {
     }
 }
 
-/// Decoded contents of a `KRISIXBN v1` asset bundle loaded via [decode_bundle].
+/// Decoded contents of a `KRISIXBN v2` asset bundle loaded via [decode_bundle].
 #[cfg(feature = "alloc")]
 #[derive(Debug, Clone)]
 #[non_exhaustive]
@@ -499,17 +506,56 @@ impl DecodeOptions {
     }
 }
 
-/// Cook a full `KRISIXBN v1` asset bundle containing Core brain plus optional Spatial, HTN, Crowd and
+#[cfg(feature = "alloc")]
+fn bundle_symbols<'a>(
+    built: &'a builder::BuiltBrain,
+    extras: &BundleExtras<'_>,
+) -> alloc::borrow::Cow<'a, symbols::DebugSymbolTable> {
+    let table = alloc::borrow::Cow::Borrowed(&built.symbols);
+    #[cfg(any(feature = "htn", feature = "crowd"))]
+    let mut table = table;
+    #[cfg(feature = "htn")]
+    if let Some(h) = extras.htn_domain() {
+        table.to_mut().htn_facts = h
+            .fact_names()
+            .iter()
+            .map(|(k, v)| (k.0, v.clone()))
+            .collect();
+        table.to_mut().htn_tasks = h
+            .task_names()
+            .iter()
+            .map(|(k, v)| (k.0, v.clone()))
+            .collect();
+    }
+    #[cfg(feature = "crowd")]
+    if let Some(c) = extras.crowd_config() {
+        table.to_mut().crowd_archetypes = c
+            .archetype_names()
+            .iter()
+            .map(|(k, v)| (k.0, v.clone()))
+            .collect();
+        table.to_mut().crowd_actions = c
+            .action_names()
+            .iter()
+            .map(|(k, v)| (k.0, v.clone()))
+            .collect();
+    }
+    #[cfg(not(any(feature = "htn", feature = "crowd")))]
+    let _ = extras;
+    table
+}
+
+/// Cook a full `KRISIXBN v2` asset bundle containing Core brain plus optional Spatial, HTN, Crowd and
 /// debug symbol sections in strictly ascending `SectionKind` directory order.
 ///
 /// When `htn` is enabled and `extras.htn_domain` is present, validates cross-asset consistency:
 /// every HTN primitive task's `ActionId` must exist in `built.brain` and satisfy its `targeted`
-/// and `keyed_by_target_slot` quota-pool contracts.
+/// and `QuotaKeying` quota-pool contracts.
 ///
 /// # Errors
 ///
 /// Returns [`CookError::CrossAssetMismatch`] on HTN/Brain contract violations,
-/// [`CookError::CapacityExceeded`] if section counts exceed Wire v1 bounds, or forwards spatial,
+/// [`CookError::CapacityExceeded`] if section counts exceed Wire v2 bounds, or forwards spatial,
 /// HTN, crowd, or wire encoding errors.
 #[cfg(feature = "alloc")]
 pub fn cook_bundle(
@@ -566,9 +612,9 @@ pub fn cook_bundle(
     if extras.include_symbols {
         sections.push((
             SectionKind::DEBUG_SYMBOLS,
-            symbols::DEBUG_SYMBOLS_SCHEMA_VERSION,
+            SYMBOLS_SCHEMA_VERSION,
             SectionFlags::OPTIONAL,
-            built.symbols.encode_payload()?,
+            bundle_symbols(built, &extras).encode_payload()?,
         ));
     }
 
@@ -590,7 +636,7 @@ pub fn cook_bundle(
     Ok(CookedBundle(env))
 }
 
-/// Decode a `KRISIXBN v1` asset bundle in a single validated envelope pass.
+/// Decode a `KRISIXBN v2` asset bundle in a single validated envelope pass.
 ///
 /// Uses [`DecodeOptions`] so the function signature remains identical across all Cargo feature
 /// combinations (preserving Cargo feature additivity). When `htn` is enabled and a
@@ -674,7 +720,7 @@ pub fn decode_bundle(
         None => None,
     };
     let symbols = match view.section_entry(SectionKind::DEBUG_SYMBOLS) {
-        Some((e, payload)) if e.schema_version == symbols::DEBUG_SYMBOLS_SCHEMA_VERSION => {
+        Some((e, payload)) if e.schema_version == SYMBOLS_SCHEMA_VERSION => {
             Some(symbols::DebugSymbolTable::decode_payload(payload)?)
         }
         // `DEBUG_SYMBOLS` is OPTIONAL metadata: skip unknown future schema versions during
@@ -739,7 +785,7 @@ pub fn extract_debug_symbols_with_hash(
     }))
 }
 
-/// Extract and decode the optional `SectionKind::DEBUG_SYMBOLS` table from a `KRISIXBN v1` asset.
+/// Extract and decode the optional `SectionKind::DEBUG_SYMBOLS` table from a `KRISIXBN v2` asset.
 ///
 /// Tolerates required extension sections so offline tools can inspect symbols without loading
 /// every extension runtime.
@@ -762,7 +808,7 @@ fn extract_symbols(
     let Some((entry, payload)) = view.section_entry(SectionKind::DEBUG_SYMBOLS) else {
         return Ok(None);
     };
-    if entry.schema_version != symbols::DEBUG_SYMBOLS_SCHEMA_VERSION {
+    if entry.schema_version != SYMBOLS_SCHEMA_VERSION {
         return Err(CookError::Wire(WireError::UnsupportedVersion));
     }
     symbols::DebugSymbolTable::decode_payload(payload).map(Some)
@@ -783,7 +829,7 @@ impl<'de> serde::Deserialize<'de> for CookedBundle {
             type Value = CookedBundle;
 
             fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-                f.write_str("a byte buffer or sequence of u8 containing a KRISIXBN v1 envelope")
+                f.write_str("a byte buffer or sequence of u8 containing a KRISIXBN v2 envelope")
             }
 
             fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
@@ -822,7 +868,7 @@ mod target_fact_tests {
     fn assets(default: TargetKey, write: Option<TargetKey>) -> (BuiltBrain, BuiltHtnDomain) {
         let mut brain = BrainBuilder::new(1, 1);
         let scope = brain.add_scope("root", None, UnhandledCompletionPolicy::Stay);
-        let pool = brain.add_quota_pool("cover", 1, true);
+        let pool = brain.add_quota_pool("cover", 1, krisix::brain::QuotaKeying::ByTargetSlot);
         let action = brain.add_action(
             "reserve",
             ActionDraft::new(ChannelId(0))
@@ -871,12 +917,20 @@ mod target_fact_tests {
                 let len = brain_payload_len(&built.brain).unwrap() + htn.len();
                 let mut buf = vec![0; SectionWriter::envelope_len(2, len).unwrap()];
                 let mut w = SectionWriter::new(&mut buf, KRISIXBN_MAGIC, 2).unwrap();
-                w.push_with(SectionKind::CORE, 1, SectionFlags::REQUIRED, |out| {
-                    encode_brain_payload(&built.brain, out)
-                })
+                w.push_with(
+                    SectionKind::CORE,
+                    crate::CORE_SCHEMA_VERSION,
+                    SectionFlags::REQUIRED,
+                    |out| encode_brain_payload(&built.brain, out),
+                )
                 .unwrap();
-                w.push(SectionKind::HTN_DOMAIN, 1, SectionFlags::REQUIRED, &htn)
-                    .unwrap();
+                w.push(
+                    SectionKind::HTN_DOMAIN,
+                    krisix_htn::wire_section::HTN_SCHEMA_VERSION,
+                    SectionFlags::REQUIRED,
+                    &htn,
+                )
+                .unwrap();
                 assert_eq!(
                     decode_bundle(
                         w.finish().unwrap(),
@@ -909,13 +963,16 @@ mod target_fact_tests {
         let mut buf =
             vec![0u8; SectionWriter::envelope_len(2, core_len + dummy_sym.len()).unwrap()];
         let mut w = SectionWriter::new(&mut buf, KRISIXBN_MAGIC, 2).unwrap();
-        w.push_with(SectionKind::CORE, 1, SectionFlags::REQUIRED, |out| {
-            encode_brain_payload(&built.brain, out)
-        })
+        w.push_with(
+            SectionKind::CORE,
+            crate::CORE_SCHEMA_VERSION,
+            SectionFlags::REQUIRED,
+            |out| encode_brain_payload(&built.brain, out),
+        )
         .unwrap();
         w.push(
             SectionKind::DEBUG_SYMBOLS,
-            2,
+            crate::SYMBOLS_SCHEMA_VERSION + 1,
             SectionFlags::OPTIONAL,
             &dummy_sym,
         )
@@ -942,6 +999,7 @@ mod target_fact_tests {
             origin_chunk_x: -1,
             origin_chunk_y: 0,
             update_policy: UpdatePolicy::EveryTick,
+            layer_params: [None; krisix_spatial::MAX_LAYERS],
             diffusion: 0.0,
             decay: 0.0,
             max_portals: 2,
@@ -952,7 +1010,7 @@ mod target_fact_tests {
 
     #[cfg(feature = "spatial")]
     #[test]
-    fn frozen_v1_bundle() {
+    fn frozen_v2_bundle() {
         let _fp = DeterministicFpGuard::enter();
         let (built, domain) = assets(TargetKey::Slot(SlotId(7)), Some(TargetKey::None));
         let grid = grid_config();
@@ -964,13 +1022,13 @@ mod target_fact_tests {
                 .with_symbols(true),
         )
         .unwrap();
-        let mut h = krisix::snapshot::CanonicalHasher::new(b"cook.v1.fixture");
+        let mut h = krisix::snapshot::CanonicalHasher::new(b"cook.v2.fixture");
         h.update(&bytes.0);
         assert_eq!(
             h.finalize(),
             [
-                65, 147, 155, 67, 206, 188, 226, 23, 246, 42, 248, 172, 58, 169, 39, 182, 211, 114,
-                208, 172, 248, 115, 107, 95, 26, 62, 76, 159, 4, 221, 14, 64
+                177, 215, 230, 96, 176, 57, 132, 249, 109, 101, 184, 60, 92, 182, 131, 127, 107,
+                210, 136, 113, 15, 245, 81, 155, 44, 223, 185, 108, 206, 236, 101, 140
             ]
         );
     }

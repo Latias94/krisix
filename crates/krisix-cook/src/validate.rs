@@ -74,7 +74,7 @@ pub fn diagnose_bundle(
         }
     }
     if extras.include_symbols()
-        && let Err(err) = built.symbols.encode_payload()
+        && let Err(err) = crate::bundle_symbols(built, extras).encode_payload()
     {
         report.error(
             DiagnosticCode::CapacityExceeded,

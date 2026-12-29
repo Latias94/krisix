@@ -316,7 +316,7 @@ fn append<T>(table: &mut Vec<T>, items: Vec<T>) -> Result<IndexRange, CookError>
     Ok(range)
 }
 
-/// Validated crowd configuration with offline names kept outside Wire v1.
+/// Validated crowd configuration with names available to the optional v2 debug section.
 #[derive(Debug, Clone)]
 pub struct BuiltCrowdConfig {
     config: CompiledCrowdConfig<'static>,

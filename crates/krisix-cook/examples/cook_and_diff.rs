@@ -1,5 +1,5 @@
 //! End-to-end offline authoring, multi-error diagnostics, portable `CookedBundle`
-//! round-trip, joint `KRISIXCP v1` checkpointing, and structural desync diffing.
+//! round-trip, joint `KRISIXCP v2` checkpointing, and structural desync diffing.
 //!
 //! Run with:
 //! ```sh
@@ -87,6 +87,9 @@ fn main() -> Result<(), Box<dyn core::error::Error>> {
     // 1. Author Core brain + Crowd config + Spatial grid config offline.
     let mut bb = BrainBuilder::new(1, 1);
     let root = bb.add_scope("skirmish", None, UnhandledCompletionPolicy::Stay);
+    bb.name_channel(ChannelId(0), "movement");
+    bb.name_resource_bit(0, "legs");
+    bb.add_input_name(InputKey(0), "advance_score");
     let hold = bb.add_action(
         "hold_line",
         ActionDraft::new(ChannelId(0))
@@ -95,14 +98,17 @@ fn main() -> Result<(), Box<dyn core::error::Error>> {
     );
     let advance = bb.add_action(
         "advance",
-        ActionDraft::new(ChannelId(0)).priority(20).consideration(
-            InputSource::Agent(InputKey(0)),
-            ResponseCurve::Step {
-                threshold: NormalizedScore::try_new(0.5)?,
-                below: NormalizedScore::ZERO,
-                above: NormalizedScore::ONE,
-            },
-        ),
+        ActionDraft::new(ChannelId(0))
+            .resources(ResourceMask(1))
+            .priority(20)
+            .consideration(
+                InputSource::Agent(InputKey(0)),
+                ResponseCurve::Step {
+                    threshold: NormalizedScore::try_new(0.5)?,
+                    below: NormalizedScore::ZERO,
+                    above: NormalizedScore::ONE,
+                },
+            ),
     );
     bb.scope_action(root, hold);
     bb.scope_action(root, advance);
@@ -129,6 +135,7 @@ fn main() -> Result<(), Box<dyn core::error::Error>> {
         layers: 1,
         origin_chunk_x: 0,
         origin_chunk_y: 0,
+        layer_params: [None; krisix_spatial::MAX_LAYERS],
         diffusion: 0.25,
         decay: 0.05,
         max_portals: 4,
@@ -136,6 +143,10 @@ fn main() -> Result<(), Box<dyn core::error::Error>> {
         layout_skew: FieldLayoutSkew(0),
         tile_pool_pages: 4,
     };
+    grid_cfg.layer_params[0] = Some(krisix_spatial::LayerDiffusion {
+        diffusion: 0.2,
+        decay: 0.1,
+    });
     grid_cfg.tile_pool_pages = grid_cfg.min_tile_pool_pages()? + 4;
 
     // 2. Cross-asset diagnostics + single-pass CookedBundle encode/decode.
@@ -151,8 +162,10 @@ fn main() -> Result<(), Box<dyn core::error::Error>> {
     let decode_opts =
         DecodeOptions::new().with_spatial(FieldLayoutSkew(0), grid_cfg.tile_pool_pages);
     let decoded = decode_bundle(bundle.as_bytes(), &limits, decode_opts)?;
+    let names = decoded.symbols.as_ref().expect("requested debug symbols");
+    assert_eq!(names.crowd_actions[&march.0.0], "march");
     println!(
-        "cooked KRISIXBN v1 bundle: {} bytes (Core + SpatialGrid + CrowdConfig + DebugSymbols)",
+        "cooked KRISIXBN v2 bundle: {} bytes (Core + SpatialGrid + CrowdConfig + DebugSymbols)",
         bundle.as_bytes().len(),
     );
 
@@ -176,7 +189,7 @@ fn main() -> Result<(), Box<dyn core::error::Error>> {
                 &mut trace,
                 None,
             )?;
-            let mut core_snap = kernel.alloc_snapshot()?;
+            let mut core_snap = kernel.alloc_snapshot();
             kernel.capture(&mut core_snap)?;
 
             let mut local_grid_cfg = decoded.spatial_grid.unwrap();

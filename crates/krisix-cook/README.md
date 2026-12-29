@@ -1,6 +1,6 @@
 # `krisix-cook`
 
-**Offline authoring builders, compiler-grade multi-diagnostics, portable `KRISIXBN v1` bundling, and structural `KRISIXCP v1` checkpoint diffing for [`krisix`](https://crates.io/crates/krisix).**
+**Offline authoring builders, compiler-grade multi-diagnostics, portable `KRISIXBN v2` bundling, and structural `KRISIXCP v2` checkpoint diffing for [`krisix`](https://crates.io/crates/krisix).**
 
 `krisix-cook` validates every table with the exact binders used by the Krisix runtimes, collects independent errors and static lint warnings in one pass, binds debug symbol provenance to `brain_hash`, and isolates optional `serde` support outside all four `#![no_std]` runtime crates.
 
@@ -42,11 +42,46 @@ fn main() -> Result<(), CookError> {
 
 The example uses `alloc,crowd`. Add `with_spatial_grid` and `with_htn_domain` for other extensions. `diagnose_bundle` reports incompatible HTN primitives and target writes by name. Cooking and decoding reject incompatible pairs with `CookError::CrossAssetMismatch`. `cook_brain` is the Core-only convenience wrapper.
 
-## Wire v1 and checkpoint inspection
+## Declarative authoring
 
-Bundles contain required Core, then any attached Spatial grid, HTN domain and Crowd configuration in section order. Optional `DEBUG_SYMBOLS` schema 1 retains its original six Core name tables. HTN and Crowd names stay in the authoring tools. Decoding rejects unsupported required sections. Use `extract_debug_symbols_with_hash` to verify the Core payload and recover names without loading extension runtimes.
+Enable `serde` to deserialize `authoring::BundleDocument` with a self-describing Serde format such as JSON. The following document defines a named channel, a score input and a single action.
 
-Pass `decoded.symbols.as_ref()` and `decoded.diff_options()?` to `diff_checkpoints` for brain-specific names and grid coordinates. `SPATIAL_FLOW_FIELD` comparisons cover terrain, goals, portals, the published field and any in-progress search. `DiffOptions::with_flow_config` enables floor, row and column labels when both logical hashes match. `CROWD_STATE` comparisons merge regiment orders by `AgentId` and units by `CrowdUnitId` so a spawn or removal produces a single presence change. Disabled extensions use `SectionComparison::RawBytes`.
+```json
+{
+  "brain": {
+    "schema_version": 2,
+    "num_channels": 1,
+    "default_cadence_period": 1,
+    "root_scope": "camp",
+    "channels": { "0": "movement" },
+    "persistent_slots": [{ "name": "energy", "initial": { "Score": 0.75 } }],
+    "scopes": [{ "name": "camp", "actions": ["walk"] }],
+    "actions": [{
+      "name": "walk",
+      "channel": "movement",
+      "considerations": [{
+        "source": { "Slot": "energy" },
+        "curve": { "Linear": { "y0": 0.0, "y1": 1.0 } }
+      }]
+    }]
+  },
+  "include_symbols": true
+}
+```
+
+Lists assign IDs in declaration order. References to scopes, actions, quota pools, slots, facts, tasks and archetype actions use names. Both slot lifetimes share a namespace. Forward scope and subtask references are supported. Host channels, inputs, probes and events accept numeric IDs or names from the corresponding symbol maps. Resources accept a mask or a list of bit names. A `BakedLut` curve holds its sample array directly.
+
+`BundleDocument::compile()` runs the builders, `diagnose_bundle` and `cook_bundle`. A successful `CompiledAuthoring` contains the bound assets, cooked bytes and warnings. Invalid documents return `CookDiagnostics`. Add `htn` or `crowd` for their document fields. An HTN primitive names a Core action and can read a target fact. Compound methods can monitor execution conditions. Crowd archetypes reference local action names.
+
+## Wire v2 and checkpoint inspection
+
+Wire v2 uses section schema 2 inside the existing version 1 envelope. Bundles store required Core and any attached Spatial grid, HTN domain and Crowd configuration in section order. The optional `DEBUG_SYMBOLS` section holds fourteen maps covering Core scopes, actions, pools, transient and persistent slots, inputs, channels, resource bits, events and probes, plus HTN facts and tasks and Crowd archetypes and actions. Names stay outside runtime hashes. Use `extract_debug_symbols_with_hash` to recover names without loading the extensions, or `symbols.hydrate_trace(event)` to resolve a structured Core event.
+
+Pass `decoded.symbols.as_ref()` and `decoded.diff_options()?` to `diff_checkpoints` for brain-specific names and grid coordinates. Core checkpoints include agent groups and lease partitions. Pool keying lives in the compiled brain. Grid layer overrides live in the grid configuration referenced by the checkpoint hash. Graph checkpoints carry per-layer rates and mutable edge weights directly. Flow comparisons cover the origin, weighted goals, portals and search state. EQS reports include generators and query tags. HTN comparisons cover method monitors and dirty facts. Crowd comparisons include group cadences, regiment orders and units. Disabled extensions use `SectionComparison::RawBytes`.
+
+## Hot reload
+
+`classify_brain_compatibility` checks the kernel's static layout rules. `ParametersOnly` allows a reload attempt. The kernel still checks live executions, proposals and lease counts before publication. `classify_bundle_compatibility` distinguishes `SymbolsOnly` from `Unchanged` and reports `RebuildRequired` when a logical extension asset changes. Physical grid storage options do not affect this decision.
 
 Run the full authoring, bundling, and structural checkpoint diffing example from a checkout:
 
@@ -63,7 +98,7 @@ cargo run -p krisix-cook --all-features --example cook_and_diff
 | `spatial` | off | Spatial grid bundling and structural Grid / Graph / EQS / FlowField checkpoint diffs. |
 | `htn` | off | `HtnDomainBuilder`, cross-asset HTN/Core validation, and planner checkpoint diffs. |
 | `crowd` | off | `CrowdConfigBuilder` and keyed `CROWD_STATE` checkpoint diffs. |
-| `serde` | off | Isolated `serde` round trips for `CookedBundle`, diagnostics, `DebugSymbolTable`, traces, and diff reports. |
+| `serde` | off | Full `Serialize + Deserialize` for `authoring::*Document`, `CookedBundle`, `DebugSymbolTable` and `CookDiagnostics`. `HydratedTrace` and `CheckpointDiff` implement `Serialize` only. |
 
 ## License
 

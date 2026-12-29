@@ -15,6 +15,13 @@ enum Shape {
     Text(String),
     Map(Vec<(&'static str, Shape)>),
     Seq(Vec<Shape>),
+    Pairs(Vec<(Shape, Shape)>),
+    Tagged(&'static str, alloc::boxed::Box<Shape>),
+    Bool(bool),
+    UInt(u64),
+    Int(i32),
+    Float(f32),
+    None,
 }
 
 struct Probe;
@@ -32,7 +39,10 @@ impl SerializeStruct for Fields {
         key: &'static str,
         value: &T,
     ) -> Result<(), Error> {
-        if matches!(self.0, "CookDiagnostic" | "CookDiagnostics") {
+        if !matches!(
+            self.0,
+            "FieldDiff" | "SectionDiff" | "CheckpointDiff" | "HydratedTrace"
+        ) {
             self.3.push((key, value.serialize(Probe)?));
         }
         self.2.push(key);
@@ -63,7 +73,7 @@ impl Serializer for Probe {
     type SerializeTupleStruct = Unsupported;
     type SerializeTupleVariant = Unsupported;
     type SerializeMap = Unsupported;
-    type SerializeStructVariant = Unsupported;
+    type SerializeStructVariant = Fields;
     fn serialize_struct(self, name: &'static str, n: usize) -> Result<Fields, Error> {
         Ok(Fields(name, n, Vec::new(), Vec::new()))
     }
@@ -84,35 +94,99 @@ impl Serializer for Probe {
     ) -> Result<Shape, Error> {
         Ok(Shape::Variant(name))
     }
-    fn serialize_some<T: ?Sized + Serialize>(self, _: &T) -> Result<Shape, Error> {
-        panic!()
+    fn serialize_some<T: ?Sized + Serialize>(self, v: &T) -> Result<Shape, Error> {
+        v.serialize(self)
+    }
+    fn serialize_none(self) -> Result<Shape, Error> {
+        Ok(Shape::None)
+    }
+    fn serialize_bool(self, v: bool) -> Result<Shape, Error> {
+        Ok(Shape::Bool(v))
+    }
+    fn serialize_i32(self, v: i32) -> Result<Shape, Error> {
+        Ok(Shape::Int(v))
+    }
+    fn serialize_f32(self, v: f32) -> Result<Shape, Error> {
+        Ok(Shape::Float(v))
+    }
+    fn serialize_u8(self, v: u8) -> Result<Shape, Error> {
+        self.serialize_u64(v.into())
+    }
+    fn serialize_u16(self, v: u16) -> Result<Shape, Error> {
+        self.serialize_u64(v.into())
+    }
+    fn serialize_u32(self, v: u32) -> Result<Shape, Error> {
+        self.serialize_u64(v.into())
+    }
+    fn serialize_u64(self, v: u64) -> Result<Shape, Error> {
+        Ok(Shape::UInt(v))
     }
     fn serialize_newtype_struct<T: ?Sized + Serialize>(
         self,
         _: &'static str,
-        _: &T,
+        v: &T,
     ) -> Result<Shape, Error> {
-        panic!()
+        v.serialize(self)
     }
     fn serialize_newtype_variant<T: ?Sized + Serialize>(
         self,
         _: &'static str,
         _: u32,
-        _: &'static str,
-        _: &T,
+        name: &'static str,
+        v: &T,
     ) -> Result<Shape, Error> {
-        panic!()
+        Ok(Shape::Tagged(
+            name,
+            alloc::boxed::Box::new(v.serialize(self)?),
+        ))
+    }
+    fn serialize_struct_variant(
+        self,
+        _: &'static str,
+        _: u32,
+        name: &'static str,
+        n: usize,
+    ) -> Result<Fields, Error> {
+        self.serialize_struct(name, n)
+    }
+    fn collect_map<K: Serialize, V: Serialize, I: IntoIterator<Item = (K, V)>>(
+        self,
+        items: I,
+    ) -> Result<Shape, Error> {
+        items
+            .into_iter()
+            .map(|(k, v)| Ok((k.serialize(Probe)?, v.serialize(Probe)?)))
+            .collect::<Result<_, _>>()
+            .map(Shape::Pairs)
     }
     unsupported! {
-        serialize_bool(bool) -> Shape; serialize_char(char) -> Shape;
-        serialize_i8(i8) -> Shape; serialize_i16(i16) -> Shape; serialize_i32(i32) -> Shape; serialize_i64(i64) -> Shape;
-        serialize_u8(u8) -> Shape; serialize_u16(u16) -> Shape; serialize_u32(u32) -> Shape; serialize_u64(u64) -> Shape;
-        serialize_f32(f32) -> Shape; serialize_f64(f64) -> Shape;
-        serialize_unit() -> Shape; serialize_unit_struct(&'static str) -> Shape; serialize_none() -> Shape;
+    serialize_char(char) -> Shape;
+        serialize_i8(i8) -> Shape; serialize_i16(i16) -> Shape;  serialize_i64(i64) -> Shape;
+
+         serialize_f64(f64) -> Shape;
+        serialize_unit() -> Shape; serialize_unit_struct(&'static str) -> Shape;
          serialize_tuple(usize) -> Unsupported;
         serialize_map(Option<usize>) -> Unsupported; serialize_tuple_struct(&'static str, usize) -> Unsupported;
         serialize_tuple_variant(&'static str, u32, &'static str, usize) -> Unsupported;
-        serialize_struct_variant(&'static str, u32, &'static str, usize) -> Unsupported;
+
+    }
+}
+
+impl serde::ser::SerializeStructVariant for Fields {
+    type Ok = Shape;
+    type Error = Error;
+    fn serialize_field<T: ?Sized + Serialize>(
+        &mut self,
+        k: &'static str,
+        v: &T,
+    ) -> Result<(), Error> {
+        SerializeStruct::serialize_field(self, k, v)
+    }
+    fn end(self) -> Result<Shape, Error> {
+        Ok(Shape::Tagged(
+            self.0,
+            alloc::boxed::Box::new(SerializeStruct::end(self)?),
+        ))
     }
 }
 
@@ -168,19 +242,27 @@ fn reports_and_assets_serialize_with_stable_field_names() {
         CookedBundle(vec![1, 2]).serialize(Probe).unwrap(),
         Shape::Bytes(vec![1, 2])
     );
+    let Shape::Map(fields) = DebugSymbolTable::default().serialize(Probe).unwrap() else {
+        panic!("expected a symbol table")
+    };
     assert_eq!(
-        DebugSymbolTable::default().serialize(Probe).unwrap(),
-        Shape::Struct(
-            "DebugSymbolTable",
-            vec![
-                "scopes",
-                "actions",
-                "quota_pools",
-                "transient_slots",
-                "persistent_slots",
-                "inputs"
-            ]
-        )
+        fields.into_iter().map(|(name, _)| name).collect::<Vec<_>>(),
+        vec![
+            "scopes",
+            "actions",
+            "quota_pools",
+            "transient_slots",
+            "persistent_slots",
+            "inputs",
+            "channels",
+            "resource_bits",
+            "events",
+            "probes",
+            "htn_facts",
+            "htn_tasks",
+            "crowd_archetypes",
+            "crowd_actions"
+        ]
     );
 }
 
@@ -207,6 +289,11 @@ impl<'de> serde::Deserializer<'de> for Shape {
     fn deserialize_any<V: serde::de::Visitor<'de>>(self, v: V) -> Result<V::Value, Error> {
         use serde::de::value::{MapDeserializer, SeqDeserializer};
         match self {
+            Self::UInt(n) => v.visit_u64(n),
+            Self::Int(n) => v.visit_i32(n),
+            Self::Float(n) => v.visit_f32(n),
+            Self::Bool(b) => v.visit_bool(b),
+            Self::Pairs(items) => v.visit_map(MapDeserializer::new(items.into_iter())),
             Self::Text(text) => v.visit_string(text),
             Self::Map(fields) => v.visit_map(MapDeserializer::new(fields.into_iter())),
             Self::Seq(items) => v.visit_seq(SeqDeserializer::new(items.into_iter())),
@@ -214,10 +301,31 @@ impl<'de> serde::Deserializer<'de> for Shape {
             _ => panic!("probe only recorded field names"),
         }
     }
+    fn deserialize_option<V: serde::de::Visitor<'de>>(self, v: V) -> Result<V::Value, Error> {
+        match self {
+            Self::None => v.visit_none(),
+            s => v.visit_some(s),
+        }
+    }
+    fn deserialize_enum<V: serde::de::Visitor<'de>>(
+        self,
+        _: &'static str,
+        _: &'static [&'static str],
+        v: V,
+    ) -> Result<V::Value, Error> {
+        use serde::de::value::{MapAccessDeserializer, MapDeserializer, StrDeserializer};
+        match self {
+            Self::Variant(s) => v.visit_enum(StrDeserializer::new(s)),
+            Self::Tagged(s, inner) => v.visit_enum(MapAccessDeserializer::new(
+                MapDeserializer::new(core::iter::once((s, *inner))),
+            )),
+            _ => panic!("expected an enum"),
+        }
+    }
     serde::forward_to_deserialize_any! {
         bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
-        bytes byte_buf option unit unit_struct newtype_struct seq tuple
-        tuple_struct map struct enum identifier ignored_any
+        bytes byte_buf unit unit_struct newtype_struct seq tuple
+        tuple_struct map struct identifier ignored_any
     }
 }
 
@@ -239,5 +347,244 @@ fn bundle_and_diagnostics_roundtrip() {
     assert_eq!(
         CookDiagnostics::deserialize(report.serialize(Probe).unwrap()).unwrap(),
         report
+    );
+}
+
+#[test]
+fn authoring_round_trip_preserves_order_bindings_and_cooked_bytes() {
+    use crate::{
+        authoring::*,
+        prelude::{DecodeOptions, decode_bundle},
+    };
+    use alloc::{collections::BTreeMap, vec};
+    use serde::Deserialize;
+    let _fp = krisix::prelude::DeterministicFpGuard::enter();
+    let scope = |name: &str, parent: Option<&str>| ScopeDoc {
+        name: name.into(),
+        parent: parent.map(String::from),
+        actions: vec!["move".into()],
+        unhandled_completion: UnhandledCompletionDoc::Stay,
+        failure_target: None,
+    };
+    let curves = [
+        ResponseCurveDoc::Linear { y0: 0., y1: 1. },
+        ResponseCurveDoc::Step {
+            threshold: 0.5,
+            below: 0.,
+            above: 1.,
+        },
+        ResponseCurveDoc::Smoothstep { y0: 0., y1: 1. },
+        ResponseCurveDoc::Polynomial {
+            exponent: 2,
+            y0: 0.,
+            y1: 1.,
+        },
+        ResponseCurveDoc::RationalSigmoid {
+            k: 2.,
+            y0: 0.,
+            y1: 1.,
+        },
+        ResponseCurveDoc::BakedLut(vec![0., 0.5, 1.]),
+    ];
+    let action = ActionDoc {
+        name: "move".into(),
+        channel: IdDoc::Name("motion".into()),
+        priority: 2,
+        resources: ResourcesDoc::Names(vec!["legs".into()]),
+        targeted: true,
+        aggregation: AggregationDoc::Minimum,
+        weight: 1.,
+        hysteresis_multiplier: 1.,
+        hysteresis_additive: 0.,
+        min_commit: 1,
+        cooldown: 2,
+        max_duration: Some(10),
+        quota_pool: Some("spots".into()),
+        quota_lease_ticks: 5,
+        delivery: DeliveryDoc::Continuous,
+        considerations: curves
+            .into_iter()
+            .map(|curve| ConsiderationDoc {
+                source: InputSourceDoc::Slot("ready".into()),
+                domain_min: 0.,
+                domain_max: 1.,
+                curve,
+            })
+            .collect(),
+    };
+    let brain = BrainDocument {
+        schema_version: SCHEMA_VERSION,
+        num_channels: 1,
+        default_cadence_period: 1,
+        root_scope: "root".into(),
+        optimize_scope_action_order: true,
+        channels: BTreeMap::from([(0, "motion".into())]),
+        resource_bits: BTreeMap::from([(31, "legs".into())]),
+        events: BTreeMap::from([(u32::MAX, "danger".into())]),
+        probes: BTreeMap::from([(7, "cover".into())]),
+        inputs: BTreeMap::new(),
+        quota_pools: vec![QuotaPoolDoc {
+            name: "spots".into(),
+            capacity: 2,
+            keying: QuotaKeyingDoc::ByGroupAndSlot,
+        }],
+        transient_slots: vec![SlotDoc {
+            name: "ready".into(),
+            initial: SlotValueDoc::Bool(true),
+        }],
+        persistent_slots: vec![SlotDoc {
+            name: "count".into(),
+            initial: SlotValueDoc::Int(1),
+        }],
+        scopes: vec![scope("leaf", Some("root")), scope("root", None)],
+        actions: vec![action],
+        transitions: vec![TransitionDoc {
+            from: "root".into(),
+            to: "leaf".into(),
+            tier: 1,
+            priority: 3,
+            trigger: TransitionTriggerDoc::OnSlotCompare {
+                slot: "count".into(),
+                op: CompareOpDoc::Gt,
+                expected: SlotValueDoc::Int(0),
+            },
+            slot_writes: vec![SlotWriteDoc {
+                slot: "count".into(),
+                op: SlotWriteOpDoc::AddInt(-1),
+            }],
+        }],
+    };
+    #[cfg(feature = "htn")]
+    let htn = Some(HtnDocument {
+        facts: ["energy", "limit"]
+            .map(|n| FactDoc {
+                name: n.into(),
+                kind: FactKindDoc::Score,
+                default: FactValueDoc::Score(0.5),
+            })
+            .into(),
+        tasks: vec![
+            TaskDoc {
+                name: "travel".into(),
+                kind: TaskKindDoc::Compound {
+                    methods: vec![MethodDoc {
+                        preconditions: vec![FactConditionDoc::ScoreGt {
+                            fact: "energy".into(),
+                            min: 0.1,
+                        }],
+                        exec_conditions: vec![FactConditionDoc::CompareFacts {
+                            lhs: "energy".into(),
+                            rhs: "limit".into(),
+                            op: FactCompareOpDoc::Le,
+                        }],
+                        subtasks: vec!["walk".into()],
+                    }],
+                },
+            },
+            TaskDoc {
+                name: "walk".into(),
+                kind: TaskKindDoc::Primitive(PrimitiveDoc {
+                    action: "move".into(),
+                    target: TargetDoc::Slot(3),
+                    target_fact: None,
+                    preconditions: vec![],
+                    exec_conditions: vec![FactConditionDoc::ScoreLt {
+                        fact: "limit".into(),
+                        max: 1.,
+                    }],
+                    effects: [
+                        FactEffectOpDoc::CopyFact("limit".into()),
+                        FactEffectOpDoc::AddScore(-0.25),
+                    ]
+                    .map(|op| FactEffectDoc {
+                        fact: "energy".into(),
+                        op,
+                        effect_type: EffectTypeDoc::PlanAndExecute,
+                    })
+                    .into(),
+                }),
+            },
+        ],
+    });
+    #[cfg(feature = "crowd")]
+    let crowd = Some(CrowdDocument {
+        inputs: BTreeMap::new(),
+        actions: vec![CrowdActionDoc {
+            name: "march".into(),
+            priority: 0,
+            aggregation: AggregationDoc::Product,
+            weight: 1.,
+            hysteresis_multiplier: 1.,
+            hysteresis_additive: 0.,
+            min_commit: 0,
+            cooldown: 2,
+            considerations: vec![CrowdConsiderationDoc {
+                input: IdDoc::Id(0),
+                domain_min: 0.,
+                domain_max: 1.,
+                curve: ResponseCurveDoc::BakedLut(vec![0., 1.]),
+            }],
+        }],
+        archetypes: vec![CrowdArchetypeDoc {
+            name: "guard".into(),
+            actions: vec!["march".into()],
+        }],
+    });
+    let doc = BundleDocument {
+        brain,
+        #[cfg(feature = "htn")]
+        htn,
+        #[cfg(feature = "crowd")]
+        crowd,
+        include_symbols: true,
+    };
+    let mut copy = BundleDocument::deserialize(doc.serialize(Probe).unwrap()).unwrap();
+    assert_eq!(doc, copy);
+    let built = doc.compile().unwrap();
+    assert_eq!(built.cooked, copy.compile().unwrap().cooked);
+    let decoded = decode_bundle(
+        built.cooked.as_bytes(),
+        &WireLimits::default(),
+        DecodeOptions::new(),
+    )
+    .unwrap();
+    assert_eq!(decoded.brain.root_scope(), ScopeId(1));
+    assert_eq!(decoded.brain.actions()[0].resources.0, 1 << 31);
+    assert_eq!(decoded.brain.considerations().len(), 6);
+    let names = decoded.symbols.unwrap();
+    assert_eq!(
+        DebugSymbolTable::deserialize(names.serialize(Probe).unwrap()).unwrap(),
+        names
+    );
+    assert_eq!(names.events[&u32::MAX], "danger");
+    assert_eq!(names.probes[&7], "cover");
+    #[cfg(feature = "htn")]
+    {
+        assert_eq!(names.htn_facts[&1], "limit");
+        assert_eq!(names.htn_tasks[&1], "walk");
+        let domain = decoded.htn_domain.unwrap();
+        assert_eq!(domain.methods()[0].exec_cond_len, 1);
+        assert_eq!(domain.effects().len(), 2);
+    }
+    #[cfg(feature = "crowd")]
+    {
+        assert_eq!(names.crowd_actions[&0], "march");
+        assert_eq!(names.crowd_archetypes[&0], "guard");
+    }
+    copy.brain.transient_slots[0].name = "count".into();
+    assert!(
+        copy.compile()
+            .unwrap_err()
+            .to_string()
+            .contains("duplicate")
+    );
+    copy.brain.transient_slots[0].name = "unknown".into();
+    assert!(copy.compile().unwrap_err().to_string().contains("ready"));
+    copy.brain.schema_version = 1;
+    assert!(
+        copy.compile()
+            .unwrap_err()
+            .to_string()
+            .contains("schema_version")
     );
 }

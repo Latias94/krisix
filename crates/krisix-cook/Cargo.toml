@@ -1,6 +1,6 @@
 [package]
 name = "krisix-cook"
-description = "Offline authoring builders, compiler diagnostics, Wire v1 bundling, and checkpoint diffing for Krisix"
+description = "Offline authoring builders, compiler diagnostics, Wire v2 bundling, and checkpoint diffing for Krisix"
 readme = "README.md"
 documentation = "https://docs.rs/krisix-cook"
 keywords = ["game-ai", "utility-ai", "htn", "deterministic", "serialization"]
@@ -46,7 +46,7 @@ krisix.workspace = true
 krisix-spatial = { workspace = true, optional = true }
 krisix-htn = { workspace = true, optional = true }
 krisix-crowd = { workspace = true, optional = true }
-serde = { workspace = true, optional = true }
+serde = { workspace = true, optional = true, features = ["derive"] }
 
 [lints]
 workspace = true

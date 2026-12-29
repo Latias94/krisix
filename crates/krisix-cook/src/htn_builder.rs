@@ -9,7 +9,8 @@ use krisix::{
 use krisix_htn::{
     FactKey, FactKind, FactValue,
     domain::{
-        CompiledDomain, DomainSpec, FactCondition, FactDef, FactEffect, MethodDef, TaskDef, TaskId,
+        CompiledDomain, DomainSpec, FactCompareOp, FactCondition, FactDef, FactEffect,
+        FactEffectOp, MethodDef, TaskDef, TaskId,
     },
     wire_section::{domain_payload_len, encode_domain_payload},
 };
@@ -23,6 +24,85 @@ use crate::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct FactHandle(pub FactKey);
 
+impl FactHandle {
+    /// Test for exact equality.
+    pub const fn equals(self, value: FactValue) -> FactCondition {
+        FactCondition::Eq { key: self.0, value }
+    }
+    /// Compare this fact with a second fact.
+    pub const fn compare_with(self, other: Self, op: FactCompareOp) -> FactCondition {
+        FactCondition::CompareFacts {
+            lhs: self.0,
+            rhs: other.0,
+            op,
+        }
+    }
+    /// Require a score strictly above the threshold.
+    pub const fn score_gt(self, min: NormalizedScore) -> FactCondition {
+        FactCondition::ScoreGt(self.0, min)
+    }
+    /// Require a score strictly below the threshold.
+    pub const fn score_lt(self, max: NormalizedScore) -> FactCondition {
+        FactCondition::ScoreLt(self.0, max)
+    }
+    /// Construct a plan-and-execute effect. Set effect_type to PlanOnly for shadow-only updates.
+    pub const fn effect(self, op: FactEffectOp) -> FactEffect {
+        FactEffect {
+            key: self.0,
+            op,
+            effect_type: krisix_htn::EffectType::PlanAndExecute,
+        }
+    }
+    /// Assign a value during planning and execution.
+    pub const fn set(self, value: FactValue) -> FactEffect {
+        self.effect(FactEffectOp::Set(value))
+    }
+    /// Copy another fact of the same kind.
+    pub const fn copy_from(self, other: Self) -> FactEffect {
+        self.effect(FactEffectOp::CopyFact(other.0))
+    }
+    /// Add to an integer fact.
+    pub const fn add_int(self, delta: i32) -> FactEffect {
+        self.effect(FactEffectOp::AddInt(delta))
+    }
+    /// Add a finite delta to a score fact.
+    pub const fn add_score(self, delta: f32) -> FactEffect {
+        self.effect(FactEffectOp::AddScore(delta))
+    }
+}
+
+/// Declaration-order method with optional execution monitors.
+#[derive(Debug, Clone, Default)]
+pub struct MethodDraft {
+    /// Planning conditions.
+    pub preconds: Vec<FactCondition>,
+    /// Conditions monitored during execution.
+    pub exec_conds: Vec<FactCondition>,
+    /// Ordered decomposition.
+    pub subtasks: Vec<TaskHandle>,
+}
+impl MethodDraft {
+    /// Start an empty method.
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// Append a planning condition.
+    pub fn precond(mut self, condition: FactCondition) -> Self {
+        self.preconds.push(condition);
+        self
+    }
+    /// Append an execution monitor.
+    pub fn exec_condition(mut self, condition: FactCondition) -> Self {
+        self.exec_conds.push(condition);
+        self
+    }
+    /// Append a task to the decomposition.
+    pub fn subtask(mut self, task: TaskHandle) -> Self {
+        self.subtasks.push(task);
+        self
+    }
+}
+
 /// Typed task handle returned by [HtnDomainBuilder].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct TaskHandle(pub TaskId);
@@ -30,7 +110,7 @@ pub struct TaskHandle(pub TaskId);
 /// Draft storage for one compound task before flattening.
 #[derive(Debug, Clone)]
 struct CompoundDraft {
-    methods: Vec<(Vec<FactCondition>, Vec<TaskId>)>,
+    methods: Vec<MethodDraft>,
 }
 
 /// Draft storage for one task before flattening.
@@ -123,7 +203,7 @@ impl BuiltHtnDomain {
         self.domain.hash()
     }
 
-    /// Encode this validated domain into a `SectionKind::HTN_DOMAIN` v1 wire payload.
+    /// Encode this validated domain into a `SectionKind::HTN_DOMAIN` v2 wire payload.
     pub fn encode_wire_payload(&self) -> Result<Vec<u8>, CookError> {
         let len = domain_payload_len(&self.domain)?;
         let mut buf = vec![0u8; len];
@@ -303,6 +383,21 @@ impl HtnDomainBuilder {
         preconds: impl Into<Vec<FactCondition>>,
         subtasks: impl IntoIterator<Item = TaskHandle>,
     ) -> Result<(), CookError> {
+        self.add_method_draft(
+            compound,
+            MethodDraft {
+                preconds: preconds.into(),
+                exec_conds: Vec::new(),
+                subtasks: subtasks.into_iter().collect(),
+            },
+        )
+    }
+    /// Attach a method and its execution monitors to a compound task.
+    pub fn add_method_draft(
+        &mut self,
+        compound: TaskHandle,
+        draft: MethodDraft,
+    ) -> Result<(), CookError> {
         let count = self.tasks.len();
         let Some(TaskDraft::Compound(c)) = self.tasks.get_mut(usize::from(compound.0.0)) else {
             self.invalid_handle = true;
@@ -313,9 +408,9 @@ impl HtnDomainBuilder {
             );
             return Err(CookError::InvalidHandle);
         };
-        let subs: Vec<_> = subtasks.into_iter().map(|h| h.0).collect();
+
         let mut invalid = false;
-        for id in &subs {
+        for &TaskHandle(id) in &draft.subtasks {
             if usize::from(id.0) >= count {
                 invalid = true;
                 self.handle_errors.error(
@@ -329,7 +424,7 @@ impl HtnDomainBuilder {
             self.invalid_handle = true;
             return Err(CookError::InvalidHandle);
         }
-        c.methods.push((preconds.into(), subs));
+        c.methods.push(draft);
         Ok(())
     }
 
@@ -395,13 +490,19 @@ impl HtnDomainBuilder {
             match draft {
                 TaskDraft::Compound(c) => {
                     let (method_start, method_len) = htn_range(methods.len(), c.methods.len())?;
-                    for (idx, (pre, subs)) in c.methods.into_iter().enumerate() {
-                        let (precond_start, precond_len) = append(&mut conditions, pre)?;
+                    for (idx, method) in c.methods.into_iter().enumerate() {
+                        let (precond_start, precond_len) =
+                            append(&mut conditions, method.preconds)?;
+                        let (exec_cond_start, exec_cond_len) =
+                            append(&mut conditions, method.exec_conds)?;
+                        let subs = method.subtasks.into_iter().map(|h| h.0).collect();
                         let (subtask_start, subtask_len) = append(&mut subtasks, subs)?;
                         methods.push(MethodDef {
                             method_index: idx as u16,
                             precond_start,
                             precond_len,
+                            exec_cond_start,
+                            exec_cond_len,
                             subtask_start,
                             subtask_len,
                         });
@@ -492,19 +593,20 @@ impl HtnDomainBuilder {
             let too_long = |len: usize| len > usize::from(u16::MAX);
             let overflow = match &self.tasks[usize::from(id.0)] {
                 TaskDraft::Compound(c) => {
-                    for (pre, _) in &c.methods {
-                        for cond in pre {
-                            let (key, kind) = condition_type(*cond);
-                            check(key, kind);
+                    for method in &c.methods {
+                        for cond in method.preconds.iter().chain(&method.exec_conds) {
+                            check_condition(*cond, &self.facts, &mut check);
                         }
                     }
                     if c.methods.is_empty() {
                         out.warn(Code::HtnEmptyCompound, name, "Compound task has no methods");
                     }
                     too_long(c.methods.len())
-                        || c.methods
-                            .iter()
-                            .any(|(pre, subs)| too_long(pre.len()) || too_long(subs.len()))
+                        || c.methods.iter().any(|m| {
+                            too_long(m.preconds.len())
+                                || too_long(m.subtasks.len())
+                                || too_long(m.exec_conds.len())
+                        })
                 }
                 TaskDraft::Primitive {
                     target_fact,
@@ -519,17 +621,20 @@ impl HtnDomainBuilder {
                         check(*key, FactKind::Target);
                     }
                     for cond in preconds.iter().chain(exec_conds) {
-                        let (key, kind) = condition_type(*cond);
-                        check(key, kind);
+                        check_condition(*cond, &self.facts, &mut check);
                     }
                     for effect in effects {
-                        check(
-                            effect.key,
-                            match effect.op {
-                                FactEffectOp::AddInt(_) => FactKind::Integer,
-                                FactEffectOp::Set(value) => value.kind(),
-                            },
-                        );
+                        let kind = match effect.op {
+                            FactEffectOp::AddInt(_) => FactKind::Integer,
+                            FactEffectOp::Set(v) => v.kind(),
+                            FactEffectOp::CopyFact(src) => {
+                                let kind = fact_kind(&self.facts, effect.key);
+                                check(src, kind);
+                                kind
+                            }
+                            FactEffectOp::AddScore(_) => FactKind::Score,
+                        };
+                        check(effect.key, kind);
                     }
                     [preconds.len(), exec_conds.len(), effects.len()]
                         .into_iter()
@@ -537,6 +642,13 @@ impl HtnDomainBuilder {
                 }
                 TaskDraft::PausePlan => false,
             };
+            if let TaskDraft::Primitive { effects, .. } = &self.tasks[usize::from(id.0)]
+                && effects
+                    .iter()
+                    .any(|e| matches!(e.op, FactEffectOp::AddScore(d) if !d.is_finite()))
+            {
+                out.error(Code::HtnInvalidDomain, name, "Score delta must be finite");
+            }
             if overflow {
                 out.error(Code::CapacityExceeded, name, "Task range exceeds u16");
             }
@@ -561,12 +673,32 @@ fn append<T>(table: &mut Vec<T>, items: Vec<T>) -> Result<(u32, u16), CookError>
     Ok(range)
 }
 
-fn condition_type(cond: FactCondition) -> (FactKey, FactKind) {
+fn fact_kind(facts: &[FactDef], key: FactKey) -> FactKind {
+    facts
+        .get(usize::from(key.0))
+        .map_or(FactKind::Bool, |f| f.kind)
+}
+fn check_condition(
+    cond: FactCondition,
+    facts: &[FactDef],
+    check: &mut impl FnMut(FactKey, FactKind),
+) {
     use FactCondition::*;
     match cond {
-        Eq { key, value } | Ne { key, value } => (key, value.kind()),
-        IntGte { key, .. } | IntLte { key, .. } => (key, FactKind::Integer),
-        ScoreGte { key, .. } | ScoreLte { key, .. } => (key, FactKind::Score),
+        Eq { key, value } | Ne { key, value } => check(key, value.kind()),
+        IntGte { key, .. } | IntLte { key, .. } => check(key, FactKind::Integer),
+        ScoreGte { key, .. } | ScoreLte { key, .. } | ScoreGt(key, _) | ScoreLt(key, _) => {
+            check(key, FactKind::Score)
+        }
+        CompareFacts { lhs, rhs, op } => {
+            let kind = match (op, fact_kind(facts, lhs)) {
+                (FactCompareOp::Eq | FactCompareOp::Ne, k) => k,
+                (_, FactKind::Score) => FactKind::Score,
+                _ => FactKind::Integer,
+            };
+            check(lhs, kind);
+            check(rhs, kind);
+        }
     }
 }
 

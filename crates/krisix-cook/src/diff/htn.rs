@@ -1,4 +1,4 @@
-//! HTN v1. Planner-set members have independent length bounds.
+//! HTN v2. Planner-set members have independent length bounds.
 use super::*;
 
 fn member<'a>(r: &mut Reader<'a>) -> ResultWire<&'a [u8]> {
@@ -46,10 +46,13 @@ impl<'a> Walk<'a, '_, '_> {
             self.field(format_args!("limits.{name}"), Reader::u32)?;
         }
         let facts = self.count("fact_count")?;
-        self.sequence("committed_facts", facts, value)?;
+        self.slots("committed_facts", facts, value, |s, i| {
+            s.htn_facts.get(&i).map(String::as_str)
+        })?;
+        self.field("facts_dirty_since_plan", Reader::bool)?;
         let active = self.field("has_active_plan", Reader::bool)?;
         self.branch(present(active), |w| {
-            w.field("active_root", Reader::u16)?;
+            w.task("active_root")?;
             let steps = w.count("active_plan_len")?;
             w.field("active_cursor", Reader::u32)?;
             let paused = w.field("active_is_paused", Reader::bool)?;
@@ -57,6 +60,7 @@ impl<'a> Walk<'a, '_, '_> {
             w.branch(present(in_flight), |w| w.feedback_key("active_step_key."))?;
             w.field("active_invalidated_awaiting_settlement", Reader::bool)?;
             w.indexed("active_plan", steps, Self::step)?;
+            w.monitors("active_monitors", steps, paused)?;
             let mtr = w.count("active_mtr_len")?;
             w.sequence("active_mtr", mtr, Reader::u16)?;
             w.branch(present(paused), |w| {
@@ -65,12 +69,13 @@ impl<'a> Walk<'a, '_, '_> {
         })?;
         let staged = self.field("has_staged_plan", Reader::bool)?;
         self.branch(present(staged), |w| {
-            w.field("staged_root", Reader::u16)?;
+            w.task("staged_root")?;
             w.field("staged_completed_tick", Reader::u64)?;
             let steps = w.count("staged_plan_len")?;
             w.field("staged_preserves_active_mtr", Reader::bool)?;
             let paused = w.field("staged_is_paused", Reader::bool)?;
             w.indexed("staged_plan", steps, Self::step)?;
+            w.monitors("staged_monitors", steps, paused)?;
             let mtr = w.count("staged_mtr_len")?;
             w.sequence("staged_mtr", mtr, Reader::u16)?;
             w.branch(present(paused), |w| {
@@ -83,20 +88,25 @@ impl<'a> Walk<'a, '_, '_> {
             w.field("search_phase", |r| {
                 label(r, &["Decompose", "TryMethod", "Backtrack"])
             })?;
-            w.field("search_root", Reader::u16)?;
+            w.task("search_root")?;
             w.field("search_strict_mtr", Reader::bool)?;
             w.field("search_is_pause_resume", Reader::bool)?;
             w.field("search_deadline", Reader::u64)?;
-            w.sequence("shadow_facts", facts, value)?;
+            w.slots("shadow_facts", facts, value, |s, i| {
+                s.htn_facts.get(&i).map(String::as_str)
+            })?;
             let undo = w.count("undo_len")?;
             w.indexed("undo_stack", undo, |w| {
-                w.field("key", Reader::u16)?;
+                w.symbol("key", Reader::u16, |s, i| {
+                    s.htn_facts.get(&i).map(String::as_str)
+                })?;
                 w.field("prev", value)?;
                 Ok(())
             })?;
             let frames = w.count("frame_len")?;
             w.indexed("frames", frames, |w| {
-                for name in ["compound_task", "next_method_offset", "depth"] {
+                w.task("compound_task")?;
+                for name in ["next_method_offset", "depth"] {
                     w.field(name, Reader::u16)?;
                 }
                 for name in ["undo_mark", "plan_mark", "mtr_mark"] {
@@ -107,6 +117,7 @@ impl<'a> Walk<'a, '_, '_> {
             w.stack("task_stack_len", "task_stack")?;
             let working = w.count("working_plan_len")?;
             w.indexed("working_plan", working, Self::step)?;
+            w.monitors("working_monitors", working, [None; 2])?;
             let mtr = w.count("working_mtr_len")?;
             w.sequence("working_mtr", mtr, Reader::u16)
         })?;
@@ -129,8 +140,26 @@ impl<'a> Walk<'a, '_, '_> {
         })?;
         Ok(())
     }
+    fn task(&mut self, path: &str) -> ResultWire {
+        self.symbol(path, Reader::u16, |s, i| {
+            s.htn_tasks.get(&i).map(String::as_str)
+        })
+    }
+    fn monitors(&mut self, name: &str, mut rows: Counts, paused: [Option<bool>; 2]) -> ResultWire {
+        for (n, p) in rows.iter_mut().zip(paused) {
+            if p == Some(true) {
+                *n = n.checked_add(1).ok_or(WireError::Overflow)?;
+            }
+        }
+        self.indexed(name, rows, |w| {
+            let depths = w
+                .field("depth", Reader::u16)?
+                .map(|v| usize::from(v.unwrap_or_default()));
+            w.sequence("method", depths, Reader::u32)
+        })
+    }
     fn step(&mut self) -> ResultWire {
-        self.field("task", Reader::u16)?;
+        self.task("task")?;
         self.action()?;
         self.field("target", Reader::target)?;
         Ok(())
@@ -138,7 +167,7 @@ impl<'a> Walk<'a, '_, '_> {
     fn stack(&mut self, length: &str, name: &str) -> ResultWire {
         let count = self.count(length)?;
         self.indexed(name, count, |w| {
-            w.field("task", Reader::u16)?;
+            w.task("task")?;
             w.field("depth", Reader::u16)?;
             Ok(())
         })

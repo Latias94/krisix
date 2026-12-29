@@ -1,4 +1,4 @@
-//! CORE v1 in the order used by wire_codec::write_snapshot.
+//! CORE v2 in the order used by wire_codec::write_snapshot.
 use super::*;
 
 impl<'a, 'sym> Walk<'a, '_, 'sym> {
@@ -38,6 +38,7 @@ impl<'a, 'sym> Walk<'a, '_, 'sym> {
         let agents = self.count("agent_count")?;
         self.keyed("agent", "AgentId", agents, Reader::u64, |w| {
             w.read(Reader::u64)?;
+            w.field("group", Reader::u32)?;
             w.field("phase", Reader::u32)?;
             w.field("cadence_period", Reader::u32)?;
             let symbols = w.symbols;
@@ -48,7 +49,12 @@ impl<'a, 'sym> Walk<'a, '_, 'sym> {
             w.field("activation_id", Reader::u64)?;
             w.field("last_optional_tick", Reader::u64)?;
             w.field("sleeping", Reader::bool)?;
-            w.indexed("channel", channels, Self::execution)?;
+            let mut index = 0u8;
+            w.indexed("channel", channels, |w| {
+                w.execution(index)?;
+                index += 1;
+                Ok(())
+            })?;
             w.slots(
                 "transient",
                 transient,
@@ -76,7 +82,8 @@ impl<'a, 'sym> Walk<'a, '_, 'sym> {
             w.compare("pool", pools, |out, side, v| {
                 named(out, v, symbols[side].and_then(|s| s.pool_name(v)))
             });
-            w.field("slot", |r| optional(r, Reader::u32))?;
+            w.field("group", |r| optional(r, Reader::u32))?;
+            w.field("target", Reader::target)?;
             w.feedback_key("owner.")?;
             w.field("expires_at", Reader::u64)?;
             Ok(())
@@ -88,12 +95,18 @@ impl<'a, 'sym> Walk<'a, '_, 'sym> {
         })?;
         self.queue("pending_events", |w| {
             w.field("agent", Reader::u64)?;
-            w.field("event_code", Reader::u32)?;
+            w.symbol("event_code", Reader::u32, |s, id| {
+                s.events.get(&id).map(String::as_str)
+            })?;
             Ok(())
         })?;
         self.queue("pending_invalidations", |w| {
             w.field("agent", Reader::u64)?;
-            w.field("channel", |r| optional(r, Reader::u8))?;
+            w.symbol(
+                "channel",
+                |r| optional(r, Reader::u8),
+                |s, id| s.channels.get(&id?).map(String::as_str),
+            )?;
             Ok(())
         })?;
         self.queue("pending_ext_mandatory", |w| {
@@ -105,7 +118,7 @@ impl<'a, 'sym> Walk<'a, '_, 'sym> {
         self.queue("committed_events", Self::event)
     }
 
-    fn slots<T: fmt::Debug + Eq>(
+    pub(super) fn slots<T: fmt::Debug + Eq>(
         &mut self,
         name: &str,
         counts: Counts,
@@ -128,14 +141,36 @@ impl<'a, 'sym> Walk<'a, '_, 'sym> {
         }
         Ok(())
     }
-    fn execution(&mut self) -> ResultWire {
-        let active = self.field("active", Reader::bool)?;
+    fn resources(&mut self) -> ResultWire {
+        let symbols = self.symbols;
+        let masks = self.read(Reader::u32)?;
+        self.compare("resources", masks, |out, side, v| {
+            write!(out, "{v}")?;
+            if let Some(s) = symbols[side] {
+                for name in s.resources(v) {
+                    write!(out, " ({name:?})")?;
+                }
+            }
+            Ok(())
+        });
+        Ok(())
+    }
+    fn execution(&mut self, index: u8) -> ResultWire {
+        let active = self.read(Reader::bool)?;
+        let symbols = self.symbols;
+        self.compare("active", active, |out, side, v| {
+            named(
+                out,
+                v,
+                symbols[side].and_then(|s| s.channels.get(&index).map(String::as_str)),
+            )
+        });
         self.branch(present(active), |w| {
             w.field("execution_id", Reader::u64)?;
             w.field("activation_id", Reader::u64)?;
-            w.action()?;
+            w.channel_action(Some(index))?;
             w.field("target", Reader::target)?;
-            w.field("resources", Reader::u32)?;
+            w.resources()?;
             w.field("priority", Reader::u16)?;
             w.field("started_tick", Reader::u64)?;
             w.field("commit_until", Reader::u64)?;
@@ -151,17 +186,21 @@ impl<'a, 'sym> Walk<'a, '_, 'sym> {
     pub(super) fn feedback_key(&mut self, key: &str) -> ResultWire {
         self.field(format_args!("{key}agent"), Reader::u64)?;
         self.field(format_args!("{key}activation"), Reader::u64)?;
-        self.field(format_args!("{key}channel"), Reader::u8)?;
+        self.symbol(format_args!("{key}channel"), Reader::u8, |s, id| {
+            s.channels.get(&id).map(String::as_str)
+        })?;
         self.field(format_args!("{key}execution"), Reader::u64)?;
         Ok(())
     }
     fn proposal(&mut self) -> ResultWire {
         self.field("agent", Reader::u64)?;
-        self.field("channel", Reader::u8)?;
+        self.symbol("channel", Reader::u8, |s, id| {
+            s.channels.get(&id).map(String::as_str)
+        })?;
         self.action()?;
         self.field("target", Reader::target)?;
         self.field("priority", Reader::u16)?;
-        self.field("resources", Reader::u32)?;
+        self.resources()?;
         self.field("utility", float)?;
         self.field("is_incumbent", Reader::bool)?;
         let symbols = self.symbols;
@@ -179,7 +218,7 @@ impl<'a, 'sym> Walk<'a, '_, 'sym> {
         self.branch(tags.map(|v| v == Some("Enter")), |w| {
             w.action()?;
             w.field("target", Reader::target)?;
-            w.field("resources", Reader::u32)?;
+            w.resources()?;
             let delivery = w.field("delivery", |r| {
                 label(
                     r,

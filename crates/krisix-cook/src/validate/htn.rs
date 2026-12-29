@@ -1,8 +1,8 @@
 use super::{CookDiagnostics, DiagnosticCode as Code};
 use crate::{CookError, builder::BuiltBrain, htn_builder::BuiltHtnDomain};
-use alloc::{format, vec};
+use alloc::{format, vec, vec::Vec};
 use krisix::{
-    brain::CompiledBrain,
+    brain::{CompiledBrain, QuotaKeying},
     identity::{ActionId, TargetKey},
 };
 use krisix_htn::{
@@ -18,8 +18,14 @@ struct Issue {
     effect: Option<usize>,
 }
 
-// Visit the effect pool once, even for decoded domains with overlapping task ranges.
+// Scan the flat effect pool independently of potentially overlapping task ranges.
 fn check(brain: &CompiledBrain<'_>, domain: &CompiledDomain<'_>, mut emit: impl FnMut(Issue)) {
+    let valid_default = |index: usize| {
+        matches!(
+            domain.facts()[index].default,
+            FactValue::Target(TargetKey::Slot(_) | TargetKey::None)
+        )
+    };
     let mut consumers = vec![None; domain.facts().len()];
     for (i, def) in domain.tasks().iter().enumerate() {
         let TaskDef::Primitive {
@@ -45,27 +51,59 @@ fn check(brain: &CompiledBrain<'_>, domain: &CompiledDomain<'_>, mut emit: impl 
             issue(Code::HtnUnknownAction);
             continue;
         };
-        let keyed = a
-            .quota_pool
-            .is_some_and(|pool| brain.quota_pools()[usize::from(pool.0)].keyed_by_target_slot);
+        let slot_keyed = a.quota_pool.is_some_and(|pool| {
+            matches!(
+                brain.quota_pools()[usize::from(pool.0)].keying,
+                QuotaKeying::ByTargetSlot | QuotaKeying::ByGroupAndSlot
+            )
+        });
         if a.targeted != (target_fact.is_some() || default_target != TargetKey::None) {
             issue(Code::HtnTargetMismatch);
         }
-        if !keyed {
+        if !slot_keyed {
             continue;
         }
         if let Some(key) = target_fact {
             // Domain binding guarantees a valid Target fact. None is an unset dynamic value.
             let index = usize::from(key.0);
             consumers[index].get_or_insert((task, action));
-            if !matches!(
-                domain.facts()[index].default,
-                FactValue::Target(TargetKey::Slot(_) | TargetKey::None)
-            ) {
+            if !valid_default(index) {
                 issue(Code::HtnSlotQuotaViolation);
             }
         } else if !matches!(default_target, TargetKey::Slot(_)) {
             issue(Code::HtnSlotQuotaViolation);
+        }
+    }
+    if consumers.iter().all(Option::is_none) {
+        return;
+    }
+    // Propagate slot requirements backwards through copies, including cycles.
+    let mut sources = vec![Vec::new(); consumers.len()];
+    for e in domain.effects() {
+        if let FactEffectOp::CopyFact(src) = e.op {
+            sources[usize::from(e.key.0)].push(usize::from(src.0));
+        }
+    }
+    let mut pending: Vec<_> = consumers
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| c.map(|pair| (i, pair)))
+        .collect();
+    while let Some((i, (task, action))) = pending.pop() {
+        for &src in &sources[i] {
+            if consumers[src].is_none() {
+                consumers[src] = Some((task, action));
+                if !valid_default(src) {
+                    emit(Issue {
+                        code: Code::HtnSlotQuotaViolation,
+                        task,
+                        action,
+                        fact: Some(FactKey(src as u16)),
+                        effect: None,
+                    });
+                }
+                pending.push((src, (task, action)));
+            }
         }
     }
     for (index, e) in domain.effects().iter().enumerate() {

@@ -1,4 +1,4 @@
-//! Spatial v1 uses interleaved grid values and separate graph value arrays.
+//! Spatial v2 uses interleaved grid values and separate graph value arrays.
 use super::*;
 use krisix::identity::CellKey;
 use krisix_spatial::{FieldLayoutSkew, grid::GridConfig, wire_section};
@@ -160,6 +160,16 @@ impl Walk<'_, '_, '_> {
         self.field("staged_completed_tick", Reader::u64)?;
         let nodes = self.count("node_count")?;
         self.sequence("open_nodes", nodes, Reader::bool)?;
+        self.indexed("layer_params", [krisix_spatial::MAX_LAYERS; 2], |w| {
+            let overrides = w.field("override", Reader::bool)?;
+            w.branch(present(overrides), |w| {
+                w.field("diffusion", float)?;
+                w.field("decay", float)?;
+                Ok(())
+            })
+        })?;
+        let edges = self.count("edge_count")?;
+        self.sequence("edge_weights", edges, float)?;
         let front = self.count("val_count")?;
         let back = self.count("back_count")?;
         self.sequence("front", front, float)?;
@@ -175,6 +185,21 @@ impl Walk<'_, '_, '_> {
         self.keyed("query", "EqsQueryId", counts, Reader::u64, |w| {
             w.read(Reader::u64)?;
             w.field("agent", Reader::u64)?;
+            w.field("query_tag", Reader::u32)?;
+            let generator = w.field("generator", |r| {
+                label(r, &["FullSource", "GridRadius", "GraphHops"])
+            })?;
+            w.branch(generator.map(|g| g == Some("GridRadius")), |w| {
+                w.field("generator.center", cell)?;
+                w.field("generator.radius", Reader::u16)?;
+                w.field("generator.open_only", Reader::bool)?;
+                Ok(())
+            })?;
+            w.branch(generator.map(|g| g == Some("GraphHops")), |w| {
+                w.field("generator.root_node", Reader::u32)?;
+                w.field("generator.max_hops", Reader::u16)?;
+                Ok(())
+            })?;
             let status = w.field("status", |r| {
                 label(r, &["InProgress", "Ready", "Stale", "Failed"])
             })?;
@@ -243,7 +268,13 @@ impl Walk<'_, '_, '_> {
         let portals = self
             .field("portal_count", Reader::u16)?
             .map(|n| usize::from(n.unwrap_or_default()));
-        self.sequence("goal", goals, Reader::u32)?;
+        self.field("origin.x", Reader::i32)?;
+        self.field("origin.y", Reader::i32)?;
+        self.indexed("goal", goals, |w| {
+            w.field("cell", Reader::u32)?;
+            w.field("base_cost", Reader::u32)?;
+            Ok(())
+        })?;
         self.indexed("portal", portals, |w| {
             w.field("from", Reader::u32)?;
             w.field("to", Reader::u32)?;

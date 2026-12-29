@@ -15,31 +15,64 @@ use krisix::{
 use crate::CookError;
 
 /// Frozen schema version for optional `SectionKind::DEBUG_SYMBOLS`.
-pub const DEBUG_SYMBOLS_SCHEMA_VERSION: u16 = 1;
+pub const SYMBOLS_SCHEMA_VERSION: u16 = 2;
+pub use SYMBOLS_SCHEMA_VERSION as DEBUG_SYMBOLS_SCHEMA_VERSION;
 
 /// Human-readable symbol table emitted offline by `krisix-cook` for trace hydration.
 ///
 /// Never participates in simulation state or canonical digests.
 #[cfg(feature = "alloc")]
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct DebugSymbolTable {
     /// Scope names keyed by `ScopeId`.
+    #[cfg_attr(feature = "serde", serde(with = "symbol_map"))]
     pub scopes: BTreeMap<ScopeId, String>,
     /// Action names keyed by `ActionId`.
+    #[cfg_attr(feature = "serde", serde(with = "symbol_map"))]
     pub actions: BTreeMap<ActionId, String>,
     /// Quota pool names keyed by `PoolId`.
+    #[cfg_attr(feature = "serde", serde(with = "symbol_map"))]
     pub quota_pools: BTreeMap<PoolId, String>,
     /// Transient slot names keyed by slot index.
+    #[cfg_attr(feature = "serde", serde(with = "symbol_map"))]
     pub transient_slots: BTreeMap<u16, String>,
     /// Persistent slot names keyed by slot index.
+    #[cfg_attr(feature = "serde", serde(with = "symbol_map"))]
     pub persistent_slots: BTreeMap<u16, String>,
     /// Optional input axis names keyed by `InputKey`.
+    #[cfg_attr(feature = "serde", serde(with = "symbol_map"))]
     pub inputs: BTreeMap<InputKey, String>,
+    #[cfg_attr(feature = "serde", serde(with = "symbol_map"))]
+    /// Channel IDs.
+    pub channels: BTreeMap<u8, String>,
+    #[cfg_attr(feature = "serde", serde(with = "symbol_map"))]
+    /// Zero-based resource bits.
+    pub resource_bits: BTreeMap<u8, String>,
+    #[cfg_attr(feature = "serde", serde(with = "symbol_map"))]
+    /// Host event codes.
+    pub events: BTreeMap<u32, String>,
+    #[cfg_attr(feature = "serde", serde(with = "symbol_map"))]
+    /// Spatial probe kinds.
+    pub probes: BTreeMap<u16, String>,
+    #[cfg_attr(feature = "serde", serde(with = "symbol_map"))]
+    /// HTN fact keys.
+    pub htn_facts: BTreeMap<u16, String>,
+    #[cfg_attr(feature = "serde", serde(with = "symbol_map"))]
+    /// HTN task IDs.
+    pub htn_tasks: BTreeMap<u16, String>,
+    #[cfg_attr(feature = "serde", serde(with = "symbol_map"))]
+    /// Crowd archetype IDs.
+    pub crowd_archetypes: BTreeMap<u16, String>,
+    #[cfg_attr(feature = "serde", serde(with = "symbol_map"))]
+    /// Crowd action IDs.
+    pub crowd_actions: BTreeMap<u16, String>,
 }
 
 /// Human-readable offline trace summary hydrated from a [TraceEvent] and [DebugSymbolTable].
 #[cfg(feature = "alloc")]
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct HydratedTrace {
     /// Simulation tick.
     pub tick: u64,
@@ -47,10 +80,18 @@ pub struct HydratedTrace {
     pub agent_id: u64,
     /// Stage label.
     pub stage: &'static str,
-    /// Optional scope name when supplied by the caller.
+    /// Destination of a scope transition.
     pub scope_name: Option<String>,
-    /// Optional action name when supplied by the caller.
+    /// Action named in the event.
     pub action_name: Option<String>,
+    /// Previous scope of a transition.
+    pub from_scope_name: Option<String>,
+    /// Channel of a proposal or execution.
+    pub channel_name: Option<String>,
+    /// Quota pool of a lease decision.
+    pub pool_name: Option<String>,
+    /// Conflicting resources in bit order.
+    pub resource_names: Vec<String>,
     /// Concise formatted log line.
     pub summary: String,
 }
@@ -119,13 +160,9 @@ impl DebugSymbolTable {
         }
     }
 
-    /// Hydrate a runtime [TraceEvent] with optional authored scope and action names.
-    pub fn hydrate_trace(
-        &self,
-        event: TraceEvent,
-        scope: Option<ScopeId>,
-        action: Option<ActionId>,
-    ) -> HydratedTrace {
+    /// Resolve the identifiers carried by the runtime event itself.
+    pub fn hydrate_trace(&self, event: TraceEvent) -> HydratedTrace {
+        use krisix::world::TraceDetail::*;
         let stage = match event.stage_id {
             krisix::snapshot::StageId::FreezeValidate => "FreezeValidate",
             krisix::snapshot::StageId::MandatoryInvalidations => "MandatoryInvalidations",
@@ -137,350 +174,252 @@ impl DebugSymbolTable {
             krisix::snapshot::StageId::AtomicCommit => "AtomicCommit",
             krisix::snapshot::StageId::IntentPublication => "IntentPublication",
         };
-        let scope_name = scope.and_then(|s| self.scope_name(s)).map(String::from);
-        let action_name = action.and_then(|a| self.action_name(a)).map(String::from);
-        let scope_disp = match (&scope_name, scope) {
-            (Some(name), _) => name.clone(),
-            (None, Some(s)) => format!("#{}", s.0),
-            (None, None) => String::from("-"),
-        };
-        let action_disp = match (&action_name, action) {
-            (Some(name), _) => name.clone(),
-            (None, Some(a)) => format!("#{}", a.0),
-            (None, None) => String::from("-"),
-        };
-        let summary = format!(
-            "tick={} agent={} stage={} scope={} action={}",
-            event.tick.0, event.agent.0, stage, scope_disp, action_disp,
-        );
-        HydratedTrace {
+        let mut trace = HydratedTrace {
             tick: event.tick.0,
             agent_id: event.agent.0,
             stage,
-            scope_name,
-            action_name,
-            summary,
+            scope_name: None,
+            from_scope_name: None,
+            action_name: None,
+            channel_name: None,
+            pool_name: None,
+            resource_names: Vec::new(),
+            summary: format!(
+                "tick={} agent={} stage={} {:?}",
+                event.tick.0, event.agent.0, stage, event.detail
+            ),
+        };
+        match event.detail {
+            MandatoryScheduled | AtomicCommit => {}
+            ScopeTransition { from, to } => {
+                trace.from_scope_name = self.scopes.get(&from).cloned();
+                trace.scope_name = self.scopes.get(&to).cloned();
+            }
+            StaleFeedback { channel, .. } => {
+                trace.channel_name = self.channels.get(&channel.0).cloned()
+            }
+            MandatoryExit {
+                action, channel, ..
+            }
+            | ProposalWon {
+                action, channel, ..
+            }
+            | LocalWinner {
+                action, channel, ..
+            }
+            | LocalBlocked {
+                action, channel, ..
+            }
+            | QuotaGranted {
+                action, channel, ..
+            }
+            | QuotaRenewed {
+                action, channel, ..
+            }
+            | QuotaDenied {
+                action, channel, ..
+            } => {
+                trace.action_name = self.actions.get(&action).cloned();
+                trace.channel_name = self.channels.get(&channel.0).cloned();
+                match event.detail {
+                    LocalBlocked { conflict_mask, .. } => {
+                        trace.resource_names =
+                            self.resources(conflict_mask.0).map(String::from).collect()
+                    }
+                    QuotaGranted { pool, .. }
+                    | QuotaRenewed { pool, .. }
+                    | QuotaDenied { pool, .. } => {
+                        trace.pool_name = self.quota_pools.get(&pool).cloned()
+                    }
+                    _ => {}
+                }
+            }
         }
+        use core::fmt::Write;
+        for (key, name) in [
+            ("from", &trace.from_scope_name),
+            ("scope", &trace.scope_name),
+            ("action", &trace.action_name),
+            ("channel", &trace.channel_name),
+            ("pool", &trace.pool_name),
+        ] {
+            if let Some(name) = name {
+                let _ = write!(trace.summary, " {key}={name:?}");
+            }
+        }
+        if !trace.resource_names.is_empty() {
+            let _ = write!(trace.summary, " resources={:?}", trace.resource_names);
+        }
+        trace
+    }
+    pub(crate) fn resources(&self, mask: u32) -> impl Iterator<Item = &str> {
+        self.resource_bits
+            .range(..32)
+            .filter_map(move |(&bit, name)| (mask & (1 << bit) != 0).then_some(name.as_str()))
     }
 
-    /// Encode into the optional `SectionKind::DEBUG_SYMBOLS` v1 payload format.
+    /// Encode the fourteen maps in schema order with native-width little-endian IDs.
     pub fn encode_payload(&self) -> Result<Vec<u8>, CookError> {
         let mut out = Vec::new();
-        write_u16_map(&mut out, self.scopes.iter().map(|(k, v)| (k.0, v.as_str())))?;
-        write_u16_map(
-            &mut out,
-            self.actions.iter().map(|(k, v)| (k.0, v.as_str())),
-        )?;
-        write_u16_map(
-            &mut out,
-            self.quota_pools.iter().map(|(k, v)| (k.0, v.as_str())),
-        )?;
-        write_u16_map(
-            &mut out,
-            self.transient_slots.iter().map(|(k, v)| (*k, v.as_str())),
-        )?;
-        write_u16_map(
-            &mut out,
-            self.persistent_slots.iter().map(|(k, v)| (*k, v.as_str())),
-        )?;
-        write_u16_map(&mut out, self.inputs.iter().map(|(k, v)| (k.0, v.as_str())))?;
+        write_map(&mut out, &self.scopes)?;
+        write_map(&mut out, &self.actions)?;
+        write_map(&mut out, &self.quota_pools)?;
+        write_map(&mut out, &self.transient_slots)?;
+        write_map(&mut out, &self.persistent_slots)?;
+        write_map(&mut out, &self.inputs)?;
+        write_map(&mut out, &self.channels)?;
+        write_map(&mut out, &self.resource_bits)?;
+        write_map(&mut out, &self.events)?;
+        write_map(&mut out, &self.probes)?;
+        write_map(&mut out, &self.htn_facts)?;
+        write_map(&mut out, &self.htn_tasks)?;
+        write_map(&mut out, &self.crowd_archetypes)?;
+        write_map(&mut out, &self.crowd_actions)?;
         Ok(out)
     }
-
-    /// Decode from an optional `SectionKind::DEBUG_SYMBOLS` v1 payload.
+    /// Read a canonical v2 payload and reject trailing data.
     pub fn decode_payload(payload: &[u8]) -> Result<Self, CookError> {
-        let mut r = WireReader::new(payload);
-        let scopes = read_u16_map(&mut r)?
-            .into_iter()
-            .map(|(k, v)| (ScopeId(k), v))
-            .collect();
-        let actions = read_u16_map(&mut r)?
-            .into_iter()
-            .map(|(k, v)| (ActionId(k), v))
-            .collect();
-        let quota_pools = read_u16_map(&mut r)?
-            .into_iter()
-            .map(|(k, v)| (PoolId(k), v))
-            .collect();
-        let transient_slots = read_u16_map(&mut r)?;
-        let persistent_slots = read_u16_map(&mut r)?;
-        let inputs = read_u16_map(&mut r)?
-            .into_iter()
-            .map(|(k, v)| (InputKey(k), v))
-            .collect();
-        r.finish().map_err(CookError::Wire)?;
-        Ok(Self {
-            scopes,
-            actions,
-            quota_pools,
-            transient_slots,
-            persistent_slots,
-            inputs,
-        })
+        let mut reader = WireReader::new(payload);
+        let table = Self {
+            scopes: read_map(&mut reader)?,
+            actions: read_map(&mut reader)?,
+            quota_pools: read_map(&mut reader)?,
+            transient_slots: read_map(&mut reader)?,
+            persistent_slots: read_map(&mut reader)?,
+            inputs: read_map(&mut reader)?,
+            channels: read_map(&mut reader)?,
+            resource_bits: read_map(&mut reader)?,
+            events: read_map(&mut reader)?,
+            probes: read_map(&mut reader)?,
+            htn_facts: read_map(&mut reader)?,
+            htn_tasks: read_map(&mut reader)?,
+            crowd_archetypes: read_map(&mut reader)?,
+            crowd_actions: read_map(&mut reader)?,
+        };
+        reader.finish()?;
+        Ok(table)
     }
 }
 
 #[cfg(feature = "alloc")]
-fn write_u16_map<'a>(
-    out: &mut Vec<u8>,
-    entries: impl ExactSizeIterator<Item = (u16, &'a str)>,
-) -> Result<(), CookError> {
-    let count = u32::try_from(entries.len()).map_err(|_| CookError::CapacityExceeded)?;
+trait SymbolId: Copy + Ord {
+    type Raw: Copy;
+    fn raw(self) -> Self::Raw;
+    fn from_raw(key: Self::Raw) -> Self;
+    fn write(self, out: &mut Vec<u8>);
+    fn read(r: &mut WireReader<'_>) -> Result<Self, WireError>;
+}
+#[cfg(feature = "alloc")]
+macro_rules! symbol_id {
+    ($key:ty,$raw:ident,$get:expr,$make:expr) => {
+        impl SymbolId for $key {
+            type Raw = $raw;
+            fn raw(self) -> $raw {
+                ($get)(self)
+            }
+            fn from_raw(key: $raw) -> Self {
+                ($make)(key)
+            }
+            fn write(self, out: &mut Vec<u8>) {
+                out.extend_from_slice(&self.raw().to_le_bytes());
+            }
+            fn read(r: &mut WireReader<'_>) -> Result<Self, WireError> {
+                r.$raw().map(Self::from_raw)
+            }
+        }
+    };
+}
+#[cfg(feature = "alloc")]
+mod ids {
+    use super::*;
+    use core::convert::identity;
+    symbol_id!(u8, u8, identity, identity);
+    symbol_id!(u16, u16, identity, identity);
+    symbol_id!(u32, u32, identity, identity);
+    symbol_id!(ScopeId, u16, |k: ScopeId| k.0, ScopeId);
+    symbol_id!(ActionId, u16, |k: ActionId| k.0, ActionId);
+    symbol_id!(PoolId, u16, |k: PoolId| k.0, PoolId);
+    symbol_id!(InputKey, u16, |k: InputKey| k.0, InputKey);
+}
+#[cfg(feature = "alloc")]
+fn write_map<K: SymbolId>(out: &mut Vec<u8>, map: &BTreeMap<K, String>) -> Result<(), CookError> {
+    let count = u32::try_from(map.len()).map_err(|_| CookError::CapacityExceeded)?;
     out.extend_from_slice(&count.to_le_bytes());
-    for (k, name) in entries {
-        out.extend_from_slice(&k.to_le_bytes());
+    for (&key, name) in map {
+        key.write(out);
         let len = u32::try_from(name.len()).map_err(|_| CookError::CapacityExceeded)?;
         out.extend_from_slice(&len.to_le_bytes());
         out.extend_from_slice(name.as_bytes());
     }
     Ok(())
 }
-
 #[cfg(feature = "alloc")]
-fn read_u16_map(r: &mut WireReader<'_>) -> Result<BTreeMap<u16, String>, CookError> {
-    let count = r.count().map_err(CookError::Wire)?;
-    if count > 65_536 || count.saturating_mul(6) > r.remaining() {
-        return Err(CookError::Wire(WireError::OutOfBounds));
+fn read_map<K: SymbolId>(r: &mut WireReader<'_>) -> Result<BTreeMap<K, String>, WireError> {
+    let count = r.count()?;
+    if count > r.remaining() / (4 + size_of::<K::Raw>()) {
+        return Err(WireError::OutOfBounds);
     }
     let mut map = BTreeMap::new();
-    let mut prev_key: Option<u16> = None;
     for _ in 0..count {
-        let key = r.u16().map_err(CookError::Wire)?;
-        if let Some(prev) = prev_key {
-            if key == prev {
-                return Err(CookError::Wire(WireError::DuplicateKind));
-            }
-            if key < prev {
-                return Err(CookError::Wire(WireError::Unsorted));
-            }
+        let key = K::read(r)?;
+        if let Some((&last, _)) = map.last_key_value()
+            && key <= last
+        {
+            return Err(if key == last {
+                WireError::DuplicateKind
+            } else {
+                WireError::Unsorted
+            });
         }
-        prev_key = Some(key);
-        let len = r.count().map_err(CookError::Wire)?;
-        let raw = r.bytes(len).map_err(CookError::Wire)?;
-        let text =
-            core::str::from_utf8(raw).map_err(|_| CookError::Wire(WireError::InvalidFlags))?;
-        if map.insert(key, String::from(text)).is_some() {
-            return Err(CookError::Wire(WireError::DuplicateKind));
-        }
+        let len = r.count()?;
+        let name = core::str::from_utf8(r.bytes(len)?).map_err(|_| WireError::InvalidFlags)?;
+        map.insert(key, String::from(name));
     }
     Ok(map)
 }
 
 #[cfg(feature = "serde")]
-impl serde::Serialize for DebugSymbolTable {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::SerializeStruct;
-        let scopes: BTreeMap<u16, &str> =
-            self.scopes.iter().map(|(k, v)| (k.0, v.as_str())).collect();
-        let actions: BTreeMap<u16, &str> = self
-            .actions
-            .iter()
-            .map(|(k, v)| (k.0, v.as_str()))
-            .collect();
-        let quota_pools: BTreeMap<u16, &str> = self
-            .quota_pools
-            .iter()
-            .map(|(k, v)| (k.0, v.as_str()))
-            .collect();
-        let inputs: BTreeMap<u16, &str> =
-            self.inputs.iter().map(|(k, v)| (k.0, v.as_str())).collect();
-        let mut st = serializer.serialize_struct("DebugSymbolTable", 6)?;
-        st.serialize_field("scopes", &scopes)?;
-        st.serialize_field("actions", &actions)?;
-        st.serialize_field("quota_pools", &quota_pools)?;
-        st.serialize_field("transient_slots", &self.transient_slots)?;
-        st.serialize_field("persistent_slots", &self.persistent_slots)?;
-        st.serialize_field("inputs", &inputs)?;
-        st.end()
+mod symbol_map {
+    use super::*;
+    use serde::{
+        Deserialize, Deserializer, Serialize, Serializer,
+        de::{Error, MapAccess, Visitor},
+    };
+    pub fn serialize<K: SymbolId, S: Serializer>(
+        map: &BTreeMap<K, String>,
+        s: S,
+    ) -> Result<S::Ok, S::Error>
+    where
+        K::Raw: Serialize,
+    {
+        s.collect_map(map.iter().map(|(k, v)| (k.raw(), v)))
     }
-}
-
-#[cfg(feature = "serde")]
-struct UniqueU16Map(BTreeMap<u16, String>);
-
-#[cfg(feature = "serde")]
-impl<'de> serde::Deserialize<'de> for UniqueU16Map {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct UniqueMapVisitor;
-        impl<'de> serde::de::Visitor<'de> for UniqueMapVisitor {
-            type Value = UniqueU16Map;
-
+    pub fn deserialize<'de, K: SymbolId, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<BTreeMap<K, String>, D::Error>
+    where
+        K::Raw: Deserialize<'de>,
+    {
+        struct Unique<K>(core::marker::PhantomData<K>);
+        impl<'de, K: SymbolId> Visitor<'de> for Unique<K>
+        where
+            K::Raw: Deserialize<'de>,
+        {
+            type Value = BTreeMap<K, String>;
             fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-                f.write_str("a map of unique u16 IDs to symbol names")
+                f.write_str("unique symbol IDs")
             }
-
-            fn visit_map<A: serde::de::MapAccess<'de>>(
-                self,
-                mut map: A,
-            ) -> Result<Self::Value, A::Error> {
-                let mut out = BTreeMap::new();
-                while let Some((k, v)) = map.next_entry::<u16, String>()? {
-                    if out.insert(k, v).is_some() {
-                        return Err(serde::de::Error::custom(format!("duplicate symbol ID {k}")));
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut result = BTreeMap::new();
+                while let Some((k, v)) = map.next_entry()? {
+                    if result.insert(K::from_raw(k), v).is_some() {
+                        return Err(A::Error::custom("duplicate symbol ID"));
                     }
                 }
-                Ok(UniqueU16Map(out))
+                Ok(result)
             }
         }
-        deserializer.deserialize_map(UniqueMapVisitor)
-    }
-}
-
-#[cfg(feature = "serde")]
-impl<'de> serde::Deserialize<'de> for DebugSymbolTable {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct TableVisitor;
-        impl<'de> serde::de::Visitor<'de> for TableVisitor {
-            type Value = DebugSymbolTable;
-
-            fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-                f.write_str("a map or 6-field sequence representing DebugSymbolTable")
-            }
-
-            fn visit_seq<A: serde::de::SeqAccess<'de>>(
-                self,
-                mut seq: A,
-            ) -> Result<Self::Value, A::Error> {
-                let scopes: UniqueU16Map = seq
-                    .next_element()?
-                    .ok_or_else(|| serde::de::Error::invalid_length(0, &self))?;
-                let actions: UniqueU16Map = seq
-                    .next_element()?
-                    .ok_or_else(|| serde::de::Error::invalid_length(1, &self))?;
-                let quota_pools: UniqueU16Map = seq
-                    .next_element()?
-                    .ok_or_else(|| serde::de::Error::invalid_length(2, &self))?;
-                let transient_slots: UniqueU16Map = seq
-                    .next_element()?
-                    .ok_or_else(|| serde::de::Error::invalid_length(3, &self))?;
-                let persistent_slots: UniqueU16Map = seq
-                    .next_element()?
-                    .ok_or_else(|| serde::de::Error::invalid_length(4, &self))?;
-                let inputs: UniqueU16Map = seq
-                    .next_element()?
-                    .ok_or_else(|| serde::de::Error::invalid_length(5, &self))?;
-                Ok(DebugSymbolTable {
-                    scopes: scopes.0.into_iter().map(|(k, v)| (ScopeId(k), v)).collect(),
-                    actions: actions
-                        .0
-                        .into_iter()
-                        .map(|(k, v)| (ActionId(k), v))
-                        .collect(),
-                    quota_pools: quota_pools
-                        .0
-                        .into_iter()
-                        .map(|(k, v)| (PoolId(k), v))
-                        .collect(),
-                    transient_slots: transient_slots.0,
-                    persistent_slots: persistent_slots.0,
-                    inputs: inputs
-                        .0
-                        .into_iter()
-                        .map(|(k, v)| (InputKey(k), v))
-                        .collect(),
-                })
-            }
-
-            fn visit_map<A: serde::de::MapAccess<'de>>(
-                self,
-                mut map: A,
-            ) -> Result<Self::Value, A::Error> {
-                let mut scopes: Option<BTreeMap<ScopeId, String>> = None;
-                let mut actions: Option<BTreeMap<ActionId, String>> = None;
-                let mut quota_pools: Option<BTreeMap<PoolId, String>> = None;
-                let mut transient_slots: Option<BTreeMap<u16, String>> = None;
-                let mut persistent_slots: Option<BTreeMap<u16, String>> = None;
-                let mut inputs: Option<BTreeMap<InputKey, String>> = None;
-                while let Some(key) = map.next_key::<String>()? {
-                    match key.as_str() {
-                        "scopes" => {
-                            if scopes.is_some() {
-                                return Err(serde::de::Error::duplicate_field("scopes"));
-                            }
-                            let raw: UniqueU16Map = map.next_value()?;
-                            scopes =
-                                Some(raw.0.into_iter().map(|(k, v)| (ScopeId(k), v)).collect());
-                        }
-                        "actions" => {
-                            if actions.is_some() {
-                                return Err(serde::de::Error::duplicate_field("actions"));
-                            }
-                            let raw: UniqueU16Map = map.next_value()?;
-                            actions =
-                                Some(raw.0.into_iter().map(|(k, v)| (ActionId(k), v)).collect());
-                        }
-                        "quota_pools" => {
-                            if quota_pools.is_some() {
-                                return Err(serde::de::Error::duplicate_field("quota_pools"));
-                            }
-                            let raw: UniqueU16Map = map.next_value()?;
-                            quota_pools =
-                                Some(raw.0.into_iter().map(|(k, v)| (PoolId(k), v)).collect());
-                        }
-                        "transient_slots" => {
-                            if transient_slots.is_some() {
-                                return Err(serde::de::Error::duplicate_field("transient_slots"));
-                            }
-                            let raw: UniqueU16Map = map.next_value()?;
-                            transient_slots = Some(raw.0);
-                        }
-                        "persistent_slots" => {
-                            if persistent_slots.is_some() {
-                                return Err(serde::de::Error::duplicate_field("persistent_slots"));
-                            }
-                            let raw: UniqueU16Map = map.next_value()?;
-                            persistent_slots = Some(raw.0);
-                        }
-                        "inputs" => {
-                            if inputs.is_some() {
-                                return Err(serde::de::Error::duplicate_field("inputs"));
-                            }
-                            let raw: UniqueU16Map = map.next_value()?;
-                            inputs =
-                                Some(raw.0.into_iter().map(|(k, v)| (InputKey(k), v)).collect());
-                        }
-                        _ => {
-                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
-                        }
-                    }
-                }
-                Ok(DebugSymbolTable {
-                    scopes: scopes.unwrap_or_default(),
-                    actions: actions.unwrap_or_default(),
-                    quota_pools: quota_pools.unwrap_or_default(),
-                    transient_slots: transient_slots.unwrap_or_default(),
-                    persistent_slots: persistent_slots.unwrap_or_default(),
-                    inputs: inputs.unwrap_or_default(),
-                })
-            }
-        }
-        deserializer.deserialize_struct(
-            "DebugSymbolTable",
-            &[
-                "scopes",
-                "actions",
-                "quota_pools",
-                "transient_slots",
-                "persistent_slots",
-                "inputs",
-            ],
-            TableVisitor,
-        )
-    }
-}
-
-#[cfg(feature = "serde")]
-impl serde::Serialize for HydratedTrace {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::SerializeStruct;
-        let mut st = serializer.serialize_struct("HydratedTrace", 6)?;
-        st.serialize_field("tick", &self.tick)?;
-        st.serialize_field("agent_id", &self.agent_id)?;
-        st.serialize_field("stage", &self.stage)?;
-        st.serialize_field("scope_name", &self.scope_name)?;
-        st.serialize_field("action_name", &self.action_name)?;
-        st.serialize_field("summary", &self.summary)?;
-        st.end()
+        d.deserialize_map(Unique(core::marker::PhantomData))
     }
 }
 
@@ -600,6 +539,14 @@ mod serde_tests {
             ("transient_slots", Node::Pairs(vec![(4, "flag")])),
             ("persistent_slots", Node::Pairs(vec![(5, "kills")])),
             ("inputs", Node::Pairs(vec![(6, "hp")])),
+            ("channels", Node::Pairs(vec![(7, "extra")])),
+            ("resource_bits", Node::Pairs(vec![(7, "extra")])),
+            ("events", Node::Pairs(vec![(7, "extra")])),
+            ("probes", Node::Pairs(vec![(7, "extra")])),
+            ("htn_facts", Node::Pairs(vec![(7, "extra")])),
+            ("htn_tasks", Node::Pairs(vec![(7, "extra")])),
+            ("crowd_archetypes", Node::Pairs(vec![(7, "extra")])),
+            ("crowd_actions", Node::Pairs(vec![(7, "extra")])),
         ];
         let from_map = <DebugSymbolTable as serde::Deserialize>::deserialize(NodeDe(Node::Map(
             fields.to_vec(),

@@ -96,7 +96,7 @@ pub(crate) fn lower_builder(builder: BrainBuilder) -> Result<BuiltBrain, CookErr
         .map(|p| QuotaPoolDef {
             id: p.id,
             capacity: p.capacity,
-            keyed_by_target_slot: p.keyed_by_target_slot,
+            keying: p.keying,
         })
         .collect();
 

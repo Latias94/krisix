@@ -6,10 +6,11 @@ use alloc::{collections::BTreeSet, string::String, vec::Vec};
 #[cfg(feature = "alloc")]
 use krisix::{
     brain::{
-        ActionDeliveryPolicy, Aggregation, CompiledBrain, ConsiderationDef, InputSource,
-        ResponseCurve, SlotDef, SlotValue, SlotWrite, TransitionTrigger,
+        ActionDeliveryPolicy, Aggregation, CompareOp, CompiledBrain, ConsiderationDef, InputSource,
+        QuotaKeying, ResponseCurve, SlotDef, SlotKey, SlotValue, SlotWrite, SlotWriteOp,
+        TransitionTrigger,
     },
-    identity::{ActionId, ChannelId, PoolId, ScopeId},
+    identity::{ActionId, ChannelId, PoolId, ProbeKind, ScopeId},
     intent::{ResourceMask, UnhandledCompletionPolicy},
     score::{NormalizedScore, UtilityValue},
     tick::TickDelta,
@@ -42,6 +43,55 @@ pub struct TransientSlotHandle(pub u16);
 #[cfg(feature = "alloc")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PersistentSlotHandle(pub u16);
+
+#[cfg(feature = "alloc")]
+macro_rules! slot_methods {
+    ($handle:ident, $kind:ident) => {
+        impl $handle {
+            /// Return the storage-qualified slot reference.
+            pub const fn key(self) -> SlotKey {
+                SlotKey::$kind(self.0)
+            }
+            /// Match an exact slot value.
+            pub const fn equals(self, expected: SlotValue) -> TransitionTrigger {
+                TransitionTrigger::OnSlotEquals {
+                    key: self.key(),
+                    expected,
+                }
+            }
+            /// Compare an integer or score slot with a threshold.
+            pub const fn compare(self, op: CompareOp, expected: SlotValue) -> TransitionTrigger {
+                TransitionTrigger::OnSlotCompare {
+                    key: self.key(),
+                    op,
+                    expected,
+                }
+            }
+            /// Replace the slot value.
+            pub const fn set(self, value: SlotValue) -> SlotWrite {
+                SlotWrite {
+                    key: self.key(),
+                    op: SlotWriteOp::Set(value),
+                }
+            }
+            /// Add a signed delta to an integer slot.
+            pub const fn add_int(self, delta: i32) -> SlotWrite {
+                SlotWrite {
+                    key: self.key(),
+                    op: SlotWriteOp::AddInt(delta),
+                }
+            }
+            /// Read a boolean or score slot for utility scoring.
+            pub const fn as_input(self) -> InputSource {
+                InputSource::Slot { key: self.key() }
+            }
+        }
+    };
+}
+#[cfg(feature = "alloc")]
+slot_methods!(TransientSlotHandle, Transient);
+#[cfg(feature = "alloc")]
+slot_methods!(PersistentSlotHandle, Persistent);
 
 /// Handle to baked samples in the originating Core or Crowd builder.
 #[cfg(feature = "alloc")]
@@ -250,7 +300,7 @@ pub(crate) struct TransitionDraft {
 pub(crate) struct PoolDraft {
     pub id: PoolId,
     pub capacity: u32,
-    pub keyed_by_target_slot: bool,
+    pub keying: QuotaKeying,
 }
 
 /// Validated compiled brain paired with its offline debug symbols.
@@ -313,14 +363,25 @@ impl BrainBuilder {
     pub fn add_input_name(&mut self, key: krisix::identity::InputKey, name: &str) {
         self.symbols.inputs.insert(key, String::from(name));
     }
+    /// Label a channel for offline inspection.
+    pub fn name_channel(&mut self, channel: ChannelId, name: impl Into<String>) {
+        self.symbols.channels.insert(channel.0, name.into());
+    }
+    /// Label a zero-based resource bit.
+    pub fn name_resource_bit(&mut self, bit: u8, name: impl Into<String>) {
+        self.symbols.resource_bits.insert(bit, name.into());
+    }
+    /// Label a host event code.
+    pub fn name_event(&mut self, code: u32, name: impl Into<String>) {
+        self.symbols.events.insert(code, name.into());
+    }
+    /// Label a spatial probe kind.
+    pub fn name_probe(&mut self, kind: ProbeKind, name: impl Into<String>) {
+        self.symbols.probes.insert(kind.0, name.into());
+    }
 
-    /// Register a global shared quota pool (`capacity = 1` for exclusive slots, `N` for tokens).
-    pub fn add_quota_pool(
-        &mut self,
-        name: &str,
-        capacity: u32,
-        keyed_by_target_slot: bool,
-    ) -> PoolHandle {
+    /// Register a quota pool with the selected partition rule (`capacity = 1` for exclusive slots, `N` for tokens).
+    pub fn add_quota_pool(&mut self, name: &str, capacity: u32, keying: QuotaKeying) -> PoolHandle {
         if self.quota_pools.len() >= usize::from(u16::MAX) {
             self.overflowed = true;
             return PoolHandle(PoolId(u16::MAX));
@@ -329,7 +390,7 @@ impl BrainBuilder {
         self.quota_pools.push(PoolDraft {
             id,
             capacity,
-            keyed_by_target_slot,
+            keying,
         });
         self.symbols.quota_pools.insert(id, String::from(name));
         PoolHandle(id)
@@ -431,6 +492,15 @@ impl BrainBuilder {
             subject,
             alloc::format!("Unknown {id:?} at point of use"),
         );
+    }
+
+    #[cfg(feature = "serde")]
+    pub(crate) fn set_parent(&mut self, child: ScopeHandle, parent: ScopeHandle) {
+        if let Some(scope) = self.scopes.get_mut(usize::from(child.0.0)) {
+            scope.parent = Some(parent.0);
+        } else {
+            self.reject_handle("child scope", child.0);
+        }
     }
 
     /// Explicitly select the root scope entered on agent spawn.

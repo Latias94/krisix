@@ -8,7 +8,7 @@ fn flow_all_continuations_geometry_and_truncation() {
     let (core, _) = core_payload(false, None);
     let wrap = |payload: &[u8]| {
         envelope(&[
-            (Kind::CORE, 1, &core),
+            (Kind::CORE, 2, &core),
             (Kind::SPATIAL_FLOW_FIELD, SPATIAL_SCHEMA_VERSION, payload),
         ])
     };
@@ -34,7 +34,7 @@ fn flow_all_continuations_geometry_and_truncation() {
     let from = field.local_to_cell(0, 0, 0).unwrap();
     let to = field.local_to_cell(1, 1, 1).unwrap();
     field.set_traversal_cost(to, 3).unwrap();
-    field.set_goal(to).unwrap();
+    field.set_weighted_goal(to, 7).unwrap();
     field
         .add_portal(FlowPortal {
             from,
@@ -54,6 +54,9 @@ fn flow_all_continuations_geometry_and_truncation() {
     assert!(field.publish_commit(commit));
     assert_eq!(field.status(), FlowStatus::Clean);
     let published = encode(&field);
+    field.shift_origin(1, -1).unwrap();
+    let shifted = diff(&wrap(&published), &wrap(&encode(&field))).format_report();
+    assert!(shifted.contains("origin.x: 0 -> 1"), "{shifted}");
     let variants = [&clean, &dirty, &searching, &staged, &published];
     for a in variants {
         for b in variants {
@@ -62,7 +65,7 @@ fn flow_all_continuations_geometry_and_truncation() {
             assert_eq!(report.sections[1].comparison, SectionComparison::Structural);
         }
         let bad = wrap(&a[..a.len() - 1]);
-        let peer = envelope(&[(Kind::CORE, 1, &core)]);
+        let peer = envelope(&[(Kind::CORE, 2, &core)]);
         for other in [wrap(a), peer] {
             assert_eq!(
                 diff_checkpoints(
@@ -82,7 +85,7 @@ fn flow_all_continuations_geometry_and_truncation() {
         "SPATIAL_FLOW_FIELD",
         "Clean",
         "Searching",
-        "goal[0]",
+        "goal[0].base_cost",
         "portal[0].from",
         "portal[0].to",
         "portal[0].cost",
@@ -164,7 +167,7 @@ fn crowd_merges_identity_streams_and_checks_fixed_width_options() {
     let (core, _) = core_payload(false, None);
     let wrap = |payload: &[u8]| {
         envelope(&[
-            (Kind::CORE, 1, &core),
+            (Kind::CORE, 2, &core),
             (Kind::CROWD_STATE, CROWD_SCHEMA_VERSION, payload),
         ])
     };
@@ -185,6 +188,7 @@ fn crowd_merges_identity_streams_and_checks_fixed_width_options() {
     );
     let rest = builder.add_action("rest", CrowdActionDraft::new());
     let arch = builder.add_archetype("guard");
+    let scout = builder.add_archetype("scout");
     let config = builder.build().unwrap();
     let mut world = CrowdWorld::new_owned(config.config(), CrowdWorldConfig::new(8, 4, 1)).unwrap();
     let spawn = |world: &mut CrowdWorld<'_>, id| {
@@ -194,7 +198,7 @@ fn crowd_merges_identity_streams_and_checks_fixed_width_options() {
     };
     spawn(&mut world, 5);
     let idle = encode(&world);
-    for offset in [80 + 8 + 1, 80 + 8 + 9 + 2 + 1 + 1] {
+    for offset in [84 + 8 + 1, 84 + 8 + 9 + 2 + 1 + 1] {
         let mut bad = idle.clone();
         bad[offset] = 1;
         assert_eq!(
@@ -224,6 +228,7 @@ fn crowd_merges_identity_streams_and_checks_fixed_width_options() {
     world
         .set_unit_group(CrowdUnitId(5), CrowdGroup::Regiment(AgentId(0)))
         .unwrap();
+    world.set_unit_archetype(CrowdUnitId(8), scout.0).unwrap();
     world.set_unit_sleep(CrowdUnitId(8), true).unwrap();
     world.clear_group_order(AgentId(3));
     world.set_group_order(AgentId(9), order).unwrap();
@@ -242,7 +247,36 @@ fn crowd_merges_identity_streams_and_checks_fixed_width_options() {
     world
         .tick_all(&Inputs, Tick(1), SimdMode::Auto, &mut out)
         .unwrap();
+    world
+        .set_group_cadence(
+            CrowdGroup::Independent,
+            CrowdGroupCadence {
+                period: 3,
+                phase: 1,
+            },
+        )
+        .unwrap();
     let active = wrap(&encode(&world));
+    let mut symbols = DebugSymbolTable::default();
+    symbols.crowd_archetypes.insert(scout.0.0, "scout".into());
+    symbols.crowd_actions.insert(march.0.0, "march".into());
+    let hydrated = diff_checkpoints(
+        &before,
+        &active,
+        &WireLimits::default(),
+        Some(&symbols),
+        DiffOptions::new(),
+    )
+    .unwrap()
+    .format_report();
+    for name in [
+        "march",
+        "group_cadences[0].period",
+        "group_cadences[0].phase",
+        "scout",
+    ] {
+        assert!(hydrated.contains(name), "{hydrated}");
+    }
     world
         .set_group_order(
             AgentId(0),
@@ -285,7 +319,7 @@ fn crowd_merges_identity_streams_and_checks_fixed_width_options() {
         assert!(report.contains(path), "{path} missing from {report}");
     }
     // Single-side corrupt CROWD_STATE without a matching peer must still fail closed.
-    let peer_core_only = envelope(&[(Kind::CORE, 1, &core)]);
+    let peer_core_only = envelope(&[(Kind::CORE, 2, &core)]);
     let raw_state = encode(&world);
     let bad_state = wrap(&raw_state[..raw_state.len() - 1]);
     assert_eq!(
@@ -301,7 +335,7 @@ fn crowd_merges_identity_streams_and_checks_fixed_width_options() {
     );
     // Bundle-only CROWD_CONFIG must be rejected in KRISIXCP checkpoint diffs.
     let bad_cfg_cp = envelope(&[
-        (Kind::CORE, 1, &core),
+        (Kind::CORE, 2, &core),
         (Kind::CROWD_CONFIG, CROWD_SCHEMA_VERSION, &[0u8; 4]),
     ]);
     assert_eq!(
