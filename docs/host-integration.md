@@ -2,7 +2,7 @@
 
 [English](host-integration.md) | [简体中文](host-integration.zh-CN.md)
 
-This guide walks through integrating `krisix`, `krisix-spatial`, `krisix-htn`, `krisix-crowd`, and `krisix-cook` into a game engine, authoritative server, or rollback simulation host. It follows the order you wire a real integration—from choosing crates and cooking assets to running the canonical frame loop, rollback rings, ECS adapters, throughput tuning, and desync debugging.
+This guide walks through integrating `krisix`, `krisix-spatial`, `krisix-htn`, `krisix-crowd`, `krisix-search`, and `krisix-cook` into a game engine, authoritative server, or rollback simulation host. It follows the order you wire a real integration—from choosing crates and cooking assets to running the canonical frame loop, rollback rings, ECS adapters, throughput tuning, and desync debugging.
 
 ## Contents
 
@@ -20,7 +20,7 @@ This guide walks through integrating `krisix`, `krisix-spatial`, `krisix-htn`, `
 
 ## 1. Architecture, Ownership & Integration Tiers
 
-Krisix is a **decision microkernel**, not a game engine or ECS framework. All four runtime crates (`krisix`, `krisix-spatial`, `krisix-htn`, `krisix-crowd`) are `#![no_std]`, `#![forbid(unsafe_code)]`, have empty default features, spawn zero threads, and allocate zero heap memory on hot paths once constructed.
+Krisix is a **decision microkernel**, not a game engine or ECS framework. All five runtime crates (`krisix`, `krisix-spatial`, `krisix-htn`, `krisix-crowd`, `krisix-search`) are `#![no_std]`, `#![forbid(unsafe_code)]`, have empty default features, spawn zero threads, and allocate zero heap memory on hot paths once constructed.
 
 ### Responsibility Boundary
 
@@ -34,15 +34,16 @@ Krisix is a **decision microkernel**, not a game engine or ECS framework. All fo
 | 2.5D influence grids, 2.5D `FlowField`, CSR tactical graphs, sliced EQS | **`krisix-spatial`** | Depth-1 extension; F+1 visibility; refcounted Tile-CoW snapshots. |
 | Bounded total-order HTN planning | **`krisix-htn`** | Depth-1 extension; flat undo stack; F+1 visibility; rejection isolation. |
 | 10k–50k full-width cross-unit SIMD crowds & F+1 regiment orders | **`krisix-crowd`** | Depth-1 extension; split alive/sleep bitmaps + 256-unit CoW pages (zero page copy on casualties). |
+| Bounded tactical lookahead (Beam, Minimax/Alpha-Beta, Expectimax) | **`krisix-search`** | Depth-1 extension; iterative caller-buffered search over signed fixed-point `SearchScore` & `Chance` outcomes. |
 | Offline authoring, multi-diagnostic validation/lints, bundles, symbols, checkpoint diffs | **`krisix-cook`** | Depth-2 offline/tool crate; `serde` is isolated here. |
 
 ### Choosing Your Integration Tier
 
 | Scenario | Recommended Crates | Typical Scale |
 | --- | --- | --- |
-| Tactical RPG, action enemies, arena bots | `krisix` (+ `krisix-cook` offline) | 10–2,000 agents |
+| Turn-based tactical RPG, action enemies, arena bots | `krisix` + `krisix-spatial` (+ `krisix-search` for multi-AP lookahead, `krisix-cook` offline) | 10–2,000 agents |
 | Squad tactics, stealth, RTS micro with cover & multi-step plans | `krisix` + `krisix-spatial` + `krisix-htn` | 50–1,000 tactical agents + spatial fields |
-| Mass battles (*Total War* / *Supreme Commander* scale) | All 4 runtimes (`Kernel` commanders + `FlowField` + `CrowdWorld` soldiers) | 40–400 regiments + 10,000–50,000+ soldiers |
+| Mass battles (*Total War* / *Supreme Commander* scale) | `Kernel` commanders + `FlowField` + `CrowdWorld` soldiers (+ `krisix-htn` as needed) | 40–400 regiments + 10,000–50,000+ soldiers |
 
 ### Stable vs. Transient Identifiers
 

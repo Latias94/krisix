@@ -6,6 +6,46 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.0] - 2027-01-02
+
+### Highlights
+
+- **Six coordinated `#![forbid(unsafe_code)]` crates at maximum DAG depth 2**: Adds the new Depth-1 `#![no_std]` lookahead crate [`krisix-search`](https://crates.io/crates/krisix-search) (`default = []`, depends strictly on `krisix` + `verim`) alongside `krisix`, `krisix-spatial`, `krisix-htn`, `krisix-crowd`, and `krisix-cook`.
+- **24-byte zero-bloat `TargetKey::Positioned` & quota subject projection (`krisix`, extensions, `krisix-cook`)**: Pairs a full 2.5D `CellKey` vantage with a stable `u64` entity (`TargetKey::positioned(cell, entity)`) without growing `TargetKey` beyond 24 bytes (Wire v1 tag `4`, 23-byte LE payload), projects `ByTarget`/`ByGroupAndTarget` quotas onto `Entity(entity)` with self-release accounting on vantage moves, and hardens joint Core + HTN restore validation.
+- **Stage 2 Top-K ranking, Q24 Softmax, 1-tick quota fallback & runtime overlays (`krisix`)**: Adds a unified stack-allocated Top-K reducer (`K in 1..=16`, cross-page deduplication, K-th lower-bound SIMD pruning), `SelectionPolicy::{ArgMax, TopKSoftmax, TopKFallback}` (max-shifted `verim::math::exp` quantized to Q24 with domain-separated BLAKE3 draws and anti-jitter incumbent defaults), zero-copy `ActionWeightOverlay`, `DecisionSet::{All, Only(AgentId)}` + `Kernel::tick_agent`, stateless pure queries (`score_scope_top_k_into`, `score_agent_top_k_into`), and `explain` rank/probability attribution.
+- **Turn-based & multi-floor spatial/HTN synchronous queries (`krisix-spatial`, `krisix-htn`)**: Preserves ADR-0007 F+1 authoritative publication while adding stateless immediate EQS (`evaluate_top_k_into`, `evaluate_slice_top_k_into`), multi-floor `GridRegion::Cylinder` / `EqsGenerator::GridCylinder` with an O(1)-resumable cursor, `ChunkedGridField::clear_layer` & static-layer identity copy, forward bounded Dijkstra `FlowField::reachable_from_into`, read-only `HtnPlanner::preview_plan_into`, and bounded `finish_slices` helpers.
+
+### Breaking Changes & Migration Guide (`v0.2.0` -> `v0.3.0`)
+
+- **Exhaustive `TargetKey` & `EqsGenerator` matches**: `TargetKey` adds flattened `Positioned { chunk_x, chunk_y, floor, local_x, local_y, entity }` (Wire v1 tag `4`), `GridRegion` adds `Cylinder`, `EqsGenerator` adds `GridCylinder` (Wire v1 tag `3`), `KrisixError` adds `UnknownAgent`, and `DecisionDisposition` adds `FilteredByMinScoreRatio`.
+- **`CandidateBreakdown` fields**: Adds `rank: Option<u8>` and `selection_probability: NormalizedScore`; prefer `..Default::default()` if constructing test structs directly.
+- **`krisix-htn` joint restore verification**: `HtnPlanner::verify_active_step_binding` and `prepare_restore_with_kernel` reject mixed rollback snapshots where Core and HTN share a `FeedbackKey` with differing `(action, target)` pairs; Core checkpoint restore also validates live `Enter` events against active executions.
+
+### Added
+
+- **Core (`krisix`)**:
+  - 24-byte flattened `TargetKey::Positioned` with `positioned`, `cell`, `entity`, and `quota_subject` helpers, Wire v1 tag `4`, and public `CanonicalHasher::update_target_key`.
+  - Unified Top-K reducer (`MAX_TOP_K = 16`), `SelectionPolicy::{ArgMax, TopKSoftmax, TopKFallback}`, `select_softmax_q24`, `softmax_draw_u32`, `ActionWeightOverlay`, `Kernel::alloc_batch_output_with_top_k` / `BatchRequirements::compute_with_top_k`, and 1-tick Stage 4 quota fallback promotion.
+  - Stateless `iaus::score_scope_top_k_into`, `Kernel::score_agent_top_k_into`, and `Kernel::score_planned_agent_top_k_into`.
+  - Frozen `DecisionSet::{All, Only(AgentId)}`, `TickOptions`, `Kernel::plan_tick_with_options`, `Kernel::run_batch_with_overlay`, and `Kernel::tick_agent`.
+  - `Kernel::explain_agent_scoring_with_options[_into]` with `rank` and quantized `selection_probability`.
+- **Spatial (`krisix-spatial`) & HTN (`krisix-htn`)**:
+  - Stateless `eqs::evaluate_top_k_into` and `eqs::evaluate_slice_top_k_into` (`EqsImmediateReport`), `GridRegion::Cylinder`, `EqsGenerator::GridCylinder`, O(1)-resumable grid region cursor, `ChunkedGridField::clear_layer`, static-layer (`diffusion == 0 && decay == 0`) identity copy optimization, `FlowField::reachable_from_into` (`ReachableCell`, `ReachableReport`, `ReachableScratch`), `HtnPlanner::preview_plan_into` / `preview_plan` (`PreviewBuffers`, `PlanPreviewReport`), and `finish_slices` across Grid, FlowField, and HTN.
+- **Bounded Tactical Lookahead (`krisix-search`)**:
+  - New Depth-1 `#![no_std]` crate implementing non-recursive caller-buffered `tree_search_into` (Minimax / Alpha-Beta / Expectimax) and `beam_search_into`, signed fixed-point `SearchScore`, `TacticalSearchModel`, `StepKind::{ContinueActor, OpponentReply, Chance, Terminal}`, checked integer-weighted `ChanceOutcome` distributions (`i128` `div_euclid`), `SearchBudget` / `SearchStatus::{Complete, Incomplete}`, `PvLine` + chance branch breakdowns, `seed_actions_from_iaus_into`, and standalone `tactical_2ap_search` example.
+- **Cooker (`krisix-cook`)**:
+  - `TargetDoc::Positioned` serde authoring, positive slot-only whitelist validation in `validate/htn.rs`, `Positioned` trace hydration, and `GridCylinder` checkpoint diff support.
+
+### Fixed
+
+- **`ci/check_boundaries.py`**: Enforced single exact `verim 0.4.2` resolution across root and all four excluded workspaces with wrong-version and duplicate-version mutation self-tests, plus independent `reachability_ref.rs` and `search_ref.rs` oracle boundary checks.
+- **`krisix-spatial`**: Fixed cross-chunk/cross-floor `arg_max_in_region` / `arg_min_in_region` tie-breaking to pick the smallest `CellKey`, validated `(cursor, next_cell)` consistency on EQS restore, and fixed out-of-window `GridCylinder` budget-dependent status divergence.
+- **`krisix`**: Preserved external proposal `cmp_local` priority ordering under `TopKFallback`, kept unrelated-channel provisional quota requests alive across retry rounds, made `alloc_batch_output_with_top_k` allocation atomic, and enforced `SlotDef` kind matching in `score_scope_top_k_into`.
+
+### Verification
+
+- Verified `485/485` full `--locked --workspace --all-features` `nextest` cases, pure `#![no_std]` tests across all five runtime crates, **27/27** live Wasmtime `wasm32-wasip1 +simd128` oracle tests (`parity`, `wave2_sync_spatial_htn`, `wave3_search_oracle`), **0** steady-state heap allocations across all Waves 1–3 hot paths (`zero_alloc`), Rust `1.88.0` MSRV full-workspace check, `0` clippy/rustdoc warnings, `16/16` doctests, seven independent zero-dependency reference oracles, and `cargo package --locked --list` across all six publishable crates.
+
 ## [0.2.0] - 2026-12-29
 
 ### Highlights
@@ -102,6 +142,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Peer `KernelConfig` parity on restore**: Peers restoring `KRISIXCP v1` must bind the same `CompiledBrain` hash and matching `KernelConfig` / `MandatoryLimits` bounds for identical post-restore overload semantics.
 - **External `shootout/` ecosystem adapters**: Third-party game AI crate adapters in `shootout/` remain `Uncovered` in `v0.1.0`; current comparisons run against handwritten scalar Rust baselines under a shared judge.
 
-[Unreleased]: https://github.com/Latias94/krisix/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/Latias94/krisix/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/Latias94/krisix/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/Latias94/krisix/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/Latias94/krisix/releases/tag/v0.1.0

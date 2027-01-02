@@ -63,12 +63,15 @@ jobs:
           cargo check --locked --target wasm32-unknown-unknown -p krisix-spatial --no-default-features
           cargo check --locked --target wasm32-unknown-unknown -p krisix-htn --no-default-features
           cargo check --locked --target wasm32-unknown-unknown -p krisix-crowd --no-default-features
+          cargo check --locked --target wasm32-unknown-unknown -p krisix-search --no-default-features
           RUSTFLAGS="-C target-feature=+simd128" cargo check --locked --target wasm32-unknown-unknown -p krisix --no-default-features
           RUSTFLAGS="-C target-feature=+simd128" cargo check --locked --target wasm32-unknown-unknown -p krisix-crowd --no-default-features
-          RUSTFLAGS="-C target-feature=+simd128" cargo test --locked --target wasm32-wasip1 -p krisix-oracle --test parity --no-run
-          WASM_BIN=$(find target/wasm32-wasip1/debug -name 'parity-*.wasm' -print0 | xargs -0 ls -t | head -n 1)
-          test -n "$WASM_BIN"
-          wasmtime -W simd=y "$WASM_BIN" --nocapture
+          RUSTFLAGS="-C target-feature=+simd128" cargo test --locked --target wasm32-wasip1 -p krisix-oracle --test parity --test wave2_sync_spatial_htn --test wave3_search_oracle --no-run
+          for suite in parity wave2_sync_spatial_htn wave3_search_oracle; do
+            WASM_BIN=$(find target/wasm32-wasip1/debug -name "${suite}-*.wasm" -print0 | xargs -0 ls -t | head -n 1)
+            test -n "$WASM_BIN"
+            wasmtime -W simd=y "$WASM_BIN" --nocapture
+          done
 
       - name: Pure no_std and standalone feature isolation checks
         run: |
@@ -76,20 +79,22 @@ jobs:
           cargo clippy --locked -p krisix-spatial --no-default-features -- -D warnings
           cargo clippy --locked -p krisix-htn --no-default-features -- -D warnings
           cargo clippy --locked -p krisix-crowd --no-default-features -- -D warnings
+          cargo clippy --locked -p krisix-search --no-default-features -- -D warnings
           cargo clippy --locked -p krisix-cook --no-default-features -- -D warnings
           cargo test --locked -p krisix --no-default-features --lib
           cargo test --locked -p krisix-spatial --no-default-features --lib
           cargo test --locked -p krisix-htn --no-default-features --lib
           cargo test --locked -p krisix-crowd --no-default-features --lib
+          cargo test --locked -p krisix-search --no-default-features --lib
           cargo test --locked -p krisix-cook --lib
           cargo test --locked -p krisix-cook --lib --features spatial
           cargo test --locked -p krisix-cook --lib --features htn
           cargo test --locked -p krisix-cook --lib --features crowd
           cargo test --locked -p krisix-cook --lib --features serde
 
-      - name: Verify package manifests and bundled licenses for all five crates
+      - name: Verify package manifests and bundled licenses for all six crates
         run: |
-          for pkg in krisix krisix-spatial krisix-htn krisix-crowd krisix-cook; do
+          for pkg in krisix krisix-spatial krisix-htn krisix-crowd krisix-search krisix-cook; do
             FILES=$(cargo package --locked -p "$pkg" --list)
             echo "=== $pkg ==="
             echo "$FILES"
@@ -200,7 +205,7 @@ jobs:
           publish_if_missing krisix
           if [ "$PUBLISHED" -eq 1 ]; then sleep 30; fi
           tier1_published=0
-          for pkg in krisix-spatial krisix-htn krisix-crowd; do
+          for pkg in krisix-spatial krisix-htn krisix-crowd krisix-search; do
             publish_if_missing "$pkg"
             if [ "$PUBLISHED" -eq 1 ]; then tier1_published=1; fi
           done
@@ -240,7 +245,7 @@ jobs:
                   out.append(line)
           notes = "\n".join(out).strip()
           if not notes:
-              notes = f"Release v{version} of Krisix (`krisix`, `krisix-spatial`, `krisix-htn`, `krisix-crowd`, `krisix-cook`)."
+              notes = f"Release v{version} of Krisix (`krisix`, `krisix-spatial`, `krisix-htn`, `krisix-crowd`, `krisix-search`, `krisix-cook`)."
           print(notes)
           PY
           gh release create "$GITHUB_REF_NAME" --title "Krisix $GITHUB_REF_NAME" --notes-file release-notes.md

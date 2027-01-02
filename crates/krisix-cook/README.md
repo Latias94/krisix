@@ -2,7 +2,7 @@
 
 **Offline authoring builders, compiler-grade multi-diagnostics, portable `KRISIXBN v1` bundling, and structural `KRISIXCP v1` checkpoint diffing for [`krisix`](https://crates.io/crates/krisix).**
 
-`krisix-cook` validates every table with the exact binders used by the Krisix runtimes, collects independent errors and static lint warnings in one pass, checks debug names against each asset hash, and isolates optional `serde` support outside all four `#![no_std]` runtime crates.
+`krisix-cook` validates every table with the exact binders used by the Krisix runtimes, collects independent errors and static lint warnings in one pass, checks debug names against each asset hash, and isolates optional `serde` support outside all five `#![no_std]` runtime crates.
 
 [API Reference](https://docs.rs/krisix-cook) · [Workspace README](https://github.com/Latias94/krisix) · [Host Integration Guide](https://github.com/Latias94/krisix/blob/main/docs/host-integration.md)
 

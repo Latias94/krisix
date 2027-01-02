@@ -1124,6 +1124,7 @@ impl SquadSession {
                 DecisionDisposition::ProbeUnavailable => 6,
                 DecisionDisposition::ConsiderationVeto => 7,
                 DecisionDisposition::FilteredByQuotaKey => 8,
+                DecisionDisposition::FilteredByMinScoreRatio => 9,
             };
             let raw_milli = exp
                 .considerations

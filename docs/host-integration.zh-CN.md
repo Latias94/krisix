@@ -2,7 +2,7 @@
 
 [English](host-integration.md) | [简体中文](host-integration.zh-CN.md)
 
-本文档面向游戏引擎、权威联机服务器与回滚仿真（Rollback）宿主开发者，按真实接入顺序系统梳理 `krisix`、`krisix-spatial`、`krisix-htn`、`krisix-crowd` 与 `krisix-cook` 的集成方法——从选型与资产烘焙、运行时初始化、标准单帧管线与回滚对账，到 ECS 适配、万人战场调优与跨机不同步（Desync）排障。
+本文档面向游戏引擎、权威联机服务器与回滚仿真（Rollback）宿主开发者，按真实接入顺序系统梳理 `krisix`、`krisix-spatial`、`krisix-htn`、`krisix-crowd`、`krisix-search` 与 `krisix-cook` 的集成方法——从选型与资产烘焙、运行时初始化、标准单帧管线与回滚对账，到 ECS 适配、万人战场调优与跨机不同步（Desync）排障。
 
 ## 目录
 
@@ -20,7 +20,7 @@
 
 ## 1. 架构边界、职责划分与接入档位选型
 
-Krisix 是纯 Rust 的**决策微内核（Decision Microkernel）**，而不是游戏引擎或 ECS 框架。四个运行时 crate（`krisix`、`krisix-spatial`、`krisix-htn`、`krisix-crowd`）均遵循 `#![no_std]`、`#![forbid(unsafe_code)]`、空默认特性，不创建任何线程，且在初始化预留完成后**热路径零堆分配**。
+Krisix 是纯 Rust 的**决策微内核（Decision Microkernel）**，而不是游戏引擎或 ECS 框架。五个运行时 crate（`krisix`、`krisix-spatial`、`krisix-htn`、`krisix-crowd`、`krisix-search`）均遵循 `#![no_std]`、`#![forbid(unsafe_code)]`、空默认特性，不创建任何线程，且在初始化预留完成后**热路径零堆分配**。
 
 ### 职责边界
 
@@ -34,15 +34,16 @@ Krisix 是纯 Rust 的**决策微内核（Decision Microkernel）**，而不是�
 | 2.5D 影响力网格、2.5D `FlowField`、CSR 战术图、分片 EQS | **`krisix-spatial`** | 深度-1 扩展；F+1 可见性；引用计数 Tile-CoW 快照。 |
 | 有界全序 HTN 规划器 | **`krisix-htn`** | 深度-1 扩展；扁平撤销栈；F+1 可见性；拒收隔离。 |
 | 1 万–5 万级全宽跨单位 SIMD 人群与 F+1 军团军令 | **`krisix-crowd`** | 深度-1 扩展；分离存活/休眠位图 + 256 单位 CoW 页（伤亡零页复制）。 |
+| 有界战术前瞻搜索（Beam / Minimax / Expectimax） | **`krisix-search`** | 深度-1 扩展；非递归调用者缓冲、有符号定点 `SearchScore` 与整数权重 `Chance` 节点。 |
 | 离线编排、多诊断与静态 Lint、资产包、调试符号、检查点 Diff | **`krisix-cook`** | 深度-2 离线/工具层 crate；`serde` 依赖仅隔离于此。 |
 
 ### 接入档位选型
 
 | 游戏场景 | 推荐 Crate 组合 | 典型规模 |
 | --- | --- | --- |
-| 战术 RPG、动作游戏敌人、竞技场 Bot | `krisix`（离线配 `krisix-cook`） | 10–2,000 个 Agent |
+| 回合制战棋、动作游戏敌人、竞技场 Bot | `krisix` + `krisix-spatial`（多 AP 连招配 `krisix-search`，离线配 `krisix-cook`） | 10–2,000 个 Agent |
 | 小队战术、潜行、带掩体与多步计划的 RTS 微操 | `krisix` + `krisix-spatial` + `krisix-htn` | 50–1,000 个战术 Agent + 空间场 |
-| 万人大规模战场（《全面战争》/《最高指挥官》级） | 全部 4 个运行时（`Kernel` 军团 + `FlowField` + `CrowdWorld` 单兵） | 40–400 个编制 + 10,000–50,000+ 士兵 |
+| 万人大规模战场（《全面战争》/《最高指挥官》级） | `Kernel` 军团 + `FlowField` + `CrowdWorld` 单兵（按需配 `krisix-htn`） | 40–400 个编制 + 10,000–50,000+ 士兵 |
 
 ### 稳定标识与瞬态索引
 

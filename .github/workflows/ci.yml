@@ -108,7 +108,7 @@ jobs:
 
       - name: Standalone crate feature checks under MSRV
         run: |
-          for pkg in krisix krisix-spatial krisix-htn krisix-crowd krisix-cook; do
+          for pkg in krisix krisix-spatial krisix-htn krisix-crowd krisix-search krisix-cook; do
             cargo check --locked -p "$pkg" --no-default-features
           done
           cargo check --locked -p krisix-cook --no-default-features --features alloc,htn
@@ -123,6 +123,7 @@ jobs:
           cargo test --locked -p krisix-spatial --no-default-features --lib
           cargo test --locked -p krisix-htn --no-default-features --lib
           cargo test --locked -p krisix-crowd --no-default-features --lib
+          cargo test --locked -p krisix-search --no-default-features --lib
 
       - name: Test isolated cooker features
         run: |
@@ -172,7 +173,7 @@ jobs:
       - name: Clippy standalone crates (no default features)
         shell: bash
         run: |
-          for pkg in krisix krisix-spatial krisix-htn krisix-crowd krisix-cook; do
+          for pkg in krisix krisix-spatial krisix-htn krisix-crowd krisix-search krisix-cook; do
             cargo clippy --locked -p "$pkg" --no-default-features -- -D warnings
           done
 
@@ -217,6 +218,7 @@ jobs:
           cargo check --locked --target wasm32-unknown-unknown -p krisix-spatial --no-default-features
           cargo check --locked --target wasm32-unknown-unknown -p krisix-htn --no-default-features
           cargo check --locked --target wasm32-unknown-unknown -p krisix-crowd --no-default-features
+          cargo check --locked --target wasm32-unknown-unknown -p krisix-search --no-default-features
           RUSTFLAGS="-C target-feature=+simd128" cargo check --locked --target wasm32-unknown-unknown -p krisix --no-default-features
           RUSTFLAGS="-C target-feature=+simd128" cargo check --locked --target wasm32-unknown-unknown -p krisix-crowd --no-default-features
 
@@ -232,10 +234,11 @@ jobs:
         run: |
           RUSTFLAGS="-C target-feature=+simd128" CARGO_TARGET_WASM32_WASIP1_RUNNER="wasmtime -W simd=y" \
             cargo test --locked --target wasm32-wasip1 --lib \
-            -p krisix -p krisix-spatial -p krisix-htn -p krisix-crowd -p krisix-cook --all-features
+            -p krisix -p krisix-spatial -p krisix-htn -p krisix-crowd -p krisix-search -p krisix-cook --all-features
           RUSTFLAGS="-C target-feature=+simd128" cargo test --locked --target wasm32-wasip1 -p krisix-oracle --no-run \
-            --test core_and_contracts --test extensions_and_wire --test parity --test torture_suite
-          for suite in core_and_contracts extensions_and_wire parity torture_suite; do
+            --test core_and_contracts --test extensions_and_wire --test parity --test torture_suite \
+            --test wave2_sync_spatial_htn --test wave3_search_oracle
+          for suite in core_and_contracts extensions_and_wire parity torture_suite wave2_sync_spatial_htn wave3_search_oracle; do
             WASM_BIN=$(find target/wasm32-wasip1/debug -name "${suite}-*.wasm" -type f -print0 | xargs -0 ls -t | head -n 1)
             test -n "$WASM_BIN"
             echo "=== wasmtime 32-bit +simd128: $suite ==="
@@ -381,7 +384,6 @@ jobs:
       - name: Sandbox native parity and krisix_diff CLI tests
         working-directory: sandbox
         run: |
-          cargo generate-lockfile
           cargo test --locked --release
           status=0
           cargo run --locked --release --bin krisix_diff || status=$?
@@ -417,7 +419,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
 
-      - name: Run small-model unit tests across all five crates under Miri
+      - name: Run small-model unit tests across all six crates under Miri
         run: |
           cargo miri test --locked -p krisix --lib --features alloc -- \
             tests::no_std::pure_no_std_kernel_lifecycle_checkpoint_and_delta_roundtrip \
@@ -435,6 +437,7 @@ jobs:
           cargo miri test --locked -p krisix-crowd --lib --features alloc -- \
             no_std_tests::borrowed_tick_snapshot_and_both_wire_sections \
             world::tests::incumbent_order_uses_explicit_utility_without_a_second_bonus
+          cargo miri test --locked -p krisix-search --lib --features alloc
           cargo miri test --locked -p krisix-cook --lib --all-features -- \
             tests::all_five_sections_in_wire_order \
             symbols::serde_tests:: \

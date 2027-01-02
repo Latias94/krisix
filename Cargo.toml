@@ -14,19 +14,19 @@ exclude = ["bench", "shootout", "fuzz", "sandbox"]
 [workspace.package]
 edition = "2024"
 rust-version = "1.88"
-version = "0.2.0"
+version = "0.3.0"
 license = "MIT OR Apache-2.0"
 authors = ["Latias94"]
 repository = "https://github.com/Latias94/krisix"
 homepage = "https://latias94.github.io/krisix/"
 
 [workspace.dependencies]
-krisix = { version = "0.2.0", path = "crates/krisix", default-features = false }
-krisix-spatial = { version = "0.2.0", path = "crates/krisix-spatial", default-features = false }
-krisix-htn = { version = "0.2.0", path = "crates/krisix-htn", default-features = false }
-krisix-crowd = { version = "0.2.0", path = "crates/krisix-crowd", default-features = false }
-krisix-search = { version = "0.2.0", path = "crates/krisix-search", default-features = false }
-krisix-cook = { version = "0.2.0", path = "crates/krisix-cook", default-features = false }
+krisix = { version = "0.3.0", path = "crates/krisix", default-features = false }
+krisix-spatial = { version = "0.3.0", path = "crates/krisix-spatial", default-features = false }
+krisix-htn = { version = "0.3.0", path = "crates/krisix-htn", default-features = false }
+krisix-crowd = { version = "0.3.0", path = "crates/krisix-crowd", default-features = false }
+krisix-search = { version = "0.3.0", path = "crates/krisix-search", default-features = false }
+krisix-cook = { version = "0.3.0", path = "crates/krisix-cook", default-features = false }
 verim = { version = "0.4.2", default-features = false }
 blake3 = { version = "1.8", default-features = false, features = ["pure"] }
 serde = { version = "1", default-features = false, features = ["alloc", "derive"] }
@@ -71,4 +71,7 @@ opt-level = 3
 opt-level = 3
 
 [profile.wasm-release.package.krisix-crowd]
+opt-level = 3
+
+[profile.wasm-release.package.krisix-search]
 opt-level = 3
