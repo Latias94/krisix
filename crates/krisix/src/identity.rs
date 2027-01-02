@@ -93,3 +93,14 @@ pub enum TargetKey {
     /// Reservable slot.
     Slot(SlotId),
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn target_key_layout_baseline_is_24_bytes() {
+        assert_eq!(core::mem::size_of::<CellKey>(), 16);
+        assert_eq!(core::mem::size_of::<TargetKey>(), 24);
+    }
+}

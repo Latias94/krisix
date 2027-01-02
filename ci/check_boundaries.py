@@ -22,6 +22,9 @@ BANNED = {
 }
 
 
+EXPECTED_VERIM_VERSION = "0.4.2"
+EXCLUDED_WORKSPACES = ("bench", "shootout", "fuzz", "sandbox")
+
 DIRECT = {
     CORE: {"verim", "blake3"},
     SPATIAL: {CORE, "verim"},
@@ -130,16 +133,25 @@ def check_closure(data: dict, mode: str) -> list[str]:
 
 
 def check_tree(root: str, mode: str, tree: str) -> list[str]:
-    """Inspect one package's resolved features without workspace unification."""
+    """Inspect one package's resolved features and exact verim version without workspace unification."""
     errors = []
     seen = set()
+    verim_versions = set()
     for row in tree.splitlines():
         package, separator, flags = row.rpartition("|")
         if not separator or not package.strip():
             raise ValueError(f"unexpected cargo tree row: {row!r}")
-        name = package.split()[0]
+        parts = package.split()
+        name = parts[0]
+        version = parts[1].lstrip("v") if len(parts) >= 2 else ""
         seen.add(name)
         enabled = set(filter(None, flags.split(",")))
+        if name == "verim":
+            verim_versions.add(version)
+            if version != EXPECTED_VERIM_VERSION:
+                errors.append(
+                    f"{root} ({mode}): expected verim {EXPECTED_VERIM_VERSION}, got {version or '<missing>'}"
+                )
         if name in BANNED or name in MEMBERS - {root, CORE}:
             errors.append(f"{root} ({mode}): forbidden package {name}")
         if name in RUNTIME | {"verim", "blake3"}:
@@ -150,9 +162,33 @@ def check_tree(root: str, mode: str, tree: str) -> list[str]:
                 allowed.add("alloc")
             if enabled != allowed:
                 errors.append(f"{root} ({mode}): unexpected {name} features {sorted(enabled)}")
+    if len(verim_versions) > 1:
+        errors.append(f"{root} ({mode}): multiple verim versions resolved {sorted(verim_versions)}")
     missing = {root, CORE, "verim", "blake3"} - seen
     if missing:
         errors.append(f"{root} ({mode}): missing {sorted(missing)}")
+    return errors
+
+
+def check_verim_versions(data: dict, label: str) -> list[str]:
+    """Ensure every workspace resolves a single exact EXPECTED_VERIM_VERSION."""
+    versions = sorted({p["version"] for p in data["packages"] if p["name"] == "verim"})
+    if versions != [EXPECTED_VERIM_VERSION]:
+        return [f"{label}: expected single verim {EXPECTED_VERIM_VERSION}, got {versions}"]
+    return []
+
+
+def check_excluded_verim() -> list[str]:
+    errors = []
+    for ws in EXCLUDED_WORKSPACES:
+        manifest = ROOT / ws / "Cargo.toml"
+        if not manifest.exists():
+            continue
+        data = json.loads(subprocess.check_output(
+            ["cargo", "metadata", "--manifest-path", str(manifest), "--locked", "--format-version", "1"],
+            cwd=ROOT,
+        ))
+        errors.extend(check_verim_versions(data, ws))
     return errors
 
 
@@ -508,22 +544,31 @@ def self_test() -> None:
     fixture["resolve"]["nodes"][1]["deps"][0]["dep_kinds"][0]["kind"] = None
     assert check_closure(fixture, "test")
     # The oracle's std-enabled cook dependency must not taint isolated runtime features.
-    tree = "krisix-htn v0.1|default\nkrisix v0.1|\nverim v0.3|\nblake3 v1.8|pure"
+    tree = f"krisix-htn v0.1|default\nkrisix v0.1|\nverim v{EXPECTED_VERIM_VERSION}|\nblake3 v1.8|pure"
     assert not check_tree(HTN, "default", tree)
     assert not check_tree(HTN, "no defaults", tree.replace("|default", "|"))
     assert not check_tree(
-        HTN, "alloc only", "krisix-htn v0.1|alloc\nkrisix v0.1|alloc\nverim v0.3|\nblake3 v1.8|pure"
+        HTN, "alloc only", f"krisix-htn v0.1|alloc\nkrisix v0.1|alloc\nverim v{EXPECTED_VERIM_VERSION}|\nblake3 v1.8|pure"
     )
     assert check_tree(
-        HTN, "alloc only", "krisix-htn v0.1|alloc\nkrisix v0.1|alloc\nverim v0.3|std\nblake3 v1.8|pure"
+        HTN, "alloc only", f"krisix-htn v0.1|alloc\nkrisix v0.1|alloc\nverim v{EXPECTED_VERIM_VERSION}|std\nblake3 v1.8|pure"
     )
     assert check_tree(HTN, "no defaults", tree)
     assert check_tree(HTN, "default", tree.replace("krisix v0.1|", "krisix v0.1|std"))
+    # Mutation checks: wrong verim version and duplicate verim versions must fail.
+    assert check_tree(HTN, "default", tree.replace(f"verim v{EXPECTED_VERIM_VERSION}|", "verim v0.3.0|"))
+    assert check_tree(HTN, "default", tree + "\nverim v0.3.0|")
+    assert not check_verim_versions({"packages": [{"name": "verim", "version": EXPECTED_VERIM_VERSION}]}, "ok")
+    assert check_verim_versions({"packages": [{"name": "verim", "version": "0.3.0"}]}, "wrong")
+    assert check_verim_versions(
+        {"packages": [{"name": "verim", "version": "0.3.0"}, {"name": "verim", "version": EXPECTED_VERIM_VERSION}]},
+        "dup",
+    )
     assert ORACLE_REF_FORBIDDEN.search("use krisix_crowd::CrowdWorld;")
     assert ORACLE_REF_FORBIDDEN.search("use {krisix::tick::Tick};")
     assert ORACLE_REF_FORBIDDEN.search("use crate::adapter::to_ref_brain;")
     assert not ORACLE_REF_FORBIDDEN.search("use std::collections::BTreeMap;")
-    for leak in ["verim v0.3|std", "blake3 v1.8|pure,std", "krisix v0.1|alloc,std",
+    for leak in [f"verim v{EXPECTED_VERIM_VERSION}|std", "blake3 v1.8|pure,std", "krisix v0.1|alloc,std",
                  "krisix-htn v0.1|default,std", "hecs v1|", "krisix-simd-dispatch v1|",
                  "serde v1|", "bevy_ecs v1|", "krisix-spatial v0.1|", "krisix-crowd v0.1|"]:
         assert check_tree(HTN, "default", tree + "\n" + leak), leak
@@ -566,8 +611,11 @@ def main() -> int:
         self_test()
         return 0
     errors = check_dag(metadata("--no-deps")["packages"])
-    errors.extend(check_closure(metadata(), "default"))
+    default_meta = metadata()
+    errors.extend(check_closure(default_meta, "default"))
+    errors.extend(check_verim_versions(default_meta, "workspace"))
     errors.extend(check_closure(metadata("--no-default-features"), "no defaults"))
+    errors.extend(check_excluded_verim())
     errors.extend(isolated_trees())
     errors.extend(check_files())
     if errors:

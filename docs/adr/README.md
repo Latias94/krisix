@@ -17,6 +17,7 @@ and implemented across `M0`–`M5`, with `KRISIXBN v1`, `KRISIXCP v1`, and
 | [0009](0009-bounded-work-and-progress-guarantees.md) | Bounded work and progress guarantees | Implemented (chunk-direct SIMD grids, F+1 EQS, flat undo HTN) | Field updates, query restarts or planner limits |
 | [0010](0010-independent-oracles-and-qualification.md) | Independent oracles and release qualification | Implemented (`krisix-oracle`, B1–B14, D1–D11, L5 playtester, `soak20k`) | Regression evidence, behavioral checks or release blockers |
 | [0011](0011-flow-field-and-crowd-extension.md) | Flow field and high-scale crowd extension | Accepted (`FlowField`, `krisix-crowd` depth-1 crate, `SectionKind(8..=10)`) | 5-crate DAG, flow fields, mass-crowd SIMD or regiment projection |
+| [0012](0012-positioned-targets-topk-selection-and-bounded-search.md) | 24-byte positioned targets, Top-K selection, `DecisionSet` and `krisix-search` | Accepted (`v0.3.0` 6-crate DAG, flat 24 B `TargetKey::Positioned`, Q24 `TopKSoftmax`/`TopKFallback`, `ActionWeightOverlay`, `DecisionSet`, forward reachability, `krisix-search`) | Positioned targets, quota projection, Top-K/Softmax, actor admission or bounded lookahead |
 
 See the [qualification contract](../../bench/README.md) for workload and
 measurement details, and the [Host Integration Guide](../host-integration.md)
