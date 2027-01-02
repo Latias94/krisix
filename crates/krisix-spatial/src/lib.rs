@@ -170,6 +170,15 @@ fn hash_layers(params: LayerParams, h: &mut CanonicalHasher) {
     }
 }
 
+/// Progress toward a staged update. No publication is performed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SliceFinishReport {
+    /// Work charged by this call.
+    pub work_used: u32,
+    /// The update is staged or no work was due.
+    pub completed: bool,
+}
+
 /// Logical version of the committed field.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FieldRevision(pub u64);
@@ -325,17 +334,20 @@ pub mod wire_section;
 pub mod prelude {
     pub use crate::{
         CandidateSource, EqsQueryId, EqsStatus, FieldLayoutSkew, FieldRevision, FieldSample,
-        FieldSourceId, LayerDiffusion, MAX_LAYERS, SourceStamp, SpatialError, UpdatePolicy,
+        FieldSourceId, LayerDiffusion, MAX_LAYERS, SliceFinishReport, SourceStamp, SpatialError,
+        UpdatePolicy,
         eqs::{
-            EqsBuffers, EqsCandidateVerdict, EqsGenerator, EqsPool, EqsQuerySlot, EqsRequest,
-            EqsRequirements, EqsRestartPolicy, EqsResult, EqsScoreContext, EqsSnapshot,
-            EqsSnapshotBuffers, PreparedEqsRestore,
+            EqsBuffers, EqsCandidateVerdict, EqsGenerator, EqsImmediateReport, EqsPool,
+            EqsQuerySlot, EqsRequest, EqsRequirements, EqsRestartPolicy, EqsResult,
+            EqsScoreContext, EqsSnapshot, EqsSnapshotBuffers, PreparedEqsRestore,
+            evaluate_slice_top_k_into, evaluate_top_k_into,
         },
         flow::{
             FLOW_PORTAL_NONE, FLOW_UNREACHABLE, FlowCell, FlowConfig, FlowDir, FlowField,
             FlowFieldBuffers, FlowFieldRequirements, FlowFieldSnapshot, FlowFieldSnapshotBuffers,
             FlowGoal, FlowLink, FlowNext, FlowPortal, FlowSample, FlowStatus, FlowStepReport,
-            PreparedFlowCommit, PreparedFlowRestore,
+            PreparedFlowCommit, PreparedFlowRestore, ReachableCell, ReachableReport,
+            ReachableRequirements, ReachableScratch,
         },
         graph::{
             GraphBuffers, GraphConfig, GraphRequirements, GraphSnapshot, GraphSnapshotBuffers,

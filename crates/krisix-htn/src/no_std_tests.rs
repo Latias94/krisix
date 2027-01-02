@@ -404,3 +404,46 @@ fn htn_target_layout_baselines() {
     assert_eq!(core::mem::size_of::<crate::FactValue>(), 24);
     assert_eq!(core::mem::size_of::<crate::planner::PlanStep>(), 32);
 }
+
+#[test]
+fn borrowed_preview_and_finish_preserve_execution_and_timeout_barriers() {
+    let domain = monitored_domain();
+    stack_planner!(p, &domain, AgentId(1));
+    stack_buffers!(buffers);
+    let mut scratch =
+        crate::prelude::PreviewBuffers::from_buffers(&domain, LIMITS, buffers).unwrap();
+    p.begin_plan(TaskId(0), Tick(0), TickDelta(2), ReplanMode::Replace)
+        .unwrap();
+    assert_eq!(p.finish_slices(Tick(0), 16).0, PlanOutcome::Ready);
+    p.commit(Tick(1), StepCommitOutcome::None).unwrap();
+    let key = FeedbackKey {
+        agent: p.agent(),
+        activation: ActivationId(1),
+        channel: ChannelId(0),
+        execution: ExecutionId(1),
+    };
+    p.commit(Tick(1), StepCommitOutcome::AcceptedInFlight(key))
+        .unwrap();
+    p.begin_plan(TaskId(0), Tick(1), TickDelta(2), ReplanMode::Replace)
+        .unwrap();
+    assert_eq!(p.finish_slices(Tick(1), 16).0, PlanOutcome::Ready);
+    let before = p.canonical_digest();
+    let mut steps = [PlanStep::default(); 4];
+    let r = p
+        .preview_plan_into(TaskId(0), 16, &mut scratch, &mut steps)
+        .unwrap();
+    assert_eq!(&steps[..r.steps_written], p.active_plan());
+    assert_eq!(p.canonical_digest(), before);
+    p.commit(Tick(2), StepCommitOutcome::None).unwrap();
+    assert_eq!(p.active_step_key(), Some(key));
+    assert!(p.has_staged_plan());
+    assert_eq!(p.fact(FactKey(0)), Some(FactValue::Integer(0)));
+    p.commit(Tick(3), StepCommitOutcome::StepCompleted(key))
+        .unwrap();
+    assert_eq!(p.fact(FactKey(0)), Some(FactValue::Integer(1)));
+    p.begin_plan(TaskId(0), Tick(3), TickDelta(1), ReplanMode::Replace)
+        .unwrap();
+    let (outcome, wake) = p.finish_slices(Tick(4), 0);
+    assert_eq!(outcome, PlanOutcome::Invalidated);
+    assert_eq!(wake.unwrap().agent, p.agent());
+}

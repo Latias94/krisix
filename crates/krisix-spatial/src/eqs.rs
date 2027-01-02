@@ -99,10 +99,22 @@ pub(crate) fn validate_finalists(
     generator: EqsGenerator,
     items: &[EqsResult],
 ) -> Result<(), SpatialError> {
-    if let EqsGenerator::GridRadius { center, radius, .. } = generator
-        && !items.is_empty()
-    {
-        validate_disk(center, radius, items)?;
+    match generator {
+        EqsGenerator::GridRadius { center, radius, .. } if !items.is_empty() => {
+            validate_disk(center, radius, center.floor..=center.floor, items)?
+        }
+        EqsGenerator::GridCylinder {
+            center,
+            radius,
+            floor_min,
+            floor_max,
+        } => {
+            if floor_min > floor_max || floor_max == u16::MAX || center.floor == u16::MAX {
+                return Err(SpatialError::InvalidField);
+            }
+            validate_disk(center, radius, floor_min..=floor_max, items)?;
+        }
+        _ => {}
     }
     if items.iter().any(|r| r.score == UtilityValue::ZERO)
         || items
@@ -124,7 +136,12 @@ pub(crate) fn validate_finalists(
     }
 }
 
-fn validate_disk(center: CellKey, radius: u16, items: &[EqsResult]) -> Result<(), SpatialError> {
+fn validate_disk(
+    center: CellKey,
+    radius: u16,
+    floors: core::ops::RangeInclusive<u16>,
+    items: &[EqsResult],
+) -> Result<(), SpatialError> {
     // EQS stores no grid geometry. The smallest chunk fitting every local
     // coordinate minimizes both axis distances, including across chunk seams.
     let max_local =
@@ -147,7 +164,7 @@ fn validate_disk(center: CellKey, radius: u16, items: &[EqsResult]) -> Result<()
         let TargetKey::Cell(c) = item.target else {
             return Err(SpatialError::InvalidField);
         };
-        if c.floor != center.floor || (radius == 0 && c != center) {
+        if !floors.contains(&c.floor) {
             return Err(SpatialError::InvalidField);
         }
         let dx = x.abs_diff(coord(c.chunk_x, c.local_x));
@@ -219,6 +236,44 @@ pub enum EqsGenerator {
         /// Inclusive depth limit.
         max_hops: u16,
     },
+    /// Visit all cells in the clipped disk on each floor, including walls.
+    GridCylinder {
+        /// In-bounds horizontal origin.
+        center: CellKey,
+        /// Inclusive Euclidean radius in cells.
+        radius: u16,
+        /// First included floor.
+        floor_min: u16,
+        /// Last included floor.
+        floor_max: u16,
+    },
+}
+
+impl EqsGenerator {
+    fn region(self) -> Option<(GridRegion, bool)> {
+        match self {
+            Self::GridRadius {
+                center,
+                radius,
+                open_only,
+            } => Some((GridRegion::Disk { center, radius }, open_only)),
+            Self::GridCylinder {
+                center,
+                radius,
+                floor_min,
+                floor_max,
+            } => Some((
+                GridRegion::Cylinder {
+                    center,
+                    radius,
+                    floor_min,
+                    floor_max,
+                },
+                false,
+            )),
+            _ => None,
+        }
+    }
 }
 
 /// Identity and source binding of a single scorer invocation.
@@ -296,6 +351,8 @@ pub struct EqsQuerySlot {
     pub source_revision: FieldRevision,
     /// Next unprocessed candidate index.
     pub cursor: usize,
+    // Separate from the candidate count used for fair scheduling.
+    pub(crate) next_cell: Option<CellKey>,
     /// Number of finalists retained (`<= max_top_k`).
     pub top_k_cap: u16,
     /// Number of currently stored finalists.
@@ -322,6 +379,18 @@ impl EqsQuerySlot {
         }
     }
 
+    // No addressable candidate array can use the high bit. Old v1 cursors
+    // without a continuation remain decodable.
+    pub(crate) const HAS_NEXT_CELL: u64 = 1 << 63;
+    pub(crate) fn wire_cursor(&self) -> u64 {
+        self.cursor as u64
+            | if self.next_cell.is_some() {
+                Self::HAS_NEXT_CELL
+            } else {
+                0
+            }
+    }
+
     fn can_restart(&self) -> bool {
         matches!(self.restart_policy, EqsRestartPolicy::RestartOnChange { max_restarts } if self.restarts_used < max_restarts)
     }
@@ -337,7 +406,27 @@ impl EqsQuerySlot {
             EqsRestartPolicy::RestartOnChange { max_restarts } => max_restarts,
             EqsRestartPolicy::FailOnChange => 0,
         };
+        if let Some(cell) = self.next_cell {
+            if self.status != EqsStatus::InProgress
+                || self.cursor == 0
+                || self.generator.region().is_none()
+            {
+                return Err(SpatialError::InvalidField);
+            }
+            validate_finalists(
+                self.generator,
+                &[EqsResult {
+                    target: TargetKey::Cell(cell),
+                    score: UtilityValue::ONE,
+                }],
+            )?;
+        }
         if !valid_status
+            || self.cursor > isize::MAX as usize
+            || (matches!(self.generator, EqsGenerator::GridCylinder { .. })
+                && self.status == EqsStatus::InProgress
+                && self.cursor != 0
+                && self.next_cell.is_none())
             || (self.visible && self.status != EqsStatus::Ready)
             || self.restarts_used > allowed
             || self.top_k_cap == 0
@@ -365,6 +454,7 @@ impl Default for EqsQuerySlot {
             source_id: FieldSourceId(0),
             source_revision: FieldRevision(0),
             cursor: 0,
+            next_cell: None,
             top_k_cap: 0,
             top_k_len: 0,
             restarts_used: 0,
@@ -666,7 +756,7 @@ impl<'s> EqsPool<'s> {
     /// # Errors
     ///
     /// Returns [`SpatialError::InvalidField`] if `top_k == 0`, `top_k > max_top_k`, `timeout == 0`,
-    /// or deadline arithmetic overflows; or [`SpatialError::CapacityExceeded`] if all query slots
+    /// the cylinder bounds are invalid, or deadline arithmetic overflows; or [`SpatialError::CapacityExceeded`] if all query slots
     /// are occupied or query IDs wrap.
     pub fn submit(
         &mut self,
@@ -674,6 +764,7 @@ impl<'s> EqsPool<'s> {
         source_stamp: SourceStamp,
         now: Tick,
     ) -> Result<EqsQueryId, SpatialError> {
+        validate_finalists(request.generator, &[])?;
         if request.top_k == 0
             || usize::from(request.top_k) > self.max_top_k
             || request.timeout.0 == 0
@@ -702,6 +793,7 @@ impl<'s> EqsPool<'s> {
             source_id: source_stamp.source_id,
             source_revision: source_stamp.revision,
             cursor: 0,
+            next_cell: None,
             top_k_cap: request.top_k,
             top_k_len: 0,
             restarts_used: 0,
@@ -966,7 +1058,7 @@ impl<'s> EqsPool<'s> {
                     && !s.deadline.is_due(now)
                     && (s.source_revision == source_stamp.revision || s.can_restart())
                 {
-                    work.validate(s.generator)?;
+                    work.validate(s, source_stamp.revision)?;
                 }
             }
         }
@@ -987,6 +1079,7 @@ impl<'s> EqsPool<'s> {
                         || source_stamp.revision != s.source_revision
                         || s.visible != (now > s.completed_at_tick);
                     if now > s.deadline || source_stamp.revision != s.source_revision {
+                        s.next_cell = None;
                         s.status = EqsStatus::Stale;
                         s.top_k_len = 0;
                         s.completed_at_tick = Tick(u64::MAX);
@@ -998,6 +1091,7 @@ impl<'s> EqsPool<'s> {
                 EqsStatus::InProgress => {
                     changed |= s.deadline.is_due(now) || source_stamp.revision != s.source_revision;
                     if s.deadline.is_due(now) {
+                        s.next_cell = None;
                         s.status = EqsStatus::Stale;
                         s.top_k_len = 0;
                         mandatory_wakes[wakes_written] = ExtensionMandatoryItem {
@@ -1009,18 +1103,21 @@ impl<'s> EqsPool<'s> {
                     }
                     // A scrolled-out center cannot restart on this window. Keep
                     // deadline wakes and unrelated queries on the same source live.
-                    if let EqsGenerator::GridRadius { center, .. } = s.generator
+                    if let EqsGenerator::GridRadius { center, .. }
+                    | EqsGenerator::GridCylinder { center, .. } = s.generator
                         && work
                             .grid
                             .is_some_and(|grid| grid.cell_to_local(center).is_none())
                     {
                         changed = true;
+                        s.next_cell = None;
                         s.status = EqsStatus::Stale;
                         s.top_k_len = 0;
                         continue;
                     }
                     if source_stamp.revision != s.source_revision {
                         if !s.can_restart() {
+                            s.next_cell = None;
                             s.status = EqsStatus::Stale;
                             s.top_k_len = 0;
                             continue;
@@ -1028,6 +1125,7 @@ impl<'s> EqsPool<'s> {
                         s.restarts_used += 1;
                         s.source_revision = source_stamp.revision;
                         s.cursor = 0;
+                        s.next_cell = None;
                         s.top_k_len = 0;
                     }
                     eligible_count += 1;
@@ -1253,132 +1351,180 @@ impl<'s> EqsPool<'s> {
         budget: u32,
         work: &mut QueryWork<'_>,
     ) -> u32 {
-        let s = &self.slots[slot_idx];
-        let cursor = s.cursor;
-        let targets = match s.generator {
-            EqsGenerator::FullSource => work.full,
-            EqsGenerator::GridRadius {
-                center,
-                radius,
-                open_only,
-            } => {
-                let cells = work
-                    .grid
-                    .expect("prevalidated grid generator")
-                    .region_cells(GridRegion::Disk { center, radius }, open_only)
-                    .expect("prevalidated region");
-                return self.score_iter(
-                    slot_idx,
-                    now,
-                    budget,
-                    cells.skip(cursor).map(TargetKey::Cell),
-                    &mut work.probes,
-                    work.scorer,
-                );
-            }
-            EqsGenerator::GraphHops {
-                root_node,
-                max_hops,
-            } => {
-                let graph = work.graph.expect("prevalidated graph generator");
-                let limit = cursor.saturating_add(budget as usize).saturating_add(1);
-                let n =
-                    bfs(graph, root_node, max_hops, work.queue, limit).expect("prevalidated queue");
-                let targets = work.queue[..n]
-                    .iter()
-                    .skip(cursor)
-                    .map(|&i| graph.node_key(i as usize).expect("prevalidated graph node"));
-                return self.score_iter(
-                    slot_idx,
-                    now,
-                    budget,
-                    targets,
-                    &mut work.probes,
-                    work.scorer,
-                );
-            }
-        };
-        self.score_iter(
-            slot_idx,
-            now,
-            budget,
-            targets.iter().copied().skip(cursor),
-            &mut work.probes,
-            work.scorer,
-        )
-    }
-
-    fn score_iter(
-        &mut self,
-        slot_idx: usize,
-        now: Tick,
-        budget: u32,
-        candidates: impl Iterator<Item = TargetKey>,
-        probes: &mut u32,
-        scorer: &mut dyn FnMut(EqsScoreContext, TargetKey) -> EqsCandidateVerdict,
-    ) -> u32 {
         let s = &mut self.slots[slot_idx];
-        let base = slot_idx * self.max_top_k;
-        let cap = usize::from(s.top_k_cap);
         let ctx = EqsScoreContext {
             agent: s.agent,
             query: s.id,
             query_tag: s.query_tag,
             source: s.source_stamp(),
         };
-        let mut scored = 0;
-        let mut candidates = candidates.peekable();
-        while scored < budget && *probes > 0 {
-            let Some(target) = candidates.next() else {
-                break;
-            };
-            scored += 1;
-            s.cursor += 1;
-            let verdict = scorer(ctx, target);
-            if verdict != EqsCandidateVerdict::FilteredOut {
-                *probes -= 1;
-            }
-            if let EqsCandidateVerdict::Score(score) = verdict {
-                if score == UtilityValue::ZERO {
-                    continue;
-                }
-                let item = EqsResult { target, score };
-                let cur_len = usize::from(s.top_k_len);
-                let slice = &mut self.results[base..base + cap];
-
-                // Deduplicate by `TargetKey` so a duplicate candidate cannot occupy two Top-K slots.
-                if let Some(dup_idx) = slice[..cur_len].iter().position(|r| r.target == target) {
-                    if item.score > slice[dup_idx].score {
-                        slice[dup_idx].score = item.score;
-                        slice[..cur_len].sort_unstable_by(|a, b| a.cmp_best_first(b));
-                    }
-                    continue;
-                }
-
-                let pos = slice[..cur_len]
-                    .binary_search_by(|probe| probe.cmp_best_first(&item))
-                    .unwrap_or_else(|p| p);
-                if pos < cap {
-                    let new_len = (cur_len + 1).min(cap);
-                    if pos + 1 < new_len {
-                        slice.copy_within(pos..new_len - 1, pos + 1);
-                    }
-                    slice[pos] = item;
-                    s.top_k_len = new_len as u16;
-                }
-            }
-        }
-
-        if candidates.peek().is_none() {
-            if s.top_k_len == 0 {
-                s.status = EqsStatus::Failed;
+        let base = slot_idx * self.max_top_k;
+        let mut top = EqsTopK {
+            out: &mut self.results[base..base + usize::from(s.top_k_cap)],
+            len: usize::from(s.top_k_len),
+        };
+        let (scored, next) = work
+            .evaluate(s.generator, ctx, budget, s.cursor, s.next_cell, &mut top)
+            .expect("prevalidated generator and scratch");
+        s.top_k_len = top.len as u16;
+        s.cursor += scored as usize;
+        s.next_cell = match next {
+            Some(TargetKey::Cell(cell)) if s.generator.region().is_some() => Some(cell),
+            _ => None,
+        };
+        if next.is_none() {
+            s.status = if top.len == 0 {
+                EqsStatus::Failed
             } else {
-                s.status = EqsStatus::Ready;
-            }
+                EqsStatus::Ready
+            };
             s.completed_at_tick = now;
         }
         scored
     }
+}
+
+struct EqsTopK<'a> {
+    out: &'a mut [EqsResult],
+    len: usize,
+}
+
+impl EqsTopK<'_> {
+    fn insert(&mut self, item: EqsResult) {
+        if item.score == UtilityValue::ZERO {
+            return;
+        }
+        let ranked = &self.out[..self.len];
+        let pos = ranked.partition_point(|r| r.cmp_best_first(&item).is_lt());
+        if pos == self.out.len() {
+            return;
+        }
+        let end = if let Some(dup) = ranked.iter().position(|r| r.target == item.target) {
+            if ranked[dup].score >= item.score {
+                return;
+            }
+            dup
+        } else {
+            self.len = (self.len + 1).min(self.out.len());
+            self.len - 1
+        };
+        self.out.copy_within(pos..end, pos + 1);
+        self.out[pos] = item;
+    }
+
+    fn score_iter(
+        &mut self,
+        ctx: EqsScoreContext,
+        mut candidates: impl Iterator<Item = TargetKey>,
+        budget: u32,
+        probes: &mut u32,
+        scorer: &mut dyn FnMut(EqsScoreContext, TargetKey) -> EqsCandidateVerdict,
+    ) -> (u32, Option<TargetKey>) {
+        let mut scored = 0;
+        while scored < budget && *probes > 0 {
+            let Some(target) = candidates.next() else {
+                return (scored, None);
+            };
+            scored += 1;
+            match scorer(ctx, target) {
+                EqsCandidateVerdict::FilteredOut => continue,
+                EqsCandidateVerdict::ProbeDenied => {}
+                EqsCandidateVerdict::Score(score) => self.insert(EqsResult { target, score }),
+            }
+            *probes -= 1;
+        }
+        (scored, candidates.next())
+    }
+}
+
+/// Accounting for an immediate, read-only query.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EqsImmediateReport {
+    /// Length of the sorted output prefix.
+    pub written: usize,
+    /// Scorer invocations, including cheap filters.
+    pub candidates_examined: u32,
+    /// Denied and scored probes, including zero scores.
+    pub probes_consumed: u32,
+    /// Every generated candidate was examined.
+    pub complete: bool,
+    /// Actual source revision supplied to the scorer.
+    pub source_stamp: SourceStamp,
+}
+
+/// Rank exactly the supplied candidates in input order, using the output length
+/// as K. The supplied stamp replaces the source in the scoring context.
+pub fn evaluate_slice_top_k_into(
+    candidates: &[TargetKey],
+    source_stamp: SourceStamp,
+    mut ctx: EqsScoreContext,
+    candidate_budget: u32,
+    probe_budget: u32,
+    mut scorer: impl FnMut(EqsScoreContext, TargetKey) -> EqsCandidateVerdict,
+    out: &mut [EqsResult],
+) -> Result<EqsImmediateReport, SpatialError> {
+    ctx.source = source_stamp;
+    let mut probes = probe_budget;
+    let mut top = EqsTopK { out, len: 0 };
+    let (candidates_examined, next) = top.score_iter(
+        ctx,
+        candidates.iter().copied(),
+        candidate_budget,
+        &mut probes,
+        &mut scorer,
+    );
+    Ok(EqsImmediateReport {
+        written: top.len,
+        candidates_examined,
+        probes_consumed: probe_budget - probes,
+        complete: next.is_none(),
+        source_stamp,
+    })
+}
+
+/// Rank a generator immediately without submitting or publishing a pooled query.
+/// The field supplies the context's source stamp. Graph traversal defaults to a
+/// 1024-word queue. One caller-provided word per node always suffices.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_top_k_into(
+    source: &dyn CandidateSource,
+    generator: EqsGenerator,
+    mut ctx: EqsScoreContext,
+    candidate_budget: u32,
+    probe_budget: u32,
+    mut scorer: impl FnMut(EqsScoreContext, TargetKey) -> EqsCandidateVerdict,
+    graph_scratch: Option<&mut [u32]>,
+    out: &mut [EqsResult],
+) -> Result<EqsImmediateReport, SpatialError> {
+    let (source_stamp, full) = source.candidates();
+    ctx.source = source_stamp;
+    let mut inline;
+    let queue = match graph_scratch {
+        Some(queue) => queue,
+        None if matches!(generator, EqsGenerator::GraphHops { .. }) => {
+            inline = [0; 1024];
+            &mut inline[..]
+        }
+        None => &mut [],
+    };
+    let mut work = QueryWork {
+        full,
+        grid: source.as_grid(),
+        graph: source.as_graph(),
+        queue,
+        probes: probe_budget,
+        scorer: &mut scorer,
+    };
+    let mut top = EqsTopK { out, len: 0 };
+    let (candidates_examined, next) =
+        work.evaluate(generator, ctx, candidate_budget, 0, None, &mut top)?;
+    Ok(EqsImmediateReport {
+        written: top.len,
+        candidates_examined,
+        probes_consumed: probe_budget - work.probes,
+        complete: next.is_none(),
+        source_stamp,
+    })
 }
 
 struct QueryWork<'a> {
@@ -1391,11 +1537,77 @@ struct QueryWork<'a> {
 }
 
 impl QueryWork<'_> {
-    fn validate(&mut self, generator: EqsGenerator) -> Result<(), SpatialError> {
+    fn evaluate(
+        &mut self,
+        generator: EqsGenerator,
+        ctx: EqsScoreContext,
+        budget: u32,
+        cursor: usize,
+        resume: Option<CellKey>,
+        top: &mut EqsTopK<'_>,
+    ) -> Result<(u32, Option<TargetKey>), SpatialError> {
+        let mut score = |targets: &mut dyn Iterator<Item = TargetKey>| {
+            top.score_iter(ctx, targets, budget, &mut self.probes, self.scorer)
+        };
+        Ok(match generator {
+            EqsGenerator::FullSource => score(&mut self.full.iter().copied().skip(cursor)),
+            EqsGenerator::GridRadius { .. } | EqsGenerator::GridCylinder { .. } => {
+                let grid = self.grid.ok_or(SpatialError::InvalidField)?;
+                let (region, open) = generator.region().expect("grid generator");
+                let mut cells = grid.region_cells_from(region, open, resume)?;
+                // Only legacy v1 checkpoints lack a continuation after scoring.
+                if matches!(generator, EqsGenerator::GridRadius { .. })
+                    && resume.is_none()
+                    && cursor != 0
+                {
+                    cells.nth(cursor - 1);
+                }
+                score(&mut cells.map(TargetKey::Cell))
+            }
+            EqsGenerator::GraphHops {
+                root_node,
+                max_hops,
+            } => {
+                let graph = self.graph.ok_or(SpatialError::InvalidField)?;
+                if root_node as usize >= graph.node_count() {
+                    return Err(SpatialError::InvalidField);
+                }
+                let limit = cursor.saturating_add(budget as usize).saturating_add(1);
+                let n = bfs(graph, root_node, max_hops, self.queue, limit)?;
+                score(
+                    &mut self.queue[..n]
+                        .iter()
+                        .skip(cursor)
+                        .map(|&i| graph.node_key(i as usize).expect("validated graph node")),
+                )
+            }
+        })
+    }
+
+    fn validate(
+        &mut self,
+        slot: &EqsQuerySlot,
+        revision: FieldRevision,
+    ) -> Result<(), SpatialError> {
+        let generator = slot.generator;
         match generator {
             EqsGenerator::FullSource => {}
-            EqsGenerator::GridRadius { .. } => {
-                self.grid.ok_or(SpatialError::InvalidField)?;
+            EqsGenerator::GridRadius { center, .. } | EqsGenerator::GridCylinder { center, .. } => {
+                let grid = self.grid.ok_or(SpatialError::InvalidField)?;
+                let (region, open) = generator.region().expect("grid generator");
+                let restarting = slot.source_revision != revision;
+                // A scrolled-out center goes stale in the mandatory pass. Keep
+                // the original disk behavior for unbound centers as well.
+                if grid.cell_to_local(center).is_none()
+                    && (restarting || matches!(region, GridRegion::Disk { .. }))
+                {
+                    return Ok(());
+                }
+                if !restarting && slot.cursor >= grid.config().total_cells_per_layer()? {
+                    return Err(SpatialError::InvalidField);
+                }
+                let resume = if restarting { None } else { slot.next_cell };
+                let _ = grid.region_cells_from(region, open, resume)?;
             }
             EqsGenerator::GraphHops {
                 root_node,
@@ -1427,6 +1639,9 @@ fn bfs(
         return Ok(0);
     }
     *queue.first_mut().ok_or(SpatialError::CapacityExceeded)? = root;
+    if limit <= 1 {
+        return Ok(1);
+    }
     // A small bitmap accelerates dense local rows. Larger graphs can provide
     // extra words after the queue to keep membership checks constant-time.
     let n = graph.node_count();
@@ -1538,6 +1753,18 @@ fn hash_slot(s: &EqsQuerySlot, results: &[EqsResult], h: &mut CanonicalHasher) {
             h.update(&radius.to_le_bytes());
             h.update(&[u8::from(open_only)]);
         }
+        EqsGenerator::GridCylinder {
+            center,
+            radius,
+            floor_min,
+            floor_max,
+        } => {
+            h.update(&[3]);
+            crate::hash_cell_key(center, h);
+            h.update(&radius.to_le_bytes());
+            h.update(&floor_min.to_le_bytes());
+            h.update(&floor_max.to_le_bytes());
+        }
         EqsGenerator::GraphHops {
             root_node,
             max_hops,
@@ -1550,7 +1777,10 @@ fn hash_slot(s: &EqsQuerySlot, results: &[EqsResult], h: &mut CanonicalHasher) {
     h.update(&[s.status as u8]);
     h.update(&s.source_id.0.to_le_bytes());
     h.update(&s.source_revision.0.to_le_bytes());
-    h.update(&(s.cursor as u64).to_le_bytes());
+    h.update(&s.wire_cursor().to_le_bytes());
+    if let Some(cell) = s.next_cell {
+        crate::hash_cell_key(cell, h);
+    }
     h.update(&s.top_k_cap.to_le_bytes());
     h.update(&s.top_k_len.to_le_bytes());
     h.update(&s.restarts_used.to_le_bytes());

@@ -1281,6 +1281,11 @@ impl<'s> ChunkedGridField<'s> {
         Ok(())
     }
 
+    /// Reset open cells on a layer, with the same CoW and revision rules as a fill.
+    pub fn clear_layer(&mut self, layer: u8) -> Result<(), SpatialError> {
+        self.fill_open_layer(layer, UtilityValue::ZERO)
+    }
+
     /// Fill every open cell on `layer` with a uniform value (useful for Neumann wall invariance tests).
     ///
     /// Fails closed with zero mutation if CoW page pool capacity is insufficient.
@@ -1532,6 +1537,18 @@ impl<'s> ChunkedGridField<'s> {
 
                 let tile_c = tile_plane + cy * chunks_x + cx;
                 let fp_c = self.front_pages[tile_c] as usize;
+                // Publication swaps every tile. Even identity layers must detach and
+                // write the entire charged segment, including zero-valued walls.
+                if diffusion == 0.0 && decay == 0.0 {
+                    let bp = self.ensure_unique_back_page(tile_c)? as usize;
+                    let offset = ly * cs + lx_start;
+                    let src = fp_c * stride + offset;
+                    self.page_data
+                        .copy_within(src..src + seg_len, bp * stride + offset);
+                    self.pool_epoch = self.pool_epoch.wrapping_add(1);
+                    gx_cur += seg_len;
+                    continue;
+                }
                 let fp_n = self.front_pages[tile_plane + cy_n * chunks_x + cx] as usize;
                 let fp_s = self.front_pages[tile_plane + cy_s * chunks_x + cx] as usize;
                 let row_off_c = fp_c * stride + ly * cs;
@@ -1701,6 +1718,20 @@ impl<'s> ChunkedGridField<'s> {
         }
 
         Ok((take + transfers) as u32)
+    }
+
+    /// Spend up to the remaining cell and portal budget without publishing.
+    pub fn finish_slices(
+        &mut self,
+        tick: Tick,
+        max_work: u32,
+        simd_mode: SimdMode,
+    ) -> Result<crate::SliceFinishReport, SpatialError> {
+        let work_used = self.step_slice(tick, max_work, simd_mode)?;
+        Ok(crate::SliceFinishReport {
+            work_used,
+            completed: self.has_staged_commit || !self.should_start_update(tick),
+        })
     }
 
     /// Validate phase of joint commit (ADR-0007). Publishes staged updates once `tick > completed_tick`.

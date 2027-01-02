@@ -51,6 +51,51 @@ impl Default for PlanStep {
     }
 }
 
+/// Outcome of an independent decomposition against committed facts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlanPreviewReport {
+    /// Same outcome as a fresh replacement request with this budget.
+    pub outcome: PlanOutcome,
+    /// Number of steps copied into the caller's output.
+    pub steps_written: usize,
+    /// Length of the completed or paused plan, zero for unfinished searches.
+    pub total_steps: usize,
+    /// The output omitted a suffix of the completed or paused plan.
+    pub truncated: bool,
+    /// Expansions charged during this preview.
+    pub expansions_used: u32,
+}
+
+/// Reusable isolated search storage. The private planner never publishes a plan.
+#[derive(Debug)]
+pub struct PreviewBuffers<'s> {
+    search: HtnPlanner<'s, 's>,
+}
+
+impl<'s> PreviewBuffers<'s> {
+    /// Bind caller memory sized by [PlannerRequirements::compute].
+    pub fn from_buffers(
+        domain: &'s CompiledDomain<'s>,
+        limits: PlannerLimits,
+        buffers: PlannerBuffers<'s>,
+    ) -> Result<Self, HtnError> {
+        Ok(Self {
+            search: HtnPlanner::from_buffers(domain, limits, AgentId(0), buffers)?,
+        })
+    }
+
+    /// Reserve a reusable preview workspace for a domain and limits.
+    #[cfg(feature = "alloc")]
+    pub fn new_owned(
+        domain: &'s CompiledDomain<'s>,
+        limits: PlannerLimits,
+    ) -> Result<Self, HtnError> {
+        Ok(Self {
+            search: HtnPlanner::new_owned(domain, limits, AgentId(0))?,
+        })
+    }
+}
+
 /// One pending task on the explicit non-recursive decomposition stack.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StackTask {
@@ -1931,6 +1976,77 @@ impl<'d, 's> HtnPlanner<'d, 's> {
         slice_budget: u32,
     ) -> (PlanOutcome, Option<ExtensionMandatoryItem>) {
         self.step_plan_traced(now, slice_budget, &mut NoopHtnTrace)
+    }
+
+    /// Run until completion, timeout or either expansion bound. Publication and
+    /// in-flight settlement remain the responsibility of the joint commit.
+    pub fn finish_slices(
+        &mut self,
+        now: Tick,
+        max_expansions: u32,
+    ) -> (PlanOutcome, Option<ExtensionMandatoryItem>) {
+        self.step_plan(now, max_expansions)
+    }
+
+    /// Evaluate a fresh replacement from committed facts without touching any
+    /// live search, staged plan, or execution. Only Ready and Pending yield steps.
+    pub fn preview_plan_into(
+        &self,
+        root: TaskId,
+        expansion_budget: u32,
+        scratch: &mut PreviewBuffers<'_>,
+        out_steps: &mut [PlanStep],
+    ) -> Result<PlanPreviewReport, HtnError> {
+        let search = &mut scratch.search;
+        if search.domain.hash() != self.domain.hash() {
+            return Err(HtnError::InvalidDomain);
+        }
+        if search.limits != self.limits {
+            return Err(HtnError::InvalidLimits);
+        }
+        search
+            .committed_facts
+            .copy_from_slice(self.committed_facts());
+        search.begin_plan(root, Tick(0), TickDelta(1), ReplanMode::Replace)?;
+        let (outcome, _) = search.finish_slices(Tick(0), expansion_budget);
+        let steps = search.staged_plan().unwrap_or_default();
+        let steps_written = steps.len().min(out_steps.len());
+        out_steps[..steps_written].copy_from_slice(&steps[..steps_written]);
+        Ok(PlanPreviewReport {
+            outcome,
+            steps_written,
+            total_steps: steps.len(),
+            truncated: steps_written < steps.len(),
+            expansions_used: search.expansions_used(),
+        })
+    }
+
+    /// Allocate a matching workspace once for repeated previews.
+    #[cfg(feature = "alloc")]
+    pub fn alloc_preview_buffers(&self) -> PreviewBuffers<'d> {
+        let domain = match &self.domain {
+            DomainRef::Borrowed(domain) => DomainRef::Borrowed(domain),
+            DomainRef::Shared(domain) => DomainRef::Shared(domain.clone()),
+        };
+        PreviewBuffers {
+            search: HtnPlanner::new_with_domain(domain, self.limits, self.agent)
+                .expect("validated planner dimensions"),
+        }
+    }
+
+    /// Allocate a temporary workspace and return the full completed or paused plan.
+    #[cfg(feature = "alloc")]
+    pub fn preview_plan(
+        &self,
+        root: TaskId,
+        expansion_budget: u32,
+    ) -> Result<(PlanOutcome, alloc::vec::Vec<PlanStep>), HtnError> {
+        let mut scratch = self.alloc_preview_buffers();
+        let report = self.preview_plan_into(root, expansion_budget, &mut scratch, &mut [])?;
+        Ok((
+            report.outcome,
+            scratch.search.staged_plan().unwrap_or_default().to_vec(),
+        ))
     }
 
     /// Advance a slice as in [Self::step_plan], observing its search decisions.

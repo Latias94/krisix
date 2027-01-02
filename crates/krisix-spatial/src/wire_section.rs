@@ -777,6 +777,18 @@ fn write_eqs_checkpoint(
                 w.u16(radius)?;
                 w.bool(open_only)?;
             }
+            EqsGenerator::GridCylinder {
+                center,
+                radius,
+                floor_min,
+                floor_max,
+            } => {
+                w.u8(3)?;
+                write_cell(w, center)?;
+                w.u16(radius)?;
+                w.u16(floor_min)?;
+                w.u16(floor_max)?;
+            }
             EqsGenerator::GraphHops {
                 root_node,
                 max_hops,
@@ -789,7 +801,10 @@ fn write_eqs_checkpoint(
         w.u8(s.status as u8)?;
         w.u64(s.source_id.0)?;
         w.u64(s.source_revision.0)?;
-        w.u64(s.cursor as u64)?;
+        w.u64(s.wire_cursor())?;
+        if let Some(cell) = s.next_cell {
+            write_cell(w, cell)?;
+        }
         w.u16(s.top_k_cap)?;
         w.u16(s.top_k_len)?;
         w.u16(s.restarts_used)?;
@@ -873,6 +888,12 @@ pub fn decode_eqs_checkpoint_into(
                 radius: r.u16()?,
                 open_only: r.bool()?,
             },
+            3 => EqsGenerator::GridCylinder {
+                center: read_cell(&mut r)?,
+                radius: r.u16()?,
+                floor_min: r.u16()?,
+                floor_max: r.u16()?,
+            },
             2 => EqsGenerator::GraphHops {
                 root_node: r.u32()?,
                 max_hops: r.u16()?,
@@ -888,8 +909,14 @@ pub fn decode_eqs_checkpoint_into(
         };
         let source_id = FieldSourceId(r.u64()?);
         let source_revision = FieldRevision(r.u64()?);
-        let cursor =
-            usize::try_from(r.u64()?).map_err(|_| SpatialError::Wire(WireError::Overflow))?;
+        let raw = r.u64()?;
+        let cursor = usize::try_from(raw & !EqsQuerySlot::HAS_NEXT_CELL)
+            .map_err(|_| SpatialError::Wire(WireError::Overflow))?;
+        let next_cell = if raw & EqsQuerySlot::HAS_NEXT_CELL != 0 {
+            Some(read_cell(&mut r)?)
+        } else {
+            None
+        };
         let top_k_cap = r.u16()?;
         let top_k_len = r.u16()?;
         let restarts_used = r.u16()?;
@@ -912,6 +939,7 @@ pub fn decode_eqs_checkpoint_into(
             source_id,
             source_revision,
             cursor,
+            next_cell,
             top_k_cap,
             top_k_len,
             restarts_used,

@@ -330,9 +330,9 @@ pub mod prelude {
         },
         planner::{
             FactChangeReport, FactUpdate, HtnCapacityKind, HtnPlanner, HtnSnapshot, HtnTraceEvent,
-            HtnTraceSink, NoopHtnTrace, PlanStep, PlannerBuffers, PlannerRequirements,
-            PreparedHtnCommit, PreparedHtnRestore, ReplanMode, StepCommitOutcome,
-            resolve_step_commit_outcome,
+            HtnTraceSink, NoopHtnTrace, PlanPreviewReport, PlanStep, PlannerBuffers,
+            PlannerRequirements, PreparedHtnCommit, PreparedHtnRestore, PreviewBuffers, ReplanMode,
+            StepCommitOutcome, resolve_step_commit_outcome,
         },
         wire_section::{HtnPlannerSetEntry, HtnPlannerSetIter, HtnPlannerSetView},
     };

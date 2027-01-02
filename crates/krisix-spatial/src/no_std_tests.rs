@@ -484,6 +484,40 @@ fn borrowed_flow_resumes_snapshot_and_wire_mid_portal_group() {
         })
         .unwrap();
     }
+    let mut out = [ReachableCell::default(); 2];
+    let mut distances = [0; 8];
+    let mut positions = [0; 8];
+    let mut queue = [0; 8];
+    let mut outgoing = [FlowLink::default(); 2];
+    let mut small = ReachableScratch::from_buffers(
+        &mut distances[..7],
+        &mut queue,
+        &mut positions,
+        &mut outgoing,
+    );
+    assert_eq!(
+        f.reachable_from_into(start, 1, &mut small, &mut out),
+        Err(crate::SpatialError::CapacityExceeded)
+    );
+    let mut scratch =
+        ReachableScratch::from_buffers(&mut distances, &mut queue, &mut positions, &mut outgoing);
+    let reached = f
+        .reachable_from_into(start, 1, &mut scratch, &mut out)
+        .unwrap();
+    assert_eq!((reached.written, reached.truncated), (2, false));
+    assert_eq!(
+        out,
+        [
+            ReachableCell {
+                cell: start,
+                cost: 0
+            },
+            ReachableCell {
+                cell: goal,
+                cost: 1
+            }
+        ]
+    );
     let report = f.step_slice(Tick(0), 2).unwrap();
     assert_eq!((report.settled_cells, report.portal_visits), (1, 1));
     let digest = f.canonical_digest();

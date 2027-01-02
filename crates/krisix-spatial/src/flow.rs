@@ -668,6 +668,138 @@ impl PreparedFlowCommit {
     }
 }
 
+// Both searches use decrease-key with independent storage and tie breaks.
+struct Frontier<'a, F> {
+    heap: &'a mut [u32],
+    positions: &'a mut [u32],
+    len: &'a mut usize,
+    key: F,
+}
+
+impl<K: Ord, F: Fn(u32) -> K> Frontier<'_, F> {
+    fn heap_key(&self, pos: usize) -> K {
+        (self.key)(self.heap[pos])
+    }
+
+    fn swap_heap(&mut self, a: usize, b: usize) {
+        self.heap.swap(a, b);
+        self.positions[self.heap[a] as usize] = a as u32;
+        self.positions[self.heap[b] as usize] = b as u32;
+    }
+
+    // Only insertions and decreases can change a frontier key.
+    fn upsert(&mut self, i: u32) {
+        let pos = self.positions[i as usize];
+        let mut k = if pos == NONE {
+            let k = *self.len;
+            *self.len += 1;
+            self.heap[k] = i;
+            self.positions[i as usize] = k as u32;
+            k
+        } else {
+            pos as usize
+        };
+        while k != 0 {
+            let parent = (k - 1) / 2;
+            if self.heap_key(parent) <= self.heap_key(k) {
+                break;
+            }
+            self.swap_heap(k, parent);
+            k = parent;
+        }
+    }
+
+    fn pop(&mut self) -> u32 {
+        let i = self.heap[0];
+        *self.len -= 1;
+        self.swap_heap(0, *self.len);
+        self.positions[i as usize] = NONE;
+        let mut k = 0;
+        while k < *self.len / 2 {
+            let mut child = k * 2 + 1;
+            if child + 1 < *self.len && self.heap_key(child + 1) < self.heap_key(child) {
+                child += 1;
+            }
+            if self.heap_key(k) <= self.heap_key(child) {
+                break;
+            }
+            self.swap_heap(k, child);
+            k = child;
+        }
+        i
+    }
+}
+
+/// A cell reachable within a forward movement allowance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ReachableCell {
+    /// Destination (including the start).
+    pub cell: CellKey,
+    /// Minimum cost from the start.
+    pub cost: u32,
+}
+
+impl Default for ReachableCell {
+    fn default() -> Self {
+        Self {
+            cell: CellKey {
+                chunk_x: 0,
+                chunk_y: 0,
+                floor: 0,
+                local_x: 0,
+                local_y: 0,
+            },
+            cost: 0,
+        }
+    }
+}
+
+/// Result of a forward movement query on the current topology.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReachableReport {
+    /// Length of the output prefix, ordered by (cost, cell).
+    pub written: usize,
+    /// At least one additional cell was reachable.
+    pub truncated: bool,
+    /// Terrain and portal revision used for this query.
+    pub topology_revision: FieldRevision,
+}
+
+/// Storage lengths for [ReachableScratch].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReachableRequirements {
+    /// Entries per distance, heap and position array.
+    pub cells: usize,
+    /// Entries in the outgoing portal table.
+    pub portals: usize,
+}
+
+/// Reusable workspace independent of all published and staged flow data.
+#[derive(Debug)]
+pub struct ReachableScratch<'s> {
+    distances: MutBuf<'s, u64>,
+    heap: MutBuf<'s, u32>,
+    positions: MutBuf<'s, u32>,
+    outgoing: MutBuf<'s, FlowLink>,
+}
+
+impl<'s> ReachableScratch<'s> {
+    /// Bind caller arrays. [FlowField::reachable_from_into] validates their sizes before use.
+    pub fn from_buffers(
+        distances: &'s mut [u64],
+        heap: &'s mut [u32],
+        positions: &'s mut [u32],
+        outgoing: &'s mut [FlowLink],
+    ) -> Self {
+        Self {
+            distances: MutBuf::borrowed(distances),
+            heap: MutBuf::borrowed(heap),
+            positions: MutBuf::borrowed(positions),
+            outgoing: MutBuf::borrowed(outgoing),
+        }
+    }
+}
+
 /// Double-buffered reverse shortest paths with bounded, resumable portal groups.
 #[derive(Debug)]
 pub struct FlowField<'s> {
@@ -832,6 +964,107 @@ impl<'s> FlowField<'s> {
     /// Whether `cell` is in bounds and passable (`traversal_cost > 0`).
     pub fn is_open(&self, cell: CellKey) -> bool {
         self.traversal_cost(cell).is_some_and(|w| w > 0)
+    }
+
+    /// Array sizes sufficient even after adding portals up to capacity.
+    pub fn reachable_scratch_requirements(&self) -> ReachableRequirements {
+        ReachableRequirements {
+            cells: self.state.terrain_cost.len(),
+            portals: self.config.max_portals as usize,
+        }
+    }
+
+    /// Reserve forward query storage once.
+    #[cfg(feature = "alloc")]
+    pub fn alloc_reachable_scratch(&self) -> ReachableScratch<'static> {
+        let req = self.reachable_scratch_requirements();
+        ReachableScratch {
+            distances: MutBuf::owned_filled(req.cells, FLOW_UNREACHABLE),
+            heap: MutBuf::owned_filled(req.cells, 0),
+            positions: MutBuf::owned_filled(req.cells, NONE),
+            outgoing: MutBuf::owned_filled(req.portals, FlowLink::default()),
+        }
+    }
+
+    /// Forward Dijkstra on current terrain and directed portals, independent of goals.
+    /// A blocked or out-of-window start returns [SpatialError::InvalidField]. The
+    /// start costs zero. Output is the lowest (cost, cell) prefix within max_cost.
+    pub fn reachable_from_into(
+        &self,
+        start: CellKey,
+        max_cost: u32,
+        scratch: &mut ReachableScratch<'_>,
+        out: &mut [ReachableCell],
+    ) -> Result<ReachableReport, SpatialError> {
+        let cfg = self.config();
+        let start = cfg.index(start)?;
+        let terrain = &self.state.terrain_cost;
+        if terrain[start as usize] == 0 {
+            return Err(InvalidField);
+        }
+        let n = terrain.len();
+        let links = self.state.portals();
+        let outgoing = scratch
+            .outgoing
+            .get_mut(..links.len())
+            .ok_or(CapacityExceeded)?;
+        let distances = scratch.distances.get_mut(..n).ok_or(CapacityExceeded)?;
+        let positions = scratch.positions.get_mut(..n).ok_or(CapacityExceeded)?;
+        let heap = scratch.heap.get_mut(..n).ok_or(CapacityExceeded)?;
+        outgoing.copy_from_slice(links);
+        outgoing.sort_unstable_by_key(|p| (p.from, p.to));
+        distances.fill(FLOW_UNREACHABLE);
+        positions.fill(NONE);
+        distances[start as usize] = 0;
+        heap[0] = start;
+        positions[start as usize] = 0;
+        let mut len = 1;
+        let mut written = 0;
+        while len > 0 && written < out.len() {
+            let u = Frontier {
+                heap,
+                positions,
+                len: &mut len,
+                key: |i| (distances[i as usize], cfg.key(i)),
+            }
+            .pop();
+            let cost = distances[u as usize];
+            out[written] = ReachableCell {
+                cell: cfg.key(u),
+                cost: cost as u32,
+            };
+            written += 1;
+            // All edges are positive. A settled node can never be improved.
+            let mut relax = |v: u32, edge: u64| {
+                let next = cost + edge;
+                if next <= u64::from(max_cost) && next < distances[v as usize] {
+                    distances[v as usize] = next;
+                    Frontier {
+                        heap,
+                        positions,
+                        len: &mut len,
+                        key: |i| (distances[i as usize], cfg.key(i)),
+                    }
+                    .upsert(v);
+                }
+            };
+            for dir in FlowDir::ALL {
+                if let Some((v, mult)) = adjacent(cfg, terrain, u, dir) {
+                    relax(v, mult * u64::from(terrain[v as usize]));
+                }
+            }
+            let first = outgoing.partition_point(|p| p.from < u);
+            for p in outgoing[first..].iter().take_while(|p| p.from == u) {
+                if terrain[p.to as usize] != 0 {
+                    relax(p.to, u64::from(p.cost));
+                }
+            }
+        }
+        Ok(ReachableReport {
+            written,
+            truncated: len != 0,
+            topology_revision: self.topology_revision(),
+        })
     }
 
     /// Current logical goals in ascending row-major cell order.
@@ -1211,58 +1444,16 @@ impl<'s> FlowField<'s> {
         self.page_data[self.config.offset(&self.state.back_pages, i)]
     }
 
-    fn heap_key(&self, pos: usize) -> (u64, u32) {
-        let i = self.heap[pos];
-        (self.back(i).cost, i)
-    }
-
-    fn swap_heap(&mut self, a: usize, b: usize) {
-        self.heap.swap(a, b);
-        self.positions[self.heap[a] as usize] = a as u32;
-        self.positions[self.heap[b] as usize] = b as u32;
-    }
-
-    // All changes are insertions or decreases. Equal-cost successor changes
-    // leave the (cost, index) heap key unchanged.
-    fn upsert(&mut self, i: u32) {
-        let pos = self.positions[i as usize];
-        let mut k = if pos == NONE {
-            let k = self.heap_len;
-            self.heap_len += 1;
-            self.heap[k] = i;
-            self.positions[i as usize] = k as u32;
-            k
-        } else {
-            pos as usize
-        };
-        while k != 0 {
-            let parent = (k - 1) / 2;
-            if self.heap_key(parent) <= self.heap_key(k) {
-                break;
-            }
-            self.swap_heap(k, parent);
-            k = parent;
+    fn frontier(&mut self) -> Frontier<'_, impl Fn(u32) -> (u64, u32) + '_> {
+        let config = self.config;
+        let pages = &self.state.back_pages;
+        let data = &self.page_data;
+        Frontier {
+            heap: &mut self.heap,
+            positions: &mut self.positions,
+            len: &mut self.heap_len,
+            key: move |i| (data[config.offset(pages, i)].cost, i),
         }
-    }
-
-    fn pop(&mut self) -> u32 {
-        let i = self.heap[0];
-        self.heap_len -= 1;
-        self.swap_heap(0, self.heap_len);
-        self.positions[i as usize] = NONE;
-        let mut k = 0;
-        while k < self.heap_len / 2 {
-            let mut child = k * 2 + 1;
-            if child + 1 < self.heap_len && self.heap_key(child + 1) < self.heap_key(child) {
-                child += 1;
-            }
-            if self.heap_key(k) <= self.heap_key(child) {
-                break;
-            }
-            self.swap_heap(k, child);
-            k = child;
-        }
-        i
     }
 
     fn rebuild_heap(&mut self) {
@@ -1271,7 +1462,7 @@ impl<'s> FlowField<'s> {
         if self.status() == FlowStatus::Searching {
             for i in 0..self.state.search_state.len() {
                 if self.state.search_state[i] == OPEN {
-                    self.upsert(i as u32);
+                    self.frontier().upsert(i as u32);
                 }
             }
         }
@@ -1298,7 +1489,7 @@ impl<'s> FlowField<'s> {
                 ..FlowCell::TARGET
             };
             self.state.search_state[i as usize] = OPEN;
-            self.upsert(i);
+            self.frontier().upsert(i);
         }
     }
 
@@ -1311,12 +1502,12 @@ impl<'s> FlowField<'s> {
             let page = self.detach_tile(tile, true, true);
             self.page_data[page as usize * stride + local] = candidate;
             self.state.search_state[u as usize] = OPEN;
-            self.upsert(u);
+            self.frontier().upsert(u);
         }
     }
 
     fn settle(&mut self) {
-        let v = self.pop();
+        let v = self.frontier().pop();
         self.state.search_state[v as usize] = SETTLED;
         let cost = self.back(v).cost;
         for dir in FlowDir::ALL {
@@ -1406,6 +1597,22 @@ impl<'s> FlowField<'s> {
         self.changed();
         report.status = self.status();
         Ok(report)
+    }
+
+    /// Exhaust the available reverse-search work allowance without publishing.
+    pub fn finish_slices(
+        &mut self,
+        tick: Tick,
+        max_work: u32,
+    ) -> Result<crate::SliceFinishReport, SpatialError> {
+        let report = self.step_slice(tick, max_work)?;
+        Ok(crate::SliceFinishReport {
+            work_used: report.work_consumed,
+            completed: matches!(
+                report.status,
+                FlowStatus::Clean | FlowStatus::StagedForNextTick
+            ),
+        })
     }
 
     /// Prepare F+1 publication without changing either buffer.
@@ -1771,13 +1978,9 @@ fn predecessor(c: FlowConfig, v: u32, dir: FlowDir) -> Option<u32> {
     (ux < c.width() && uy < c.height()).then(|| ((f * c.height() + uy) * c.width() + ux) as u32)
 }
 
-fn grid_edge(
-    c: FlowConfig,
-    terrain: &[u8],
-    v: u32,
-    cost: u64,
-    dir: FlowDir,
-) -> Option<(u32, FlowCell)> {
+// Adjacency and corner blocking are symmetric. Each search charges the
+// terrain of the actual forward destination, which differs by direction.
+fn adjacent(c: FlowConfig, terrain: &[u8], v: u32, dir: FlowDir) -> Option<(u32, u64)> {
     let u = predecessor(c, v, dir)?;
     if terrain[u as usize] == 0 {
         return None;
@@ -1793,6 +1996,17 @@ fn grid_edge(
     } else {
         10
     };
+    Some((u, mult))
+}
+
+fn grid_edge(
+    c: FlowConfig,
+    terrain: &[u8],
+    v: u32,
+    cost: u64,
+    dir: FlowDir,
+) -> Option<(u32, FlowCell)> {
+    let (u, mult) = adjacent(c, terrain, v, dir)?;
     Some((
         u,
         FlowCell {

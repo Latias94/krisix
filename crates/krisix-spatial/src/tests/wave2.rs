@@ -1226,6 +1226,16 @@ fn eqs_rejects_impossible_generator_results_even_with_matching_digest() {
     pool.capture(&mut snap).unwrap();
     snap.slots[0].top_k_len = 1;
     for (generator, cursor, target) in [
+        (
+            EqsGenerator::GridCylinder {
+                center,
+                radius: 1,
+                floor_min: 0,
+                floor_max: 1,
+            },
+            1,
+            TargetKey::Cell(CellKey { floor: 2, ..center }),
+        ),
         (disk(1), 1, TargetKey::Entity(1)),
         (disk(1), 1, TargetKey::Cell(CellKey { floor: 1, ..center })),
         (disk(0), 1, TargetKey::Cell(cell(1, 0))),
@@ -1371,4 +1381,259 @@ fn disk_finalists_on_chunk_seams_survive_restore() {
     .unwrap();
     roundtrip(&mut pool);
     assert_eq!(pool.ready_results(id, Tick(1)).unwrap().len(), 4);
+}
+
+#[test]
+fn immediate_ranking_matches_pool_for_exact_slices_and_both_budgets() {
+    struct Repeated;
+    impl CandidateSource for Repeated {
+        fn candidates(&self) -> (SourceStamp, &[TargetKey]) {
+            (
+                stamp(3),
+                &[
+                    TargetKey::Entity(0),
+                    TargetKey::Entity(1),
+                    TargetKey::Entity(3),
+                    TargetKey::Entity(2),
+                    TargetKey::Entity(4),
+                    TargetKey::Entity(3),
+                    TargetKey::Entity(2),
+                ],
+            )
+        }
+    }
+    let (source, targets) = Repeated.candidates();
+    let mut pool = EqsPool::new_owned(1, 4).unwrap();
+    let id = pool
+        .submit(request(EqsGenerator::FullSource), source, Tick(0))
+        .unwrap();
+    let ctx = EqsScoreContext {
+        source,
+        query: id,
+        agent: AgentId(9),
+        query_tag: 77,
+    };
+    let scores = || {
+        let mut n = 0;
+        move |actual, target| {
+            assert_eq!(ctx, actual);
+            assert_eq!(targets[n], target);
+            n += 1;
+            match n {
+                1 => EqsCandidateVerdict::FilteredOut,
+                2 => EqsCandidateVerdict::ProbeDenied,
+                3 | 7 => EqsCandidateVerdict::Score(UtilityValue::ONE),
+                5 => EqsCandidateVerdict::Score(UtilityValue::ZERO),
+                _ => EqsCandidateVerdict::Score(value(4.0)),
+            }
+        }
+    };
+    assert_eq!(
+        pool.step_queries_budgeted(Tick(0), 7, 6, &Repeated, scores(), &mut [])
+            .unwrap(),
+        (7, 6, 0)
+    );
+    let expected = pool.ready_results(id, Tick(1)).unwrap();
+    assert_eq!(
+        expected,
+        &[2, 3].map(|id| EqsResult {
+            target: TargetKey::Entity(id),
+            score: value(4.0)
+        })
+    );
+    for (budget, probes, count, used) in [
+        (0, 9, 0, 0),
+        (9, 0, 0, 0),
+        (3, 9, 3, 2),
+        (9, 4, 5, 4),
+        (7, 6, 7, 6),
+    ] {
+        let mut a = [EqsResult::default(); 4];
+        let mut b = a;
+        let r = evaluate_slice_top_k_into(targets, source, ctx, budget, probes, scores(), &mut a)
+            .unwrap();
+        assert_eq!(
+            evaluate_top_k_into(
+                &Repeated,
+                EqsGenerator::FullSource,
+                ctx,
+                budget,
+                probes,
+                scores(),
+                None,
+                &mut b
+            )
+            .unwrap(),
+            r
+        );
+        assert_eq!(a, b);
+        assert_eq!(
+            (
+                r.candidates_examined,
+                r.probes_consumed,
+                r.complete,
+                r.source_stamp
+            ),
+            (count, used, count == 7, source)
+        );
+        if r.complete {
+            assert_eq!(&a[..r.written], expected);
+        }
+    }
+}
+
+#[test]
+fn immediate_graph_and_masked_disk_match_sliced_order() {
+    let graph = network(NormalizedScore::ONE);
+    let mut grid = ChunkedGridField::new_owned(grid_config()).unwrap();
+    for y in 0..8 {
+        grid.set_wall(cell(3, y), true).unwrap();
+    }
+    let sources: [(&dyn CandidateSource, EqsGenerator); 2] = [
+        (
+            &graph,
+            EqsGenerator::GraphHops {
+                root_node: 0,
+                max_hops: 3,
+            },
+        ),
+        (
+            &grid,
+            EqsGenerator::GridRadius {
+                center: cell(3, 4),
+                radius: u16::MAX,
+                open_only: true,
+            },
+        ),
+    ];
+    for (src, generator) in sources {
+        let source = src.candidates().0;
+        let mut pool = EqsPool::new_owned(1, 4).unwrap();
+        let query = pool.submit(request(generator), source, Tick(0)).unwrap();
+        let ctx = EqsScoreContext {
+            query,
+            agent: AgentId(9),
+            source,
+            query_tag: 77,
+        };
+        let mut out = [EqsResult::default(); 4];
+        let mut seen = vec![];
+        let report = evaluate_top_k_into(
+            src,
+            generator,
+            ctx,
+            99,
+            99,
+            |_, t| {
+                seen.push(t);
+                EqsCandidateVerdict::Score(UtilityValue::ONE)
+            },
+            Some(&mut [0; 5]),
+            &mut out,
+        )
+        .unwrap();
+        assert!(report.complete);
+        assert_eq!(seen.len(), if src.as_graph().is_some() { 4 } else { 56 });
+        for (i, &t) in seen.iter().enumerate() {
+            pool.step_queries_budgeted(
+                Tick(0),
+                1,
+                1,
+                src,
+                |_, actual| {
+                    assert_eq!(actual, t);
+                    EqsCandidateVerdict::Score(UtilityValue::ONE)
+                },
+                &mut [],
+            )
+            .unwrap();
+            if src.as_grid().is_some() && i + 1 < seen.len() {
+                assert_eq!(
+                    pool.query_state(query)
+                        .unwrap()
+                        .next_cell
+                        .map(TargetKey::Cell),
+                    Some(seen[i + 1])
+                );
+            }
+        }
+        assert_eq!(pool.ready_results(query, Tick(1)).unwrap(), out);
+    }
+}
+
+#[test]
+fn cylinder_bounds_and_finalists_fail_closed() {
+    let grid = ChunkedGridField::new_owned(grid_config()).unwrap();
+    let mut pool = EqsPool::new_owned(1, 4).unwrap();
+    let center = cell(0, 0);
+    let cylinder = |floor_min, floor_max| EqsGenerator::GridCylinder {
+        center,
+        radius: 0,
+        floor_min,
+        floor_max,
+    };
+    let stamp = grid.source_stamp();
+    assert_eq!(
+        pool.submit(request(cylinder(1, 0)), stamp, Tick(0)),
+        Err(SpatialError::InvalidField)
+    );
+    pool.submit(request(cylinder(0, 1)), stamp, Tick(0))
+        .unwrap();
+    let before = pool.canonical_digest();
+    assert_eq!(
+        pool.step_queries_on_grid(Tick(0), 1, &grid, |_, _| panic!(), &mut []),
+        Err(SpatialError::InvalidField)
+    );
+    assert_eq!(pool.canonical_digest(), before);
+    for (c, valid) in [
+        (center, true),
+        (CellKey { floor: 1, ..center }, true),
+        (CellKey { floor: 2, ..center }, false),
+        (cell(1, 0), false),
+    ] {
+        let item = EqsResult {
+            target: TargetKey::Cell(c),
+            score: UtilityValue::ONE,
+        };
+        assert_eq!(
+            crate::eqs::validate_finalists(cylinder(0, 1), &[item]).is_ok(),
+            valid
+        );
+    }
+}
+
+#[test]
+fn legacy_disk_checkpoint_recovers_continuation_once() {
+    let grid = ChunkedGridField::new_owned(grid_config()).unwrap();
+    let mut pool = EqsPool::new_owned(1, 4).unwrap();
+    let center = cell(3, 3);
+    let generator = EqsGenerator::GridRadius {
+        center,
+        radius: 1,
+        open_only: true,
+    };
+    let id = pool
+        .submit(request(generator), grid.source_stamp(), Tick(0))
+        .unwrap();
+    pool.step_queries_on_grid(Tick(0), 2, &grid, |_, _| None, &mut [])
+        .unwrap();
+    let mut snap = pool.alloc_snapshot();
+    pool.capture(&mut snap).unwrap();
+    assert_eq!(snap.slots[0].next_cell.take(), Some(center));
+    snap.canonical_digest = Some(snap.compute_digest().unwrap());
+    let bytes = encode_eqs_checkpoint_owned(&snap).unwrap();
+    decode_eqs_checkpoint_into(&bytes, &mut snap).unwrap();
+    pool.restore(&snap).unwrap();
+    pool.step_queries_on_grid(
+        Tick(0),
+        1,
+        &grid,
+        |_, t| {
+            assert_eq!(t, TargetKey::Cell(center));
+            None
+        },
+        &mut [],
+    )
+    .unwrap();
+    assert_eq!(pool.query_state(id).unwrap().next_cell, Some(cell(3, 4)));
 }

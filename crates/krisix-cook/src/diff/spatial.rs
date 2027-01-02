@@ -187,12 +187,22 @@ impl Walk<'_, '_, '_> {
             w.field("agent", Reader::u64)?;
             w.field("query_tag", Reader::u32)?;
             let generator = w.field("generator", |r| {
-                label(r, &["FullSource", "GridRadius", "GraphHops"])
+                label(
+                    r,
+                    &["FullSource", "GridRadius", "GraphHops", "GridCylinder"],
+                )
             })?;
             w.branch(generator.map(|g| g == Some("GridRadius")), |w| {
                 w.field("generator.center", cell)?;
                 w.field("generator.radius", Reader::u16)?;
                 w.field("generator.open_only", Reader::bool)?;
+                Ok(())
+            })?;
+            w.branch(generator.map(|g| g == Some("GridCylinder")), |w| {
+                w.field("generator.center", cell)?;
+                w.field("generator.radius", Reader::u16)?;
+                w.field("generator.floor_min", Reader::u16)?;
+                w.field("generator.floor_max", Reader::u16)?;
                 Ok(())
             })?;
             w.branch(generator.map(|g| g == Some("GraphHops")), |w| {
@@ -205,7 +215,18 @@ impl Walk<'_, '_, '_> {
             })?;
             w.field("source_id", Reader::u64)?;
             w.field("source_revision", Reader::u64)?;
-            w.field("cursor", Reader::u64)?;
+            // The high bit signals a grid continuation following the count.
+            let cursor = w.read(Reader::u64)?;
+            const NEXT: u64 = 1 << 63;
+            w.compare(
+                "cursor",
+                cursor.map(|v| v.map(|raw| raw & !NEXT)),
+                |out, _, count| write!(out, "{count}"),
+            );
+            w.branch(cursor.map(|v| v.is_some_and(|raw| raw & NEXT != 0)), |w| {
+                w.field("next_cell", cell)?;
+                Ok(())
+            })?;
             w.field("top_k_cap", Reader::u16)?;
             let k = w
                 .field("top_k_len", Reader::u16)?
