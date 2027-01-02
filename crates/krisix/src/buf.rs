@@ -63,14 +63,14 @@ impl<'a, T> MutBuf<'a, T> {
         Self::Borrowed(slice)
     }
 
-    /// Grow owned scratch during setup, retaining all initialized entries.
+    /// Prepare replacement owned scratch during setup, retaining all initialized entries.
     #[cfg(feature = "alloc")]
-    pub(crate) fn reserve_len(&mut self, len: usize) -> Result<(), crate::error::KrisixError>
+    pub(crate) fn grown_to(&self, len: usize) -> Result<Option<Self>, crate::error::KrisixError>
     where
         T: Copy,
     {
         if self.len() >= len {
-            return Ok(());
+            return Ok(None);
         }
         let Self::Owned(rows) = self else {
             return Err(crate::error::KrisixError::CapacityExceeded);
@@ -84,8 +84,7 @@ impl<'a, T> MutBuf<'a, T> {
             .map_err(|_| crate::error::KrisixError::CapacityExceeded)?;
         grown.extend_from_slice(rows);
         grown.resize(len, fill);
-        *rows = grown.into_boxed_slice();
-        Ok(())
+        Ok(Some(Self::Owned(grown.into_boxed_slice())))
     }
 
     #[cfg(feature = "alloc")]

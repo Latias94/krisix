@@ -9,7 +9,9 @@ pub mod flow_ref;
 pub mod m1_ref;
 pub mod m2_ref;
 pub mod m3_ref;
+pub mod reachability_ref;
 pub mod reference;
+pub mod search_ref;
 
 use krisix_cook::CookedBundle;
 use reference::{RefEntry, RefHeader, RefWireError};

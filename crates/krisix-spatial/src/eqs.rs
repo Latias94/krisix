@@ -353,6 +353,8 @@ pub struct EqsQuerySlot {
     pub cursor: usize,
     // Separate from the candidate count used for fair scheduling.
     pub(crate) next_cell: Option<CellKey>,
+    // Restore-only validation cache. Excluded from wire, digest and diagnostics.
+    pub(crate) needs_grid_bind: bool,
     /// Number of finalists retained (`<= max_top_k`).
     pub top_k_cap: u16,
     /// Number of currently stored finalists.
@@ -455,6 +457,7 @@ impl Default for EqsQuerySlot {
             source_revision: FieldRevision(0),
             cursor: 0,
             next_cell: None,
+            needs_grid_bind: false,
             top_k_cap: 0,
             top_k_len: 0,
             restarts_used: 0,
@@ -794,6 +797,7 @@ impl<'s> EqsPool<'s> {
             source_revision: source_stamp.revision,
             cursor: 0,
             next_cell: None,
+            needs_grid_bind: false,
             top_k_cap: request.top_k,
             top_k_len: 0,
             restarts_used: 0,
@@ -869,7 +873,10 @@ impl<'s> EqsPool<'s> {
     /// Read full query metadata for diagnostics or tests (`O(log active)`).
     pub fn query_state(&self, id: EqsQueryId) -> Option<EqsQuerySlot> {
         let slot_idx = self.find_active_slot(id)?;
-        Some(self.slots[slot_idx])
+        Some(EqsQuerySlot {
+            needs_grid_bind: false,
+            ..self.slots[slot_idx]
+        })
     }
 
     /// Read finalists by time alone. Use a source stamp for live revalidation.
@@ -1050,10 +1057,12 @@ impl<'s> EqsPool<'s> {
         }
 
         // Validate all generator bindings and queue capacity before changing any slot.
-        if candidate_budget != 0 && probe_budget != 0 {
+        let scoring = candidate_budget != 0 && probe_budget != 0;
+        if scoring || work.grid.is_some() {
             for &idx in &self.active_order[..self.active_len] {
                 let s = &self.slots[idx as usize];
-                if s.source_id == source_stamp.source_id
+                if (scoring || s.needs_grid_bind)
+                    && s.source_id == source_stamp.source_id
                     && s.status == EqsStatus::InProgress
                     && !s.deadline.is_due(now)
                     && (s.source_revision == source_stamp.revision || s.can_restart())
@@ -1127,6 +1136,9 @@ impl<'s> EqsPool<'s> {
                         s.cursor = 0;
                         s.next_cell = None;
                         s.top_k_len = 0;
+                    }
+                    if work.grid.is_some() {
+                        s.needs_grid_bind = false;
                     }
                     eligible_count += 1;
                 }
@@ -1294,6 +1306,9 @@ impl<'s> EqsPool<'s> {
         self.next_query_id = slot.next_query_id;
         self.round_robin_after_id = slot.round_robin_after_id;
         self.slots.copy_from_slice(&slot.slots[..self.max_queries]);
+        for s in &mut *self.slots {
+            s.needs_grid_bind = s.next_cell.is_some();
+        }
         let results_len = self.results.len();
         self.results.copy_from_slice(&slot.results[..results_len]);
         self.rebuild_active_order();
@@ -1596,17 +1611,21 @@ impl QueryWork<'_> {
                 let grid = self.grid.ok_or(SpatialError::InvalidField)?;
                 let (region, open) = generator.region().expect("grid generator");
                 let restarting = slot.source_revision != revision;
-                // A scrolled-out center goes stale in the mandatory pass. Keep
-                // the original disk behavior for unbound centers as well.
-                if grid.cell_to_local(center).is_none()
-                    && (restarting || matches!(region, GridRegion::Disk { .. }))
-                {
+                // Pass 1 marks out-of-window centers stale even with no scoring budget.
+                if grid.cell_to_local(center).is_none() {
                     return Ok(());
                 }
                 if !restarting && slot.cursor >= grid.config().total_cells_per_layer()? {
                     return Err(SpatialError::InvalidField);
                 }
                 let resume = if restarting { None } else { slot.next_cell };
+                // Reconstruct the prefix once on bind. Subsequent slices seek directly.
+                if slot.needs_grid_bind
+                    && let Some(cell) = resume
+                    && grid.region_cells(region, open)?.nth(slot.cursor) != Some(cell)
+                {
+                    return Err(SpatialError::InvalidField);
+                }
                 let _ = grid.region_cells_from(region, open, resume)?;
             }
             EqsGenerator::GraphHops {

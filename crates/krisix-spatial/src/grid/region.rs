@@ -216,7 +216,9 @@ impl ChunkedGridField<'_> {
                 return Err(SpatialError::InvalidField);
             }
             let v = canon_signed_f32(v);
-            if best.is_none_or(|(_, prev)| better(v, prev)) {
+            if best
+                .is_none_or(|(prev_cell, prev)| better(v, prev) || (v == prev && cell < prev_cell))
+            {
                 best = Some((cell, v));
             }
         }

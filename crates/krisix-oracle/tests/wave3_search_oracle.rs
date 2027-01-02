@@ -1,143 +1,12 @@
 //! Independent exhaustive evaluation of small decision graphs, with a public API adapter.
 #![forbid(unsafe_code)]
 
-mod reference {
-    use Node::*;
-    use core::cmp::Reverse;
-
-    // Edge labels are destination indices. Decision edges carry ordering priors.
-    #[derive(Clone, Copy)]
-    pub enum Node {
-        Max(i64, &'static [(usize, i64)]),
-        Min(&'static [(usize, i64)]),
-        Roll(&'static [(usize, u32)]),
-        Leaf(i64),
-    }
-    pub fn solve(graph: &[Node], index: usize) -> (Option<usize>, i64) {
-        match graph[index] {
-            Leaf(value) => (None, value),
-            Roll(outcomes) => {
-                let mut numerator = 0i128;
-                let mut denominator = 0i128;
-                for &(child, weight) in outcomes {
-                    numerator += i128::from(solve(graph, child).1) * i128::from(weight);
-                    denominator += i128::from(weight);
-                }
-                (None, numerator.div_euclid(denominator) as i64)
-            }
-            Max(_, moves) | Min(moves) => {
-                let maximizing = matches!(graph[index], Max(..));
-                let (action, _, value) = moves
-                    .iter()
-                    .map(|&(a, p)| (a, p, solve(graph, a).1))
-                    .min_by_key(|&(a, p, v)| {
-                        (
-                            if maximizing {
-                                -i128::from(v)
-                            } else {
-                                i128::from(v)
-                            },
-                            Reverse(p),
-                            a,
-                        )
-                    })
-                    .unwrap();
-                (Some(action), value)
-            }
-        }
-    }
-}
+use krisix_oracle::search_ref::{Node, Node::*, solve};
 use krisix_search::prelude::*;
-use reference::{Node, Node::*, solve};
 
-struct Game<'a> {
-    nodes: &'a [Node],
-    reverse: bool,
-}
-impl Game<'_> {
-    fn write(&self, index: usize, next: &mut usize) -> StepKind {
-        *next = index;
-        match self.nodes[index] {
-            Max(..) => StepKind::ContinueActor,
-            Min(_) => StepKind::OpponentReply,
-            Roll(_) => StepKind::Chance,
-            Leaf(_) => StepKind::Terminal,
-        }
-    }
-    fn fill<T: Copy, U>(
-        &self,
-        items: &[T],
-        out: &mut [U],
-        convert: impl Fn(T) -> U,
-    ) -> Result<usize, SearchError> {
-        let slots = out
-            .get_mut(..items.len())
-            .ok_or(SearchError::CapacityExceeded)?;
-        for (slot, &item) in slots.iter_mut().zip(items) {
-            *slot = convert(item);
-        }
-        if self.reverse {
-            slots.reverse();
-        }
-        Ok(items.len())
-    }
-}
-impl TacticalSearchModel for Game<'_> {
-    type State = usize;
-    type Action = usize;
-    type ChanceKey = usize;
-    fn generate_actions(
-        &self,
-        state: &usize,
-        _: u8,
-        out: &mut [RankedAction<usize>],
-    ) -> Result<usize, SearchError> {
-        let (Max(_, moves) | Min(moves)) = self.nodes[*state] else {
-            panic!("not a decision")
-        };
-        self.fill(moves, out, |(action, prior)| RankedAction {
-            action,
-            prior: SearchScore(prior),
-        })
-    }
-    fn apply_action(
-        &self,
-        _: &usize,
-        action: usize,
-        next: &mut usize,
-    ) -> Result<StepKind, SearchError> {
-        Ok(self.write(action, next))
-    }
-    fn generate_chance_outcomes(
-        &self,
-        state: &usize,
-        action: usize,
-        out: &mut [ChanceOutcome<usize>],
-    ) -> Result<usize, SearchError> {
-        assert!(matches!(self.nodes[*state], Max(..) | Min(_)));
-        let Roll(items) = self.nodes[action] else {
-            panic!("not a distribution")
-        };
-        self.fill(items, out, |(key, weight)| ChanceOutcome { key, weight })
-    }
-    fn apply_chance_outcome(
-        &self,
-        state: &usize,
-        action: usize,
-        key: usize,
-        next: &mut usize,
-    ) -> Result<StepKind, SearchError> {
-        assert!(matches!(self.nodes[*state], Max(..) | Min(_)));
-        assert!(matches!(self.nodes[action], Roll(_)));
-        Ok(self.write(key, next))
-    }
-    fn evaluate(&self, state: &usize) -> SearchScore {
-        match self.nodes[*state] {
-            Max(v, _) | Leaf(v) => SearchScore(v),
-            _ => panic!("unexpected horizon"),
-        }
-    }
-}
+#[path = "support/search_game.rs"]
+mod search_game;
+use search_game::Game;
 const LIMIT: SearchBudget = SearchBudget {
     max_depth: 5,
     max_actions_per_node: 6,
@@ -433,7 +302,7 @@ fn iaus_top_k_keeps_positioned_targets_and_low_prior_setup() {
         entry(1, first, 1),
         entry(0, first, 1),
     ];
-    let seed = |scope, out: &mut [RankedAction<(ActionId, TargetKey)>]| {
+    let seed = |scope, setup: &[_], out: &mut [RankedAction<(ActionId, TargetKey)>]| {
         seed_actions_from_iaus_into(
             &brain,
             scope,
@@ -447,12 +316,21 @@ fn iaus_top_k_keeps_positioned_targets_and_low_prior_setup() {
             Some(&overlay),
             &mut [ScoredCandidate::default(); 2],
             100,
-            &extra,
+            setup,
             out,
         )
     };
     let mut out = [RankedAction::default(); 3];
-    assert_eq!(seed(scope.0, &mut out), Ok(3));
+    assert_eq!(seed(scope.0, &[], &mut out), Ok(2));
+    assert_eq!(&out[..2], &[entry(0, first, 200), entry(0, second, 150)]);
+    for prior in [1, 180] {
+        assert_eq!(
+            seed(scope.0, &[entry(0, second, prior)], &mut out[..2]),
+            Ok(2)
+        );
+        assert_eq!(out[1], entry(0, second, prior.max(150)));
+    }
+    assert_eq!(seed(scope.0, &extra, &mut out), Ok(3));
     assert_eq!(
         out,
         [
@@ -461,12 +339,15 @@ fn iaus_top_k_keeps_positioned_targets_and_low_prior_setup() {
             entry(1, first, 5)
         ]
     );
+    out.fill(entry(9, first, -7));
+    let before = out;
     assert_eq!(
-        seed(scope.0, &mut out[..2]),
+        seed(scope.0, &extra, &mut out[..2]),
         Err(SearchError::CapacityExceeded)
     );
+    assert_eq!(out, before);
     assert_eq!(
-        seed(ScopeId(9), &mut out),
+        seed(ScopeId(9), &extra, &mut out),
         Err(SearchError::Core(KrisixError::InvalidInput))
     );
 }
@@ -540,5 +421,93 @@ fn full_u8_depth_stays_iterative_with_reused_engines() {
         assert_eq!(pv.steps().len(), 255);
         assert_eq!(beam.search(&game, &0, &mut pv), Ok(r));
         assert_eq!(pv.steps().len(), 255);
+    }
+}
+
+#[test]
+fn beam_chance_horizon_distinguishes_actor_from_unsupported_steps() {
+    let mut graph = [
+        Max(0, &[(1, 0)]),
+        Roll(&[(2, 1)]),
+        Max(7, &[(3, 0)]),
+        Leaf(99),
+    ];
+    let result = run(&graph, true, false, LIMIT, 4).result;
+    assert_eq!(
+        (result.status, result.best_score),
+        (SearchStatus::Incomplete, SearchScore(7))
+    );
+    assert_eq!(parity(&graph, false).result.best_score, SearchScore(99));
+    for unsupported in [Min(&[(3, 0)]), Roll(&[(3, 1)])] {
+        let mut engine = BeamSearchEngine::new(LIMIT, 4, || 0, 0, 0).unwrap();
+        graph[2] = unsupported;
+        let game = Game {
+            nodes: &graph,
+            reverse: false,
+        };
+        assert_eq!(
+            engine.search(&game, &0, &mut PvLine::new(&mut [], &mut [])),
+            Err(SearchError::InvalidInput)
+        );
+    }
+}
+
+#[test]
+fn chance_budget_is_shared_across_distributions() {
+    let graph = [
+        Max(0, &[(1, 9), (2, 1)]),
+        Roll(&[(3, 1), (4, 1)]),
+        Roll(&[(5, 1), (6, 1)]),
+        Leaf(6),
+        Leaf(10),
+        Leaf(100),
+        Leaf(0),
+    ];
+    for beam in [true, false] {
+        for reverse in [true, false] {
+            for (max_chance_expansions, status, action, score) in [
+                (3, SearchStatus::Incomplete, 1, 8),
+                (4, SearchStatus::Complete, 2, 50),
+            ] {
+                let r = run(
+                    &graph,
+                    beam,
+                    reverse,
+                    SearchBudget {
+                        max_chance_expansions,
+                        ..LIMIT
+                    },
+                    5,
+                );
+                assert_eq!(r.result.chance_expansions, max_chance_expansions);
+                assert_eq!(
+                    (r.result.status, r.result.best_action, r.result.best_score.0),
+                    (status, Some(action), score)
+                );
+                assert_eq!(r.chance.len(), 2);
+            }
+        }
+    }
+}
+
+#[test]
+fn sibling_rolls_require_the_exact_parent_in_every_transition_callback() {
+    // Each action is legal at exactly one parent. The adapter checks this on
+    // application, distribution generation and each outcome, even after slot reuse.
+    let graph = [
+        Max(0, &[(1, 9), (2, 1)]),
+        Max(20, &[(3, 0)]),
+        Max(10, &[(4, 0)]),
+        Roll(&[(5, 1), (6, 1)]),
+        Roll(&[(7, 1), (8, 1)]),
+        Leaf(1),
+        Leaf(3),
+        Leaf(7),
+        Leaf(9),
+    ];
+    for beam in [true, false] {
+        let r = parity(&graph, beam);
+        assert_eq!(r.result.best_action, Some(2));
+        assert_eq!(r.result.chance_expansions, 4);
     }
 }

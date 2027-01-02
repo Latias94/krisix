@@ -1637,3 +1637,115 @@ fn legacy_disk_checkpoint_recovers_continuation_once() {
     .unwrap();
     assert_eq!(pool.query_state(id).unwrap().next_cell, Some(cell(3, 4)));
 }
+
+#[test]
+fn cylinder_outside_window_is_stale_with_or_without_work() {
+    let grid = ChunkedGridField::new_owned(grid_config()).unwrap();
+    let mut baseline = None;
+    for budget in [0, 1] {
+        let mut pool = EqsPool::new_owned(1, 4).unwrap();
+        let id = pool
+            .submit(
+                request(EqsGenerator::GridCylinder {
+                    center: cell(8, 0),
+                    radius: 2,
+                    floor_min: 0,
+                    floor_max: 0,
+                }),
+                grid.source_stamp(),
+                Tick(0),
+            )
+            .unwrap();
+        assert_eq!(
+            pool.step_queries_on_grid(Tick(0), budget, &grid, |_, _| panic!(), &mut []),
+            Ok((0, 0))
+        );
+        assert_eq!(pool.query_state(id).unwrap().status, EqsStatus::Stale);
+        assert_eq!(
+            *baseline.get_or_insert(pool.canonical_digest()),
+            pool.canonical_digest()
+        );
+    }
+}
+
+#[test]
+fn cylinder_extrema_break_cross_floor_and_chunk_ties_by_cell_key() {
+    let grid = ChunkedGridField::new_owned(GridConfig {
+        floors: 2,
+        ..grid_config()
+    })
+    .unwrap();
+    let center = cell(4, 3);
+    let smaller = CellKey {
+        floor: 1,
+        ..cell(3, 3)
+    };
+    assert!(smaller < center);
+    let region = GridRegion::Cylinder {
+        center,
+        radius: 1,
+        floor_min: 0,
+        floor_max: 1,
+    };
+    let eval = |c| [center, smaller].contains(&c).then_some(1.0);
+    let mut out = [EqsResult::default()];
+    assert_eq!(
+        grid.top_k_into(
+            region,
+            false,
+            |c| eval(c).map(|_| UtilityValue::ONE),
+            &mut out
+        ),
+        Ok(1)
+    );
+    assert_eq!(out[0].target, TargetKey::Cell(smaller));
+    assert_eq!(
+        grid.arg_max_in_region(region, false, eval),
+        Ok(Some((smaller, 1.0)))
+    );
+    assert_eq!(
+        grid.arg_min_in_region(region, false, eval),
+        Ok(Some((smaller, 1.0)))
+    );
+}
+
+#[test]
+fn rehashed_grid_continuation_must_match_the_exact_cursor_on_bind() {
+    let grid = ChunkedGridField::new_owned(grid_config()).unwrap();
+    let center = cell(3, 3);
+    for generator in [
+        EqsGenerator::GridRadius {
+            center,
+            radius: 1,
+            open_only: true,
+        },
+        EqsGenerator::GridCylinder {
+            center,
+            radius: 1,
+            floor_min: 0,
+            floor_max: 0,
+        },
+    ] {
+        let mut pool = EqsPool::new_owned(1, 4).unwrap();
+        pool.submit(request(generator), grid.source_stamp(), Tick(0))
+            .unwrap();
+        pool.step_queries_on_grid(Tick(0), 2, &grid, |_, _| None, &mut [])
+            .unwrap();
+        let mut snap = pool.alloc_snapshot();
+        pool.capture(&mut snap).unwrap();
+        assert_eq!(snap.slots[0].next_cell, Some(center));
+        snap.slots[0].cursor = 1;
+        snap.canonical_digest = Some(snap.compute_digest().unwrap());
+        let bytes = encode_eqs_checkpoint_owned(&snap).unwrap();
+        decode_eqs_checkpoint_into(&bytes, &mut snap).unwrap();
+        pool.restore(&snap).unwrap();
+        let before = pool.canonical_digest();
+        for budget in [0, 1] {
+            assert_eq!(
+                pool.step_queries_on_grid(Tick(0), budget, &grid, |_, _| panic!(), &mut []),
+                Err(SpatialError::InvalidField)
+            );
+            assert_eq!(pool.canonical_digest(), before);
+        }
+    }
+}

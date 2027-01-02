@@ -37,53 +37,6 @@ fn flow() -> FlowField<'static> {
     .unwrap()
 }
 
-// Dense scalar Dijkstra. Scan every unsettled vertex and test adjacency by
-// coordinate differences, independently of runtime heap and neighbor tables.
-fn reference(
-    terrain: &[u8; 72],
-    links: &[(usize, usize, u16)],
-    start: usize,
-    budget: u32,
-) -> Vec<ReachableCell> {
-    let key = |i: usize| cell((i % 6) as u16, (i / 6 % 6) as u16, (i / 36) as u16);
-    let mut dist = [u64::MAX; 72];
-    let mut done = [false; 72];
-    let mut result = vec![];
-    dist[start] = 0;
-    while let Some(u) = (0..72)
-        .filter(|&i| !done[i] && dist[i] <= u64::from(budget))
-        .min_by_key(|&i| (dist[i], key(i)))
-    {
-        done[u] = true;
-        result.push(ReachableCell {
-            cell: key(u),
-            cost: dist[u] as u32,
-        });
-        for v in 0..72 {
-            if done[v] || terrain[v] == 0 {
-                continue;
-            }
-            for &(from, to, price) in links {
-                if (from, to) == (u, v) {
-                    dist[v] = dist[v].min(dist[u] + u64::from(price));
-                }
-            }
-            if u / 36 != v / 36 {
-                continue;
-            }
-            let dx = (u % 6).abs_diff(v % 6);
-            let dy = (u / 6).abs_diff(v / 6);
-            let scale = match (dx, dy) {
-                (0, 1) | (1, 0) => 10,
-                (1, 1) if terrain[u / 6 * 6 + v % 6] != 0 && terrain[v / 6 * 6 + u % 6] != 0 => 14,
-                _ => continue,
-            };
-            dist[v] = dist[v].min(dist[u] + scale * u64::from(terrain[v]));
-        }
-    }
-    result
-}
-
 #[test]
 fn bounded_forward_search_matches_independent_prefixes() {
     let mut f = flow();
@@ -119,7 +72,11 @@ fn bounded_forward_search_matches_independent_prefixes() {
     let mut out = [ReachableCell::default(); 72];
     for start in [0, 1, 7, 14, 36, 49, 71] {
         for budget in [0, 3, 10, 14, 20, 90, u32::MAX] {
-            let expected = reference(&terrain, &links, start, budget);
+            let expected: Vec<_> =
+                krisix_oracle::reachability_ref::reachable(&terrain, &links, start, budget)
+                    .into_iter()
+                    .map(|(i, cost)| ReachableCell { cell: key(i), cost })
+                    .collect();
             for capacity in [0, 1, 5, expected.len(), 72] {
                 let report = f
                     .reachable_from_into(key(start), budget, &mut scratch, &mut out[..capacity])
@@ -192,16 +149,35 @@ fn static_layer_survives_partial_cow_wire_and_page_swaps() {
     let _fp = DeterministicFpGuard::enter();
     let mut g = grid();
     let mut peer = grid();
+    let mut full = grid();
     let c = cell(4, 3, 1);
-    g.set_wall(cell(2, 2, 0), true).unwrap();
-    g.set_cell(1, c, UtilityValue::ONE).unwrap();
-    g.fill_open_layer(0, UtilityValue::ONE).unwrap();
-    g.add_portal(FloorPortal {
-        from: c,
-        to: cell(2, 2, 0),
-        weight: krisix::score::NormalizedScore::ONE,
-    })
-    .unwrap();
+    let destination = cell(2, 2, 0);
+    // Work unit 77 leaves x=5 pending on the first static row. Distinct
+    // values bracket that cut and the x=2/3 and y=2/3 chunk seams.
+    let samples = [
+        cell(2, 0, 0),
+        cell(3, 0, 0),
+        cell(4, 0, 0),
+        cell(5, 0, 0),
+        cell(4, 2, 1),
+        c,
+    ];
+    for field in [&mut g, &mut full] {
+        field.set_wall(cell(0, 2, 0), true).unwrap();
+        for (i, key) in samples.into_iter().enumerate() {
+            field
+                .set_cell(1, key, UtilityValue::try_new((i + 1) as f32).unwrap())
+                .unwrap();
+        }
+        field.fill_open_layer(0, UtilityValue::ONE).unwrap();
+        field
+            .add_portal(FloorPortal {
+                from: c,
+                to: destination,
+                weight: krisix::score::NormalizedScore::ONE,
+            })
+            .unwrap();
+    }
     let mut snap = g.alloc_snapshot();
     let partial = g.finish_slices(Tick(0), 77, SimdMode::Auto).unwrap();
     assert_eq!(
@@ -220,6 +196,9 @@ fn static_layer_survives_partial_cow_wire_and_page_swaps() {
     assert_eq!(g.canonical_digest(), peer.canonical_digest());
     g.recycle(&mut snap).unwrap();
     for t in 0..4 {
+        let single = full.finish_slices(Tick(t), 146, SimdMode::Scalar4).unwrap();
+        assert!(single.completed);
+        full.commit(Tick(t + 1)).unwrap();
         for (field, mode) in [(&mut g, SimdMode::Auto), (&mut peer, SimdMode::Scalar4)] {
             let r = field.finish_slices(Tick(t), 200, mode).unwrap();
             assert_eq!(
@@ -232,7 +211,14 @@ fn static_layer_survives_partial_cow_wire_and_page_swaps() {
             assert!(!field.prepare_commit(Tick(t)).unwrap().will_publish());
             assert!(field.prepare_commit(Tick(t + 1)).unwrap().will_publish());
             field.commit(Tick(t + 1)).unwrap();
-            assert_eq!(field.sample(1, c).unwrap().value, UtilityValue::ONE);
+            assert_eq!(field.canonical_digest(), full.canonical_digest());
+            for (i, key) in samples.into_iter().enumerate() {
+                assert_eq!(field.sample(1, key).unwrap().value.get(), (i + 1) as f32);
+            }
+            assert_eq!(
+                field.sample(1, destination).unwrap().value,
+                UtilityValue::ZERO
+            );
             assert!(field.sample(0, c).unwrap().value < UtilityValue::ONE);
         }
         assert_eq!(g.canonical_digest(), peer.canonical_digest());
@@ -339,6 +325,13 @@ fn cylinder_resumes_every_cell_across_wire_and_matches_immediate_ranking() {
 
 #[test]
 fn preview_uses_committed_facts_without_changing_live_or_staged_work() {
+    let first = TargetKey::positioned(cell(2, 0, 0), 7);
+    let second = TargetKey::positioned(cell(3, 0, 0), 7);
+    let effects = [FactEffect {
+        key: FactKey(0),
+        op: FactEffectOp::Set(FactValue::Target(second)),
+        effect_type: EffectType::PlanOnly,
+    }];
     let domain = CompiledDomain::bind(DomainSpec {
         facts: &[FactDef {
             kind: FactKind::Target,
@@ -358,7 +351,7 @@ fn preview_uses_committed_facts_without_changing_live_or_staged_work() {
                 exec_cond_start: 0,
                 exec_cond_len: 0,
                 effect_start: 0,
-                effect_len: 0,
+                effect_len: 1,
             },
         ],
         methods: &[MethodDef {
@@ -372,7 +365,7 @@ fn preview_uses_committed_facts_without_changing_live_or_staged_work() {
         }],
         subtasks: &[TaskId(1), TaskId(1)],
         conditions: &[],
-        effects: &[],
+        effects: &effects,
     })
     .unwrap();
     let limits = PlannerLimits {
@@ -386,8 +379,7 @@ fn preview_uses_committed_facts_without_changing_live_or_staged_work() {
     let mut p = HtnPlanner::new_owned(&domain, limits, AgentId(4)).unwrap();
     let mut scratch = p.alloc_preview_buffers();
     let root = TaskId(0);
-    p.set_fact(FactKey(0), FactValue::Target(TargetKey::Entity(7)))
-        .unwrap();
+    p.set_fact(FactKey(0), FactValue::Target(first)).unwrap();
     p.begin_plan(root, Tick(0), TickDelta(5), ReplanMode::Replace)
         .unwrap();
     assert_eq!(p.finish_slices(Tick(0), 1).0, PlanOutcome::BudgetExhausted);
@@ -397,7 +389,17 @@ fn preview_uses_committed_facts_without_changing_live_or_staged_work() {
         (PlanOutcome::BudgetExhausted, vec![])
     );
     assert_eq!(p.canonical_digest(), before);
-    assert_eq!(p.finish_slices(Tick(0), 10).0, PlanOutcome::Ready);
+    assert_eq!(p.finish_slices(Tick(0), 1).0, PlanOutcome::BudgetExhausted);
+    let before = p.canonical_digest();
+    let mut preview = [PlanStep::default(); 2];
+    let report = p
+        .preview_plan_into(root, 3, &mut scratch, &mut preview)
+        .unwrap();
+    assert_eq!(report.outcome, PlanOutcome::Ready);
+    assert_eq!(preview.map(|s| s.target), [first, second]);
+    assert_eq!(p.canonical_digest(), before);
+    assert_eq!(p.finish_slices(Tick(0), 1).0, PlanOutcome::Ready);
+    assert_eq!(p.staged_plan().unwrap(), preview);
     p.commit(Tick(0), StepCommitOutcome::None).unwrap();
     assert!(p.active_plan().is_empty());
     p.commit(Tick(1), StepCommitOutcome::None).unwrap();
@@ -427,7 +429,7 @@ fn preview_uses_committed_facts_without_changing_live_or_staged_work() {
     assert_eq!(out[0].target, TargetKey::Entity(9));
     assert_eq!(
         p.preview_plan(root, 4).unwrap(),
-        (PlanOutcome::Ready, vec![out[0]; 2])
+        (PlanOutcome::Ready, vec![out[0], preview[1]])
     );
     assert_eq!(p.active_plan(), active);
     assert_eq!(p.staged_plan().unwrap(), staged);

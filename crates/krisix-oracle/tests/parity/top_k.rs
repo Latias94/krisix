@@ -373,6 +373,11 @@ fn shuffled_workers_trace_modes_and_same_tick_quota_fallback() {
                         trace_mode == 2 && !range.is_empty()
                     );
                 };
+                #[cfg(target_arch = "wasm32")]
+                for (w, batch) in batches.iter_mut().enumerate() {
+                    evaluate(w, batch);
+                }
+                #[cfg(not(target_arch = "wasm32"))]
                 std::thread::scope(|threads| {
                     for (w, batch) in batches.iter_mut().enumerate() {
                         threads.spawn(move || evaluate(w, batch));
@@ -632,4 +637,112 @@ fn draw_encoding_and_stage_zero_bind_all_decision_inputs() {
     digests.sort_unstable();
     digests.dedup();
     assert_eq!(digests.len(), count);
+}
+
+#[test]
+fn softmax_binds_nonzero_channel_and_post_transition_scope_through_publication() {
+    let _guard = DeterministicFpGuard::enter();
+    let mut b = BrainBuilder::new(2, 1);
+    let root = b.add_scope("root", None, UnhandledCompletionPolicy::Stay);
+    let next = b.add_scope("next", None, UnhandledCompletionPolicy::Stay);
+    b.add_transition(root, next, 0, 1, TransitionTrigger::Always, &[]);
+    let channel = ChannelId(1);
+    let values = [1.0, 0.875, 0.75, 0.625];
+    for (name, value) in ["a", "b", "c", "d"].into_iter().zip(values) {
+        let action = b.add_action(name, ActionDraft::new(channel).weight(utility(value)));
+        b.scope_action(next, action);
+    }
+    let brain = b.build().unwrap().brain;
+    let world = MapWorld::default();
+    let tick = Tick(7);
+    let draw = softmax_draw_u32(SEED, tick, A, channel, next.0);
+    let (index, widths) = ref_softmax(&values, 0.5, 0., draw, verim::math::exp);
+    // Both the pre-transition scope and channel zero would select rank 1.
+    assert_eq!((draw, index), (3_774_502_403, 3));
+    assert_eq!(
+        widths,
+        [1_502_946_550, 1_170_495_954, 911_583_172, 709_941_620]
+    );
+    let expected = [
+        "d7d3bae34304ede30a12484116ccf06cc8f19739721864b1720d14504cc36641",
+        "08522d81ad936f15d5f7515501e3566456f84ad9b84ed7af8ab979fd369f8b18",
+        "2f632f2ee646e40a351364ca607f99d469075a9126aad387a661d4909788fafb",
+        "24e5e480d263d4d1e0c5a6b633f1446c6a62be6e6daf7571ba98f0a6976a62e6",
+        "16b3500125d82a6be2bb8d674596c5e25ec9e73c8419c9c37aad047f574cd0b2",
+        "cc8679f66b22c8c68b19743aeb56c783b31387f2e08d6ddaba10ee29935c550c",
+        "e2eb41eed92b78608c6e73f3220975abcfe7c493e39d636be7c57f102c01b137",
+    ];
+    for simd in [SimdMode::Scalar4, SimdMode::Auto, SimdMode::Wide4] {
+        let mut k = Kernel::new_owned(&brain, KernelConfig::for_brain(&brain, 1, 0)).unwrap();
+        k.spawn_agent(A, PhaseSlot(0)).unwrap();
+        assert_eq!(k.agent_scope(A).unwrap().0, ScopeId(0));
+        let mut batch = k.alloc_batch_output_with_top_k(4, false).unwrap();
+        let plan = k
+            .plan_tick_with_options(
+                &world,
+                tick,
+                1,
+                true,
+                TickOptions {
+                    selection: soft(4, 0.5, 0.),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let mut ranked = [ScoredCandidate::default(); 4];
+        assert_eq!(
+            k.score_planned_agent_top_k_into(
+                &plan,
+                A,
+                channel,
+                &world,
+                simd,
+                ScoringMode::Pruned,
+                None,
+                &mut ranked
+            ),
+            Ok(4)
+        );
+        let sample = select_softmax_q24(&ranked, utility(0.5), score(0.), draw).unwrap();
+        assert_eq!(&sample.widths[..4], &widths);
+        assert_eq!(sample.index, index);
+        k.run_batch(
+            &plan,
+            0..plan.work_count,
+            &world,
+            simd,
+            ScoringMode::Pruned,
+            &mut batch,
+        )
+        .unwrap();
+        let [proposal] = batch.proposals() else {
+            panic!()
+        };
+        assert_eq!(
+            (proposal.channel, proposal.action),
+            (channel, ActionId(index as u16))
+        );
+        let mut entries = [StageDigestEntry {
+            step_index: 0,
+            stage_id: StageId::FreezeValidate,
+            digest: [0; 32],
+        }; 7];
+        let mut db = StageDigestBuffer::new(&mut entries);
+        k.commit_tick(&plan, &[batch], &mut NoopTrace, Some(&mut db))
+            .unwrap();
+        assert_eq!(db.as_slice().len(), 7);
+        assert_eq!(k.agent_scope(A).unwrap().0, ScopeId(1));
+        assert_eq!(
+            k.active_execution(A, channel).unwrap().action,
+            ActionId(index as u16)
+        );
+        for (entry, hex) in entries.iter().zip(expected) {
+            assert_eq!(
+                blake3::Hash::from(entry.digest).to_hex().as_str(),
+                hex,
+                "{:?}",
+                entry.stage_id
+            );
+        }
+    }
 }

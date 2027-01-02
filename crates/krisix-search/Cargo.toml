@@ -23,7 +23,7 @@ homepage.workspace = true
 [features]
 default = []
 alloc = ["krisix/alloc"]
-std = ["alloc", "krisix/std"]
+std = ["alloc", "verim/std", "krisix/std"]
 
 [dependencies]
 krisix = { workspace = true }

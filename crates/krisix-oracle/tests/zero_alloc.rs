@@ -1,5 +1,7 @@
 //! Keep this binary single-test so the global counter isolates one measured region (D7 & D8).
 
+#[path = "support/search_game.rs"]
+mod search_game;
 use core::{
     alloc::{GlobalAlloc, Layout},
     hint::black_box,
@@ -41,6 +43,12 @@ use krisix_htn::{
         HTN_SCHEMA_VERSION, decode_htn_checkpoint_into, decode_htn_planner_set_into,
         encode_htn_checkpoint, encode_htn_planner_set, htn_checkpoint_len, htn_planner_set_len,
     },
+};
+use krisix_oracle::search_ref::Node::*;
+use krisix_search::prelude::*;
+use krisix_spatial::prelude::{
+    EqsCandidateVerdict, EqsGenerator, EqsQueryId, EqsScoreContext, ReachableCell,
+    evaluate_slice_top_k_into, evaluate_top_k_into,
 };
 use krisix_spatial::{
     FieldLayoutSkew, UpdatePolicy,
@@ -652,6 +660,26 @@ fn steady_state_ticks_snapshots_and_error_paths_allocate_nothing() {
     let mut turns = Kernel::new_owned(&built.brain, config).unwrap();
     turns.spawn_agent(AgentId(1), PhaseSlot(0)).unwrap();
     let mut turn_batch = turns.alloc_batch_output_with_top_k(4, true).unwrap();
+    let mut retry = Kernel::new_owned(&built.brain, config).unwrap();
+    for i in 1..=3 {
+        retry.spawn_agent(AgentId(i), PhaseSlot(0)).unwrap();
+    }
+    let mut retry_batch = retry.alloc_batch_output_with_top_k(3, false).unwrap();
+    let mut reach = flow.alloc_reachable_scratch();
+    let mut preview = htn.alloc_preview_buffers();
+    let game = search_game::Game {
+        nodes: &[Max(0, &[(1, 0)]), Roll(&[(2, 1), (3, 1)]), Leaf(3), Leaf(7)],
+        reverse: true,
+    };
+    let limit = SearchBudget {
+        max_depth: 3,
+        max_actions_per_node: 2,
+        max_nodes: 10,
+        max_chance_expansions: 2,
+        beam_width: 2,
+    };
+    let mut tree = TreeSearchEngine::new(limit, 2, || 0, 0, 0).unwrap();
+    let mut beam = BeamSearchEngine::new(limit, 2, || 0, 0, 0).unwrap();
     // ===== MEASURED HOT REGION: ZERO HEAP ALLOCATIONS PERMITTED =====
     let before = CALLS.load(Ordering::SeqCst);
 
@@ -748,6 +776,124 @@ fn steady_state_ticks_snapshots_and_error_paths_allocate_nothing() {
                 .unwrap(),
         );
     }
+
+    let plan = retry
+        .plan_tick_with_options(
+            &world,
+            Tick(0),
+            3,
+            false,
+            TickOptions {
+                selection: SelectionPolicy::TopKFallback { k: 3 },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    retry
+        .run_batch(
+            &plan,
+            0..3,
+            &world,
+            SimdMode::Auto,
+            ScoringMode::Pruned,
+            &mut retry_batch,
+        )
+        .unwrap();
+    let report = retry
+        .commit_tick(&plan, core::slice::from_ref(&retry_batch), &mut trace, None)
+        .unwrap();
+    assert_eq!((report.quotas_granted, report.quotas_denied), (3, 3));
+    assert_eq!(retry.live_leases(), 3);
+    let mut seeds = [RankedAction::default(); 4];
+    assert_eq!(
+        seed_actions_from_iaus_into(
+            &built.brain,
+            root.0,
+            ChannelId(0),
+            AgentId(1),
+            &world,
+            SimdMode::Auto,
+            ScoringMode::Pruned,
+            &mut [TargetKey::None; 4],
+            None,
+            overlay,
+            &mut finalists,
+            100,
+            &[],
+            &mut seeds
+        ),
+        Ok(4)
+    );
+    let mut steps = [PvStep::default(); 3];
+    let mut records = [ChanceBreakdown::default(); 2];
+    let mut pv = PvLine::new(&mut steps, &mut records);
+    for (max_chance_expansions, status) in
+        [(2, SearchStatus::Complete), (1, SearchStatus::Incomplete)]
+    {
+        let budget = SearchBudget {
+            max_chance_expansions,
+            ..limit
+        };
+        for result in [
+            tree_search_into(&game, &0, budget, &mut tree.buffers(), &mut pv),
+            beam_search_into(&game, &0, budget, &mut beam.buffers(), &mut pv),
+        ] {
+            let r = result.unwrap();
+            assert_eq!(
+                (r.status, r.chance_expansions),
+                (status, max_chance_expansions)
+            );
+            if status == SearchStatus::Complete {
+                assert_eq!(r.best_score, SearchScore(5));
+            }
+        }
+    }
+    let mut reachable = [ReachableCell::default(); 8];
+    assert_eq!(
+        flow.reachable_from_into(flow_query_cells[0], 20, &mut reach, &mut reachable)
+            .unwrap()
+            .written,
+        6
+    );
+    let center = grid.local_to_cell(0, 3, 3).unwrap();
+    grid.set_cell(0, center, UtilityValue::ONE).unwrap();
+    let generator = EqsGenerator::GridCylinder {
+        center,
+        radius: 2,
+        floor_min: 0,
+        floor_max: 0,
+    };
+    let ctx = EqsScoreContext {
+        query: EqsQueryId(1),
+        source: grid.source_stamp(),
+        agent: AgentId(1),
+        query_tag: 0,
+    };
+    let score = |_, _| EqsCandidateVerdict::Score(UtilityValue::ONE);
+    assert_eq!(
+        evaluate_top_k_into(&grid, generator, ctx, 16, 16, score, None, &mut ranked)
+            .unwrap()
+            .candidates_examined,
+        13
+    );
+    assert_eq!(
+        evaluate_slice_top_k_into(&g_nodes, ctx.source, ctx, 2, 2, score, &mut ranked)
+            .unwrap()
+            .written,
+        2
+    );
+    grid.clear_layer(0).unwrap();
+    assert_eq!(
+        htn.preview_plan_into(
+            TaskId(0),
+            32,
+            &mut preview,
+            &mut [krisix_htn::planner::PlanStep::default(); 4]
+        )
+        .unwrap()
+        .steps_written,
+        1
+    );
 
     // 1. M0 wire parse + score validation.
     let view =

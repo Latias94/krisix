@@ -447,3 +447,79 @@ fn borrowed_preview_and_finish_preserve_execution_and_timeout_barriers() {
     assert_eq!(outcome, PlanOutcome::Invalidated);
     assert_eq!(wake.unwrap().agent, p.agent());
 }
+
+#[test]
+fn borrowed_preview_ignores_a_plan_only_target_in_suspended_search() {
+    let [first, second] = [1, 2].map(|local_x| {
+        TargetKey::positioned(
+            krisix::identity::CellKey {
+                chunk_x: 0,
+                chunk_y: 0,
+                floor: 0,
+                local_x,
+                local_y: 0,
+            },
+            42,
+        )
+    });
+    let facts = [FactDef {
+        kind: FactKind::Target,
+        default: FactValue::Target(first),
+    }];
+    let effects = [FactEffect {
+        key: FactKey(0),
+        op: FactEffectOp::Set(FactValue::Target(second)),
+        effect_type: EffectType::PlanOnly,
+    }];
+    let domain = CompiledDomain::bind(DomainSpec {
+        facts: &facts,
+        effects: &effects,
+        conditions: &[],
+        subtasks: &[TaskId(1), TaskId(1)],
+        tasks: &[
+            TaskDef::Compound {
+                method_start: 0,
+                method_len: 1,
+            },
+            TaskDef::Primitive {
+                action: ActionId(0),
+                default_target: TargetKey::None,
+                target_fact: Some(FactKey(0)),
+                precond_start: 0,
+                precond_len: 0,
+                exec_cond_start: 0,
+                exec_cond_len: 0,
+                effect_start: 0,
+                effect_len: 1,
+            },
+        ],
+        methods: &[MethodDef {
+            method_index: 0,
+            precond_start: 0,
+            precond_len: 0,
+            exec_cond_start: 0,
+            exec_cond_len: 0,
+            subtask_start: 0,
+            subtask_len: 2,
+        }],
+    })
+    .unwrap();
+    stack_planner!(p, &domain, AgentId(1));
+    stack_buffers!(buffers);
+    let mut scratch =
+        crate::prelude::PreviewBuffers::from_buffers(&domain, LIMITS, buffers).unwrap();
+    p.begin_plan(TaskId(0), Tick(0), TickDelta(2), ReplanMode::Replace)
+        .unwrap();
+    assert_eq!(p.finish_slices(Tick(0), 2).0, PlanOutcome::BudgetExhausted);
+    let before = p.canonical_digest();
+    let mut steps = [PlanStep::default()];
+    let report = p
+        .preview_plan_into(TaskId(1), 1, &mut scratch, &mut steps)
+        .unwrap();
+    assert_eq!(report.outcome, PlanOutcome::Ready);
+    assert_eq!(steps[0].target, first);
+    assert_eq!(p.canonical_digest(), before);
+    assert_eq!(p.finish_slices(Tick(0), 1).0, PlanOutcome::Ready);
+    assert_eq!(p.staged_plan().unwrap()[1].target, second);
+    assert_eq!(p.fact(FactKey(0)), Some(FactValue::Target(first)));
+}

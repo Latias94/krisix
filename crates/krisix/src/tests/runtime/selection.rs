@@ -433,3 +433,263 @@ fn incumbent_ceiling_uses_scaled_base_before_hysteresis_and_honors_cooldown() {
     );
     assert_eq!(out[0].action, ActionId(0));
 }
+
+#[test]
+fn unrelated_runner_up_keeps_high_priority_claim_when_a_lease_is_freed() {
+    let _guard = DeterministicFpGuard::enter();
+    let pools = [POOL, PoolId(1)].map(|id| QuotaPoolDef {
+        id,
+        capacity: 1,
+        keying: QuotaKeying::Global,
+    });
+    let actions = [
+        action(0, 0, 10, 1, Some(POOL)),
+        action(1, 0, 9, 1, Some(PoolId(1))),
+        action(2, 0, 8, 1, None),
+        action(3, 1, 7, 2, None),
+        action(4, 1, 6, 4, None),
+        action(5, 0, 1, 1, Some(POOL)),
+    ];
+    let scopes = [ScopeDef {
+        actions: IndexRange::new(0, 6),
+        ..ROOT[0]
+    }];
+    let ids = actions.map(|a| a.id);
+    let brain = CompiledBrain::bind(BrainSpec {
+        num_channels: 2,
+        quota_pools: &pools,
+        actions: &actions,
+        scope_actions: &ids,
+        ..spec(&scopes, &[])
+    })
+    .unwrap();
+    for runner_up in [false, true] {
+        let mut k = kernel(&brain, 2);
+        for i in 2..=4 {
+            k.spawn_agent(AgentId(i), PhaseSlot(0)).unwrap();
+        }
+        let claim = |agent, i: usize| ActionProposal {
+            agent: AgentId(agent),
+            ..proposal(actions[i])
+        };
+        k.push_external_proposal(claim(1, 0)).unwrap();
+        k.push_external_proposal(claim(2, 1)).unwrap();
+        tick(&mut k, 0, 0, &EMPTY);
+        for (agent, i) in [(1, 1), (1, 2), (3, 0), (3, 3), (4, 5)] {
+            k.push_external_proposal(claim(agent, i)).unwrap();
+        }
+        if runner_up {
+            k.push_external_proposal(claim(3, 4)).unwrap();
+        }
+        let plan = k
+            .plan_tick_with_options(
+                &EMPTY,
+                Tick(1),
+                0,
+                false,
+                TickOptions {
+                    selection: SelectionPolicy::TopKFallback { k: 2 },
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let report = k.commit_tick(&plan, &[], &mut NoopTrace, None).unwrap();
+        assert_eq!(report.quotas_denied, 4);
+        assert_eq!(
+            k.active_execution(AGENT, ChannelId(0)).unwrap().action,
+            ActionId(2)
+        );
+        assert_eq!(
+            k.active_execution(AgentId(3), ChannelId(0)).unwrap().action,
+            ActionId(0)
+        );
+        assert_eq!(
+            k.active_execution(AgentId(3), ChannelId(1)).unwrap().action,
+            ActionId(3)
+        );
+        assert!(k.active_execution(AgentId(4), ChannelId(0)).is_none());
+    }
+}
+
+#[test]
+fn external_priority_competes_with_iaus_heads_and_denials_keep_attempt_order() {
+    let _guard = DeterministicFpGuard::enter();
+    let pools = [QuotaPoolDef {
+        id: POOL,
+        capacity: 1,
+        keying: QuotaKeying::Global,
+    }];
+    let actions = [
+        ActionDef {
+            weight: utility(3.),
+            ..action(0, 0, 4, 0, Some(POOL))
+        },
+        ActionDef {
+            weight: utility(2.),
+            ..action(1, 0, 9, 0, Some(POOL))
+        },
+        ActionDef {
+            targeted: true,
+            ..action(2, 0, 6, 0, Some(POOL))
+        },
+        ActionDef {
+            targeted: true,
+            ..action(3, 0, 1, 0, Some(POOL))
+        },
+    ];
+    let scopes = [ScopeDef {
+        actions: IndexRange::new(0, 4),
+        ..ROOT[0]
+    }];
+    let brain = CompiledBrain::bind(BrainSpec {
+        quota_pools: &pools,
+        actions: &actions,
+        scope_actions: &IDS,
+        ..spec(&scopes, &[])
+    })
+    .unwrap();
+    for selection in [
+        SelectionPolicy::ArgMax,
+        SelectionPolicy::TopKFallback { k: 1 },
+        SelectionPolicy::TopKFallback { k: 2 },
+    ] {
+        for (budget, external, expected) in [(0, true, 2), (1, true, 2), (1, false, 0)] {
+            for full in [false, true] {
+                let mut k = kernel(&brain, 1);
+                if full {
+                    k.spawn_agent(AgentId(2), PhaseSlot(0)).unwrap();
+                    k.push_external_proposal(ActionProposal {
+                        agent: AgentId(2),
+                        ..proposal(actions[0])
+                    })
+                    .unwrap();
+                    tick(&mut k, 0, 0, &EMPTY);
+                }
+                if external {
+                    for (i, value) in [(3, 10.), (2, 0.5)] {
+                        k.push_external_proposal(ActionProposal {
+                            target: TargetKey::Entity(7),
+                            utility: utility(value),
+                            ..proposal(actions[i])
+                        })
+                        .unwrap();
+                    }
+                }
+                let mut batch = k.alloc_batch_output_with_top_k(2, false).unwrap();
+                let plan = k
+                    .plan_tick_with_options(
+                        &EMPTY,
+                        Tick(1),
+                        budget,
+                        false,
+                        TickOptions {
+                            selection,
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
+                k.run_batch(
+                    &plan,
+                    0..plan.work_count,
+                    &EMPTY,
+                    SimdMode::Auto,
+                    ScoringMode::Pruned,
+                    &mut batch,
+                )
+                .unwrap();
+                assert_eq!(
+                    batch.proposals().first().map(|p| p.agent),
+                    (budget != 0).then_some(AGENT)
+                );
+                let prep = k.prepare_commit(&plan, &[batch]).unwrap();
+                let verdict = k
+                    .prepared_verdict(&prep, AGENT, ChannelId(0))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    (verdict.action, verdict.is_accepted()),
+                    (ActionId(expected), !full),
+                    "{selection:?}, budget={budget}, external={external}"
+                );
+                k.publish_commit(prep, &mut NoopTrace, None);
+                assert_eq!(
+                    k.active_execution(AGENT, ChannelId(0)).map(|e| e.action),
+                    (!full).then_some(ActionId(expected))
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn retry_compares_the_promoted_iaus_head_against_other_channels() {
+    let _guard = DeterministicFpGuard::enter();
+    let pools = [QuotaPoolDef {
+        id: POOL,
+        capacity: 1,
+        keying: QuotaKeying::Global,
+    }];
+    let actions = [
+        ActionDef {
+            weight: utility(2.),
+            ..action(0, 0, 1, 1, Some(POOL))
+        },
+        action(1, 0, 9, 2, None),
+        action(2, 1, 5, 2, None),
+    ];
+    let scopes = [ScopeDef {
+        actions: IndexRange::new(0, 3),
+        ..ROOT[0]
+    }];
+    let brain = CompiledBrain::bind(BrainSpec {
+        num_channels: 2,
+        actions: &actions,
+        scope_actions: &IDS[..3],
+        quota_pools: &pools,
+        ..spec(&scopes, &[])
+    })
+    .unwrap();
+    let mut k = kernel(&brain, 1);
+    k.spawn_agent(AgentId(2), PhaseSlot(0)).unwrap();
+    k.push_external_proposal(ActionProposal {
+        agent: AgentId(2),
+        ..proposal(actions[0])
+    })
+    .unwrap();
+    tick(&mut k, 0, 0, &EMPTY);
+    let mut batch = k.alloc_batch_output_with_top_k(2, false).unwrap();
+    let plan = k
+        .plan_tick_with_options(
+            &EMPTY,
+            Tick(1),
+            1,
+            false,
+            TickOptions {
+                selection: SelectionPolicy::TopKFallback { k: 2 },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    k.run_batch(
+        &plan,
+        0..1,
+        &EMPTY,
+        SimdMode::Auto,
+        ScoringMode::Pruned,
+        &mut batch,
+    )
+    .unwrap();
+    let prep = k.prepare_commit(&plan, &[batch]).unwrap();
+    let verdict = k
+        .prepared_verdict(&prep, AGENT, ChannelId(0))
+        .unwrap()
+        .unwrap();
+    assert!(verdict.is_accepted());
+    assert_eq!(verdict.action, ActionId(1));
+    assert!(
+        !k.prepared_verdict(&prep, AGENT, ChannelId(1))
+            .unwrap()
+            .unwrap()
+            .is_accepted()
+    );
+}

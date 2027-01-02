@@ -49,6 +49,7 @@ COOK_FEATURES = {
 }
 ORACLE_REF_MODULES = (
     "reference.rs", "m1_ref.rs", "m2_ref.rs", "m3_ref.rs", "flow_ref.rs", "crowd_ref.rs",
+    "reachability_ref.rs", "search_ref.rs",
 )
 ORACLE_REF_FORBIDDEN = re.compile(
     r"\b(?:use|extern\s+crate)\s+(?:::\s*)?(?:krisix(?:_spatial|_htn|_crowd|_search|_cook)?|verim)\b|"

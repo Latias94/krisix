@@ -795,7 +795,7 @@ pub struct TickCommitReport {
     pub stale_feedback_count: u32,
     /// Global quota requests granted in Stage 4.
     pub quotas_granted: u32,
-    /// Global quota requests denied in Stage 4.
+    /// Global quota denials across Stage 4 rounds, saturating at u32::MAX.
     pub quotas_denied: u32,
     /// Existing global quota leases renewed idempotently in Stage 4.
     pub quotas_renewed: u32,
@@ -875,6 +875,12 @@ impl<'b> core::ops::Deref for BrainRef<'b> {
             #[cfg(feature = "alloc")]
             Self::Shared(brain) => brain,
         }
+    }
+}
+
+impl Decision {
+    fn excluded(self, probing_fallbacks: bool) -> bool {
+        self == Self::Denied || (probing_fallbacks && self == Self::Provisional)
     }
 }
 
@@ -1481,13 +1487,29 @@ impl<'b, 's> Kernel<'b, 's> {
             trace_enabled,
         )?;
         let req = KernelRequirements::compute_with_top_k(&self.brain, self.config, k)?;
-        self.merged_proposals
-            .reserve_len(req.max_merged_proposals)?;
-        self.local_winners.reserve_len(req.max_merged_proposals)?;
-        self.quota_requests.reserve_len(req.max_merged_proposals)?;
-        self.lease_occupancy_scratch
-            .reserve_len(req.lease_occupancy_scratch)?;
-        self.trace_scratch.reserve_len(req.trace_scratch)?;
+        // Prepare all growth before publishing any parallel scratch buffer.
+        let merged_proposals = self.merged_proposals.grown_to(req.max_merged_proposals)?;
+        let local_winners = self.local_winners.grown_to(req.max_merged_proposals)?;
+        let quota_requests = self.quota_requests.grown_to(req.max_merged_proposals)?;
+        let lease_occupancy_scratch = self
+            .lease_occupancy_scratch
+            .grown_to(req.lease_occupancy_scratch)?;
+        let trace_scratch = self.trace_scratch.grown_to(req.trace_scratch)?;
+        if let Some(rows) = merged_proposals {
+            self.merged_proposals = rows;
+        }
+        if let Some(rows) = local_winners {
+            self.local_winners = rows;
+        }
+        if let Some(rows) = quota_requests {
+            self.quota_requests = rows;
+        }
+        if let Some(rows) = lease_occupancy_scratch {
+            self.lease_occupancy_scratch = rows;
+        }
+        if let Some(rows) = trace_scratch {
+            self.trace_scratch = rows;
+        }
         Ok(BatchOutput::new_owned(
             batch.max_proposals,
             batch.max_traces,
@@ -1616,7 +1638,7 @@ impl<'b, 's> Kernel<'b, 's> {
 
     /// Look up the staged Stage 3/4 arbitration verdict for `(agent, channel)` in `O(log W)`
     /// before calling [`Kernel::publish_commit`]. Prefer the accepted replacement when a
-    /// channel also has rejected proposals. Otherwise return its highest-ranked denial.
+    /// channel also has rejected proposals. Otherwise return the first denial in attempt order.
     ///
     /// # Errors
     ///

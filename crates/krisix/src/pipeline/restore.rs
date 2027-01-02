@@ -432,6 +432,21 @@ impl<'b, 's> Kernel<'b, 's> {
                     {
                         return Err(KrisixError::RestoreFailed);
                     }
+                    // Despawned agents may still have historical events in this stream.
+                    let key = eslot.key;
+                    if let Ok(i) =
+                        slot.agents[..slot.agent_count].binary_search_by_key(&key.agent, |a| a.id)
+                        && let Some(exec) = slot.channels[i * num_ch + usize::from(key.channel.0)]
+                        && exec.feedback_key(key.agent, key.channel) == key
+                        && (exec.intent_slot(key.agent, key.channel) != eslot
+                            || self.delivery_for(
+                                exec.started_tick,
+                                slot.agents[i].active_scope,
+                                eslot,
+                            ) != delivery)
+                    {
+                        return Err(KrisixError::RestoreFailed);
+                    }
                 }
                 IntentEvent::Exit(key, _) => {
                     if key.channel.0 >= self.brain.num_channels()

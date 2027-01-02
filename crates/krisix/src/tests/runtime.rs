@@ -1279,6 +1279,52 @@ fn restore_rejects_out_of_scope_future_tick_expired_lease_and_mismatched_committ
 }
 
 #[test]
+fn restore_checks_live_enter_pair_and_edge_but_permits_despawn_history() {
+    let actions = [ActionDef {
+        targeted: true,
+        delivery: ActionDeliveryPolicy::DeduplicatedEdge,
+        ..action(0, 0, 1, 1, None)
+    }];
+    let brain = CompiledBrain::bind(BrainSpec {
+        actions: &actions,
+        scope_actions: &IDS[..1],
+        ..spec(&ROOT, &[])
+    })
+    .unwrap();
+    let mut k = kernel(&brain, 0);
+    k.push_external_proposal(ActionProposal {
+        target: TargetKey::Entity(42),
+        ..proposal(actions[0])
+    })
+    .unwrap();
+    tick(&mut k, 7, 0, &EMPTY);
+    let mut snap = k.alloc_snapshot();
+    for change_target in [true, false] {
+        k.capture_with_digest(&mut snap).unwrap();
+        k.validate_snapshot(&snap).unwrap();
+        let IntentEvent::Enter(slot, EffectDelivery::DeduplicatedEdge { effect_id }) =
+            &mut snap.committed_events[0]
+        else {
+            panic!()
+        };
+        if change_target {
+            slot.target = TargetKey::Entity(43);
+            // Keep the edge internally consistent so only the live pair can reject it.
+            *effect_id =
+                EffectId::from_edge(Tick(7), AGENT, ScopeId(0), slot.action, slot.target, 0);
+        } else {
+            effect_id.0 ^= 1;
+        }
+        snap.canonical_digest = Some(snap.compute_canonical_digest());
+        assert_eq!(k.validate_snapshot(&snap), Err(KrisixError::RestoreFailed));
+    }
+    k.despawn_agent(AGENT).unwrap();
+    k.capture_with_digest(&mut snap).unwrap();
+    assert_eq!(snap.committed_events_len, 1);
+    k.restore(&snap).unwrap();
+}
+
+#[test]
 fn despawn_agents_matches_sequential_despawn_and_preserves_plan_on_error_or_empty() {
     let _guard = DeterministicFpGuard::enter();
     let pools = [QuotaPoolDef {

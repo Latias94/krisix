@@ -940,6 +940,7 @@ pub fn decode_eqs_checkpoint_into(
             source_revision,
             cursor,
             next_cell,
+            needs_grid_bind: false,
             top_k_cap,
             top_k_len,
             restarts_used,

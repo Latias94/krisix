@@ -1319,7 +1319,15 @@ pub fn score_scope_top_k_into<W: WorldView + ?Sized>(
             .ok_or(KrisixError::InvalidBrain)?
         {
             if let InputSource::Slot { key } = axis.source {
-                slot_score(slots.ok_or(KrisixError::InvalidInput)?(key)?)?;
+                let value = slots.ok_or(KrisixError::InvalidInput)?(key)?;
+                let def = match key {
+                    SlotKey::Transient(i) => brain.transient_slots().get(usize::from(i)),
+                    SlotKey::Persistent(i) => brain.persistent_slots().get(usize::from(i)),
+                };
+                if !def.is_some_and(|d| d.initial.same_kind(value)) {
+                    return Err(KrisixError::InvalidInput);
+                }
+                slot_score(value)?;
             }
         }
     }

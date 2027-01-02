@@ -74,7 +74,8 @@ fn better<A: Ord>(
 /// ties by the entire ascending action sequence. Finished lines compete separately.
 /// A chance action ends the line at the exact weighted evaluation of all immediate
 /// outcomes (floor division). Use [crate::tree_search_into] for further contingent
-/// play or opponent decisions. Direct opponent moves are invalid in a beam.
+/// play or opponent decisions. A continuing actor outcome marks this horizon
+/// incomplete. Opponent moves and nested chance outcomes are invalid in a beam.
 /// Width or depth truncation marks the result incomplete, as does exhausting work.
 pub fn beam_search_into<M: TacticalSearchModel>(
     model: &M,
@@ -160,10 +161,12 @@ pub fn beam_search_into<M: TacticalSearchModel>(
                             if !result.admit(budget, true) {
                                 break 'search;
                             }
-                            if model.apply_chance_outcome(state, action, outcome.key, next)?
-                                == StepKind::Chance
-                            {
-                                return Err(SearchError::InvalidInput);
+                            match model.apply_chance_outcome(state, action, outcome.key, next)? {
+                                StepKind::Terminal => {}
+                                StepKind::ContinueActor => result.status = SearchStatus::Incomplete,
+                                StepKind::Chance | StepKind::OpponentReply => {
+                                    return Err(SearchError::InvalidInput);
+                                }
                             }
                             pending[i] = dist.add(outcome, model.evaluate(next));
                         }

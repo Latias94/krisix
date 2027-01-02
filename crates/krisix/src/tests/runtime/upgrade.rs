@@ -460,6 +460,24 @@ fn compare_and_score_staged_slots_and_preview_enter_in_new_scope() {
             SlotValue::Score(half)
         })
     };
+    for wrong in [SlotValue::Bool(true), SlotValue::Score(half)] {
+        assert_eq!(
+            crate::iaus::score_scope_top_k_into(
+                &brain,
+                ScopeId(1),
+                ChannelId(0),
+                AGENT,
+                &EMPTY,
+                SimdMode::Auto,
+                ScoringMode::Pruned,
+                &mut page,
+                Some(&|_| Ok(wrong)),
+                Some(&overlay),
+                &mut ranked
+            ),
+            Err(KrisixError::InvalidInput)
+        );
+    }
     assert_eq!(
         crate::iaus::score_scope_top_k_into(
             &brain,
