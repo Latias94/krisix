@@ -8,6 +8,8 @@ rust-version = "1.88"
 publish = false
 
 [dependencies]
+emergent = "=1.9.0"
+bonsai-bt = { version = "=0.14.0", default-features = false }
 krisix = { path = "../crates/krisix", features = ["std"] }
 krisix-spatial = { path = "../crates/krisix-spatial", features = ["std"] }
 krisix-htn = { path = "../crates/krisix-htn", features = ["std"] }

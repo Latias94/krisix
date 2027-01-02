@@ -1,7 +1,7 @@
 //! Fair task-specific shootout runner with a single common world-outcome judge (`ADR-0010 L7`).
 //!
-//! Compares Krisix against idiomatic handwritten Rust baselines on identical frozen inputs,
-//! verifying exact behavioral/outcome parity BEFORE reporting timing & allocation metrics.
+//! Compares Krisix against Rust crates and handwritten baselines on identical frozen inputs,
+//! checking each task's outcomes before reporting timing and allocation metrics.
 
 use core::{
     alloc::{GlobalAlloc, Layout},
@@ -10,21 +10,20 @@ use core::{
 };
 use std::{alloc::System, time::Instant};
 
+mod reactive;
+mod utility;
+
 use krisix::{
-    brain::{Aggregation, InputSource, ResponseCurve},
-    error::KrisixError,
+    brain::CompiledBrain,
     iaus::ScoringMode,
-    identity::{ActionId, AgentId, CellKey, ChannelId, InputKey, PhaseSlot, SlotId, TargetKey},
-    intent::UnhandledCompletionPolicy,
+    identity::{ActionId, AgentId, CellKey, ChannelId, PhaseSlot},
     pipeline::{BatchOutput, Kernel, KernelConfig},
-    score::{NormalizedScore, UtilityValue},
+    score::UtilityValue,
+    state::ActiveExecution,
     tick::{Tick, TickDelta},
-    world::{Candidate, CandidateBatch, NoopTrace, WorldView},
+    world::{NoopTrace, WorldView},
 };
-use krisix_cook::{
-    builder::{ActionDraft, BrainBuilder},
-    htn_builder::{HtnDomainBuilder, PrimitiveDraft},
-};
+use krisix_cook::htn_builder::{HtnDomainBuilder, PrimitiveDraft};
 use krisix_htn::{
     EffectType, FactValue, PlannerLimits,
     domain::{FactCondition, FactEffect, FactEffectOp, TaskId},
@@ -72,215 +71,83 @@ fn p50_p99_us(samples: &[u64]) -> (f64, f64) {
     (p50, p99)
 }
 
-// =========================================================================
-// Task A: 10,000-agent target-paired utility arbitration (Krisix vs Handwritten Rust)
-// =========================================================================
-
-#[inline]
-fn task_a_input(agent: u64, target: u32, axis: u16, tick: u64) -> f32 {
-    let mix = agent.wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        ^ u64::from(target).wrapping_mul(0xBF58_476D_1CE4_E5B9)
-        ^ u64::from(axis).wrapping_mul(0x94D0_49BB_1331_11EB)
-        ^ tick.wrapping_mul(0x517C_C1B7_2722_0A95);
-    ((mix >> 48) as f32) / 65535.0
+fn counted<T>(run: impl FnOnce() -> T) -> (T, usize) {
+    let before = ALLOCS.load(Ordering::SeqCst);
+    let result = run();
+    (result, ALLOCS.load(Ordering::SeqCst) - before)
 }
 
-struct TaskAWorld {
-    tick: u64,
+#[derive(Default)]
+struct Samples {
+    ns: Vec<u64>,
+    allocs: usize,
 }
-impl WorldView for TaskAWorld {
-    #[inline]
-    fn read_input(
-        &self,
-        agent: AgentId,
-        target: TargetKey,
-        input: InputKey,
-    ) -> Result<NormalizedScore, KrisixError> {
-        let tid = match target {
-            TargetKey::Slot(SlotId(s)) => s,
-            _ => 0,
-        };
-        NormalizedScore::try_new(task_a_input(agent.0, tid, input.0, self.tick))
+
+impl Samples {
+    fn measure(&mut self, run: impl FnOnce()) {
+        let (ns, allocs) = counted(|| {
+            let start = Instant::now();
+            run();
+            start.elapsed().as_nanos() as u64
+        });
+        self.ns.push(ns);
+        self.allocs += allocs;
     }
 
-    #[inline]
-    fn read_input_batch(
-        &self,
-        agent: AgentId,
-        targets: &[TargetKey],
-        input: InputKey,
-        out: &mut [f32],
-    ) -> Result<(), KrisixError> {
-        let n = targets.len();
-        if out.len() < n {
-            return Err(KrisixError::CapacityExceeded);
-        }
-        let base = agent.0.wrapping_mul(0x9E37_79B9_7F4A_7C15)
-            ^ u64::from(input.0).wrapping_mul(0x94D0_49BB_1331_11EB)
-            ^ self.tick.wrapping_mul(0x517C_C1B7_2722_0A95);
-        let mut offset = 0usize;
-        while offset < n {
-            let chunk_n = (n - offset).min(8);
-            let mut hi = [0u32; 8];
-            for i in 0..chunk_n {
-                let tid = match targets[offset + i] {
-                    TargetKey::Slot(SlotId(s)) => u64::from(s),
-                    _ => 0,
-                };
-                let mix = base ^ tid.wrapping_mul(0xBF58_476D_1CE4_E5B9);
-                hi[i] = (mix >> 48) as u32;
-            }
-            for i in 0..chunk_n {
-                out[offset + i] = (hi[i] as f32) / 65535.0;
-            }
-            offset += chunk_n;
-        }
-        Ok(())
-    }
-
-    #[inline]
-    fn gather_candidates(&self, _agent: AgentId, _action: ActionId) -> CandidateBatch<'_> {
-        static CANDS: [Candidate; 4] = [
-            Candidate {
-                target: TargetKey::Slot(SlotId(1)),
-            },
-            Candidate {
-                target: TargetKey::Slot(SlotId(2)),
-            },
-            Candidate {
-                target: TargetKey::Slot(SlotId(3)),
-            },
-            Candidate {
-                target: TargetKey::Slot(SlotId(4)),
-            },
-        ];
-        CandidateBatch(&CANDS)
+    fn report(&self, name: &str, setup: usize) {
+        let (p50, p99) = p50_p99_us(&self.ns);
+        println!(
+            "  {name}: p50={p50:.2}us p99={p99:.2}us setup_allocs={setup} tick_allocs={}",
+            self.allocs
+        );
     }
 }
 
-fn task_a_handwritten_eval(agents: usize, tick: u64, winners: &mut [(u16, u32)]) {
-    // Idiomatic handwritten scalar utility loop (4 actions x 4 targets x 4 quadratic axes).
-    for (idx, slot) in winners.iter_mut().enumerate().take(agents) {
-        let agent = (idx as u64) + 1;
-        let mut best_u = -1.0_f32;
-        let mut best_pair = (0u16, 1u32);
-        for a in 0..4u16 {
-            for t in 1..=4u32 {
-                let mut prod = 1.0_f32;
-                for ax in 0..4u16 {
-                    let x = task_a_input(agent, t, a * 4 + ax, tick);
-                    prod *= x * x;
-                }
-                if prod > best_u {
-                    best_u = prod;
-                    best_pair = (a, t);
-                }
-            }
-        }
-        *slot = best_pair;
-    }
+const CHANNEL: ChannelId = ChannelId(0);
+
+fn agent(index: usize) -> AgentId {
+    AgentId(index as u64 + 1)
 }
 
-fn run_task_a(agents: usize, reps: usize) {
-    let mut b = BrainBuilder::new(1, 1);
-    let root = b.add_scope("root", None, UnhandledCompletionPolicy::Stay);
-    for a in 0..4u16 {
-        let mut d = ActionDraft::new(ChannelId(0))
-            .targeted(true)
-            .priority(10)
-            .aggregation(Aggregation::Product);
-        for ax in 0..4u16 {
-            d = d.consideration(
-                InputSource::TargetPaired(InputKey(a * 4 + ax)),
-                ResponseCurve::Polynomial {
-                    exponent: 2,
-                    y0: NormalizedScore::ZERO,
-                    y1: NormalizedScore::ONE,
-                },
-            );
-        }
-        let name = format!("a{a}");
-        let act = b.add_action(&name, d);
-        b.scope_action(root, act);
-    }
-    let built = b.build().unwrap();
-    let mut k = Kernel::new_owned(&built.brain, KernelConfig::uniform(agents, 32)).unwrap();
-    for id in 1..=(agents as u64) {
-        k.spawn_agent(AgentId(id), PhaseSlot(id as u32)).unwrap();
-    }
-    let mut batch = BatchOutput::new_owned(agents + 16, agents + 16, false);
-    let mut trace = NoopTrace;
-    let mut hw_winners = vec![(0u16, 0u32); agents];
+struct Population<'a> {
+    kernel: Kernel<'a, 'static>,
+    batch: BatchOutput<'static>,
+    agents: usize,
+}
 
-    // Common judge parity check on tick 0 BEFORE timing!
-    let _ = k
-        .tick_all(
-            &TaskAWorld { tick: 0 },
-            Tick(0),
-            agents as u32,
-            SimdMode::Auto,
-            ScoringMode::Pruned,
-            &mut batch,
-            &mut trace,
-            None,
-        )
-        .unwrap();
-    task_a_handwritten_eval(agents, 0, &mut hw_winners);
-    let mut matched = 0usize;
-    for (idx, &(hw_a, hw_t)) in hw_winners.iter().enumerate() {
-        if let Some(exec) = k.active_execution(AgentId((idx as u64) + 1), ChannelId(0))
-            && exec.action == ActionId(hw_a)
-            && exec.target == TargetKey::Slot(SlotId(hw_t))
-        {
-            matched += 1;
+impl<'a> Population<'a> {
+    fn new(brain: &'a CompiledBrain<'a>, agents: usize, leases: usize) -> Self {
+        let mut kernel = Kernel::new_owned(brain, KernelConfig::uniform(agents, leases)).unwrap();
+        for i in 0..agents {
+            kernel
+                .spawn_agent(agent(i), PhaseSlot(i as u32 + 1))
+                .unwrap();
+        }
+        Self {
+            kernel,
+            batch: BatchOutput::new_owned(agents + 16, agents + 16, false),
+            agents,
         }
     }
-    assert_eq!(matched, agents, "Task A common judge mismatch!");
 
-    let mut krisix_ns = vec![0u64; reps];
-    let mut hw_ns = vec![0u64; reps];
-
-    let a0 = ALLOCS.load(Ordering::SeqCst);
-    for (r, slot) in krisix_ns.iter_mut().enumerate().take(reps) {
-        let tick = (r as u64) + 1;
-        let t0 = Instant::now();
-        let _ = k
+    fn tick(&mut self, world: &impl WorldView, tick: u64) {
+        self.kernel
             .tick_all(
-                &TaskAWorld { tick },
+                world,
                 Tick(tick),
-                agents as u32,
+                self.agents as u32,
                 SimdMode::Auto,
                 ScoringMode::Pruned,
-                &mut batch,
-                &mut trace,
+                &mut self.batch,
+                &mut NoopTrace,
                 None,
             )
             .unwrap();
-        *slot = t0.elapsed().as_nanos() as u64;
     }
-    let krisix_allocs = ALLOCS.load(Ordering::SeqCst) - a0;
 
-    let a1 = ALLOCS.load(Ordering::SeqCst);
-    for (r, slot) in hw_ns.iter_mut().enumerate().take(reps) {
-        let tick = (r as u64) + 1;
-        let t0 = Instant::now();
-        task_a_handwritten_eval(agents, tick, &mut hw_winners);
-        black_box(&hw_winners);
-        *slot = t0.elapsed().as_nanos() as u64;
+    fn execution(&self, i: usize) -> Option<ActiveExecution> {
+        self.kernel.active_execution(agent(i), CHANNEL)
     }
-    let hw_allocs = ALLOCS.load(Ordering::SeqCst) - a1;
-
-    let (kp50, kp99) = p50_p99_us(&krisix_ns);
-    let (hp50, hp99) = p50_p99_us(&hw_ns);
-    println!(
-        "[Task A: {agents} agents x 4act x 4tgt x 4axis] common_judge=PASS ({matched}/{agents} exact winners)"
-    );
-    println!(
-        "  krisix (full kernel + arbitration + leases + intents): p50={kp50:.2}us p99={kp99:.2}us allocs={krisix_allocs}"
-    );
-    println!(
-        "  handwritten scalar eval-only (no lifecycle/leases):    p50={hp50:.2}us p99={hp99:.2}us allocs={hw_allocs}"
-    );
 }
 
 // =========================================================================
@@ -568,8 +435,15 @@ fn main() {
         std::env::consts::ARCH,
         std::env::consts::OS
     );
-    run_task_a(10_000, 10);
+    utility::run(10_000, 10);
     run_task_b(8);
     run_task_c(200);
-    println!("SHOOTOUT COMPLETE (external ecosystem adapters: Uncovered until pinned).");
+    reactive::run(512, 64);
+    println!(
+        "SHOOTOUT COMPLETE | A utility (emergent =1.9.0), B diffusion + snapshot, C HTN, D reactive (bonsai-bt =0.14.0)"
+    );
+    println!(
+        "A ties: (ActionId, TargetKey) ASC | A/D CountingAlloc: setup and timed tick totals shown separately"
+    );
+    println!("Uncovered: Cranium, bevy_stigmergy, htn-rs, BehaviorTree.CPP, dogoap");
 }

@@ -22,6 +22,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "bonsai-bt"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4e1674327521eb98cf7ac79d3b3203929119ec1d3a4aa32ba0077bf5e7f447d5"
+
+[[package]]
 name = "cc"
 version = "1.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -54,6 +60,12 @@ checksum = "792875f53bfca91efff5671af88fdc4e2522c9f2252002f23045316c3aaaba4f"
 dependencies = [
  "libc",
 ]
+
+[[package]]
+name = "emergent"
+version = "1.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "68d71ae2325583fa7fcdf59d69b4f6650322f4f1bf2e11629f5a7db6816f25fd"
 
 [[package]]
 name = "find-msvc-tools"
@@ -100,6 +112,8 @@ dependencies = [
 name = "krisix-shootout"
 version = "0.3.0"
 dependencies = [
+ "bonsai-bt",
+ "emergent",
  "krisix",
  "krisix-cook",
  "krisix-htn",
