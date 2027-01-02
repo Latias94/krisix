@@ -44,10 +44,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
-- **`ci/check_boundaries.py`**: Enforced single exact `verim 0.4.2` resolution across root and all four excluded workspaces with wrong-version and duplicate-version mutation self-tests, plus independent `reachability_ref.rs` and `search_ref.rs` oracle boundary checks.
-- **`krisix`**: Preserved external proposal `cmp_local` priority ordering under `TopKFallback`, kept unrelated-channel provisional quota requests alive across retry rounds, blocked indirect cross-channel shared-cooldown re-entry when a sibling exits via Stage 3 preemption, preserved `LocalWinner.conflict_mask` across `skip_stable_denials` Pass A/B, preserved per-blocking-pool `WaitingAge` under mixed capacity overload, verified `group_stride` parity in `encode_core_delta`, and validated historical `Enter` event target kinds on restore.
-- **`krisix-spatial`**: Fixed cross-chunk/cross-floor `arg_max_in_region` / `arg_min_in_region` tie-breaking to pick the smallest `CellKey`, validated `(cursor, next_cell)` consistency on EQS restore, and fixed out-of-window `GridCylinder` budget-dependent status divergence.
-- **`krisix-search`**: Enforced non-root cutoff guard (`ply != 0`), skipped wasted TT probes on horizon-truncated leaves (`depth_remaining == 0`), and tightened zero-work TT hit accounting.
+- **`krisix-spatial`**: Fixed cross-chunk/cross-floor `arg_max_in_region` and `arg_min_in_region` tie-breaking to consistently select the smallest `CellKey`, and hardened EQS checkpoint restore to reject inconsistent `(cursor, next_cell)` states.
+- **`krisix` & `krisix-cook`**: Hardened Core checkpoint restore to validate live and historical `Enter` event targets against active executions and quota keyings, and rejected malformed non-canonical `QuotaBindings` / `lease_ids` in `diff_checkpoints`.
 
 ### Verification
 

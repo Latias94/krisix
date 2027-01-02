@@ -139,27 +139,34 @@ jobs:
           targets: wasm32-unknown-unknown
 
       - name: L5 synthetic playtester gate (4 controls + 4 mutants)
-        run: cargo run --manifest-path bench/Cargo.toml --release --bin playtester
+        run: cargo run --locked --manifest-path bench/Cargo.toml --release --bin playtester
 
       - name: B1-B12 quick qualification suite
-        run: cargo run --manifest-path bench/Cargo.toml --release --bin krisix_bench -- --quick
+        run: cargo run --locked --manifest-path bench/Cargo.toml --release --bin krisix_bench -- --quick
+
+      - name: Paired Monte Carlo balance eval tests & quick smoke
+        run: |
+          cargo test --locked --manifest-path bench/Cargo.toml --bin krisix_eval
+          cargo run --locked --manifest-path bench/Cargo.toml --release --bin krisix_eval -- --quick
 
       - name: Zero-alloc churn soak (2,000 ticks)
-        run: cargo run --manifest-path bench/Cargo.toml --release --bin soak20k -- --ticks 2000
+        run: cargo run --locked --manifest-path bench/Cargo.toml --release --bin soak20k -- --ticks 2000
 
-      - name: Fair common-judge shootout
-        run: cargo run --manifest-path shootout/Cargo.toml --release
+      - name: Fair common-judge shootout (tests + release run)
+        run: |
+          cargo test --locked --manifest-path shootout/Cargo.toml
+          cargo run --locked --manifest-path shootout/Cargo.toml --release
 
       - name: Deterministic wire and lifecycle fuzz smoke
-        run: cargo run --manifest-path fuzz/Cargo.toml --release -- --iters 1000
+        run: cargo run --locked --manifest-path fuzz/Cargo.toml --release -- --iters 1000
 
       - name: Sandbox ECS integration, CLI, parity tests & path-remapped WASM SIMD128 build
         run: |
-          cargo test --manifest-path sandbox/Cargo.toml --release
+          cargo test --locked --manifest-path sandbox/Cargo.toml --release
           status=0
-          cargo run --manifest-path sandbox/Cargo.toml --release --bin krisix_diff || status=$?
+          cargo run --locked --manifest-path sandbox/Cargo.toml --release --bin krisix_diff || status=$?
           test "$status" -eq 2
-          cargo run --manifest-path sandbox/Cargo.toml --release --bin ecs_integration
+          cargo run --locked --manifest-path sandbox/Cargo.toml --release --bin ecs_integration
           SYSROOT="$(rustc --print sysroot)"
           CARGO_HOME_DIR="${CARGO_HOME:-$HOME/.cargo}"
           RUSTFLAGS="-C target-feature=+simd128 --remap-path-prefix=${PWD}=/krisix --remap-path-prefix=${CARGO_HOME_DIR}=/cargo --remap-path-prefix=${SYSROOT}=/rust --remap-path-prefix=${HOME}=/home" \

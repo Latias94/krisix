@@ -125,16 +125,22 @@ fn main() -> Result<(), SpatialError> {
 batch and check shared tile capacity before writing. Edits run in input order.
 Stamps support Manhattan, disk, square and cone footprints, constant, linear
 and quadratic falloff, and add, maximum, replacement and subtraction blends.
+Static layers configured with `diffusion == 0.0` and `decay == 0.0` skip
+physical back-page writes, portal writes, CoW preflight charges and swap steps
+while preserving logical back views in digests and Wire v1 checkpoints; call
+`clear_layer` to reset a single layer cleanly and `GridRegion::Cylinder` for
+multi-floor disks.
 
 `FlowField` integrates reverse Dijkstra with cardinal and diagonal costs of 10
 and 14 times the destination weight. Walls prevent corner cutting. A weighted
 goal adds its base cost to the route. `replace_goals` rejects duplicate locations.
 `sample_direction_smooth` normalizes the downhill gradient over legal grid steps.
-Use `sample_flow` to identify directed portal exits. Both `ChunkedGridField` and `FlowField`
-expose relative `shift_origin(delta_chunks_x, delta_chunks_y)` and absolute
-`set_origin(origin_chunk_x, origin_chunk_y)`. On `FlowField`, origin changes keep overlapping
-terrain, goals and links, open new cells at cost one, advance the field revision, and clear paths
-until the new solve publishes.
+Use `sample_flow` to identify directed portal exits and `reachable_from_into` for
+forward bounded movement-point reachability with caller-owned `ReachableScratch`.
+Both `ChunkedGridField` and `FlowField` expose relative `shift_origin(delta_chunks_x, delta_chunks_y)`
+and absolute `set_origin(origin_chunk_x, origin_chunk_y)`. On `FlowField`, origin changes
+keep overlapping terrain, goals and links, open new cells at cost one, advance
+the field revision, and clear paths until the new solve publishes.
 
 ## Local queries and reservations
 
@@ -142,17 +148,23 @@ until the new solve publishes.
 `set_edge_weight` uses a row-relative offset. `set_directed_edge_weight` takes
 two node indices. Setting a weight to zero closes the edge and invalidates
 staged diffusion. The graph's source ID remains stable across weight edits.
+Call `TacticalGraphField::reachable_from_into` with a caller-supplied edge-cost
+callback (supporting CSR parallel edges via row offset) and `GraphReachableScratch`
+for forward bounded graph reachability.
 
-`EqsRequest::default()` selects `FullSource` with tag zero. Use `GridRadius` with
-`step_queries_on_grid` for a clipped disk, or `GraphHops` with `step_queries_on_graph`
-for breadth-first traversal over open nodes and positive edges. Scorers receive
-`EqsScoreContext` with the query ID, agent, current source stamp and host tag.
-`step_queries_budgeted` charges one candidate per call and one probe only for
-`Score` or `ProbeDenied`. Scoring stops when either budget runs out. Mandatory
-timeouts still run with zero budget. A disk whose center leaves the grid window
-becomes stale without interrupting other queries. The inline BFS queue holds 1,024 reached
-nodes. For larger neighborhoods pass a preallocated `u32` slice with one entry
-per graph node to `step_queries_budgeted_with_scratch`.
+`EqsRequest::default()` selects `FullSource` with tag zero. Use `GridRadius`,
+multi-floor `GridCylinder` (with an O(1)-resumable cursor), or `GraphHops` for
+sliced queries via `step_queries_on_grid`, `step_queries_on_graph`, and
+`step_queries_budgeted[_with_scratch]`, or call stateless `evaluate_top_k_into`
+and `evaluate_slice_top_k_into` for turn-based synchronous Top-K queries without
+breaking F+1 authoritative publication. Scorers receive `EqsScoreContext` with
+the query ID, agent, current source stamp and host tag. `step_queries_budgeted`
+charges one candidate per call and one probe only for `Score` or `ProbeDenied`.
+Scoring stops when either budget runs out. Mandatory timeouts still run with
+zero budget. A disk whose center leaves the grid window becomes stale without
+interrupting other queries. The inline BFS queue holds 1,024 reached nodes; pass
+a preallocated `u32` slice for larger neighborhoods. Use `finish_slices` when a
+turn-based host wants bounded synchronous completion before committing.
 
 Results become visible on the following tick. Pass the action's pool keying
 and a live eligibility callback to `reservation_proposals_into`. Submit the returned
