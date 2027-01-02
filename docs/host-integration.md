@@ -85,10 +85,10 @@ let decoded = decode_bundle(
 ### Asset Contracts
 
 - **Declarative `serde` authoring**: Deserialize `authoring::BundleDocument` from JSON, RON, or TOML and call `doc.compile()`. It executes the exact same builders, `diagnose_bundle`, and `cook_bundle` passes. Scopes, actions, slots, facts, tasks, and archetypes link by name (including forward references), while numeric IDs remain compiler-assigned and runtime crates stay `serde`-free.
-- **Cross-asset HTN validation**: Both `cook_bundle` and `decode_bundle` verify that every HTN primitive `ActionId` exists in `BuiltBrain`, targeted actions supply a valid `TargetKey` or `FactKind::Target` fact, and untargeted actions omit stray targets. For slot-keyed quota pools (`QuotaKeying::ByTargetSlot` / `ByGroupAndSlot`), dynamic target facts must default to `TargetKey::Slot(_)` or `TargetKey::None` (and every `Set` effect obeys the same constraint). Populate a concrete slot before proposing; `propose_current_step` rejects `TargetKey::None`.
+- **Cross-asset HTN validation**: Both `cook_bundle` and `decode_bundle` verify that every HTN primitive `ActionId` exists in `BuiltBrain`, targeted actions supply a valid `TargetKey` or `FactKind::Target` fact, and untargeted actions omit stray targets. For slot-keyed (`QuotaKeying::ByTargetSlot` / `ByGroupAndSlot`) and vantage-keyed (`ByVantageCell` / `ByGroupAndVantageCell`) quota pools, dynamic target facts must default to compatible target kinds or `TargetKey::None` (and every `Set` / `CopyFact` effect obeys the same constraint). Populate a concrete target before proposing; `propose_current_step` rejects `TargetKey::None`, and `Kernel::push_external_proposal` enforces full multi-pool target compatibility.
 - **`O(1)` cloning and ownership handoff**: `CompiledBrain`, `CompiledDomain`, and `CompiledCrowdConfig` back owned tables with `Arc<[T]>`, and `DecodedBundle.symbols` is `Option<Arc<DebugSymbolTable>>`, so `DecodedBundle::clone()` is `O(1)` across every field. When cooking in-process, move tables cleanly into `Arc::new(...)` via `BuiltHtnDomain::into_domain()` and `BuiltCrowdConfig::into_config()` for `new_shared` runtimes.
 - **Core-only & `#![no_std]` decoding**: For Core-only bundles without `krisix-cook`, call `krisix::wire_codec::decode_brain_envelope_owned`. In pure `#![no_std]` environments, decode checkpoints directly into caller-owned buffers via `EnvelopeView::parse_with_support` and the decoders in Section 8.
-- **14-table debug symbols**: Keep `DEBUG_SYMBOLS` in development and staging builds to hydrate `TraceEvent`, `IntentSlot`, `IntentEvent`, and structural checkpoint diffs via `DebugSymbolTable::{hydrate_trace, hydrate_intent_slot, hydrate_intent_event}`. Names never enter simulation digests.
+- **16-table debug symbols**: Keep `DEBUG_SYMBOLS` in development and staging builds to hydrate `TraceEvent`, `IntentSlot`, `IntentEvent`, group slots, cooldown groups, and structural checkpoint diffs via `DebugSymbolTable::{hydrate_trace, hydrate_intent_slot, hydrate_intent_event}`. Names never enter simulation digests.
 
 ### Live Parameter Hot-Reload
 
@@ -390,9 +390,9 @@ Do **not** register 50,000 individual soldiers as `Kernel` agents—each `Kernel
 | Battlefield Tier | Cardinality | Krisix Mapping |
 | --- | --- | --- |
 | **Army / Theater Commander** | 2–8 armies | `HtnPlanner` + dynamic-weight `TacticalGraphField` + `EqsPool` (0.2–2 Hz strategic orders) |
-| **Regiments & Heroes** | 40–400 regiments (`200 × 250 = 50,000` soldiers) | `Kernel` agents with Target-Paired IAUS, `ResourceMask` formation locks, 6-mode `QuotaKeying`, dynamic `set_agent_cadence` LOD, and crowd feedback histograms (`action_counts_into` / `group_summaries_into`) |
-| **Influence & Siege Navigation** | `256 × 256 × 4` grid + `256 × 256 × 2` flow | `ChunkedGridField` (`with_layer_diffusion`, `visit_region` / `top_k_into`, `splat_stamp_ex`) + weighted multi-goal `FlowField` (`set_weighted_goal`, `shift_origin` / `set_origin`, `sample_direction_smooth`) |
-| **Mass Individual Soldiers** | 10,000–50,000+ soldiers | `CrowdWorld` evaluating contiguous `(archetype, group)` runs with full-width cross-unit SIMD, per-group `CrowdGroupCadence`, and stable `out.transitions()` streams |
+| **Regiments & Heroes** | 40–400 regiments (`200 × 250 = 50,000` soldiers) | `Kernel` agents with Target-Paired IAUS, `ResourceMask` formation locks, dual-pool 8-mode `QuotaKeying`, host-driven `SlotKey::Group` blackboards, `CooldownGroupId` shared skill cooldowns, dynamic `set_agent_cadence` LOD, and crowd feedback histograms (`action_counts_into` / `group_summaries_into`) |
+| **Influence & Siege Navigation** | `256 × 256 × 4` grid + `256 × 256 × 2` flow | `ChunkedGridField` (`with_layer_diffusion`, true zero-CoW static layers, `visit_region` / `top_k_into`, `splat_stamp_ex`) + weighted multi-goal `FlowField` (`set_weighted_goal`, `shift_origin` / `set_origin`, `sample_direction_smooth`, forward `reachable_from_into`) |
+| **Mass Individual Soldiers** | 10,000–50,000+ soldiers | `CrowdWorld` evaluating contiguous `(archetype, group)` runs with full-width cross-unit SIMD, per-group `CrowdGroupCadence`, `CrowdGroupWeightOverlay` stance biases, and stable `out.transitions()` streams |
 
 Key mass-battle practices (see [`crates/krisix-crowd/examples/crowd_50k_regiments.rs`](../crates/krisix-crowd/examples/crowd_50k_regiments.rs)):
 
@@ -447,8 +447,10 @@ Once your frame loop is functionally green, apply these optional optimizations w
    Use `InputSource::Slot { key }` (`SlotValue::Bool` or `SlotValue::Score`) and `TransitionTrigger::OnSlotCompare` with `Kernel::{set_agent_slots, read_slot}` to drive considerations and scope transitions directly from committed slots without round-tripping through `WorldView`.
 5. **Dynamic AI LOD & squad/target quotas**:
    - Dial update frequency live without despawning via `Kernel::{set_agent_sleep, set_agent_cadence}` (`1 -> 4 -> 16`) and `CrowdWorld::{set_group_cadence, set_group_sleep, set_units_sleep}`.
-   - Express entity-, squad-, and cover-slot quotas cleanly via `SpawnOptions` (`spawn_agent_with_options`, `set_agent_group`) and 6-mode `QuotaKeying` (`Global`, `ByTargetSlot`, `ByTarget`, `ByGroup`, `ByGroupAndTarget`, `ByGroupAndSlot`).
-   - Use `TargetKey::positioned(cell, entity)` for actions with a vantage cell. `ByTarget` and `ByGroupAndTarget` share capacity with the bare entity in the same partition. Changing cells starts a new execution, subject to commit locks and cooldowns.
+   - Express entity-, squad-, cover-slot-, and vantage-cell quotas cleanly via `SpawnOptions` (`spawn_agent_with_options`, `set_agent_group`), 8-mode `QuotaKeying` (`Global`, `ByTargetSlot`, `ByTarget`, `ByGroup`, `ByGroupAndTarget`, `ByGroupAndSlot`, `ByVantageCell`, `ByGroupAndVantageCell`), and up to 2 atomic `QuotaBindings` per action (e.g., cover cell + target cap in one all-or-nothing Stage 4 grant).
+   - Share squad-level flags once per group via `SlotKey::Group` (`KernelConfig::max_groups`, `register_group` / `set_group_slots`, host-driven only to prevent mid-tick squadmate split-brain), and bind related skills to a shared `CooldownGroupId`.
+   - Use `TargetKey::positioned(cell, entity)` for actions with a vantage cell. `ByTarget` and `ByGroupAndTarget` share capacity with the bare entity in the same partition, while `ByVantageCell` and `ByGroupAndVantageCell` key on `cell`. Changing cells starts a new execution, subject to commit locks and cooldowns.
+   - For multi-AP turn-based lookahead, pair `krisix-search::tree_search_with_tt_into` (caller-buffered PV-safe deterministic TT) with `ActorAction<A>` / `seed_actor_actions_from_iaus_into` and `TacticalGraphField::reachable_from_into` / `FlowField::reachable_from_into`.
 
 ---
 

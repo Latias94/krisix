@@ -85,10 +85,10 @@ let decoded = decode_bundle(
 ### 资产契约要点
 
 - **声明式 `serde` 编排**：将 JSON、RON 或 TOML 反序列化为 `authoring::BundleDocument` 并调用 `doc.compile()`，内部复用完全一致的 Builder、`diagnose_bundle` 与 `cook_bundle` 流水线。作用域、动作、槽位、事实、任务与原型全部按名称引用（支持前向引用），数值 ID 均由编译器分配，同时运行时 crate 保持零 `serde` 依赖。
-- **跨资产 HTN 校验**：`cook_bundle` 与 `decode_bundle` 均会强制校验每个 HTN 原子任务的 `ActionId` 必须存在于 `BuiltBrain` 中，有目标动作须提供有效 `TargetKey` 或 `FactKind::Target` 事实槽位，无目标动作不得携带多余目标。对于按目标槽位分区的配额池（`QuotaKeying::ByTargetSlot` / `ByGroupAndSlot`），动态目标事实的默认值及全部 `Set` 写入只能是 `TargetKey::Slot(_)` 或 `TargetKey::None`；规划前应先填入具体槽位，`propose_current_step` 会拒绝空目标。
+- **跨资产 HTN 校验**：`cook_bundle` 与 `decode_bundle` 均会强制校验每个 HTN 原子任务的 `ActionId` 必须存在于 `BuiltBrain` 中，有目标动作须提供有效 `TargetKey` 或 `FactKind::Target` 事实槽位，无目标动作不得携带多余目标。对于槽位分区（`QuotaKeying::ByTargetSlot` / `ByGroupAndSlot`）与立足格分区（`ByVantageCell` / `ByGroupAndVantageCell`）配额池，动态目标事实的默认值及全部 `Set` / `CopyFact` 写入须满足对应目标类型约束；规划前应先填入具体目标，`propose_current_step` 会拒绝空目标，完整双池目标兼容性由 `Kernel::push_external_proposal` 最终把关。
 - **`O(1)` 克隆与所有权移交**：`CompiledBrain`、`CompiledDomain`、`CompiledCrowdConfig` 均以 `Arc<[T]>` 持有不可变表，且 `DecodedBundle.symbols` 为 `Option<Arc<DebugSymbolTable>>`，因此 `DecodedBundle::clone()` 全字段均为 `O(1)`。进程内直接构建时，可通过 `BuiltHtnDomain::into_domain()` 与 `BuiltCrowdConfig::into_config()` 零拷贝移交所有权给 `Arc::new(...)` 与 `new_shared`。
 - **仅 Core 与 `#![no_std]` 加载**：仅使用 Core 时可直接调用 `krisix::wire_codec::decode_brain_envelope_owned`，无需引入 `krisix-cook`。纯 `#![no_std]` 环境下通过 `EnvelopeView::parse_with_support` 与第 8 节编解码器零分配载入外部缓冲区。
-- **14 张调试符号表**：开发与测试环境保留 `DEBUG_SYMBOLS`，配合 `DebugSymbolTable::{hydrate_trace, hydrate_intent_slot, hydrate_intent_event}` 可将数值 ID 还原为可读符号，便于日志、可视化叠加与检查点 Diff；符号表绝不进入仿真摘要。
+- **16 张调试符号表**：开发与测试环境保留 `DEBUG_SYMBOLS`，配合 `DebugSymbolTable::{hydrate_trace, hydrate_intent_slot, hydrate_intent_event}` 可将数值 ID、组黑板槽位与共享冷却组还原为可读符号，便于日志、可视化叠加与检查点 Diff；符号表绝不进入仿真摘要。
 
 ### 在线参数热重载
 
@@ -390,9 +390,9 @@ pub struct AiRuntime {
 | 战场层级 | 典型规模 | Krisix 对应落点 |
 | --- | --- | --- |
 | **军团 / 战区指挥官** | 2–8 支军队 | `HtnPlanner` + 动态边权 `TacticalGraphField` + `EqsPool`（0.2–2 Hz 宏观命令） |
-| **编制 / 团级单位与武将** | 40–400 个编制（`200 × 250 = 50,000` 士兵） | `Kernel` Agent（Target-Paired IAUS、`ResourceMask` 阵型互斥锁、6 模式 `QuotaKeying`、动态 `set_agent_cadence` LOD，以及下帧人群直方图反馈 `action_counts_into` / `group_summaries_into`） |
-| **战术势场与攻城流场** | `256 × 256 × 4` 势场 + `256 × 256 × 2` 流场 | `ChunkedGridField`（逐层 `with_layer_diffusion`、`visit_region` / `top_k_into`、`splat_stamp_ex`）+ 多目标加权 `FlowField`（`set_weighted_goal`、`shift_origin` / `set_origin`、`sample_direction_smooth`） |
-| **海量单兵执行层** | 10,000–50,000+ 士兵 | `CrowdWorld` 按连续 `(archetype, group)` 跑全宽跨单位 SIMD、分组 `CrowdGroupCadence` 与稳定 `out.transitions()` 事件流 |
+| **编制 / 团级单位与武将** | 40–400 个编制（`200 × 250 = 50,000` 士兵） | `Kernel` Agent（Target-Paired IAUS、`ResourceMask` 阵型互斥锁、双池 8 模式 `QuotaKeying`、宿主驱动 `SlotKey::Group` 组黑板、`CooldownGroupId` 共享冷却组、动态 `set_agent_cadence` LOD，以及下帧人群直方图反馈 `action_counts_into` / `group_summaries_into`） |
+| **战术势场与攻城流场** | `256 × 256 × 4` 势场 + `256 × 256 × 2` 流场 | `ChunkedGridField`（逐层 `with_layer_diffusion`、真零 CoW 静态层、`visit_region` / `top_k_into`、`splat_stamp_ex`）+ 多目标加权 `FlowField`（`set_weighted_goal`、`shift_origin` / `set_origin`、`sample_direction_smooth`、正向 `reachable_from_into`） |
+| **海量单兵执行层** | 10,000–50,000+ 士兵 | `CrowdWorld` 按连续 `(archetype, group)` 跑全宽跨单位 SIMD、分组 `CrowdGroupCadence`、`CrowdGroupWeightOverlay` 阵型偏置与稳定 `out.transitions()` 事件流 |
 
 万人战场关键实践（完整示例见 [`crates/krisix-crowd/examples/crowd_50k_regiments.rs`](../crates/krisix-crowd/examples/crowd_50k_regiments.rs)）：
 
@@ -447,8 +447,10 @@ pub struct AiRuntime {
    使用 `InputSource::Slot { key }`（支持 `SlotValue::Bool` / `SlotValue::Score`）与 `TransitionTrigger::OnSlotCompare` 配合 `Kernel::{set_agent_slots, read_slot}`，直接以已提交槽位驱动考量轴和状态机跳转，无需绕道 `WorldView`。
 5. **动态 AI LOD 与编组/目标配额**：
    - 通过 `Kernel::{set_agent_sleep, set_agent_cadence}`（`1 -> 4 -> 16`）与 `CrowdWorld::{set_group_cadence, set_group_sleep, set_units_sleep}` 在不销毁实体的前提下动态调节更新频次。
-   - 通过 `SpawnOptions`（`spawn_agent_with_options`、`set_agent_group`）与 6 模式 `QuotaKeying`（`Global`、`ByTargetSlot`、`ByTarget`、`ByGroup`、`ByGroupAndTarget`、`ByGroupAndSlot`）直接表达单目标围攻上限、小队职责配额与掩体槽位独占。
-   - 用 `TargetKey::positioned(cell, entity)` 表达从指定格子作用于实体的动作。`ByTarget` 和 `ByGroupAndTarget` 与同一分区内直接指向该实体的目标共享配额。换格会启动新执行，仍受提交锁和冷却限制。
+   - 通过 `SpawnOptions`（`spawn_agent_with_options`、`set_agent_group`）、8 模式 `QuotaKeying`（`Global`、`ByTargetSlot`、`ByTarget`、`ByGroup`、`ByGroupAndTarget`、`ByGroupAndSlot`、`ByVantageCell`、`ByGroupAndVantageCell`）以及每动作至多 2 个原子 `QuotaBindings`（例如同帧全有或全无抢占掩体格与敌方集火配额）直接表达复杂战术资源约束。
+   - 通过 `SlotKey::Group`（`KernelConfig::max_groups`、`register_group` / `set_group_slots`，仅允许宿主写入以杜绝同帧队友脑裂）按编组一次性共享状态，并用 `CooldownGroupId` 绑定共享冷却技能组。
+   - 用 `TargetKey::positioned(cell, entity)` 表达从指定格子作用于实体的动作。`ByTarget` 和 `ByGroupAndTarget` 与同一分区内直接指向该实体的目标共享配额，而 `ByVantageCell` 与 `ByGroupAndVantageCell` 按 `cell` 分区。换格会启动新执行，仍受提交锁和冷却限制。
+   - 多 AP 回合制前瞻可将 `krisix-search::tree_search_with_tt_into`（调用方缓冲的 PV-safe 确定性置换表）与 `ActorAction<A>` / `seed_actor_actions_from_iaus_into` 及 `TacticalGraphField::reachable_from_into` / `FlowField::reachable_from_into` 组合使用。
 
 ---
 

@@ -58,10 +58,14 @@ M0–M5 qualified `v0.1.0` across core, spatial, HTN, crowd, wire, and cook.
 `v0.2.0` refreshes the Wire v1 section layouts (`schema_version = 1`), adds
 explainability, declarative `serde` authoring, host reconciliation, and
 cross-extension parity.
-`v0.3.0` adds 24-byte flat `TargetKey::Positioned`, quota subject projection,
-Stage 2 Top-K ranking (`TopKSoftmax`, `TopKFallback`), `ActionWeightOverlay`,
-`DecisionSet`, immediate spatial/HTN queries & forward bounded AP reachability,
-and the depth-1 `krisix-search` bounded lookahead crate.
+`v0.3.0` adds 24-byte flat `TargetKey::Positioned`, dual-pool atomic
+`QuotaBindings` & 8-mode `QuotaKeying`, host-driven `SlotKey::Group`
+blackboards, shared `CooldownGroupId`s, `CrowdGroupWeightOverlay`, Stage 2
+Top-K ranking (`TopKSoftmax`, `TopKFallback`), `ActionWeightOverlay`,
+`DecisionSet`, immediate spatial/HTN queries, forward bounded `FlowField` &
+`TacticalGraphField` reachability, true zero-CoW static grid layers, the
+depth-1 `krisix-search` lookahead crate (with PV-safe TT & `ActorAction`),
+16-table `DEBUG_SYMBOLS`, paired `krisix_eval`, and real `shootout` adapters.
 Keep benchmark, comparison, fuzz and sandbox workspaces isolated.
 
 ## Architecture map
