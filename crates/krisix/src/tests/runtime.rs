@@ -1663,4 +1663,5 @@ mod quota_scale;
 
 mod diagnostics;
 mod rollback;
+mod selection;
 mod upgrade;

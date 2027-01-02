@@ -196,7 +196,7 @@ pub mod prelude {
         },
         error::KrisixError,
         explain::*,
-        iaus::ScoringMode,
+        iaus::{ActionWeightOverlay, MAX_TOP_K, ScoredCandidate, ScoringMode, SelectionPolicy},
         identity::{
             ActionId, ActivationId, AgentId, CellKey, ChannelId, ExecutionId, GroupId, InputKey,
             PhaseSlot, PoolId, ProbeKind, ScopeId, SlotId, TargetKey,
@@ -206,9 +206,9 @@ pub mod prelude {
             IntentSlot, ResourceMask, TaskStatus, UnhandledCompletionPolicy,
         },
         pipeline::{
-            BatchOutput, Kernel, KernelBuffers, KernelConfig, KernelRequirements, PreparedCommit,
-            PreparedProposalVerdict, SpawnOptions, StageDigestBuffer, TickCommitReport, TickPlan,
-            VerdictOutcome,
+            BatchOutput, BatchRequirements, DecisionSet, Kernel, KernelBuffers, KernelConfig,
+            KernelRequirements, PreparedCommit, PreparedProposalVerdict, SpawnOptions,
+            StageDigestBuffer, TickCommitReport, TickOptions, TickPlan, VerdictOutcome,
         },
         quota::{ActionProposal, LeaseKey, LeaseRecord},
         reconcile::*,

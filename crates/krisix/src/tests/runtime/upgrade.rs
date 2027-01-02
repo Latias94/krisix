@@ -392,6 +392,92 @@ fn compare_and_score_staged_slots_and_preview_enter_in_new_scope() {
     assert_eq!(k.read_slot(AGENT, flag), Some(change.value));
     assert!(k.prepare_commit(&stale, &[]).is_err());
     let plan = k.plan_tick(&EMPTY, Tick(0), 1, false).unwrap();
+    let before_query = k.canonical_digest();
+    let mut ranked = [crate::iaus::ScoredCandidate::default(); 2];
+    assert_eq!(
+        k.score_agent_top_k_into(
+            AGENT,
+            ChannelId(0),
+            &EMPTY,
+            Tick(0),
+            SimdMode::Auto,
+            ScoringMode::Pruned,
+            None,
+            &mut ranked
+        ),
+        Ok(0)
+    );
+    assert_eq!(
+        k.score_planned_agent_top_k_into(
+            &plan,
+            AGENT,
+            ChannelId(0),
+            &EMPTY,
+            SimdMode::Auto,
+            ScoringMode::Pruned,
+            None,
+            &mut ranked
+        ),
+        Ok(1)
+    );
+    assert_eq!(ranked[0].utility, UtilityValue::from(half));
+    assert_eq!(
+        k.score_planned_agent_top_k_into(
+            &stale,
+            AGENT,
+            ChannelId(0),
+            &EMPTY,
+            SimdMode::Auto,
+            ScoringMode::Pruned,
+            None,
+            &mut ranked
+        ),
+        Err(KrisixError::InvalidInput)
+    );
+    let disabled = [UtilityValue::ZERO];
+    let overlay = crate::iaus::ActionWeightOverlay::new(&brain, &disabled).unwrap();
+    let mut page = [TargetKey::None; 1];
+    assert_eq!(
+        crate::iaus::score_scope_top_k_into(
+            &brain,
+            ScopeId(1),
+            ChannelId(0),
+            AGENT,
+            &EMPTY,
+            SimdMode::Auto,
+            ScoringMode::Pruned,
+            &mut page,
+            None,
+            Some(&overlay),
+            &mut ranked
+        ),
+        Err(KrisixError::InvalidInput)
+    );
+    let lookup = |key| {
+        Ok(if key == flag {
+            SlotValue::Bool(true)
+        } else {
+            SlotValue::Score(half)
+        })
+    };
+    assert_eq!(
+        crate::iaus::score_scope_top_k_into(
+            &brain,
+            ScopeId(1),
+            ChannelId(0),
+            AGENT,
+            &EMPTY,
+            SimdMode::Auto,
+            ScoringMode::Pruned,
+            &mut page,
+            Some(&lookup),
+            None,
+            &mut ranked
+        ),
+        Ok(1)
+    );
+    assert_eq!(ranked[0].utility, UtilityValue::from(half));
+    assert_eq!(k.canonical_digest(), before_query);
     let mut out = k.alloc_batch_output(true);
     k.run_batch(
         &plan,

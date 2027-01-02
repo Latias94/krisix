@@ -1993,3 +1993,100 @@ impl RefKernel {
         })
     }
 }
+
+/// Independent exhaustive ranking for a fresh channel without slot axes.
+/// Score every occurrence before deduplicating and sorting the complete set.
+pub fn ref_top_k(
+    brain: &RefBrain,
+    world: &RefWorld,
+    agent: u64,
+    scope: u16,
+    channel: u8,
+    scales: &[f32],
+    k: usize,
+) -> Vec<(u16, RefTarget, f32)> {
+    let mut utilities = BTreeMap::new();
+    for &id in &brain.scopes[usize::from(scope)].actions {
+        let mut action = brain.actions[usize::from(id)].clone();
+        if action.channel != channel {
+            continue;
+        }
+        action.weight = ref_saturate_utility(action.weight * scales[usize::from(id)]);
+        let targets = if action.targeted {
+            world
+                .candidates
+                .get(&(agent, id))
+                .map_or(&[][..], Vec::as_slice)
+        } else {
+            &[RefTarget::None]
+        };
+        for &target in targets {
+            if action.targeted && target == RefTarget::None
+                || action.quota_pool.is_some_and(|pool| {
+                    brain.pools[usize::from(pool)]
+                        .partition(0, target)
+                        .is_none()
+                })
+            {
+                continue;
+            }
+            if let Some(value) = ref_score_pair(&action, agent, target, false, world).unwrap() {
+                let best = utilities.entry((id, target)).or_insert(0.0);
+                if value > *best {
+                    *best = value;
+                }
+            }
+        }
+    }
+    let mut result: Vec<_> = utilities
+        .into_iter()
+        .map(|((id, target), value)| (id, target, value))
+        .collect();
+    result.sort_by_key(|&(id, target, utility)| {
+        (
+            Reverse(utility.to_bits()),
+            Reverse(brain.actions[usize::from(id)].priority),
+            id,
+            target,
+        )
+    });
+    result.truncate(k);
+    result
+}
+
+/// Independent inverse CDF. The adapter supplies the specified binary32 exponential.
+/// Recompute each prefix separately. With at most 16 Q24 terms the shifted sum fits u64.
+pub fn ref_softmax(
+    utilities: &[f32],
+    temperature: f32,
+    ratio: f32,
+    draw: u32,
+    exp: impl Fn(f32) -> f32,
+) -> (usize, Vec<u64>) {
+    let max = utilities[0];
+    let cutoff = ref_saturate_utility(max * ratio);
+    let weights: Vec<u64> = utilities
+        .iter()
+        .enumerate()
+        .map(|(i, &u)| {
+            if temperature == 0.0 {
+                return u64::from(i == 0);
+            }
+            if u < cutoff {
+                return 0;
+            }
+            let w = exp((u - max) / temperature);
+            (ref_clamp01(w) * (1u32 << 24) as f32) as u64
+        })
+        .collect();
+    let sum: u64 = weights.iter().sum();
+    let cdf: Vec<_> = (0..=weights.len())
+        .map(|n| (weights[..n].iter().sum::<u64>() << 32) / sum)
+        .collect();
+    let chosen = cdf
+        .iter()
+        .skip(1)
+        .position(|&end| end > u64::from(draw))
+        .unwrap();
+    (chosen, cdf.windows(2).map(|w| w[1] - w[0]).collect())
+}

@@ -49,7 +49,7 @@ impl<T> Clone for RoBuf<'_, T> {
 
 /// Mutable fixed-capacity slice backed by caller storage or a one-time `alloc` box.
 ///
-/// Capacity never grows after construction, enforcing zero hot-path allocation.
+/// Capacity never grows during ticking, enforcing zero hot-path allocation.
 #[derive(Debug)]
 pub(crate) enum MutBuf<'a, T> {
     Borrowed(&'a mut [T]),
@@ -61,6 +61,31 @@ impl<'a, T> MutBuf<'a, T> {
     #[inline]
     pub(crate) fn borrowed(slice: &'a mut [T]) -> Self {
         Self::Borrowed(slice)
+    }
+
+    /// Grow owned scratch during setup, retaining all initialized entries.
+    #[cfg(feature = "alloc")]
+    pub(crate) fn reserve_len(&mut self, len: usize) -> Result<(), crate::error::KrisixError>
+    where
+        T: Copy,
+    {
+        if self.len() >= len {
+            return Ok(());
+        }
+        let Self::Owned(rows) = self else {
+            return Err(crate::error::KrisixError::CapacityExceeded);
+        };
+        let fill = *rows
+            .first()
+            .ok_or(crate::error::KrisixError::CapacityExceeded)?;
+        let mut grown = alloc::vec::Vec::new();
+        grown
+            .try_reserve_exact(len)
+            .map_err(|_| crate::error::KrisixError::CapacityExceeded)?;
+        grown.extend_from_slice(rows);
+        grown.resize(len, fill);
+        *rows = grown.into_boxed_slice();
+        Ok(())
     }
 
     #[cfg(feature = "alloc")]

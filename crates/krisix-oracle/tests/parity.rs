@@ -547,6 +547,8 @@ fn m4_portable_wire_v1_roundtrip_is_bit_exact_across_simd_modes_and_isa() {
 mod integrated_world;
 #[path = "parity/relay.rs"]
 mod relay;
+#[path = "parity/top_k.rs"]
+mod top_k;
 #[path = "support/wire.rs"]
 mod wire_fixture;
 

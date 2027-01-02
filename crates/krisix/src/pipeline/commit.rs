@@ -542,16 +542,72 @@ impl<'b, 's> Kernel<'b, 's> {
         digests: Option<&mut StageDigestBuffer<'_>>,
     ) -> Result<TickCommitReport, KrisixError> {
         let plan = self.plan_tick(world, tick, optional_budget, digests.is_some())?;
+        self.run_serial(
+            &plan,
+            world,
+            simd_mode,
+            scoring_mode,
+            batch_out,
+            trace,
+            digests,
+        )
+    }
+
+    /// Serial ArgMax turn for one actor, including all global mandatory work.
+    #[allow(clippy::too_many_arguments)]
+    pub fn tick_agent<W: WorldView + ?Sized, T: TraceSink + ?Sized>(
+        &mut self,
+        world: &W,
+        tick: Tick,
+        agent: AgentId,
+        simd_mode: SimdMode,
+        scoring_mode: ScoringMode,
+        batch_out: &mut BatchOutput<'_>,
+        trace: &mut T,
+        digests: Option<&mut StageDigestBuffer<'_>>,
+    ) -> Result<TickCommitReport, KrisixError> {
+        let plan = self.plan_tick_with_options(
+            world,
+            tick,
+            1,
+            digests.is_some(),
+            TickOptions {
+                decision_set: DecisionSet::Only(agent),
+                ..TickOptions::default()
+            },
+        )?;
+        self.run_serial(
+            &plan,
+            world,
+            simd_mode,
+            scoring_mode,
+            batch_out,
+            trace,
+            digests,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_serial<W: WorldView + ?Sized, T: TraceSink + ?Sized>(
+        &mut self,
+        plan: &TickPlan,
+        world: &W,
+        simd_mode: SimdMode,
+        scoring_mode: ScoringMode,
+        batch_out: &mut BatchOutput<'_>,
+        trace: &mut T,
+        digests: Option<&mut StageDigestBuffer<'_>>,
+    ) -> Result<TickCommitReport, KrisixError> {
         batch_out.clear(trace.is_enabled());
         self.run_batch(
-            &plan,
+            plan,
             0..plan.work_count,
             world,
             simd_mode,
             scoring_mode,
             batch_out,
         )?;
-        let prepared = self.prepare_commit(&plan, core::slice::from_ref(batch_out))?;
+        let prepared = self.prepare_commit(plan, core::slice::from_ref(batch_out))?;
         Ok(self.publish_commit(prepared, trace, digests))
     }
 

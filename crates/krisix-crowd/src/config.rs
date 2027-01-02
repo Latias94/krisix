@@ -83,7 +83,9 @@ impl From<krisix::error::KrisixError> for CrowdError {
     fn from(e: krisix::error::KrisixError) -> Self {
         match e {
             krisix::error::KrisixError::InvalidBrain => Self::InvalidConfig,
-            krisix::error::KrisixError::InvalidInput => Self::InvalidInput,
+            krisix::error::KrisixError::UnknownAgent | krisix::error::KrisixError::InvalidInput => {
+                Self::InvalidInput
+            }
             krisix::error::KrisixError::CapacityExceeded
             | krisix::error::KrisixError::MandatoryOverload => Self::CapacityExceeded,
             krisix::error::KrisixError::RestoreFailed => Self::RestoreFailed,

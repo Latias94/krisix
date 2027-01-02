@@ -26,6 +26,55 @@ fn sort_small_by<T>(slice: &mut [T], mut cmp: impl FnMut(&T, &T) -> core::cmp::O
     }
 }
 
+// A fallback channel is a queue ordered by IAUS rank. Compare only queue heads
+// by local priority. Comparing same-channel and cross-channel pairs with two
+// different comparators in one sort would not define a transitive order.
+struct ChannelHeads {
+    next: [usize; crate::brain::MAX_CHANNELS as usize],
+    mask: u32,
+    end: usize,
+}
+impl ChannelHeads {
+    fn new(proposals: &[ActionProposal], range: Range<usize>) -> Self {
+        let mut heads = Self {
+            next: [0; crate::brain::MAX_CHANNELS as usize],
+            mask: 0,
+            end: range.end,
+        };
+        for i in range.rev() {
+            let channel = proposals[i].channel.0;
+            heads.mask |= 1 << channel;
+            heads.next[usize::from(channel)] = i;
+        }
+        heads
+    }
+    fn pop(&mut self, proposals: &[ActionProposal], rows: &[LocalWinner]) -> Option<usize> {
+        let mut mask = self.mask;
+        let mut best: Option<usize> = None;
+        while mask != 0 {
+            let c = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let index = &mut self.next[c];
+            while *index < self.end
+                && usize::from(proposals[*index].channel.0) == c
+                && rows[*index].decision == Decision::Denied
+            {
+                *index += 1;
+            }
+            if *index == self.end || usize::from(proposals[*index].channel.0) != c {
+                self.mask &= !(1 << c);
+            } else if best.is_none_or(|prev| proposals[*index].cmp_local(&proposals[prev]).is_gt())
+            {
+                best = Some(*index);
+            }
+        }
+        if let Some(i) = best {
+            self.next[usize::from(proposals[i].channel.0)] += 1;
+        }
+        best
+    }
+}
+
 fn coalesce(rows: &mut [(LeaseKey, u32)]) -> usize {
     rows.sort_unstable_by_key(|row| row.0);
     let mut len = 0;
@@ -129,10 +178,16 @@ impl<'b, 's> Kernel<'b, 's> {
         let mut merged_len = 0usize;
         let mut staged_trace_len = 0;
         for batch in batches {
-            // Validated disjoint ranges emit at most one record per channel.
+            // Check the reservation independent of trace mode, including manually
+            // supplied batches with more worker slots than the kernel reserved.
+            if batch.proposal_len > self.trace_scratch.len() - merged_len {
+                return Err(KrisixError::CapacityExceeded);
+            }
             if batch.trace_len != 0 {
                 let end = staged_trace_len + batch.trace_len;
-                self.trace_scratch[staged_trace_len..end]
+                self.trace_scratch
+                    .get_mut(staged_trace_len..end)
+                    .ok_or(KrisixError::CapacityExceeded)?
                     .copy_from_slice(&batch.traces[..batch.trace_len]);
                 staged_trace_len = end;
             }
@@ -149,6 +204,9 @@ impl<'b, 's> Kernel<'b, 's> {
         let ext_prop_len = self.pending_external_proposals_len;
         for i in 0..ext_prop_len {
             let mut p = self.pending_external_proposals[i];
+            if !plan.decision_set.admits(p.agent) {
+                return Err(KrisixError::InvalidInput);
+            }
             self.validate_proposal_static(&p)?;
             if !self.external_proposal_eligible(&mut p, tick, stamp)? {
                 continue;
@@ -164,7 +222,21 @@ impl<'b, 's> Kernel<'b, 's> {
         // When worker batches arrive in ascending `AgentId` order (the steady-state common path),
         // sort only each agent's tiny slice instead of running a global `O(N log N)` sort.
         let proposals = &mut self.merged_proposals[..merged_len];
-        if proposals.is_sorted_by_key(|p| p.agent) {
+        let fallback = matches!(plan.selection, SelectionPolicy::TopKFallback { k: 2.. });
+        if fallback {
+            let candidate = |p: &ActionProposal| ScoredCandidate {
+                action: p.action,
+                target: p.target,
+                priority: p.priority,
+                is_incumbent: p.is_incumbent,
+                utility: p.utility,
+            };
+            proposals.sort_unstable_by(|a, b| {
+                (a.agent, a.channel)
+                    .cmp(&(b.agent, b.channel))
+                    .then_with(|| candidate(b).cmp_rank(&candidate(a)))
+            });
+        } else if proposals.is_sorted_by_key(|p| p.agent) {
             for slice in proposals.chunk_by_mut(|a, b| a.agent == b.agent) {
                 sort_small_by(slice, |a, b| b.cmp_local(a));
             }
@@ -192,7 +264,7 @@ impl<'b, 's> Kernel<'b, 's> {
             for row in &mut self.local_winners[cursor..end] {
                 row.decision = Decision::Blocked;
             }
-            self.select_local(cursor..end, idx, tick, stamp);
+            self.select_local(cursor..end, idx, tick, stamp, fallback);
             cursor = end;
         }
         let stage3_digest = if plan.record_digests {
@@ -206,27 +278,31 @@ impl<'b, 's> Kernel<'b, 's> {
         };
 
         let mut quotas_denied = 0;
-        let (quotas_granted, quotas_renewed) =
-            if self.brain.quota_pools().is_empty() && self.live_leases == 0 {
-                (0, 0)
-            } else {
-                let mut frozen = None;
-                loop {
-                    let round = self.resolve_quotas(merged_len, tick, stamp, &mut frozen)?;
-                    quotas_denied += round.denied;
-                    if FAST && round.denied != 0 && !round.capacity_freed {
-                        quotas_denied +=
-                            self.skip_stable_denials(round.requests, merged_len, tick, stamp);
-                    }
-                    if round.denied == 0 || !self.retry_denied_agents(merged_len, tick, stamp) {
-                        break (round.granted, round.renewed);
-                    }
-                    if !FAST {
-                        frozen = None;
-                    }
-                    self.advance_prepare_generation();
+        let (quotas_granted, quotas_renewed) = if self.brain.quota_pools().is_empty()
+            && self.live_leases == 0
+        {
+            (0, 0)
+        } else {
+            let mut frozen = None;
+            loop {
+                let round = self.resolve_quotas(merged_len, tick, stamp, &mut frozen)?;
+                quotas_denied += round.denied;
+                // IAUS ranks by utility first. A later fallback on the same key
+                // can have higher quota priority, so it must compete explicitly.
+                if FAST && !fallback && round.denied != 0 && !round.capacity_freed {
+                    quotas_denied +=
+                        self.skip_stable_denials(round.requests, merged_len, tick, stamp);
                 }
-            };
+                if round.denied == 0 || !self.retry_denied_agents(merged_len, tick, stamp, fallback)
+                {
+                    break (round.granted, round.renewed);
+                }
+                if !FAST {
+                    frozen = None;
+                }
+                self.advance_prepare_generation();
+            }
+        };
         // Keep blocked rows for the public verdict stream, including losing channels.
         let winners_len = merged_len;
         // Validate execution ID overflow, deadline arithmetic, and exact upper bound on events (`O(W)`).
@@ -382,7 +458,34 @@ impl<'b, 's> Kernel<'b, 's> {
 
     // Stage 3. A provisional quota claim blocks conflicting proposals for one
     // round only. Only unconditional winners can release retained executions.
-    fn select_local(&mut self, range: Range<usize>, idx: AgentIdx, tick: Tick, stamp: u64) {
+    #[inline(always)]
+    fn select_local(
+        &mut self,
+        range: Range<usize>,
+        idx: AgentIdx,
+        tick: Tick,
+        stamp: u64,
+        fallback: bool,
+    ) {
+        if fallback {
+            let mut heads = ChannelHeads::new(&self.merged_proposals, range);
+            self.select_in_order(idx, tick, stamp, |proposals, rows| {
+                heads.pop(proposals, rows)
+            });
+        } else {
+            let mut linear = range;
+            self.select_in_order(idx, tick, stamp, |_, _| linear.next());
+        }
+    }
+
+    #[inline(never)]
+    fn select_in_order(
+        &mut self,
+        idx: AgentIdx,
+        tick: Tick,
+        stamp: u64,
+        mut next: impl FnMut(&[ActionProposal], &[LocalWinner]) -> Option<usize>,
+    ) {
         let dense = idx.0 as usize;
         let ov = &self.staged_overrides[dense];
         let exited = if ov.stamp == stamp {
@@ -393,7 +496,7 @@ impl<'b, 's> Kernel<'b, 's> {
         let mut decided = 0u32;
         let mut resources = 0u32;
         let mut preempted = 0u32;
-        'proposal: for i in range {
+        'proposal: while let Some(i) = next(&self.merged_proposals, &self.local_winners) {
             if self.local_winners[i].decision == Decision::Denied {
                 continue;
             }
@@ -472,7 +575,7 @@ impl<'b, 's> Kernel<'b, 's> {
         }
     }
 
-    fn retry_denied_agents(&mut self, len: usize, tick: Tick, stamp: u64) -> bool {
+    fn retry_denied_agents(&mut self, len: usize, tick: Tick, stamp: u64, fallback: bool) -> bool {
         let mut start = 0;
         let mut retry = false;
         while start < len {
@@ -496,7 +599,7 @@ impl<'b, 's> Kernel<'b, 's> {
                         w.decision = Decision::Denied;
                     }
                 }
-                self.select_local(start..end, idx, tick, stamp);
+                self.select_local(start..end, idx, tick, stamp, fallback);
                 retry = true;
             }
             start = end;
@@ -549,7 +652,7 @@ impl<'b, 's> Kernel<'b, 's> {
                     }
                     // Earlier candidates have already lost. A singleton selection applies
                     // the exact same cooldown, lock and retained resource checks.
-                    self.select_local(index..index + 1, req.agent_idx, tick, stamp);
+                    self.select_local(index..index + 1, req.agent_idx, tick, stamp, false);
                     let candidate = self.local_winners[index];
                     if candidate.decision == Decision::Blocked {
                         continue;
@@ -587,7 +690,7 @@ impl<'b, 's> Kernel<'b, 's> {
                     if p.agent != req.agent_id {
                         break;
                     }
-                    self.select_local(index..index + 1, req.agent_idx, tick, stamp);
+                    self.select_local(index..index + 1, req.agent_idx, tick, stamp, false);
                     if self.local_winners[index].decision == Decision::Blocked {
                         continue;
                     }

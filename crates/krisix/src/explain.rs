@@ -9,10 +9,10 @@
 use crate::{
     brain::{ActionDef, InputSource, MAX_CHANNELS, UnavailableProbePolicy},
     error::KrisixError,
-    iaus::{self, ScoredCandidate},
+    iaus::{self, ActionWeightOverlay, MAX_TOP_K, ScoredCandidate, SelectionPolicy, TopKBuffer},
     identity::{ActionId, AgentId, ChannelId, InputKey, ScopeId, TargetKey},
     pipeline::Kernel,
-    score::UtilityValue,
+    score::{NormalizedScore, UtilityValue},
     tick::Tick,
     world::{ProbeResult, SpatialProbe, WorldView},
 };
@@ -23,7 +23,7 @@ use verim::simd::{Scalar4Token, Simd};
 /// Outcome before local and global arbitration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DecisionDisposition {
-    /// Highest-ranked eligible pair on this channel.
+    /// Primary proposal, including a sampled winner.
     Selected,
     /// Another pair won the comparison.
     #[default]
@@ -42,6 +42,8 @@ pub enum DecisionDisposition {
     ConsiderationVeto,
     /// Target does not satisfy the quota partition rule.
     FilteredByQuotaKey,
+    /// A finalist below the softmax ratio cutoff.
+    FilteredByMinScoreRatio,
 }
 /// One axis, including unavailable and skipped observations.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -83,6 +85,11 @@ pub struct CandidateBreakdown {
     pub base_score: UtilityValue,
     /// Effective utility after hysteresis.
     pub final_utility: UtilityValue,
+    /// Zero-based rank within the unique channel finalists.
+    pub rank: Option<u8>,
+    /// Quantized probability of primary selection before arbitration. Fallback
+    /// proposes a ranked list without a random draw, so its rows report zero.
+    pub selection_probability: NormalizedScore,
     /// Result of scoring.
     pub disposition: DecisionDisposition,
     /// First stored axis in the flat consideration buffer.
@@ -286,7 +293,34 @@ impl Kernel<'_, '_> {
         tick: Tick,
         buffers: ExplainBuffers<'_>,
     ) -> Result<ExplainSummary, KrisixError> {
-        self.explain(agent, world, tick, Output::Fixed(buffers))
+        self.explain_agent_scoring_with_options_into(
+            agent,
+            world,
+            tick,
+            SelectionPolicy::ArgMax,
+            None,
+            buffers,
+        )
+    }
+    /// Explain committed scoring with the same overlay and selection as a worker.
+    /// Only the first occurrence of a repeated finalist receives its probability.
+    pub fn explain_agent_scoring_with_options_into<W: WorldView + ?Sized>(
+        &self,
+        agent: AgentId,
+        world: &W,
+        tick: Tick,
+        selection: SelectionPolicy,
+        overlay: Option<&ActionWeightOverlay<'_>>,
+        buffers: ExplainBuffers<'_>,
+    ) -> Result<ExplainSummary, KrisixError> {
+        self.explain(
+            agent,
+            world,
+            tick,
+            selection,
+            overlay,
+            Output::Fixed(buffers),
+        )
     }
     /// Collect scoring diagnostics for the committed scope with owned storage.
     #[cfg(feature = "alloc")]
@@ -296,9 +330,28 @@ impl Kernel<'_, '_> {
         world: &W,
         tick: Tick,
     ) -> Result<AgentExplanation, KrisixError> {
+        self.explain_agent_scoring_with_options(agent, world, tick, SelectionPolicy::ArgMax, None)
+    }
+    /// Collect all committed rows and their Stage 2 selection probabilities.
+    #[cfg(feature = "alloc")]
+    pub fn explain_agent_scoring_with_options<W: WorldView + ?Sized>(
+        &self,
+        agent: AgentId,
+        world: &W,
+        tick: Tick,
+        selection: SelectionPolicy,
+        overlay: Option<&ActionWeightOverlay<'_>>,
+    ) -> Result<AgentExplanation, KrisixError> {
         let mut out = AgentExplanation::default();
         out.scope = self
-            .explain(agent, world, tick, Output::Owned(&mut out))?
+            .explain(
+                agent,
+                world,
+                tick,
+                selection,
+                overlay,
+                Output::Owned(&mut out),
+            )?
             .scope;
         Ok(out)
     }
@@ -307,9 +360,15 @@ impl Kernel<'_, '_> {
         agent: AgentId,
         world: &(impl WorldView + ?Sized),
         tick: Tick,
+        selection: SelectionPolicy,
+        overlay: Option<&ActionWeightOverlay<'_>>,
         output: Output<'_>,
     ) -> Result<ExplainSummary, KrisixError> {
         use DecisionDisposition::*;
+        selection.validate()?;
+        if let Some(o) = overlay {
+            o.validate(self.brain())?;
+        }
         let (scope, _) = self.agent_scope(agent).ok_or(KrisixError::InvalidInput)?;
         let brain = self.brain();
         let ids = brain.scopes()[usize::from(scope.0)]
@@ -327,6 +386,13 @@ impl Kernel<'_, '_> {
         let mut page = [TargetKey::None; 64];
         for &id in ids {
             let a = &brain.actions()[usize::from(id.0)];
+            let scaled;
+            let a = if let Some(o) = overlay {
+                scaled = o.scaled(a);
+                &scaled
+            } else {
+                a
+            };
             let channel = a.channel;
             let incumbent = self.active_execution(agent, channel);
             let same_action = incumbent.is_some_and(|e| e.action == id);
@@ -336,9 +402,13 @@ impl Kernel<'_, '_> {
                 OnCooldown
             } else if locked && !same_action {
                 CommitLocked
-            } else if r.best[usize::from(channel.0)].is_some_and(|(best, _)| {
-                iaus::apply_weight_and_hysteresis(1.0, a, same_action) < best.utility
-            }) {
+            } else if overlay.is_some() && a.weight == UtilityValue::ZERO {
+                ConsiderationVeto
+            } else if selection.competition(incumbent.is_some()).k() == 1
+                && r.best[usize::from(channel.0)].is_some_and(|(best, _)| {
+                    iaus::apply_weight_and_hysteresis(1.0, a, same_action) < best.utility
+                })
+            {
                 ZeroAxisPruned
             } else {
                 Outscored
@@ -399,9 +469,76 @@ impl Kernel<'_, '_> {
             #[cfg(feature = "alloc")]
             Output::Owned(out) => out.candidates.as_mut_slice(),
         };
-        for (_, i) in r.best.into_iter().flatten() {
-            if let Some(row) = rows.get_mut(i) {
-                row.disposition = Selected;
+        let rows = &mut rows[..r.summary.candidate_count];
+        let mut scratch = [ScoredCandidate::default(); MAX_TOP_K];
+        for (c, best) in r.best.into_iter().enumerate() {
+            let Some((winner, index)) = best else {
+                continue;
+            };
+            let channel = ChannelId(c as u8);
+            let policy = selection.competition(self.active_execution(agent, channel).is_some());
+            if policy.k() == 1 {
+                if let Some(row) = rows.get_mut(index) {
+                    row.rank = Some(0);
+                    row.disposition = Selected;
+                    if !matches!(policy, SelectionPolicy::TopKFallback { .. }) {
+                        row.selection_probability = NormalizedScore::ONE;
+                    }
+                }
+                continue;
+            }
+            // Replay the frozen channel only if the recorder omitted candidates.
+            // Otherwise all scored pairs are already available in scope order.
+            let out = &mut scratch[..policy.k()];
+            let count = if r.summary.truncated_candidates != 0 {
+                self.score_agent_top_k_into(
+                    agent,
+                    channel,
+                    world,
+                    tick,
+                    verim::simd::SimdMode::Scalar4,
+                    iaus::ScoringMode::Exhaustive,
+                    overlay,
+                    out,
+                )?
+            } else {
+                let mut top = TopKBuffer::new(out);
+                for row in rows
+                    .iter()
+                    .filter(|r| r.channel == channel && r.disposition == Outscored)
+                {
+                    top.insert(ScoredCandidate {
+                        action: row.action,
+                        target: row.target,
+                        priority: brain.actions()[usize::from(row.action.0)].priority,
+                        is_incumbent: row.is_incumbent,
+                        utility: row.final_utility,
+                    });
+                }
+                top.ranked().len()
+            };
+            let ranked = &out[..count];
+            debug_assert_eq!(ranked.first(), Some(&winner));
+            let sample = policy.sample(ranked, tick, agent, channel, scope);
+            for (rank, candidate) in ranked.iter().enumerate() {
+                let Some(row) = rows.iter_mut().find(|row| {
+                    row.action == candidate.action
+                        && row.target == candidate.target
+                        && row.final_utility == candidate.utility
+                }) else {
+                    continue;
+                };
+                row.rank = Some(rank as u8);
+                if let Some(ref sample) = sample {
+                    row.selection_probability = sample.probability(rank);
+                    if rank >= sample.eligible {
+                        row.disposition = FilteredByMinScoreRatio;
+                    } else if rank == sample.index {
+                        row.disposition = Selected;
+                    }
+                } else if rank == 0 {
+                    row.disposition = Selected;
+                }
             }
         }
         Ok(r.summary)

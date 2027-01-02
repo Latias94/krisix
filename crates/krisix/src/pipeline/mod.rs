@@ -5,6 +5,7 @@ mod commit;
 pub(crate) mod digest;
 mod lifecycle;
 mod plan;
+mod query;
 #[cfg(feature = "alloc")]
 mod reload;
 mod restore;
@@ -24,7 +25,8 @@ use crate::{
     buf::MutBuf,
     error::KrisixError,
     iaus::{
-        AGENT_CACHE_LEN, AgentInputCache, ChannelIncumbent, CommitLock, ScoringMode,
+        self, AGENT_CACHE_LEN, ActionWeightOverlay, AgentInputCache, ChannelIncumbent, CommitLock,
+        MAX_TOP_K, ScoredCandidate, ScoringMode, SelectionPolicy, TopKBuffer,
         score_channel_actions_with_simd,
     },
     identity::{
@@ -144,6 +146,42 @@ impl KernelConfig {
     }
 }
 
+/// Exact worker capacities for one proposal trace per emitted pair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BatchRequirements {
+    /// Maximum proposals in the batch.
+    pub max_proposals: usize,
+    /// Maximum Stage 2 trace events in the batch.
+    pub max_traces: usize,
+}
+impl BatchRequirements {
+    /// Size a worker for the given agent count and maximum proposals per channel.
+    pub fn compute_with_top_k(
+        brain: &CompiledBrain<'_>,
+        agents: usize,
+        k: usize,
+        trace_enabled: bool,
+    ) -> Result<Self, KrisixError> {
+        if !(1..=MAX_TOP_K).contains(&k) {
+            return Err(KrisixError::InvalidInput);
+        }
+        let max_proposals = agents
+            .checked_mul(usize::from(brain.num_channels()))
+            .and_then(|n| n.checked_mul(k))
+            .filter(|&n| n <= u32::MAX as usize)
+            .ok_or(KrisixError::CapacityExceeded)?;
+        let max_traces = if trace_enabled { max_proposals } else { 0 };
+        core::alloc::Layout::array::<ActionProposal>(max_proposals)
+            .map_err(|_| KrisixError::CapacityExceeded)?;
+        core::alloc::Layout::array::<(TraceEvent, u32)>(max_traces)
+            .map_err(|_| KrisixError::CapacityExceeded)?;
+        Ok(Self {
+            max_proposals,
+            max_traces,
+        })
+    }
+}
+
 /// Exact slice capacities required to construct a borrowed `#![no_std]` [Kernel].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KernelRequirements {
@@ -175,7 +213,7 @@ pub struct KernelRequirements {
     pub max_extension_mandatory: usize,
     /// Maximum external proposals in one tick.
     pub max_external_proposals: usize,
-    /// Maximum merged proposals (`channel_slots + max_external_proposals`).
+    /// Maximum merged proposals (`channel_slots * k + max_external_proposals`).
     pub max_merged_proposals: usize,
     /// Maximum committed events per tick (`channel_slots * 2`).
     pub max_committed_events: usize,
@@ -195,13 +233,24 @@ pub struct KernelRequirements {
 impl KernelRequirements {
     /// Compute checked storage requirements from `brain` and `config`.
     pub fn compute(brain: &CompiledBrain<'_>, config: KernelConfig) -> Result<Self, KrisixError> {
+        Self::compute_with_top_k(brain, config, 1)
+    }
+
+    /// Size merge, arbitration and trace scratch for K fallback proposals per channel.
+    pub fn compute_with_top_k(
+        brain: &CompiledBrain<'_>,
+        config: KernelConfig,
+        k: usize,
+    ) -> Result<Self, KrisixError> {
+        let batch = BatchRequirements::compute_with_top_k(brain, config.max_agents, k, true)?;
         let _total_mandatory = config.mandatory.total_capacity()?;
         let ch = usize::from(brain.num_channels());
         let channel_slots = config
             .max_agents
             .checked_mul(ch)
             .ok_or(KrisixError::CapacityExceeded)?;
-        let max_merged_proposals = channel_slots
+        let max_merged_proposals = batch
+            .max_proposals
             .checked_add(config.max_external_proposals)
             .ok_or(KrisixError::CapacityExceeded)?;
         if channel_slots >= u32::MAX as usize
@@ -225,7 +274,8 @@ impl KernelRequirements {
             .checked_add(max_merged_proposals)
             .ok_or(KrisixError::CapacityExceeded)?
             .max(1);
-        let trace_scratch = channel_slots
+        let trace_scratch = batch
+            .max_traces
             .checked_add(
                 config
                     .max_agents
@@ -559,9 +609,39 @@ impl BatchOutput<'static> {
     }
 }
 
+/// Agents permitted to originate decisions this tick. Global obligations always run.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum DecisionSet {
+    /// Normal mandatory and cadence scheduling.
+    #[default]
+    All,
+    /// Admit this live agent regardless of cadence and budget. A sleeping actor
+    /// stays asleep unless awakened by an ordinary mandatory obligation.
+    Only(AgentId),
+}
+impl DecisionSet {
+    fn admits(self, agent: AgentId) -> bool {
+        self == Self::All || self == Self::Only(agent)
+    }
+}
+
+/// Decision inputs frozen for every worker by [Kernel::plan_tick_with_options].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TickOptions<'a> {
+    /// Who may propose new executions.
+    pub decision_set: DecisionSet,
+    /// How each channel chooses proposals.
+    pub selection: SelectionPolicy,
+    /// Immutable action scales. Pass the same contents to every worker.
+    pub overlay: Option<&'a ActionWeightOverlay<'a>>,
+}
+
 /// Read-only plan handle produced by `Kernel::plan_tick`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TickPlan {
+    decision_set: DecisionSet,
+    selection: SelectionPolicy,
+    overlay_hash: Option<[u8; 32]>,
     instance_id: u64,
     /// Tick being evaluated.
     pub tick: Tick,
@@ -580,6 +660,19 @@ pub struct TickPlan {
 }
 
 impl TickPlan {
+    /// Frozen decision admission rule.
+    pub const fn decision_set(&self) -> DecisionSet {
+        self.decision_set
+    }
+    /// Frozen per-channel selection policy.
+    pub const fn selection(&self) -> SelectionPolicy {
+        self.selection
+    }
+    /// Digest of the bound brain and all scales, if provided.
+    pub const fn overlay_hash(&self) -> Option<[u8; 32]> {
+        self.overlay_hash
+    }
+
     /// Compute the deterministic contiguous sub-range of `0..self.work_count` for `worker_idx`
     /// among `worker_count` workers (`worker_count >= 1`, `worker_idx < worker_count`).
     ///
@@ -1372,6 +1465,36 @@ impl<'b, 's> Kernel<'b, 's> {
         batch
     }
 
+    /// Cold allocation for fallback selection. Also reserve the kernel's merge
+    /// scratch once, preserving previous reservations and any prepared verdicts.
+    /// Borrowed kernels must already have matching storage.
+    #[cfg(feature = "alloc")]
+    pub fn alloc_batch_output_with_top_k(
+        &mut self,
+        k: usize,
+        trace_enabled: bool,
+    ) -> Result<BatchOutput<'static>, KrisixError> {
+        let batch = BatchRequirements::compute_with_top_k(
+            &self.brain,
+            self.config.max_agents,
+            k,
+            trace_enabled,
+        )?;
+        let req = KernelRequirements::compute_with_top_k(&self.brain, self.config, k)?;
+        self.merged_proposals
+            .reserve_len(req.max_merged_proposals)?;
+        self.local_winners.reserve_len(req.max_merged_proposals)?;
+        self.quota_requests.reserve_len(req.max_merged_proposals)?;
+        self.lease_occupancy_scratch
+            .reserve_len(req.lease_occupancy_scratch)?;
+        self.trace_scratch.reserve_len(req.trace_scratch)?;
+        Ok(BatchOutput::new_owned(
+            batch.max_proposals,
+            batch.max_traces,
+            trace_enabled,
+        ))
+    }
+
     fn validate_prepared_commit(&self, prepared: &PreparedCommit) -> Result<(), KrisixError> {
         if self.instance_id != prepared.instance_id
             || self.planned_tick != Some(prepared.tick)
@@ -1591,7 +1714,17 @@ impl<'b, 's> Kernel<'b, 's> {
         config: KernelConfig,
         buffers: KernelBuffers<'s>,
     ) -> Result<Self, KrisixError> {
-        let req = KernelRequirements::compute(brain, config)?;
+        Self::from_buffers_with_top_k(brain, config, buffers, 1)
+    }
+
+    /// Bind storage sized by [KernelRequirements::compute_with_top_k].
+    pub fn from_buffers_with_top_k(
+        brain: &'b CompiledBrain<'b>,
+        config: KernelConfig,
+        buffers: KernelBuffers<'s>,
+        k: usize,
+    ) -> Result<Self, KrisixError> {
+        let req = KernelRequirements::compute_with_top_k(brain, config, k)?;
         if buffers.agents.len() < req.max_agents
             || buffers.id_map.len() < req.max_agents
             || buffers.sleep_bits.len() < req.sleep_words

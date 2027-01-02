@@ -9,6 +9,8 @@ use crate::wire::WireError;
 pub enum KrisixError {
     /// A preallocated buffer or pool is full.
     CapacityExceeded,
+    /// No live agent has the supplied stable identifier.
+    UnknownAgent,
     /// Brain validation failed.
     InvalidBrain,
     /// Input falls outside the declared domain.
@@ -35,6 +37,7 @@ impl fmt::Display for KrisixError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::CapacityExceeded => f.write_str("krisix preallocated capacity exceeded"),
+            Self::UnknownAgent => f.write_str("krisix unknown agent"),
             Self::InvalidBrain => f.write_str("krisix brain validation failed"),
             Self::InvalidInput => f.write_str("krisix input outside declared domain"),
             Self::Wire(e) => write!(f, "krisix wire envelope error: {e}"),

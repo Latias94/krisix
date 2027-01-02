@@ -83,10 +83,42 @@ impl<'b, 's> Kernel<'b, 's> {
         h.finalize()
     }
 
-    pub(super) fn stage0_hasher(&self, tick: Tick, fb_len: usize) -> CanonicalHasher {
+    pub(super) fn stage0_hasher(
+        &self,
+        tick: Tick,
+        fb_len: usize,
+        decision_set: DecisionSet,
+        selection: SelectionPolicy,
+        overlay_hash: Option<[u8; 32]>,
+    ) -> CanonicalHasher {
         let mut h = CanonicalHasher::new(b"stage.0.freeze.v1");
         h.update(&tick.0.to_le_bytes());
         h.update(&self.canonical_digest());
+        match decision_set {
+            DecisionSet::All => h.update(&[0]),
+            DecisionSet::Only(id) => {
+                h.update(&[1]);
+                h.update(&id.0.to_le_bytes());
+            }
+        }
+        match selection {
+            SelectionPolicy::ArgMax => h.update(&[0]),
+            SelectionPolicy::TopKSoftmax {
+                k,
+                temperature,
+                min_score_ratio,
+                seed,
+                resample_incumbent,
+            } => {
+                h.update(&[1, k]);
+                h.update(&temperature.to_bits().to_le_bytes());
+                h.update(&min_score_ratio.to_bits().to_le_bytes());
+                h.update(&seed.to_le_bytes());
+                h.update(&[u8::from(resample_incumbent)]);
+            }
+            SelectionPolicy::TopKFallback { k } => h.update(&[2, k]),
+        }
+        h.update(overlay_hash.as_slice().as_flattened());
         h.update(&(fb_len as u64).to_le_bytes());
         for i in 0..fb_len {
             let fb = self.feedback_scratch[i];

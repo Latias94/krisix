@@ -9,10 +9,10 @@ use krisix::{
     brain::{ActionDeliveryPolicy, InputSource, ResponseCurve, SlotValue},
     error::KrisixError,
     explain::{CandidateBreakdown, ConsiderationBreakdown, ExplainBuffers},
-    iaus::ScoringMode,
+    iaus::{ActionWeightOverlay, ScoredCandidate, ScoringMode, SelectionPolicy},
     identity::{ActionId, AgentId, CellKey, ChannelId, InputKey, PhaseSlot, SlotId, TargetKey},
     intent::{ActionFeedback, ResourceMask, TaskStatus, UnhandledCompletionPolicy},
-    pipeline::{BatchOutput, Kernel, KernelConfig, StageDigestBuffer},
+    pipeline::{BatchOutput, DecisionSet, Kernel, KernelConfig, StageDigestBuffer, TickOptions},
     reconcile::{
         CallbackEpochTable, DeferredEntry, EdgeOverflowPolicy, EffectDeliveryReconciler,
         LedgerEntry,
@@ -649,8 +649,105 @@ fn steady_state_ticks_snapshots_and_error_paths_allocate_nothing() {
     let mut summaries = [CrowdGroupSummary::default(); 4];
     let mut ranked = [krisix_spatial::eqs::EqsResult::default(); 4];
 
+    let mut turns = Kernel::new_owned(&built.brain, config).unwrap();
+    turns.spawn_agent(AgentId(1), PhaseSlot(0)).unwrap();
+    let mut turn_batch = turns.alloc_batch_output_with_top_k(4, true).unwrap();
     // ===== MEASURED HOT REGION: ZERO HEAP ALLOCATIONS PERMITTED =====
     let before = CALLS.load(Ordering::SeqCst);
+
+    let scales = [UtilityValue::try_new(3.0).unwrap(), UtilityValue::ONE];
+    let weights = ActionWeightOverlay::new(&built.brain, &scales).unwrap();
+    let overlay = Some(&weights);
+    let mut finalists = [ScoredCandidate::default(); 4];
+    for (i, selection) in [
+        SelectionPolicy::TopKSoftmax {
+            k: 4,
+            temperature: UtilityValue::ONE,
+            min_score_ratio: NormalizedScore::ZERO,
+            seed: 5,
+            resample_incumbent: true,
+        },
+        SelectionPolicy::TopKFallback { k: 4 },
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let tick = Tick(i as u64);
+        let actor = AgentId(1);
+        let plan = turns
+            .plan_tick_with_options(
+                &world,
+                tick,
+                0,
+                true,
+                TickOptions {
+                    decision_set: DecisionSet::Only(actor),
+                    selection,
+                    overlay,
+                },
+            )
+            .unwrap();
+        let mode = ScoringMode::Pruned;
+        black_box(
+            turns
+                .score_agent_top_k_into(
+                    actor,
+                    ChannelId(0),
+                    &world,
+                    tick,
+                    SimdMode::Auto,
+                    mode,
+                    overlay,
+                    &mut finalists,
+                )
+                .unwrap(),
+        );
+        black_box(
+            turns
+                .score_planned_agent_top_k_into(
+                    &plan,
+                    actor,
+                    ChannelId(0),
+                    &world,
+                    SimdMode::Auto,
+                    mode,
+                    overlay,
+                    &mut finalists,
+                )
+                .unwrap(),
+        );
+        black_box(
+            turns
+                .explain_agent_scoring_with_options_into(
+                    actor,
+                    &world,
+                    tick,
+                    selection,
+                    overlay,
+                    ExplainBuffers {
+                        candidates: &mut rows[..2],
+                        considerations: &mut axes[..1],
+                    },
+                )
+                .unwrap(),
+        );
+        turns
+            .run_batch_with_overlay(
+                &plan,
+                0..plan.work_count,
+                &world,
+                SimdMode::Auto,
+                mode,
+                overlay,
+                &mut turn_batch,
+            )
+            .unwrap();
+        black_box(
+            turns
+                .commit_tick(&plan, core::slice::from_ref(&turn_batch), &mut trace, None)
+                .unwrap(),
+        );
+    }
 
     // 1. M0 wire parse + score validation.
     let view =

@@ -1,7 +1,14 @@
 //! Target-paired IAUS scoring, horizontal `verim` SIMD evaluation, hysteresis, and safe pruning.
 
-use core::cmp::Ordering;
+mod selection;
 
+pub(crate) use selection::TopKBuffer;
+pub use selection::{
+    ActionWeightOverlay, MAX_TOP_K, SelectionPolicy, SoftmaxSelection, select_softmax_q24,
+    softmax_draw_u32,
+};
+
+use core::cmp::Ordering;
 use verim::{
     math::{floor_f32, max_zero_f32, min_f32, next_down_f32, next_up_f32},
     simd::{MAX_SIMD_LANES, Scalar4Token, Simd, SimdDispatch, SimdLevel, SimdMode, dispatch_simd},
@@ -10,16 +17,17 @@ use verim::{
 use crate::{
     brain::{
         ActionDef, Aggregation, CompiledBrain, ConsiderationDef, InputSource, ResponseCurve,
-        UnavailableProbePolicy,
+        SlotKey, SlotValue, UnavailableProbePolicy,
     },
     error::KrisixError,
-    identity::{ActionId, AgentId, ChannelId, InputKey, TargetKey},
+    identity::{ActionId, AgentId, ChannelId, InputKey, ScopeId, TargetKey},
     score::{NormalizedScore, UtilityValue, canonicalize_nonnegative_f32},
     world::{ProbeResult, SpatialProbe, WorldView},
 };
 
-pub(crate) fn slot_score(value: crate::brain::SlotValue) -> Result<NormalizedScore, KrisixError> {
-    use crate::brain::SlotValue;
+type SlotLookup<'a> = dyn Fn(SlotKey) -> Result<SlotValue, KrisixError> + 'a;
+
+pub(crate) fn slot_score(value: SlotValue) -> Result<NormalizedScore, KrisixError> {
     match value {
         SlotValue::Bool(true) => Ok(NormalizedScore::ONE),
         SlotValue::Bool(false) => Ok(NormalizedScore::ZERO),
@@ -58,7 +66,7 @@ pub enum ScoringMode {
 }
 
 /// Scored candidate pair competing on a single action channel.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct ScoredCandidate {
     /// Action identifier.
     pub action: ActionId,
@@ -555,6 +563,21 @@ pub fn apply_weight_and_hysteresis_raw(
     is_incumbent: bool,
 ) -> UtilityValue {
     let base = UtilityValue::saturate_nonnegative(aggregated_score.get() * weight.get());
+    apply_hysteresis(
+        base,
+        hysteresis_multiplier,
+        hysteresis_additive,
+        is_incumbent,
+    )
+}
+
+#[inline(always)]
+fn apply_hysteresis(
+    base: UtilityValue,
+    hysteresis_multiplier: UtilityValue,
+    hysteresis_additive: UtilityValue,
+    is_incumbent: bool,
+) -> UtilityValue {
     if base == UtilityValue::ZERO || !is_incumbent {
         return base;
     }
@@ -648,11 +671,11 @@ fn score_action_targets_simd<const PRUNED: bool, S: Simd, W: WorldView + ?Sized>
     targets: &[TargetKey],
     incumbent: Option<ChannelIncumbent>,
     world: &W,
-    mut best: Option<ScoredCandidate>,
+    top: &mut TopKBuffer<'_>,
     agent_y_cache: &mut [f32; AGENT_CACHE_LEN],
     agent_input_cache: &mut AgentInputCache,
-    slots: Option<&crate::state::TransitionContext<'_, W>>,
-) -> Result<Option<ScoredCandidate>, KrisixError> {
+    slots: Option<&SlotLookup<'_>>,
+) -> Result<(), KrisixError> {
     let considerations = action
         .considerations
         .slice(brain.considerations())
@@ -664,11 +687,7 @@ fn score_action_targets_simd<const PRUNED: bool, S: Simd, W: WorldView + ?Sized>
         .map(|i| i.target);
 
     // Pre-check action-wide zero-axis ceiling before scanning chunks or reading world inputs.
-    let ub_non_inc_max = if PRUNED {
-        apply_weight_and_hysteresis(1.0, action, false)
-    } else {
-        UtilityValue::MAX
-    };
+    let ub_non_inc_max = action.weight;
     let ub_inc_max = if PRUNED {
         if action_inc_target.is_some() {
             let inc_ub = apply_weight_and_hysteresis(1.0, action, true);
@@ -684,16 +703,16 @@ fn score_action_targets_simd<const PRUNED: bool, S: Simd, W: WorldView + ?Sized>
         UtilityValue::MAX
     };
     if PRUNED
-        && let Some(ref best_so_far) = best
-        && ub_inc_max < best_so_far.utility
+        && let Some(cutoff) = top.threshold()
+        && ub_inc_max < cutoff
     {
-        return Ok(best);
+        return Ok(());
     }
 
     let multi_chunk = targets.len() > S::LANES;
     let mut agent_y_valid = 0u16;
 
-    // Cache conservative `acc` thresholds across chunks while `best` is unchanged.
+    // Cache conservative `acc` thresholds across chunks while the cutoff is unchanged.
     let mut cached_min_viable = UtilityValue::ZERO;
     let mut thresh_ready = false;
     let mut thresh_non_inc = 0.0_f32;
@@ -716,19 +735,19 @@ fn score_action_targets_simd<const PRUNED: bool, S: Simd, W: WorldView + ?Sized>
         }
 
         if PRUNED
-            && let Some(ref best_so_far) = best
-            && ub_non_inc_max < best_so_far.utility
+            && let Some(cutoff) = top.threshold()
+            && ub_non_inc_max < cutoff
         {
-            if inc_mask == 0 || ub_inc_max < best_so_far.utility {
+            if inc_mask == 0 || ub_inc_max < cutoff {
                 continue;
             }
-            // Only the incumbent lane in this chunk can possibly tie or beat `best`.
+            // Only the incumbent lane in this chunk can possibly reach the cutoff.
             probe_alive_mask &= inc_mask;
         }
 
         let mut viable_mask = probe_alive_mask;
         let (has_prune_thresh, thresh_vec) = if PRUNED && c_len > 1 {
-            let min_viable = best.map_or(UtilityValue::ZERO, |b| b.utility);
+            let min_viable = top.threshold().unwrap_or(UtilityValue::ZERO);
             if !thresh_ready || min_viable != cached_min_viable {
                 cached_min_viable = min_viable;
                 thresh_non_inc = conservative_prune_acc_threshold(
@@ -781,10 +800,8 @@ fn score_action_targets_simd<const PRUNED: bool, S: Simd, W: WorldView + ?Sized>
             let y = 'eval_y: {
                 let x = match cons.source {
                     InputSource::Slot { key } => {
-                        let ctx = slots.ok_or(KrisixError::InvalidInput)?;
-                        s.splat_f32(
-                            slot_score(crate::state::read_effective_slot(brain, ctx, key)?)?.get(),
-                        )
+                        let lookup = slots.ok_or(KrisixError::InvalidInput)?;
+                        s.splat_f32(slot_score(lookup(key)?)?.get())
                     }
                     InputSource::Agent(key) => {
                         if multi_chunk
@@ -935,32 +952,29 @@ fn score_action_targets_simd<const PRUNED: bool, S: Simd, W: WorldView + ?Sized>
 
         if !pruned_all {
             let final_scores = finalize_aggregate_simd(s, acc, action.aggregation, c_len);
-            // Exact SIMD winner pre-filter (sound for both `Pruned` and `Exhaustive`):
-            // when no lane is incumbent, any lane with `final_score * weight < best.utility`
-            // (or `<= 0.0` when `best` is `None`) cannot tie or beat `best`, so skip `store_f32s`
-            // and scalar finalization completely for non-winning chunks.
-            if inc_mask == 0 {
-                let keep = if let Some(ref best_so_far) = best {
-                    let weighted = s.mul(final_scores, s.splat_f32(action.weight.get()));
-                    s.bitmask(s.cmp_ge(weighted, s.splat_f32(best_so_far.utility.get())))
-                } else {
-                    s.bitmask(s.cmp_gt(final_scores, s.splat_f32(0.0)))
-                };
-                viable_mask &= keep;
-                if viable_mask == 0 {
-                    continue;
-                }
+            // Aggregates are canonical [0, 1]. Multiply once for both filtering
+            // and finalization. The incumbent can still win below the base cutoff.
+            let weighted = s.mul(final_scores, s.splat_f32(action.weight.get()));
+            let keep = if let Some(cutoff) = top.threshold() {
+                s.bitmask(s.cmp_ge(weighted, s.splat_f32(cutoff.get()))) | inc_mask
+            } else {
+                s.bitmask(s.cmp_gt(weighted, s.splat_f32(0.0)))
+            };
+            viable_mask &= keep;
+            if viable_mask == 0 {
+                continue;
             }
             let mut scores_buf = [0.0_f32; MAX_SIMD_LANES];
-            s.store_f32s(final_scores, &mut scores_buf);
+            s.store_f32s(weighted, &mut scores_buf);
             let mut m = viable_mask;
             while m != 0 {
                 let lane = m.trailing_zeros() as usize;
                 m &= m - 1;
                 let is_lane_inc = (inc_mask & (1u32 << lane)) != 0;
-                let utility = apply_weight_and_hysteresis(
-                    canonicalize_nonnegative_f32(scores_buf[lane]),
-                    action,
+                let utility = apply_hysteresis(
+                    UtilityValue::saturate_nonnegative(scores_buf[lane]),
+                    action.hysteresis_multiplier,
+                    action.hysteresis_additive,
                     is_lane_inc,
                 );
                 if utility == UtilityValue::ZERO {
@@ -973,18 +987,12 @@ fn score_action_targets_simd<const PRUNED: bool, S: Simd, W: WorldView + ?Sized>
                     is_incumbent: is_lane_inc,
                     utility,
                 };
-                let replace = match best {
-                    None => true,
-                    Some(ref prev) => candidate.cmp_rank(prev) == Ordering::Greater,
-                };
-                if replace {
-                    best = Some(candidate);
-                }
+                top.insert(candidate);
             }
         }
     }
 
-    Ok(best)
+    Ok(())
 }
 
 struct ActionBatchScorer<'a, 'b, W: WorldView + ?Sized> {
@@ -1005,6 +1013,11 @@ impl<W: WorldView + ?Sized> SimdDispatch for ActionBatchScorer<'_, '_, W> {
     fn call<S: Simd>(self, s: S) -> Self::Output {
         let mut agent_y_cache = [0.0_f32; AGENT_CACHE_LEN];
         let mut agent_input_cache = AgentInputCache::new();
+        let mut entry = [self.best.unwrap_or_default()];
+        let mut top = TopKBuffer::new(&mut entry);
+        if let Some(best) = self.best {
+            top.insert(best);
+        }
         match self.scoring_mode {
             ScoringMode::Pruned => score_action_targets_simd::<true, _, _>(
                 s,
@@ -1014,7 +1027,7 @@ impl<W: WorldView + ?Sized> SimdDispatch for ActionBatchScorer<'_, '_, W> {
                 self.targets,
                 self.incumbent,
                 self.world,
-                self.best,
+                &mut top,
                 &mut agent_y_cache,
                 &mut agent_input_cache,
                 None,
@@ -1027,12 +1040,13 @@ impl<W: WorldView + ?Sized> SimdDispatch for ActionBatchScorer<'_, '_, W> {
                 self.targets,
                 self.incumbent,
                 self.world,
-                self.best,
+                &mut top,
                 &mut agent_y_cache,
                 &mut agent_input_cache,
                 None,
             ),
-        }
+        }?;
+        Ok(top.ranked().first().copied())
     }
 }
 
@@ -1110,9 +1124,10 @@ pub(crate) fn score_channel_actions_with_simd<
     target_scratch: &mut [TargetKey],
     agent_y_cache: &mut [f32; AGENT_CACHE_LEN],
     agent_input_cache: &mut AgentInputCache,
-    slots: Option<&crate::state::TransitionContext<'_, W>>,
-) -> Result<Option<ScoredCandidate>, KrisixError> {
-    let mut best: Option<ScoredCandidate> = None;
+    slots: Option<&SlotLookup<'_>>,
+    overlay: Option<&ActionWeightOverlay<'_>>,
+    top: &mut TopKBuffer<'_>,
+) -> Result<(), KrisixError> {
     if channel.0 >= brain.num_channels() {
         return Err(KrisixError::InvalidBrain);
     }
@@ -1132,10 +1147,22 @@ pub(crate) fn score_channel_actions_with_simd<
         {
             continue;
         }
+        let scaled;
+        let action = if let Some(overlay) = overlay {
+            scaled = overlay.scaled(action);
+            if scaled.weight == UtilityValue::ZERO {
+                continue;
+            }
+            &scaled
+        } else {
+            action
+        };
         // Action-wide zero-axis ceiling check BEFORE `gather_candidates` when pruning.
-        if PRUNED && let Some(ref best_so_far) = best {
+        if PRUNED && let Some(cutoff) = top.threshold() {
             let has_inc = incumbent.is_some_and(|inc| inc.action == aid);
-            if apply_weight_and_hysteresis(1.0, action, has_inc) < best_so_far.utility {
+            if action.weight < cutoff
+                && (!has_inc || apply_weight_and_hysteresis(1.0, action, true) < cutoff)
+            {
                 continue;
             }
         }
@@ -1146,7 +1173,7 @@ pub(crate) fn score_channel_actions_with_simd<
             {
                 continue;
             }
-            best = score_action_targets_simd::<PRUNED, _, _>(
+            score_action_targets_simd::<PRUNED, _, _>(
                 s,
                 brain,
                 action,
@@ -1154,7 +1181,7 @@ pub(crate) fn score_channel_actions_with_simd<
                 &untargeted,
                 incumbent,
                 world,
-                best,
+                top,
                 agent_y_cache,
                 agent_input_cache,
                 slots,
@@ -1198,7 +1225,7 @@ pub(crate) fn score_channel_actions_with_simd<
                 let targets = target_scratch
                     .get(..filled)
                     .ok_or(KrisixError::InvalidBrain)?;
-                best = score_action_targets_simd::<PRUNED, _, _>(
+                score_action_targets_simd::<PRUNED, _, _>(
                     s,
                     brain,
                     action,
@@ -1206,7 +1233,7 @@ pub(crate) fn score_channel_actions_with_simd<
                     targets,
                     incumbent,
                     world,
-                    best,
+                    top,
                     agent_y_cache,
                     agent_input_cache,
                     slots,
@@ -1215,7 +1242,7 @@ pub(crate) fn score_channel_actions_with_simd<
         }
     }
 
-    Ok(best)
+    Ok(())
 }
 
 /// Evaluate all eligible actions for an agent on a single channel and return the best pair.
@@ -1240,6 +1267,103 @@ pub fn score_channel_actions<W: WorldView + ?Sized>(
     scoring_mode: ScoringMode,
     target_scratch: &mut [TargetKey],
 ) -> Result<Option<ScoredCandidate>, KrisixError> {
+    let mut out = [ScoredCandidate::default()];
+    let n = score_ranked(
+        brain,
+        action_ids,
+        channel,
+        agent,
+        is_action_ready,
+        incumbent,
+        commit_lock,
+        world,
+        simd_mode,
+        scoring_mode,
+        target_scratch,
+        None,
+        None,
+        &mut out,
+    )?;
+    Ok(out[..n].first().copied())
+}
+
+/// Rank one channel without a kernel. The output length specifies K (1 through 16).
+/// Supply a pure slot lookup for scopes with slot inputs. All slot axes are checked
+/// before pruning, including disabled actions. No incumbent or cooldown is assumed.
+#[allow(clippy::too_many_arguments)]
+pub fn score_scope_top_k_into<W: WorldView + ?Sized>(
+    brain: &CompiledBrain<'_>,
+    scope: ScopeId,
+    channel: ChannelId,
+    agent: AgentId,
+    world: &W,
+    simd_mode: SimdMode,
+    scoring_mode: ScoringMode,
+    target_scratch: &mut [TargetKey],
+    slots: Option<&dyn Fn(SlotKey) -> Result<SlotValue, KrisixError>>,
+    overlay: Option<&ActionWeightOverlay<'_>>,
+    out: &mut [ScoredCandidate],
+) -> Result<usize, KrisixError> {
+    let ids = brain
+        .scopes()
+        .get(usize::from(scope.0))
+        .ok_or(KrisixError::InvalidInput)?
+        .actions
+        .slice(brain.scope_actions())
+        .ok_or(KrisixError::InvalidBrain)?;
+    for id in ids {
+        let action = &brain.actions()[usize::from(id.0)];
+        for axis in action
+            .considerations
+            .slice(brain.considerations())
+            .ok_or(KrisixError::InvalidBrain)?
+        {
+            if let InputSource::Slot { key } = axis.source {
+                slot_score(slots.ok_or(KrisixError::InvalidInput)?(key)?)?;
+            }
+        }
+    }
+    score_ranked(
+        brain,
+        ids,
+        channel,
+        agent,
+        |_| true,
+        None,
+        None,
+        world,
+        simd_mode,
+        scoring_mode,
+        target_scratch,
+        slots,
+        overlay,
+        out,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn score_ranked<W: WorldView + ?Sized>(
+    brain: &CompiledBrain<'_>,
+    action_ids: &[ActionId],
+    channel: ChannelId,
+    agent: AgentId,
+    is_action_ready: impl Fn(ActionId) -> bool,
+    incumbent: Option<ChannelIncumbent>,
+    commit_lock: Option<CommitLock>,
+    world: &W,
+    simd_mode: SimdMode,
+    scoring_mode: ScoringMode,
+    target_scratch: &mut [TargetKey],
+    slots: Option<&SlotLookup<'_>>,
+    overlay: Option<&ActionWeightOverlay<'_>>,
+    out: &mut [ScoredCandidate],
+) -> Result<usize, KrisixError> {
+    if !(1..=MAX_TOP_K).contains(&out.len()) {
+        return Err(KrisixError::InvalidInput);
+    }
+    if let Some(o) = overlay {
+        o.validate(brain)?;
+    }
     struct ChannelScorer<'a, 'b, F, W: WorldView + ?Sized> {
         brain: &'a CompiledBrain<'b>,
         action_ids: &'a [ActionId],
@@ -1251,13 +1375,17 @@ pub fn score_channel_actions<W: WorldView + ?Sized>(
         world: &'a W,
         scoring_mode: ScoringMode,
         target_scratch: &'a mut [TargetKey],
+        slots: Option<&'a SlotLookup<'a>>,
+        overlay: Option<&'a ActionWeightOverlay<'a>>,
+        out: &'a mut [ScoredCandidate],
     }
     impl<F: Fn(ActionId) -> bool, W: WorldView + ?Sized> SimdDispatch for ChannelScorer<'_, '_, F, W> {
-        type Output = Result<Option<ScoredCandidate>, KrisixError>;
+        type Output = Result<usize, KrisixError>;
         #[inline(always)]
         fn call<S: Simd>(self, s: S) -> Self::Output {
             let mut agent_y_cache = [0.0_f32; AGENT_CACHE_LEN];
             let mut agent_input_cache = AgentInputCache::new();
+            let mut top = TopKBuffer::new(self.out);
             match self.scoring_mode {
                 ScoringMode::Pruned => score_channel_actions_with_simd::<true, _, _>(
                     s,
@@ -1272,7 +1400,9 @@ pub fn score_channel_actions<W: WorldView + ?Sized>(
                     self.target_scratch,
                     &mut agent_y_cache,
                     &mut agent_input_cache,
-                    None,
+                    self.slots,
+                    self.overlay,
+                    &mut top,
                 ),
                 ScoringMode::Exhaustive => score_channel_actions_with_simd::<false, _, _>(
                     s,
@@ -1287,9 +1417,12 @@ pub fn score_channel_actions<W: WorldView + ?Sized>(
                     self.target_scratch,
                     &mut agent_y_cache,
                     &mut agent_input_cache,
-                    None,
+                    self.slots,
+                    self.overlay,
+                    &mut top,
                 ),
-            }
+            }?;
+            Ok(top.ranked().len())
         }
     }
     dispatch_simd(
@@ -1305,6 +1438,9 @@ pub fn score_channel_actions<W: WorldView + ?Sized>(
             world,
             scoring_mode,
             target_scratch,
+            slots,
+            overlay,
+            out,
         },
     )
 }

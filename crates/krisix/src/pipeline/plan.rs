@@ -26,6 +26,40 @@ impl<'b, 's> Kernel<'b, 's> {
         optional_budget: u32,
         record_stage_digests: bool,
     ) -> Result<TickPlan, KrisixError> {
+        self.plan_tick_with_options(
+            world,
+            tick,
+            optional_budget,
+            record_stage_digests,
+            TickOptions::default(),
+        )
+    }
+
+    /// Freeze decision options alongside all global mandatory obligations. Explicit
+    /// actors bypass optional budget and cadence, but do not wake just by being named.
+    pub fn plan_tick_with_options<W: WorldView + ?Sized>(
+        &mut self,
+        world: &W,
+        tick: Tick,
+        optional_budget: u32,
+        record_stage_digests: bool,
+        options: TickOptions<'_>,
+    ) -> Result<TickPlan, KrisixError> {
+        let TickOptions {
+            decision_set,
+            selection,
+            overlay,
+        } = options;
+        selection.validate()?;
+        let overlay_hash = overlay.map(|o| o.validate(&self.brain)).transpose()?;
+        let actor = match decision_set {
+            DecisionSet::All => None,
+            DecisionSet::Only(id) => Some((
+                id,
+                id_map_find(&self.id_map[..self.live_agents], id)
+                    .ok_or(KrisixError::UnknownAgent)?,
+            )),
+        };
         if tick.0 == u64::MAX || tick < self.min_next_tick {
             return Err(KrisixError::InvalidInput);
         }
@@ -124,7 +158,8 @@ impl<'b, 's> Kernel<'b, 's> {
         });
 
         // Hash the frozen ordering before compacting stale entries into the same scratch.
-        let freeze = record_stage_digests.then(|| self.stage0_hasher(tick, fb_len));
+        let freeze = record_stage_digests
+            .then(|| self.stage0_hasher(tick, fb_len, decision_set, selection, overlay_hash));
         let ev_len = self.pending_events_len;
         self.event_scratch[..ev_len].copy_from_slice(&self.pending_events[..ev_len]);
         self.event_scratch[..ev_len].sort_unstable_by(|a, b| {
@@ -320,7 +355,20 @@ impl<'b, 's> Kernel<'b, 's> {
 
         // Stage 1F: Select optional agents via exact SleepBitset + PhaseSlot cadence + fairness.
         let mut optional_selected = 0u32;
-        if optional_budget > 0 && self.live_agents > 0 {
+        if let Some((agent_id, agent_idx)) = actor {
+            let dense = agent_idx.0 as usize;
+            if !self.agents[dense].sleeping && !self.ensure_override(dense, stamp).woken_mandatory {
+                self.staged_overrides[dense].selected_optional = true;
+                self.work_list[work_len] = WorkItem {
+                    agent_id,
+                    agent_idx,
+                    is_mandatory: false,
+                    is_optional: true,
+                };
+                work_len += 1;
+                optional_selected = 1;
+            }
+        } else if optional_budget > 0 && self.live_agents > 0 {
             let mut opt_cand_len = 0usize;
             let full_words = self.live_agents / 64;
             let rem_bits = self.live_agents % 64;
@@ -422,6 +470,9 @@ impl<'b, 's> Kernel<'b, 's> {
             ([0; 32], [0; 32])
         };
         Ok(TickPlan {
+            decision_set,
+            selection,
+            overlay_hash,
             instance_id: self.instance_id,
             stage0_digest,
             stage1_digest,
@@ -458,13 +509,23 @@ impl<'b, 's> Kernel<'b, 's> {
         scoring_mode: ScoringMode,
         out: &mut BatchOutput<'_>,
     ) -> Result<(), KrisixError> {
+        self.run_batch_with_overlay(plan, range, world, simd_mode, scoring_mode, None, out)
+    }
+
+    /// Run a worker with the overlay contents frozen at planning, even for empty ranges.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_batch_with_overlay<W: WorldView + ?Sized>(
+        &self,
+        plan: &TickPlan,
+        range: Range<usize>,
+        world: &W,
+        simd_mode: SimdMode,
+        scoring_mode: ScoringMode,
+        overlay: Option<&ActionWeightOverlay<'_>>,
+        out: &mut BatchOutput<'_>,
+    ) -> Result<(), KrisixError> {
         out.clear(out.trace_enabled);
-        if self.instance_id != plan.instance_id
-            || self.planned_tick != Some(plan.tick)
-            || self.plan_gen != plan.plan_gen
-        {
-            return Err(KrisixError::InvalidInput);
-        }
+        self.validate_scoring_plan(plan, overlay)?;
         if range.start > range.end || range.end > self.staged_work_len {
             return Err(KrisixError::InvalidInput);
         }
@@ -475,11 +536,22 @@ impl<'b, 's> Kernel<'b, 's> {
         out.range_end = range.end;
 
         let level = SimdLevel::resolve(simd_mode);
+        // The sorted work list also drives mandatory publication. Narrow only
+        // the scoring slice, leaving the complete range bound to the batch.
         let work = &self.work_list[range];
+        let work = match plan.decision_set {
+            DecisionSet::All => work,
+            DecisionSet::Only(actor) => match work.binary_search_by_key(&actor, |wi| wi.agent_id) {
+                Ok(i) => &work[i..=i],
+                Err(_) => &[],
+            },
+        };
         match scoring_mode {
-            ScoringMode::Pruned => self.run_batch_mode::<true, W>(plan, work, world, level, out)?,
+            ScoringMode::Pruned => {
+                self.run_batch_mode::<true, W>(plan, work, world, level, overlay, out)?
+            }
             ScoringMode::Exhaustive => {
-                self.run_batch_mode::<false, W>(plan, work, world, level, out)?
+                self.run_batch_mode::<false, W>(plan, work, world, level, overlay, out)?
             }
         }
         out.completed = true;
@@ -495,6 +567,7 @@ impl<'b, 's> Kernel<'b, 's> {
         work: &[WorkItem],
         world: &W,
         level: SimdLevel,
+        overlay: Option<&ActionWeightOverlay<'_>>,
         out: &mut BatchOutput<'_>,
     ) -> Result<(), KrisixError> {
         struct RunBatchKernel<
@@ -509,6 +582,7 @@ impl<'b, 's> Kernel<'b, 's> {
         > {
             kernel: &'k Kernel<'brain, 's>,
             plan: &'k TickPlan,
+            overlay: Option<&'k ActionWeightOverlay<'k>>,
             work: &'k [WorkItem],
             world: &'w W,
             out: &'o mut BatchOutput<'ob>,
@@ -521,6 +595,18 @@ impl<'b, 's> Kernel<'b, 's> {
 
             #[inline(always)]
             fn call<S: Simd>(self, s: S) -> Self::Output {
+                // Specialize once per batch. The common path needs a single stack
+                // slot and no per-action overlay or sampling branches.
+                if self.overlay.is_none() && self.plan.selection.k() == 1 {
+                    self.evaluate::<1, _>(s)
+                } else {
+                    self.evaluate::<MAX_TOP_K, _>(s)
+                }
+            }
+        }
+        impl<const PRUNED: bool, W: WorldView + ?Sized> RunBatchKernel<'_, '_, '_, '_, '_, '_, PRUNED, W> {
+            #[inline(always)]
+            fn evaluate<const CAPACITY: usize, S: Simd>(self, s: S) -> Result<(), KrisixError> {
                 let mut target_scratch = [TargetKey::None; 64];
                 let mut agent_y_cache = [0.0_f32; AGENT_CACHE_LEN];
                 let mut agent_input_cache = AgentInputCache::new();
@@ -592,6 +678,12 @@ impl<'b, 's> Kernel<'b, 's> {
                 };
                 let mut cached_scope_actions: &[ActionId] = &[];
 
+                let mut finalists = [ScoredCandidate::default(); CAPACITY];
+                let (selection, overlay) = if CAPACITY == 1 {
+                    (SelectionPolicy::ArgMax, None)
+                } else {
+                    (plan.selection, self.overlay)
+                };
                 for wi in self.work {
                     agent_input_cache.reset();
                     let dense = wi.agent_idx.0 as usize;
@@ -613,52 +705,15 @@ impl<'b, 's> Kernel<'b, 's> {
                     let agent_cooldowns =
                         &kernel.cooldowns[dense * ac_stride..(dense + 1) * ac_stride];
 
-                    let tr = brain.transient_slots().len();
-                    let pe = brain.persistent_slots().len();
-                    let slots = TransitionContext {
-                        agent: wi.agent_id,
-                        activation: kernel
-                            .effective_agent_scope_and_exit(dense, plan.plan_gen, ChannelId(0))
-                            .1,
-                        completion: None,
-                        event_code: None,
-                        transient: &kernel.transient_slots[dense * tr..(dense + 1) * tr],
-                        persistent: &kernel.persistent_slots[dense * pe..(dense + 1) * pe],
-                        staged_transitions_pool: &kernel.staged_transitions,
-                        staged_transitions_head: kernel
-                            .staged_transitions_head(dense, plan.plan_gen),
-                        world: self.world,
-                    };
+                    let slots = kernel.scoring_slots(dense, Some(plan), self.world);
                     let mut ch_mask = cache.ch_mask;
                     while ch_mask != 0 {
                         let c = ch_mask.trailing_zeros() as u8;
                         ch_mask &= ch_mask - 1;
                         let channel = ChannelId(c);
-                        let flat = kernel.channel_flat_index(dense, channel);
-                        let channel_exited = (exited_mask & (1u32 << c)) != 0;
-                        let retained = if channel_exited {
-                            None
-                        } else {
-                            kernel.channels[flat]
-                        };
-                        let incumbent = retained.map(|exec| ChannelIncumbent {
-                            action: exec.action,
-                            target: exec.target,
-                        });
-                        // Enforce `min_commit_ticks` during Stage 2 so blocked lower/equal-priority
-                        // candidates cannot shadow incumbent lease renewals or higher-priority preemptions.
-                        let commit_lock = retained.and_then(|exec| {
-                            if plan.tick < exec.commit_until {
-                                Some(CommitLock {
-                                    action: exec.action,
-                                    target: exec.target,
-                                    priority: exec.priority,
-                                })
-                            } else {
-                                None
-                            }
-                        });
-
+                        let (incumbent, commit_lock) =
+                            kernel.channel_competition(dense, channel, exited_mask, plan.tick);
+                        let policy = selection.competition(incumbent.is_some());
                         let is_ready = |aid: ActionId| -> bool {
                             if plan.tick < agent_cooldowns[usize::from(aid.0)] {
                                 return false;
@@ -676,7 +731,8 @@ impl<'b, 's> Kernel<'b, 's> {
                             cached_scope_actions
                         };
 
-                        let winner = score_channel_actions_with_simd::<PRUNED, _, _>(
+                        let mut top = TopKBuffer::new(&mut finalists[..policy.k()]);
+                        score_channel_actions_with_simd::<PRUNED, _, _>(
                             s,
                             brain,
                             ch_actions,
@@ -689,10 +745,21 @@ impl<'b, 's> Kernel<'b, 's> {
                             &mut target_scratch,
                             &mut agent_y_cache,
                             &mut agent_input_cache,
-                            Some(&slots),
+                            Some(&|key| crate::state::read_effective_slot(brain, &slots, key)),
+                            overlay,
+                            &mut top,
                         )?;
-
-                        if let Some(cand) = winner {
+                        let ranked = top.ranked();
+                        let proposals = if ranked.len() <= 1 {
+                            ranked
+                        } else {
+                            match policy.sample(ranked, plan.tick, wi.agent_id, channel, eff_scope)
+                            {
+                                Some(sample) => core::slice::from_ref(&ranked[sample.index]),
+                                None => ranked,
+                            }
+                        };
+                        for cand in proposals {
                             let action_def = &actions[usize::from(cand.action.0)];
                             self.out.push_proposal(ActionProposal {
                                 agent: wi.agent_id,
@@ -731,6 +798,7 @@ impl<'b, 's> Kernel<'b, 's> {
             level,
             RunBatchKernel::<PRUNED, _> {
                 kernel: self,
+                overlay,
                 plan,
                 work,
                 world,
@@ -1001,7 +1069,7 @@ impl<'b, 's> Kernel<'b, 's> {
         }
     }
 
-    fn staged_transitions_head(&self, dense: usize, stamp: u64) -> u32 {
+    pub(super) fn staged_transitions_head(&self, dense: usize, stamp: u64) -> u32 {
         let ov = &self.staged_overrides[dense];
         if ov.stamp == stamp {
             ov.first_transition
