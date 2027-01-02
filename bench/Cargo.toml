@@ -8,6 +8,7 @@ rust-version = "1.88"
 publish = false
 
 [dependencies]
+krisix-search = { path = "../crates/krisix-search", features = ["std"] }
 krisix = { path = "../crates/krisix", features = ["std"] }
 krisix-spatial = { path = "../crates/krisix-spatial", features = ["std"] }
 krisix-htn = { path = "../crates/krisix-htn", features = ["std"] }

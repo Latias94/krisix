@@ -114,6 +114,44 @@ Run three additional checks across suitable arenas.
    facts, expected effects and method cursors with an independent planner
    rebuilt from committed facts.
 
+## Paired tactical evaluation
+
+Run `krisix_eval` from the repository root. The default Monte Carlo run plays
+500 pairs (1,000 matches). Use `--quick` for 25 pairs or `--pairs N` to set
+another count. `--json-out FILE` copies the stdout report to a file.
+
+```sh
+cargo run --manifest-path bench/Cargo.toml --locked --release --bin krisix_eval -- --pairs 500
+cargo run --manifest-path bench/Cargo.toml --locked --release --bin krisix_eval -- --replay 1592591105 --leg 1
+```
+
+Two squads of two alternate turns on a mirrored two-floor grid. Side 0 acts
+first. Each actor reserves a firing cell and an enemy for two AP. Action IDs
+0–4 denote rifle, oil, fire, counterattack and healing. Fire hits 75% of the
+time and ignites oil. Heat decays each turn. Elimination ends play, with
+remaining squad HP deciding ties at the 24-turn limit.
+
+`--policy-a lookahead_tt` searches IAUS candidates through both AP and the
+defender's best reply. `--policy-b greedy_1step` takes the IAUS maximum each
+AP. Both flags accept either policy. A plays side 0 in leg 0 and side 1 in
+leg 1. Pair `i` uses `--seed` (default `0x5EED_0300`) plus `i` modulo 2^64.
+BLAKE3 keys each event by pair seed, mirrored squad slot, round, event kind
+and ordinal. Both sides share draws for corresponding events, even when
+an earlier action changes or skips a roll.
+
+Score A's wins, draws and losses as 1, 0.5 and 0. For `N` pairs, use
+`d_i = s0 + s1 - 1` and `paired_delta = mean(d_i)`. The paired 95% interval
+`ci95` is `paired_delta ± t(0.975, N−1) × se`, where `sd` uses divisor `N−1`
+and `se = sd / sqrt(N)`. All three uncertainty fields are null for one pair.
+
+JSON includes `a_wdl` and `b_wdl` in win/draw/loss order, side win rates,
+`mean_turns`, incomplete searches, TT hits and cutoffs, and a BLAKE3 `digest`
+over ordered leg outcomes and final states. `elapsed_ms` varies independently.
+Pass any of the five or fewer `anomalies[].replay_args` after `--` to reproduce
+that leg. Compare the final `digest` and the peak exchange's `state_digest`,
+`played` actions, ranked IAUS `explain` axes and `pv` steps and chance branches.
+A greedy actor's diagnostic PV is marked `counterfactual`.
+
 ## Long runs and failure reduction
 
 `soak20k` runs 20,000 ticks of deterministic churn, including spawn and
