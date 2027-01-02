@@ -50,3 +50,35 @@ pub fn solve(graph: &[Node], index: usize) -> (Option<usize>, i64) {
         }
     }
 }
+
+/// Selected actions and values, plus (key, weight, total weight, value) for
+/// the first distribution along the line.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Variation {
+    /// One move per decision, following the greatest outcome key after a roll.
+    pub steps: Vec<(usize, i64)>,
+    /// Exact branch scores in ascending key order.
+    pub chance: Vec<(usize, u32, u64, i64)>,
+}
+
+/// Reconstruct diagnostics by solving each selected subgame independently.
+pub fn variation(graph: &[Node], mut index: usize) -> Variation {
+    let mut line = Variation::default();
+    while let (Some(action), score) = solve(graph, index) {
+        line.steps.push((action, score));
+        index = match graph[action] {
+            Roll(outcomes) => {
+                if line.chance.is_empty() {
+                    let total = outcomes.iter().map(|&(_, w)| u64::from(w)).sum();
+                    for &(key, weight) in outcomes {
+                        line.chance.push((key, weight, total, solve(graph, key).1));
+                    }
+                    line.chance.sort_unstable();
+                }
+                outcomes.iter().map(|&(key, _)| key).max().unwrap()
+            }
+            _ => action,
+        };
+    }
+    line
+}

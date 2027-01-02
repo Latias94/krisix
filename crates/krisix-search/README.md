@@ -2,7 +2,7 @@
 
 Deterministic lookahead for host-owned tactical simulations. The crate depends
 only on `krisix` and `verim`. The default build uses `no_std` and caller-provided
-slices. Search is iterative and has no transposition table or clock dependency.
+slices. Search is iterative and clock independent.
 
 Run the two-action tactical example from the workspace root.
 
@@ -34,6 +34,29 @@ To seed decisions from IAUS, pass a scored-candidate slice of length K (1 to 16)
 to `seed_actions_from_iaus_into`. Supply setup moves separately. Reserve room for
 all distinct pairs, including setups. The helper retains the highest fixed-point
 prior per full action and target and never reapplies the K cutoff after merging.
+
+For allied turns, use `ActorAction<(ActionId, TargetKey)>` as the model's action.
+Call `seed_actor_actions_from_iaus_into` once per unit on successive output slices.
+The actor participates in ordering and deduplication, so two units can attack
+the same target. Return `ContinueActor` between allied plies. Each PV step then
+identifies the acting unit without adding fields to other models' actions.
+
+## Optional transposition table
+
+Pass `[TtEntry::EMPTY; 256]` by mutable reference to `tree_search_with_tt_into`
+or `TreeSearchEngine::search_with_tt`. Any nonzero power-of-two length works.
+The table is cleared on every call. Use `ContinueActor` for a maximizing root
+or `OpponentReply` for a minimizing root. The pure key callback returns
+`Some((full_state_key, hash))` or `None` to bypass caching. Include everything
+that affects future play in the key. The hash only chooses a slot. Lookup
+also checks the player and remaining depth.
+
+Only completed decisions without a truncated horizon are stored. A hit can
+skip a losing or tied alternative after an incumbent is known. Chance outcomes
+always resolve in full. To preserve budget boundaries, a cutoff also requires
+that the current window would visit the same descendants and their logical
+cost fits. The search charges that cost while `nodes` and `chance_expansions`
+count actual visits. See `result.tt_stats` for probes, hits, cutoffs and stores.
 
 ## Search semantics
 

@@ -1,4 +1,4 @@
-use crate::model::{RankedAction, SearchError, SearchScore};
+use crate::model::{ActorAction, RankedAction, SearchError, SearchScore};
 use krisix::{iaus::score_scope_top_k_into, prelude::*};
 
 /// Merge one IAUS channel's Top-K with setup moves outside the cutoff.
@@ -41,6 +41,63 @@ pub fn seed_actions_from_iaus_into<W: WorldView + ?Sized>(
         action: (c.action, c.target),
         prior: SearchScore::from_utility(c.utility, scale),
     });
+    merge(seeds, setup, out, |action| action)
+}
+
+/// Seed one allied actor with the same ordering and atomic capacity checks as
+/// [seed_actions_from_iaus_into]. Setup pairs also belong to this actor. Append
+/// each actor's prefix to a separate part of the model's candidate slice.
+#[allow(clippy::too_many_arguments)]
+pub fn seed_actor_actions_from_iaus_into<W: WorldView + ?Sized>(
+    brain: &CompiledBrain<'_>,
+    scope: ScopeId,
+    channel: ChannelId,
+    agent: AgentId,
+    world: &W,
+    simd_mode: SimdMode,
+    scoring_mode: ScoringMode,
+    target_scratch: &mut [TargetKey],
+    slots: Option<&dyn Fn(SlotKey) -> Result<SlotValue, KrisixError>>,
+    overlay: Option<&ActionWeightOverlay<'_>>,
+    ranked: &mut [ScoredCandidate],
+    scale: i32,
+    setup: &[RankedAction<(ActionId, TargetKey)>],
+    out: &mut [RankedAction<ActorAction<(ActionId, TargetKey)>>],
+) -> Result<usize, SearchError> {
+    // Only the IAUS prefix is bounded by K. Merge arbitrarily many setup
+    // moves directly into the attributed output after checking capacity.
+    let mut pairs = [RankedAction::default(); MAX_TOP_K];
+    let n = seed_actions_from_iaus_into(
+        brain,
+        scope,
+        channel,
+        agent,
+        world,
+        simd_mode,
+        scoring_mode,
+        target_scratch,
+        slots,
+        overlay,
+        ranked,
+        scale,
+        &[],
+        &mut pairs,
+    )?;
+    merge(pairs[..n].iter().copied(), setup, out, |action| {
+        ActorAction {
+            actor: agent,
+            action,
+        }
+    })
+}
+
+fn merge<A: Copy + Ord>(
+    seeds: impl ExactSizeIterator<Item = RankedAction<(ActionId, TargetKey)>> + Clone,
+    setup: &[RankedAction<(ActionId, TargetKey)>],
+    out: &mut [RankedAction<A>],
+    wrap: impl Fn((ActionId, TargetKey)) -> A,
+) -> Result<usize, SearchError> {
+    let n = seeds.len();
     // Top-K pairs are unique. Only scan for setup duplicates if the upper bound
     // exceeds capacity, before publishing any entries to the caller.
     if n > out.len() {
@@ -61,12 +118,22 @@ pub fn seed_actions_from_iaus_into<W: WorldView + ?Sized>(
             }
         }
     }
-    let mut len = 0;
-    for entry in seeds.chain(setup.iter().copied()) {
-        if let Some(old) = out[..len].iter_mut().find(|e| e.action == entry.action) {
+    for (slot, seed) in out.iter_mut().zip(seeds) {
+        *slot = RankedAction {
+            action: wrap(seed.action),
+            prior: seed.prior,
+        };
+    }
+    let mut len = n;
+    for entry in setup {
+        let action = wrap(entry.action);
+        if let Some(old) = out[..len].iter_mut().find(|e| e.action == action) {
             old.prior = old.prior.max(entry.prior);
         } else {
-            *out.get_mut(len).ok_or(SearchError::CapacityExceeded)? = entry;
+            out[len] = RankedAction {
+                action,
+                prior: entry.prior,
+            };
             len += 1;
         }
     }

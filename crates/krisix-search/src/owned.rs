@@ -94,3 +94,27 @@ engine!(
     BeamEntry,
     beam_search_into
 );
+
+impl<M: TacticalSearchModel> TreeSearchEngine<M> {
+    /// Run [tree_search_with_tt_into] with the construction budget and a borrowed table.
+    pub fn search_with_tt<K: Copy + Eq>(
+        &mut self,
+        model: &M,
+        root: &M::State,
+        root_kind: StepKind,
+        key_fn: impl Fn(&M::State) -> Option<(K, u64)>,
+        tt: &mut [crate::TtEntry<K>],
+        pv: &mut PvLine<'_, M::Action, M::ChanceKey>,
+    ) -> Result<SearchResult<M::Action>, SearchError> {
+        tree_search_with_tt_into(
+            model,
+            root,
+            root_kind,
+            self.budget,
+            key_fn,
+            tt,
+            &mut self.buffers(),
+            pv,
+        )
+    }
+}

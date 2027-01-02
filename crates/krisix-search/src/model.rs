@@ -1,10 +1,11 @@
+use crate::tt::TtStats;
 use core::{cmp::Ordering, fmt};
-use krisix::prelude::{KrisixError, UtilityValue};
+use krisix::prelude::{AgentId, KrisixError, UtilityValue};
 
 /// Invalid input or insufficient preallocated storage. Logical exhaustion is a [SearchStatus].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SearchError {
-    /// Depth, action capacity or width was zero.
+    /// Invalid depth, action capacity, width or transposition table length.
     InvalidBudget,
     /// A caller buffer cannot hold the requested data.
     CapacityExceeded,
@@ -90,6 +91,17 @@ pub enum StepKind {
     #[default]
     Terminal,
 }
+
+/// A move attributed to one member of an allied team. Use as the model's
+/// action type to keep identical moves by different actors distinct.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ActorAction<A> {
+    /// Stable identity of the acting unit.
+    pub actor: AgentId,
+    /// The complete host move, including any target.
+    pub action: A,
+}
+
 /// A legal action and its move-ordering heuristic.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RankedAction<A> {
@@ -164,6 +176,8 @@ pub struct SearchResult<A> {
     pub nodes: u32,
     /// Applied chance outcomes.
     pub chance_expansions: u32,
+    /// Transposition counters, all zero for searches without a table.
+    pub tt_stats: TtStats,
 }
 impl<A> SearchResult<A> {
     pub(crate) fn new() -> Self {
@@ -173,6 +187,7 @@ impl<A> SearchResult<A> {
             status: SearchStatus::Complete,
             nodes: 0,
             chance_expansions: 0,
+            tt_stats: TtStats::default(),
         }
     }
     pub(crate) fn available(&mut self, budget: SearchBudget, chance: bool) -> bool {
@@ -325,7 +340,7 @@ pub(crate) fn rank<A: Copy + Ord>(entries: &mut [RankedAction<A>]) -> usize {
     entries[..len].sort_unstable();
     len
 }
-pub(crate) fn generate<M: TacticalSearchModel>(
+pub(crate) fn generate<M: TacticalSearchModel + ?Sized>(
     model: &M,
     state: &M::State,
     ply: usize,
@@ -344,7 +359,7 @@ pub(crate) struct Distribution {
     sum: i128,
 }
 impl Distribution {
-    pub fn generate<M: TacticalSearchModel>(
+    pub fn generate<M: TacticalSearchModel + ?Sized>(
         model: &M,
         state: &M::State,
         action: M::Action,

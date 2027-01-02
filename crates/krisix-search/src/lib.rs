@@ -47,6 +47,7 @@ mod model;
 mod owned;
 mod seed;
 mod tree;
+mod tt;
 
 pub use beam::*;
 pub use model::*;
@@ -54,12 +55,13 @@ pub use model::*;
 pub use owned::*;
 pub use seed::*;
 pub use tree::*;
+pub use tt::*;
 
 /// Search interfaces, storage and diagnostics.
 pub mod prelude {
     #[cfg(feature = "alloc")]
     pub use crate::owned::*;
-    pub use crate::{beam::*, model::*, seed::*, tree::*};
+    pub use crate::{beam::*, model::*, seed::*, tree::*, tt::*};
 }
 
 #[cfg(test)]

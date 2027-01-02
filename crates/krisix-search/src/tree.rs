@@ -1,4 +1,4 @@
-use crate::model::*;
+use crate::{model::*, tt::*};
 
 /// Number of elements required in each [TreeSearchBuffers] slice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,7 +40,11 @@ impl TreeSearchRequirements {
 /// One opaque iterative DFS frame. Initialize with [Default].
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TreeFrame {
-    min: bool,
+    node: Option<TtNodeKind>,
+    orig_alpha: SearchScore,
+    orig_beta: SearchScore,
+    horizon_truncated: bool,
+    work: SubtreeWork,
     alpha: SearchScore,
     beta: SearchScore,
     count: usize,
@@ -53,9 +57,79 @@ pub struct TreeFrame {
     breakdown_len: usize,
 }
 impl TreeFrame {
-    fn consider(&mut self, score: SearchScore) -> bool {
+    fn enter(kind: StepKind, alpha: SearchScore, beta: SearchScore) -> Self {
+        Self {
+            node: match kind {
+                StepKind::ContinueActor => Some(TtNodeKind::Max),
+                StepKind::OpponentReply => Some(TtNodeKind::Min),
+                _ => None,
+            },
+            alpha,
+            beta,
+            orig_alpha: alpha,
+            orig_beta: beta,
+            ..Self::default()
+        }
+    }
+
+    fn minimizing(&self) -> bool {
+        self.node == Some(TtNodeKind::Min)
+    }
+
+    fn account(&mut self, child: SubtreeWork) {
+        let incumbent = (self.path_len != 0).then_some((self.minimizing(), self.score));
+        self.work
+            .add_child(child, self.kind == StepKind::Chance, incumbent);
+    }
+
+    fn entry<K>(&self, key: K, hash: u64, kind: TtNodeKind, depth_remaining: u8) -> TtEntry<K> {
+        let bound = if self.score <= self.orig_alpha {
+            TtBound::Upper
+        } else if self.score >= self.orig_beta {
+            TtBound::Lower
+        } else {
+            TtBound::Exact
+        };
+        TtEntry {
+            key: Some(key),
+            hash,
+            depth_remaining,
+            kind,
+            bound,
+            score: self.score,
+            occupied: true,
+            work: self.work,
+        }
+    }
+
+    fn try_cutoff<A, K>(
+        &mut self,
+        entry: &TtEntry<K>,
+        budget: &mut SearchBudget,
+        result: &mut SearchResult<A>,
+    ) -> bool {
+        if self.kind == StepKind::Chance
+            || self.path_len == 0
+            || !entry.cannot_improve(self.minimizing(), self.score)
+            || !entry.work.applies(self.alpha, self.beta)
+            || entry.work.nodes > budget.max_nodes - result.nodes
+            || entry.work.outcomes > budget.max_chance_expansions - result.chance_expansions
+        {
+            return false;
+        }
+        // The action has been admitted. Reserve its descendants' work without
+        // replacing the incumbent, its line or its breakdown.
+        budget.max_nodes -= entry.work.nodes;
+        budget.max_chance_expansions -= entry.work.outcomes;
+        self.account(entry.work);
         self.cursor += 1;
-        let improves = if self.min {
+        result.tt_stats.cutoffs += 1;
+        true
+    }
+
+    fn consider(&mut self, score: SearchScore, cached: bool) -> bool {
+        self.cursor += 1;
+        let improves = if self.minimizing() {
             score < self.score
         } else {
             score > self.score
@@ -64,10 +138,14 @@ impl TreeFrame {
             return false;
         }
         self.score = score;
-        if self.min {
+        if self.minimizing() {
             self.beta = self.beta.min(score);
         } else {
             self.alpha = self.alpha.max(score);
+        }
+        if cached && self.cursor < self.count {
+            self.work
+                .decision(self.minimizing(), score, self.alpha >= self.beta);
         }
         if self.alpha >= self.beta {
             self.cursor = self.count;
@@ -78,7 +156,7 @@ impl TreeFrame {
 
 /// Reusable DFS scratch. See [TreeSearchRequirements] for element counts.
 #[derive(Debug)]
-pub struct TreeSearchBuffers<'s, M: TacticalSearchModel> {
+pub struct TreeSearchBuffers<'s, M: TacticalSearchModel + ?Sized> {
     /// Initialized writable child states.
     pub states: &'s mut [M::State],
     /// Explicit stack.
@@ -107,6 +185,66 @@ pub fn tree_search_into<M: TacticalSearchModel>(
     b: &mut TreeSearchBuffers<'_, M>,
     pv: &mut PvLine<'_, M::Action, M::ChanceKey>,
 ) -> Result<SearchResult<M::Action>, SearchError> {
+    search(
+        model,
+        root,
+        StepKind::ContinueActor,
+        budget,
+        |_| None::<((), u64)>,
+        &mut [],
+        b,
+        pv,
+    )
+}
+
+/// Search with a per-call direct-mapped transposition table. Pass
+/// [StepKind::ContinueActor] for the usual maximizing root or [StepKind::OpponentReply]
+/// to minimize. A terminal root evaluates immediately. A chance root is invalid.
+///
+/// Provide a nonempty power-of-two slice, cleared on entry. Equal keys must imply
+/// identical future transitions, generation and evaluation at the same ply and
+/// player. The hash only selects a slot. Return None to omit a state. Keep the
+/// callback pure as it may run both on entry and on completion.
+///
+/// Only proven non-improving alternatives can be skipped. Skipped work still
+/// consumes its logical budget, while the result counts actual visits.
+#[allow(clippy::too_many_arguments)]
+pub fn tree_search_with_tt_into<M, K>(
+    model: &M,
+    root: &M::State,
+    root_kind: StepKind,
+    budget: SearchBudget,
+    key_fn: impl Fn(&M::State) -> Option<(K, u64)>,
+    tt: &mut [TtEntry<K>],
+    buffers: &mut TreeSearchBuffers<'_, M>,
+    pv: &mut PvLine<'_, M::Action, M::ChanceKey>,
+) -> Result<SearchResult<M::Action>, SearchError>
+where
+    M: TacticalSearchModel + ?Sized,
+    K: Copy + Eq,
+{
+    if !tt.len().is_power_of_two() {
+        return Err(SearchError::InvalidBudget);
+    }
+    tt.fill(TtEntry::EMPTY);
+    if root_kind == StepKind::Chance {
+        return Err(SearchError::InvalidInput);
+    }
+    search(model, root, root_kind, budget, key_fn, tt, buffers, pv)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn search<M: TacticalSearchModel + ?Sized, K: Copy + Eq>(
+    model: &M,
+    root: &M::State,
+    root_kind: StepKind,
+    mut budget: SearchBudget,
+    key_fn: impl Fn(&M::State) -> Option<(K, u64)>,
+    tt: &mut [TtEntry<K>],
+    b: &mut TreeSearchBuffers<'_, M>,
+    pv: &mut PvLine<'_, M::Action, M::ChanceKey>,
+) -> Result<SearchResult<M::Action>, SearchError> {
+    let cached = !tt.is_empty();
     let d = usize::from(budget.max_depth);
     let a = usize::from(budget.max_actions_per_node);
     let c = b
@@ -125,21 +263,31 @@ pub fn tree_search_into<M: TacticalSearchModel>(
     }
     pv.write(&[], &[]);
     let mut result = SearchResult::new();
-    if !result.admit(budget, false) {
+    if !result.admit(budget, false) || root_kind == StepKind::Terminal {
         result.best_score = model.evaluate(root);
         return Ok(result);
     }
     let (selected, pending) = b.breakdowns.split_at_mut(r.outcomes);
     let mut ply = 0;
-    b.frames[0] = TreeFrame {
-        alpha: SearchScore::MIN,
-        beta: SearchScore::MAX,
-        count: generate(model, root, 0, &mut b.actions[..a])?,
-        ..TreeFrame::default()
-    };
+    b.frames[0] = TreeFrame::enter(root_kind, SearchScore::MIN, SearchScore::MAX);
+    b.frames[0].count = generate(model, root, 0, &mut b.actions[..a])?;
+    if b.frames[0].count == 0 {
+        b.frames[0].score = model.evaluate(root);
+    }
     loop {
         let frame = &mut b.frames[ply];
         if frame.cursor == frame.count {
+            // Exhaustion breaks the DFS immediately, so interrupted frames and
+            // partial distributions can never reach this publication point.
+            if cached
+                && !frame.horizon_truncated
+                && let Some(kind) = frame.node
+                && let Some((key, hash)) = key_fn(b.states[..ply].last().unwrap_or(root))
+            {
+                tt[(hash as usize) & (tt.len() - 1)] =
+                    frame.entry(key, hash, kind, (d - ply) as u8);
+                result.tt_stats.stores += 1;
+            }
             if ply == 0 {
                 break;
             }
@@ -150,6 +298,10 @@ pub fn tree_search_into<M: TacticalSearchModel>(
             let parent = &mut b.frames[ply];
             let action = b.actions[ply * a + parent.cursor].action;
             let chance = parent.kind == StepKind::Chance;
+            if cached {
+                parent.horizon_truncated |= child.horizon_truncated;
+                parent.account(child.work);
+            }
             let score = if chance {
                 let i = ply * c + parent.branch;
                 pending[i] = parent.dist.add(b.outcomes[i], child.score);
@@ -162,7 +314,10 @@ pub fn tree_search_into<M: TacticalSearchModel>(
             } else {
                 child.score
             };
-            if parent.consider(score) {
+            if cached && chance {
+                parent.work.nodes += 1; // The action itself, once per distribution.
+            }
+            if parent.consider(score, cached) {
                 let row = ply * d;
                 parent.path_len = 1 + child.path_len;
                 b.paths[row] = PvStep {
@@ -218,15 +373,28 @@ pub fn tree_search_into<M: TacticalSearchModel>(
         } else {
             (frame.kind, frame.alpha, frame.beta)
         };
+        let mut child = TreeFrame::enter(kind, alpha, beta);
+        if cached
+            && let Some(node) = child.node
+            && let Some((key, hash)) = key_fn(next)
+        {
+            result.tt_stats.probes += 1;
+            let entry = &tt[(hash as usize) & (tt.len() - 1)];
+            if entry.occupied
+                && entry.key == Some(key)
+                && entry.kind == node
+                && usize::from(entry.depth_remaining) == d - ply - 1
+            {
+                result.tt_stats.hits += 1;
+                if frame.try_cutoff(entry, &mut budget, &mut result) {
+                    continue;
+                }
+            }
+        }
         ply += 1;
-        let mut child = TreeFrame {
-            alpha,
-            beta,
-            min: kind == StepKind::OpponentReply,
-            ..TreeFrame::default()
-        };
         if kind != StepKind::Terminal {
             if ply == d {
+                child.horizon_truncated = true;
                 result.status = SearchStatus::Incomplete;
             } else {
                 child.count = generate(model, next, ply, &mut b.actions[ply * a..(ply + 1) * a])?;
@@ -239,7 +407,11 @@ pub fn tree_search_into<M: TacticalSearchModel>(
     }
     let root_frame = b.frames[0];
     if root_frame.path_len == 0 {
-        result.best_score = model.evaluate(root);
+        result.best_score = if root_frame.count == 0 {
+            root_frame.score
+        } else {
+            model.evaluate(root)
+        };
     } else {
         result.best_score = root_frame.score;
         result.best_action = Some(b.paths[0].action);

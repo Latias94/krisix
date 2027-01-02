@@ -189,3 +189,76 @@ fn borrowed_engines_validate_full_distribution_and_reuse_scratch() {
         Err(SearchError::CapacityExceeded)
     );
 }
+
+#[test]
+fn borrowed_table_accepts_non_default_keys_and_clears_between_calls() {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct Key(u8);
+    let model = Roll(&[(5, 1), (1, 3)]);
+    type Model = dyn TacticalSearchModel<State = u8, Action = (), ChanceKey = u8>;
+    let model: &Model = &model;
+    let mut tree = TreeSearchBuffers::<Model> {
+        states: &mut [0],
+        frames: &mut [TreeFrame::default(); 2],
+        actions: &mut [RankedAction::default()],
+        outcomes: &mut [ChanceOutcome::default(); 2],
+        paths: &mut [PvStep::default()],
+        breakdowns: &mut [ChanceBreakdown::default(); 4],
+    };
+    let mut slots = [TtEntry::<Key>::EMPTY; 4];
+    let mut steps = [PvStep::default()];
+    let mut chance = [ChanceBreakdown::default(); 2];
+    let mut pv = PvLine::new(&mut steps, &mut chance);
+    let mut search = |kind, len, budget| {
+        tree_search_with_tt_into(
+            model,
+            &3,
+            kind,
+            budget,
+            |s| Some((Key(*s), u64::from(*s))),
+            &mut slots[..len],
+            &mut tree,
+            &mut pv,
+        )
+    };
+    for len in [0, 3] {
+        assert_eq!(
+            search(StepKind::ContinueActor, len, BUDGET),
+            Err(SearchError::InvalidBudget)
+        );
+    }
+    assert_eq!(
+        search(StepKind::Chance, 4, BUDGET),
+        Err(SearchError::InvalidInput)
+    );
+    let r = search(StepKind::OpponentReply, 4, BUDGET).unwrap();
+    assert_eq!(
+        r.tt_stats,
+        TtStats {
+            stores: 1,
+            ..TtStats::default()
+        }
+    );
+    assert_eq!(r.best_score, SearchScore(2));
+    assert_eq!(pv.chance().len(), 2);
+    assert_eq!(slots[3].kind, TtNodeKind::Min);
+    assert_eq!(slots[3].key, Some(Key(3)));
+    assert_eq!(slots[3].bound, TtBound::Exact);
+    let stopped = tree_search_with_tt_into(
+        model,
+        &3,
+        StepKind::ContinueActor,
+        SearchBudget {
+            max_nodes: 0,
+            ..BUDGET
+        },
+        |_| None,
+        &mut slots,
+        &mut tree,
+        &mut pv,
+    )
+    .unwrap();
+    assert_eq!(stopped.status, SearchStatus::Incomplete);
+    assert_eq!(slots, [TtEntry::EMPTY; 4]);
+    assert!(pv.steps().is_empty() && pv.chance().is_empty());
+}
