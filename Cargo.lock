@@ -111,8 +111,17 @@ dependencies = [
  "krisix-cook",
  "krisix-crowd",
  "krisix-htn",
+ "krisix-search",
  "krisix-spatial",
  "serde_json",
+ "verim",
+]
+
+[[package]]
+name = "krisix-search"
+version = "0.2.0"
+dependencies = [
+ "krisix",
  "verim",
 ]
 
