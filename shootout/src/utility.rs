@@ -217,7 +217,7 @@ struct Timings {
     emergent: Samples,
 }
 
-fn compare(agents: usize, mut world: World, reps: usize) -> Vec<Winner> {
+fn compare(agents: usize, mut world: World, reps: usize, samples: bool) -> Vec<Winner> {
     let (brain, cook) = counted(|| brain(agents));
     let (mut population, spawn) = counted(|| Population::new(&brain, agents, agents));
     let (mut ai, build) = counted(|| reasoner(&world));
@@ -268,23 +268,37 @@ fn compare(agents: usize, mut world: World, reps: usize) -> Vec<Winner> {
             }
             assert_eq!(digest(actual), expected, "Task A {name} tick={tick}");
         }
-        if tick == 0 {
-            times = Timings::default(); // Discard warm-up measurements.
-        }
     }
     if reps > 0 && !cfg!(test) {
         println!(
             "[Task A: {agents} agents x 4act x 4tgt x 4axis] common_judge=PASS (tick 0 + {reps} timed ticks, exact pairs + digests, tie/veto/permutation)"
         );
-        times.scalar.report("handwritten scalar", 0);
-        times.iaus.report("krisix stateless IAUS (K=1)", cook);
+        times
+            .scalar
+            .report("A", "scalar", "handwritten scalar", 0, 1, samples);
+        times.iaus.report(
+            "A",
+            "krisix_iaus",
+            "krisix stateless IAUS (K=1)",
+            cook,
+            1,
+            samples,
+        );
         times.full.report(
+            "A",
+            "krisix_kernel",
             "krisix full Kernel (arbitration, channels, leases, intents)",
             cook + spawn,
+            1,
+            samples,
         );
         times.emergent.report(
+            "A",
+            "emergent",
             "emergent 1.9.0 Reasoner (exact f32, lowest pair on ties)",
             build,
+            1,
+            samples,
         );
     }
     reference
@@ -293,19 +307,27 @@ fn compare(agents: usize, mut world: World, reps: usize) -> Vec<Winner> {
 fn edges() {
     let permuted = [4, 2, 1, 3];
     for order in [ORDER, permuted] {
-        let tied = compare(1, World::new(Inputs::Tie, order), 0);
+        let tied = compare(1, World::new(Inputs::Tie, order), 0, false);
         assert_eq!(tied, [Some((ActionId(0), TargetKey::Slot(SlotId(1))))]);
-        let partial = compare(1, World::new(Inputs::PartialVeto, order), 0);
+        let partial = compare(1, World::new(Inputs::PartialVeto, order), 0, false);
         assert_eq!(partial, [Some((ActionId(0), TargetKey::Slot(SlotId(3))))]);
-        assert_eq!(compare(1, World::new(Inputs::Veto, order), 0), [None]);
+        assert_eq!(
+            compare(1, World::new(Inputs::Veto, order), 0, false),
+            [None]
+        );
     }
-    let generated = |order| compare(32, World::new(Inputs::Generated(0), order), 0);
+    let generated = |order| compare(32, World::new(Inputs::Generated(0), order), 0, false);
     assert_eq!(generated(ORDER), generated(permuted));
 }
 
-pub(super) fn run(agents: usize, reps: usize) {
+pub(super) fn run(agents: usize, reps: usize, samples: bool) {
     edges();
-    compare(agents, World::new(Inputs::Generated(0), ORDER), reps);
+    compare(
+        agents,
+        World::new(Inputs::Generated(0), ORDER),
+        reps,
+        samples,
+    );
 }
 
 #[cfg(test)]
@@ -334,6 +356,6 @@ mod tests {
     #[test]
     fn four_way_winner_stream() {
         let _guard = DeterministicFpGuard::enter();
-        compare(10_000, World::new(Inputs::Generated(0), ORDER), 2);
+        compare(10_000, World::new(Inputs::Generated(0), ORDER), 2, false);
     }
 }

@@ -827,7 +827,7 @@ pub struct TickCommitReport {
     pub quotas_granted: u32,
     /// Global quota denials across Stage 4 rounds, saturating at u32::MAX.
     pub quotas_denied: u32,
-    /// Existing global quota leases renewed idempotently in Stage 4.
+    /// Global quota requests renewed idempotently in Stage 4.
     pub quotas_renewed: u32,
     /// Number of committed `IntentEvent`s published in Stage 6.
     pub event_count: usize,

@@ -101,11 +101,16 @@ enum Event {
     FireHit,
     Explain,
 }
-fn draw(seed: u64, slot: u8, round: u8, kind: Event, ordinal: u8) -> u8 {
+fn event_key(seed: u64, actor: usize, turn: u8, kind: Event, ordinal: u8) -> [u8; 12] {
+    let slot = (actor % 2) as u8;
+    let round = turn.div_ceil(2);
     let mut key = [0; 12];
     key[..8].copy_from_slice(&seed.to_le_bytes());
     key[8..].copy_from_slice(&[slot, round, kind as u8, ordinal]);
-    blake3::hash(&key).as_bytes()[0]
+    key
+}
+fn draw(seed: u64, actor: usize, turn: u8, kind: Event, ordinal: u8) -> u8 {
+    blake3::hash(&event_key(seed, actor, turn, kind, ordinal)).as_bytes()[0]
 }
 fn brain() -> Result<CompiledBrain<'static>> {
     let ids = [RIFLE, OIL, FIRE];
@@ -243,7 +248,7 @@ impl Board {
             for slot in 0..2 {
                 let c = bay(side, slot);
                 grid.set_cell(COVER, c, UtilityValue::ONE)?;
-                if draw(seed, slot as u8, 0, Event::InitialOil, 0) < 64 {
+                if draw(seed, 2 * side + slot, 0, Event::InitialOil, 0) < 64 {
                     grid.set_cell(FUEL, c, UtilityValue::ONE)?;
                 }
             }
@@ -784,7 +789,7 @@ fn play(
             let before = counts.incomplete;
             let plan = model.choose(root, policy, &mut counts, detailed)?;
             let tick = Tick(slot as u64);
-            let event = |kind, ordinal| draw(seed, slot as u8, turn.div_ceil(2), kind, ordinal);
+            let event = |kind, ordinal| draw(seed, actor, turn, kind, ordinal);
             let explain = if detailed {
                 let view = View {
                     model: &model,
@@ -859,7 +864,7 @@ fn play(
                             })),
                         ),
                         ("pv", plan.trace.unwrap()),
-                        ("explain", explain_json(report)),
+                        ("explain", explain_json(report, action)),
                     ]));
                 }
             }
@@ -1054,14 +1059,14 @@ fn pv_json(result: &SearchResult<Move>, pv: &PvLine<'_, Move, bool>, counterfact
         ),
     ])
 }
-fn explain_json(mut report: AgentExplanation) -> Json {
+fn explain_json(mut report: AgentExplanation, played: Move) -> Json {
     report.candidates.sort_by_key(|r| r.rank.unwrap_or(u8::MAX));
+    // This encounter uses one channel. Ranked finalists are unique pairs.
     array(
         report
             .candidates
             .iter()
-            .filter(|r| r.rank.is_some())
-            .take(3)
+            .filter(|r| r.rank.is_some_and(|rank| rank < 3) || (r.action, r.target) == played)
             .map(|r| {
                 object([
                     ("action_id", r.action.0.into()),
@@ -1370,6 +1375,31 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn event_addresses_survive_side_swaps_and_skipped_draws() {
+        let sample = |actor, turn, ap| {
+            (
+                event_key(33, actor, turn, Event::FireHit, ap),
+                draw(33, actor, turn, Event::FireHit, ap),
+            )
+        };
+        for slot in 0..2 {
+            for round in 1..=3 {
+                let first = round * 2 - 1;
+                let expected = sample(slot, first, 1);
+                for leg in 0..2 {
+                    let side = 1 ^ leg;
+                    let actor = 2 * side + slot;
+                    let turn = first + side as u8;
+                    assert_eq!(sample(actor, turn, 1), expected);
+                    let _prior = sample(actor, turn, 0);
+                    assert_eq!(sample(actor, turn, 1), expected);
+                    assert_ne!(sample(actor, turn + 2, 1).0, expected.0);
+                    assert_ne!(sample(actor, turn, 0).0, expected.0);
+                }
+            }
+        }
+    }
+    #[test]
     fn mirror_match_is_side_swap_symmetric() -> Result<()> {
         let _fp = DeterministicFpGuard::enter();
         let brain = brain()?;
@@ -1421,7 +1451,16 @@ mod tests {
                     assert_eq!(field(anomaly, key), field(&replay, key));
                 }
                 assert!(!items(field(field(&replay, "pv"), "steps")).is_empty());
-                let top = &items(field(&replay, "explain"))[0];
+                let rows = items(field(&replay, "explain"));
+                let first = &items(field(&replay, "played"))[0];
+                assert_eq!(
+                    rows.iter()
+                        .filter(|row| field(row, "action_id") == field(first, "action_id")
+                            && field(row, "target") == field(&replay, "target"))
+                        .count(),
+                    1
+                );
+                let top = &rows[0];
                 assert_eq!(field(top, "rank"), &Json::from(0u8));
                 assert_eq!(field(top, "selection_probability"), &Json::from(1.));
                 assert_eq!(items(field(top, "considerations")).len(), 2);
@@ -1527,7 +1566,30 @@ mod tests {
         };
         kernel.spawn_agent(AgentId(0), PhaseSlot(0))?;
         let mut batch = kernel.alloc_batch_output(false);
-        model.reserve(root, hot.chosen, Tick(0), &mut kernel, &mut batch)?;
+        let view = View {
+            model: &model,
+            state: root,
+            proposal: None,
+        };
+        let report = kernel.explain_agent_scoring_with_options(
+            AgentId(0),
+            &view,
+            Tick(0),
+            SelectionPolicy::TopKSoftmax {
+                k: 12,
+                temperature: UtilityValue::ZERO,
+                min_score_ratio: NormalizedScore::ZERO,
+                seed: 0,
+                resample_incumbent: false,
+            },
+            None,
+        )?;
+        let played = model.reserve(root, hot.chosen, Tick(0), &mut kernel, &mut batch)?;
+        let explanation = explain_json(report, played);
+        let rows = items(&explanation);
+        assert_eq!(rows.len(), 4);
+        assert_eq!(field(&rows[3], "action_id"), &Json::from(OIL.0));
+        assert_eq!(field(&rows[3], "target"), &target_json(played.1));
         assert_eq!(kernel.active_leases().len(), 2);
         let remaining = board.targets(1, &kernel)?;
         assert_eq!(remaining.len(), 1);

@@ -1843,6 +1843,7 @@ impl<'d, 's> HtnPlanner<'d, 's> {
     /// Convert the current active plan step into an ordinary Core [ActionProposal] (ADR-0007).
     ///
     /// Returns no proposal for a missing or invalidated step, even if its conditions recover.
+    /// `Kernel::push_external_proposal` checks the target kind against every bound pool's `QuotaKeying`.
     pub fn propose_current_step(
         &self,
         action_def: &ActionDef,

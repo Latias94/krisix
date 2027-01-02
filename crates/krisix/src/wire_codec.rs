@@ -196,7 +196,7 @@ impl WireReader<'_> {
         let resources = ResourceMask(self.u32()?);
         let utility = self.utility_value()?;
         let is_incumbent = self.bool()?;
-        let quota_bindings = QuotaBindings::decode([self.u16()?, self.u16()?])?;
+        let quota_bindings = QuotaBindings::from_raw_pair([self.u16()?, self.u16()?])?;
         let quota_lease_ticks = TickDelta(self.u32()?);
         Ok(ActionProposal {
             agent,
@@ -598,7 +598,7 @@ pub fn decode_brain_payload_owned(payload: &[u8]) -> Result<CompiledBrain<'stati
             1 => Some(TickDelta(r.u32()?)),
             _ => return Err(KrisixError::Wire(WireError::InvalidFlags)),
         };
-        let quota_bindings = QuotaBindings::decode([r.u16()?, r.u16()?])?;
+        let quota_bindings = QuotaBindings::from_raw_pair([r.u16()?, r.u16()?])?;
         let cg = r.u16()?;
         let cooldown_group = (cg != u16::MAX).then_some(crate::identity::CooldownGroupId(cg));
         let quota_lease_ticks = TickDelta(r.u32()?);
@@ -1650,10 +1650,19 @@ pub fn encode_snapshot_payload_owned(snap: &KrisixSnapshot<'_>) -> Result<Vec<u8
 // =========================================================================
 
 fn validate_delta_snapshot(s: &KrisixSnapshot<'_>) -> Result<(), WireError> {
-    if !s.valid || s.agent_count > AgentLayout::of(s).capacity(s) {
+    if !s.valid
+        || s.agent_count > AgentLayout::of(s).capacity(s)
+        || s.group_stride > usize::from(u16::MAX)
+        || s.group_count > s.group_ids.len()
+        || s.group_count
+            .checked_mul(s.group_stride)
+            .is_none_or(|n| n > s.group_slots.len())
+    {
         return Err(WireError::InvalidFlags);
     }
-    if !s.agents[..s.agent_count].is_sorted_by(|a, b| a.id < b.id) {
+    if !s.agents[..s.agent_count].is_sorted_by(|a, b| a.id < b.id)
+        || !s.group_ids[..s.group_count].is_sorted_by(|a, b| a < b)
+    {
         return Err(WireError::Unsorted);
     }
     Ok(())
@@ -1680,7 +1689,10 @@ fn write_core_delta(
     validate_delta_snapshot(target)?;
     let old = &base.agents[..base.agent_count];
     let new = &target.agents[..target.agent_count];
-    if base.brain_hash != target.brain_hash || AgentLayout::of(base) != AgentLayout::of(target) {
+    if base.brain_hash != target.brain_hash
+        || base.group_stride != target.group_stride
+        || AgentLayout::of(base) != AgentLayout::of(target)
+    {
         return Err(WireError::InvalidFlags);
     }
     w.hash32(&base.brain_hash)?;

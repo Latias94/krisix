@@ -1546,3 +1546,164 @@ fn dual_reservations_with_group_inputs_match_independent_reference() {
         }
     }
 }
+
+fn compare_external_rounds(
+    brain: &CompiledBrain<'_>,
+    capacity: usize,
+    rounds: &[&[(u64, ActionHandle)]],
+) -> Vec<ActionId> {
+    use krisix_oracle::{
+        adapter::{MapWorld, assert_matches_reference, to_ref_brain},
+        m1_ref::{RefExternalProposal, RefKernel, RefTarget},
+    };
+    let mut k = Kernel::new_owned(brain, KernelConfig::for_brain(brain, 2, capacity)).unwrap();
+    let mut reference = RefKernel::new(to_ref_brain(brain), capacity);
+    let agents = [AgentId(1), AgentId(2)];
+    for id in agents {
+        k.spawn_agent(id, PhaseSlot(0)).unwrap();
+        reference.spawn(id.0, 0, 1);
+    }
+    let world = MapWorld::default();
+    let mut batch = k.alloc_batch_output(false);
+    for (time, round) in rounds.iter().enumerate() {
+        for &(agent, action) in *round {
+            let d = brain.actions()[usize::from(action.0.0)];
+            k.push_external_proposal(ActionProposal {
+                agent: AgentId(agent),
+                channel: d.channel,
+                action: d.id,
+                priority: d.priority,
+                resources: d.resources,
+                utility: UtilityValue::ONE,
+                quota_bindings: d.quota_bindings,
+                quota_lease_ticks: d.quota_lease_ticks,
+                ..Default::default()
+            })
+            .unwrap();
+            reference
+                .push_external_proposal(RefExternalProposal {
+                    agent,
+                    channel: d.channel.0,
+                    action: d.id.0,
+                    target: RefTarget::None,
+                    priority: d.priority,
+                    resources: d.resources.0,
+                    utility: 1.0,
+                    quota_pools: [d.quota_bindings.first(), d.quota_bindings.second()]
+                        .map(|id| id.map(|i| i.0)),
+                    quota_lease_ticks: d.quota_lease_ticks.0,
+                })
+                .unwrap();
+        }
+        k.tick_all(
+            &world,
+            Tick(time as u64),
+            0,
+            SimdMode::Auto,
+            ScoringMode::Pruned,
+            &mut batch,
+            &mut NoopTrace,
+            None,
+        )
+        .unwrap();
+        let expected = reference
+            .step_tick(&world.to_ref_world(), time as u64, 0)
+            .unwrap();
+        assert_matches_reference(&k, &agents, 0, &expected, "external arbitration");
+        for agent in agents {
+            for pool in brain.quota_pools() {
+                let age = reference.agents[&agent.0].waiting_ages[usize::from(pool.id.0)];
+                assert_eq!(k.agent_waiting_age(agent, pool.id), Some(age));
+            }
+        }
+    }
+    k.committed_slots()
+        .iter()
+        .filter(|s| s.key.agent == agents[0])
+        .map(|s| s.action)
+        .collect()
+}
+
+#[test]
+fn shared_cooldown_preemption_and_retry_match_reference() {
+    let _guard = DeterministicFpGuard::enter();
+    for (priority, quota, capacity, x_wins) in [
+        (4, false, 1, true),
+        (2, false, 1, false),
+        (4, true, 0, false),
+        (4, true, 1, true),
+    ] {
+        let mut b = BrainBuilder::new(2, 1);
+        let root = b.add_scope("root", None, UnhandledCompletionPolicy::Stay);
+        let g = b.add_cooldown_group("swap");
+        let a = b.add_action(
+            "active",
+            ActionDraft::new(ChannelId(0))
+                .resources(ResourceMask(1))
+                .cooldown_group(g)
+                .cooldown(TickDelta(5)),
+        );
+        let mut x = ActionDraft::new(ChannelId(0))
+            .priority(priority)
+            .resources(ResourceMask(1));
+        if quota {
+            x = x.quota(
+                b.add_quota_pool("limit", 1, QuotaKeying::Global),
+                TickDelta(3),
+            );
+        }
+        let x = b.add_action("replace", x);
+        let sibling = b.add_action(
+            "sibling",
+            ActionDraft::new(ChannelId(1))
+                .priority(3)
+                .resources(ResourceMask(2))
+                .cooldown_group(g),
+        );
+        for id in [a, x, sibling] {
+            b.scope_action(root, id);
+        }
+        let actions = compare_external_rounds(
+            &b.build().unwrap().brain,
+            capacity,
+            &[&[(1, a)], &[(1, x), (1, sibling)]],
+        );
+        assert_eq!(
+            actions,
+            if x_wins {
+                vec![x.0]
+            } else {
+                vec![a.0, sibling.0]
+            }
+        );
+    }
+}
+
+#[test]
+fn independent_denied_dual_request_retries_after_other_channel_releases_p() {
+    let _guard = DeterministicFpGuard::enter();
+    let mut b = BrainBuilder::new(2, 1);
+    let root = b.add_scope("root", None, UnhandledCompletionPolicy::Stay);
+    let [p, q, r] = ["P", "Q", "R"].map(|name| b.add_quota_pool(name, 1, QuotaKeying::Global));
+    let ticks = TickDelta(5);
+    let ch0 = ActionDraft::new(ChannelId(0));
+    let a = b.add_action("hold p", ch0.clone().quota(p, ticks));
+    let other = b.add_action("hold q", ch0.clone().quota(q, ticks));
+    let pq = b.add_action("pq", ch0.clone().priority(4).quota_pools(p, q, ticks));
+    let release = b.add_action("release", ch0.priority(1));
+    let pr = b.add_action(
+        "pr",
+        ActionDraft::new(ChannelId(1))
+            .priority(3)
+            .quota_pools(p, r, ticks),
+    );
+    for id in [a, other, pq, release, pr] {
+        b.scope_action(root, id);
+    }
+    let actions = compare_external_rounds(
+        &b.build().unwrap().brain,
+        3,
+        &[&[(1, a), (2, other)], &[(1, pq), (1, pr), (1, release)]],
+    );
+    assert_eq!(actions, [release.0, pr.0]);
+}

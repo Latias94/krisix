@@ -517,3 +517,69 @@ fn one_contender_cannot_force_a_global_round_per_duplicate() {
     assert_eq!(k.active_leases().next().unwrap().owner.agent, AgentId(2));
     assert_eq!(k.agent_waiting_age(AGENT, POOL), Some(1));
 }
+
+#[test]
+fn stable_denial_probes_preserve_blocked_resource_traces() {
+    let _guard = DeterministicFpGuard::enter();
+    let pools = [QuotaPoolDef {
+        id: POOL,
+        capacity: 1,
+        keying: QuotaKeying::Global,
+    }];
+    let actions = [
+        ActionDef {
+            min_commit_ticks: TickDelta(4),
+            ..action(0, 0, 2, 0, None)
+        },
+        action(1, 0, 3, 1, Some(POOL)),
+        action(2, 0, 1, 1, None),
+    ];
+    let scopes = [ScopeDef {
+        actions: IndexRange::new(0, 3),
+        ..ROOT[0]
+    }];
+    let brain = CompiledBrain::bind(BrainSpec {
+        actions: &actions,
+        quota_pools: &pools,
+        scope_actions: &IDS[..3],
+        ..spec(&scopes, &[])
+    })
+    .unwrap();
+    let run = |fast: bool, advance_peer: bool| {
+        let mut k = kernel(&brain, 0);
+        k.spawn_agent(AgentId(2), PhaseSlot(0)).unwrap();
+        k.push_external_proposal(proposal(actions[0])).unwrap();
+        tick(&mut k, 0, 0, &EMPTY);
+        // The lower proposal loses on resources. In isolation it loses on the commit lock.
+        k.push_external_proposals(&[proposal(actions[1]), proposal(actions[2])])
+            .unwrap();
+        if advance_peer {
+            let peer = ActionProposal {
+                agent: AgentId(2),
+                ..proposal(actions[1])
+            };
+            k.push_external_proposals(&[peer, peer]).unwrap();
+        }
+        let plan = k.plan_tick(&EMPTY, Tick(1), 0, true).unwrap();
+        let prep = if fast {
+            k.prepare_commit(&plan, &[])
+        } else {
+            k.prepare_commit_naive(&plan, &[])
+        }
+        .unwrap();
+        let mut log = diagnostics::Log::default();
+        k.publish_commit(prep, &mut log, None);
+        log.0
+    };
+    for peer in [false, true] {
+        let expected = run(false, peer);
+        assert!(expected.iter().any(|e| matches!(
+            e.detail,
+            TraceDetail::LocalBlocked {
+                conflict_mask: ResourceMask(1),
+                ..
+            }
+        )));
+        assert_eq!(run(true, peer), expected, "peer={peer}");
+    }
+}

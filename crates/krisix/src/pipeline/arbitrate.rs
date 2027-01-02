@@ -1,5 +1,27 @@
 use super::*;
 
+// At most one entry per channel, regardless of the number of cooldown groups.
+#[derive(Default)]
+struct LocalClaims {
+    channels: u32,
+    resources: u32,
+    preemptions: u32,
+    entries: [ActionId; crate::brain::MAX_CHANNELS as usize],
+    count: usize,
+}
+
+impl LocalClaims {
+    fn record(&mut self, p: &ActionProposal, mask: u32, grouped_entry: bool) {
+        self.channels |= 1 << p.channel.0;
+        self.resources |= p.resources.0;
+        self.preemptions |= mask;
+        if grouped_entry {
+            self.entries[self.count] = p.action;
+            self.count += 1;
+        }
+    }
+}
+
 #[derive(Default)]
 struct QuotaRound {
     requests: usize,
@@ -500,6 +522,34 @@ impl<'b, 's> Kernel<'b, 's> {
         })
     }
 
+    // Check both directions, including tentative exits that cannot yet release resources.
+    fn cooldown_conflict(
+        &self,
+        dense: usize,
+        claims: &LocalClaims,
+        entry: ActionId,
+        mask: u32,
+    ) -> bool {
+        let actions = self.brain.actions();
+        let blocks = |mut exits: u32, entries: &[ActionId]| {
+            while exits != 0 {
+                let channel = ChannelId(exits.trailing_zeros() as u8);
+                exits &= exits - 1;
+                if let Some(old) = self.channels[self.channel_flat_index(dense, channel)]
+                    && entries.iter().any(|id| {
+                        actions[usize::from(old.action.0)].exit_blocks(&actions[usize::from(id.0)])
+                    })
+                {
+                    return true;
+                }
+            }
+            false
+        };
+        (actions[usize::from(entry.0)].cooldown_group.is_some()
+            && blocks(claims.preemptions, &[entry]))
+            || (claims.count != 0 && blocks(mask, &claims.entries[..claims.count]))
+    }
+
     // Stage 3. A provisional quota claim blocks conflicting proposals for one
     // round only. Only unconditional winners can release retained executions.
     #[inline(always)]
@@ -510,7 +560,7 @@ impl<'b, 's> Kernel<'b, 's> {
         tick: Tick,
         stamp: u64,
         fallback: bool,
-    ) -> (u32, u32) {
+    ) -> LocalClaims {
         if fallback {
             let mut heads = ChannelHeads::new(&self.merged_proposals, range);
             self.select_in_order::<PROBE>(idx, tick, stamp, |proposals, rows| {
@@ -529,8 +579,8 @@ impl<'b, 's> Kernel<'b, 's> {
         tick: Tick,
         stamp: u64,
         mut next: impl FnMut(&[ActionProposal], &[LocalWinner]) -> Option<usize>,
-    ) -> (u32, u32) {
-        let mut promoted = (0, 0);
+    ) -> LocalClaims {
+        let mut promoted = LocalClaims::default();
         let dense = idx.0 as usize;
         let ov = &self.staged_overrides[dense];
         let exited = if ov.stamp == stamp {
@@ -538,8 +588,7 @@ impl<'b, 's> Kernel<'b, 's> {
         } else {
             0
         };
-        let mut decided = 0u32;
-        let mut resources = 0u32;
+        let mut claims = LocalClaims::default();
         let mut preempted = 0u32;
         'proposal: while let Some(i) = next(&self.merged_proposals, &self.local_winners) {
             if self.local_winners[i].decision.excluded(PROBE) {
@@ -551,12 +600,12 @@ impl<'b, 's> Kernel<'b, 's> {
                     proposal_index: i as u32,
                     agent_idx: idx,
                     decision: Decision::Blocked,
-                    conflict_mask: resources & p.resources.0,
+                    conflict_mask: claims.resources & p.resources.0,
                     ..Default::default()
                 };
             }
             let bit = 1u32 << p.channel.0;
-            if decided & bit != 0 || resources & p.resources.0 != 0 {
+            if claims.channels & bit != 0 || claims.resources & p.resources.0 != 0 {
                 continue;
             }
             let retained = if exited & bit == 0 {
@@ -602,9 +651,17 @@ impl<'b, 's> Kernel<'b, 's> {
                         }
                     }
                 }
+                if self.brain.num_cooldown_groups() != 0
+                    && self.cooldown_conflict(dense, &claims, p.action, mask)
+                {
+                    continue;
+                }
             }
-            decided |= bit;
-            resources |= p.resources.0;
+            let grouped_entry = renewal.is_none()
+                && self.brain.actions()[usize::from(p.action.0)]
+                    .cooldown_group
+                    .is_some();
+            claims.record(&p, mask, grouped_entry);
             let decision = if !p.quota_bindings.is_empty() {
                 Decision::Provisional
             } else {
@@ -613,8 +670,7 @@ impl<'b, 's> Kernel<'b, 's> {
             };
             if PROBE {
                 if self.local_winners[i].decision == Decision::Blocked {
-                    promoted.0 |= bit;
-                    promoted.1 |= p.resources.0;
+                    promoted.record(&p, mask, grouped_entry);
                 }
                 continue;
             }
@@ -652,13 +708,21 @@ impl<'b, 's> Kernel<'b, 's> {
             if blocked && let Some(idx) = denied {
                 // Replay without provisional claims, leaving grants and lease assignments
                 // untouched. A blocked row can still be ineligible (e.g. commit lock).
-                let (channels, resources) =
-                    self.select_local::<true>(start..end, idx, tick, stamp, fallback);
+                let promoted = self.select_local::<true>(start..end, idx, tick, stamp, fallback);
                 let mut advanced = false;
                 for i in start..end {
                     let p = self.merged_proposals[i];
-                    if self.local_winners[i].decision == Decision::Provisional
-                        && (channels & (1 << p.channel.0) != 0 || resources & p.resources.0 != 0)
+                    let w = &self.local_winners[i];
+                    if w.decision == Decision::Provisional
+                        && (promoted.channels & (1 << p.channel.0) != 0
+                            || promoted.resources & p.resources.0 != 0
+                            || (!w.is_same_pair_renewal
+                                && self.cooldown_conflict(
+                                    idx.0 as usize,
+                                    &promoted,
+                                    p.action,
+                                    w.preempted_mask,
+                                )))
                     {
                         self.local_winners[i].decision = Decision::Denied;
                         advanced = true;
@@ -719,14 +783,21 @@ impl<'b, 's> Kernel<'b, 's> {
                     }
                     // Earlier candidates have already lost. A singleton selection applies
                     // the exact same cooldown, lock and retained resource checks.
+                    let saved = self.local_winners[index];
                     self.select_local::<false>(index..index + 1, req.agent_idx, tick, stamp, false);
                     let candidate = self.local_winners[index];
+                    self.local_winners[index] = saved;
                     if candidate.decision == Decision::Blocked {
+                        // Pass B also visits agents that do not advance. Replaying
+                        // an isolated lock failure must not erase their resource trace.
+                        if candidate.conflict_mask != saved.conflict_mask {
+                            return skipped;
+                        }
                         continue;
                     }
-                    self.local_winners[index].decision = Decision::Blocked;
                     let pool = req.keys[0].pool;
                     if p.quota_bindings.first() != Some(pool)
+                        || p.resources != self.merged_proposals[previous].resources
                         || candidate.is_same_pair_renewal
                         || candidate.preempted_mask != prev_preempted
                         || lease_key_for_proposal(
@@ -993,7 +1064,9 @@ impl<'b, 's> Kernel<'b, 's> {
                         denied |= 1 << j;
                     }
                 }
-                if self.leases.len() - (surviving_lease_count - self_freed_len) < req.count {
+                if denied == 0
+                    && self.leases.len() - (surviving_lease_count - self_freed_len) < req.count
+                {
                     denied = (1 << req.count) - 1;
                 }
                 if denied == 0 {
@@ -1079,7 +1152,7 @@ impl<'b, 's> Kernel<'b, 's> {
             || p.resources != def.resources
             || p.priority != def.priority
             || p.quota_bindings != def.quota_bindings
-            || crate::quota::QuotaBindings::decode(p.quota_bindings.as_array()).is_err()
+            || crate::quota::QuotaBindings::from_raw_pair(p.quota_bindings.as_array()).is_err()
             || p.quota_lease_ticks != def.quota_lease_ticks
             || def.targeted != (p.target != TargetKey::None)
             || p.utility == crate::score::UtilityValue::ZERO

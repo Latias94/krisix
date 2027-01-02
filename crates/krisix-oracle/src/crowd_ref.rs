@@ -98,7 +98,14 @@ fn utility(x: f32) -> f32 {
 
 impl RefCrowdAction {
     /// Score a local candidate. The scalar decision oracle supplies all six curve shapes.
-    pub fn score(&self, incumbent: bool, mut input: impl FnMut(u16) -> f32) -> f32 {
+    pub fn score(&self, incumbent: bool, input: impl FnMut(u16) -> f32) -> f32 {
+        self.scaled_score(incumbent, 1.0, input)
+    }
+    fn scaled_score(&self, incumbent: bool, scale: f32, mut input: impl FnMut(u16) -> f32) -> f32 {
+        let weight = utility(self.weight * scale);
+        if weight == 0.0 {
+            return 0.0;
+        }
         let mut acc = 1.0;
         for axis in &self.axes {
             let RefInputSource::Agent(key) = axis.source else {
@@ -123,7 +130,7 @@ impl RefCrowdAction {
                 acc = 1.0;
             }
         }
-        let base = utility(acc * self.weight);
+        let base = utility(acc * weight);
         if incumbent && base != 0.0 {
             utility(utility(base * self.hysteresis_mul) + self.hysteresis_add)
         } else {
@@ -209,6 +216,15 @@ impl RefCrowdWorld {
     pub fn tick_decisions(
         &mut self,
         now: u64,
+        input: impl FnMut(u64, RefCrowdGroup, u16) -> f32,
+    ) -> Vec<RefCrowdDecision> {
+        self.tick_with_overlay(now, &BTreeMap::new(), input)
+    }
+    /// Apply local action scales for this tick only, before hysteresis.
+    pub fn tick_with_overlay(
+        &mut self,
+        now: u64,
+        overlay: &BTreeMap<RefCrowdGroup, Vec<f32>>,
         mut input: impl FnMut(u64, RefCrowdGroup, u16) -> f32,
     ) -> Vec<RefCrowdDecision> {
         let mut changed = Vec::new();
@@ -228,7 +244,13 @@ impl RefCrowdWorld {
                 RefGroupOrder {
                     action,
                     priority: a.priority,
-                    utility: a.score(Some(action) == u.active_action, |k| input(u.id, u.group, k)),
+                    utility: a.scaled_score(
+                        Some(action) == u.active_action,
+                        overlay
+                            .get(&u.group)
+                            .map_or(1.0, |row| row[usize::from(action)]),
+                        |k| input(u.id, u.group, k),
+                    ),
                 }
             });
             // Positive finite floats sort by their unsigned bit representation.

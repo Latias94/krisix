@@ -30,6 +30,8 @@ fn validate_reservation_action(action: &ActionDef) -> Result<(), SpatialError> {
 }
 
 /// Build a reservation for a concrete slot.
+/// `Kernel::push_external_proposal` checks the target kind against every bound
+/// pool's `QuotaKeying`. EQS also performs this check in `reservation_proposals_into`.
 pub fn build_slot_reservation_proposal(
     agent: AgentId,
     action_def: &ActionDef,

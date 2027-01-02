@@ -1887,3 +1887,65 @@ fn group_weights_bind_workers_and_veto_local_reads_without_scaling_orders() {
         assert_eq!(baseline.get_or_insert_with(|| result.clone()), &result);
     }
 }
+
+#[test]
+fn scaled_nonunit_weight_competes_with_unscaled_orders_across_chunks() {
+    let _fp = DeterministicFpGuard::enter();
+    let (config, mut model) = rules();
+    let mut w = crowd(34, 1);
+    let scales = [util(0.), util(0.), util(0.5), util(0.)];
+    let groups = [RefCrowdGroup::Regiment(0), RefCrowdGroup::Regiment(1)];
+    let rows = groups.map(|g| CrowdGroupWeightRow {
+        group: group(g),
+        scales: &scales,
+    });
+    let overlay = CrowdGroupWeightOverlay::new(&config, &rows).unwrap();
+    let mut reference = std::collections::BTreeMap::new();
+    for (id, utility) in [(0, 0.6), (1, 0.8)] {
+        let g = RefCrowdGroup::Regiment(id);
+        reference.insert(g, vec![0., 0., 0.5, 0.]);
+        model.set_group_order(
+            id,
+            RefGroupOrder {
+                action: 0,
+                priority: 1,
+                utility,
+            },
+        );
+        w.set_group_order(AgentId(id), order(0, 1, utility))
+            .unwrap();
+        for unit in id * 17..id * 17 + 17 {
+            model.spawn(unit, g, 0);
+            w.spawn_unit(CrowdUnitId(unit), group(g), CrowdArchetypeId(0))
+                .unwrap();
+        }
+    }
+    model.tick_with_overlay(0, &reference, |_, _, key| {
+        assert!(matches!(key, 4 | 5));
+        1.0
+    });
+    let plan = w.plan_tick_with_overlay(Tick(0), Some(&overlay)).unwrap();
+    let mut batches = [w.alloc_batch_output(1)];
+    w.run_batch_with_overlay(
+        &plan,
+        plan.worker_range(0, 1),
+        &Axes([1.; 8]),
+        SimdMode::Auto,
+        &mut batches[0],
+        Some(&overlay),
+    )
+    .unwrap();
+    let prepared = w.prepare_commit(&plan, &batches).unwrap();
+    w.publish_commit(prepared, &batches);
+    compare_units(&w, &model, 0);
+    for unit in w.units_by_id() {
+        assert_eq!(
+            unit.active_action,
+            Some(CrowdActionId(if unit.group == group(groups[0]) {
+                2
+            } else {
+                0
+            }))
+        );
+    }
+}

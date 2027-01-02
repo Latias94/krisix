@@ -183,8 +183,16 @@ impl<'a> Walk<'a, '_, '_> {
             w.field("started_tick", Reader::u64)?;
             w.field("commit_until", Reader::u64)?;
             w.field("deadline", |r| optional(r, Reader::u64))?;
-            w.field("lease_ids[0]", Reader::u64)?;
-            w.field("lease_ids[1]", Reader::u64)?;
+            let first = w.field("lease_ids[0]", Reader::u64)?;
+            let second = w.field("lease_ids[1]", Reader::u64)?;
+            for (a, b) in first.into_iter().zip(second) {
+                if let (Some(a), Some(b)) = (a, b)
+                    && b != 0
+                    && (a == 0 || a >= b)
+                {
+                    return Err(WireError::InvalidFlags);
+                }
+            }
             Ok(())
         })
     }
@@ -219,11 +227,17 @@ impl<'a> Walk<'a, '_, '_> {
         self.field("utility", float)?;
         self.field("is_incumbent", Reader::bool)?;
         let symbols = self.symbols;
-        for label in ["quota_pool", "secondary_quota_pool"] {
-            let pools = self.read(|r| {
-                let id = r.u16()?;
-                Ok((id != u16::MAX).then_some(PoolId(id)))
-            })?;
+        let bindings = self.read(|r| {
+            krisix::quota::QuotaBindings::from_raw_pair([r.u16()?, r.u16()?])
+                .map_err(|_| WireError::InvalidFlags)
+        })?;
+        for (label, pools) in [
+            ("quota_pool", bindings.map(|b| b.map(|v| v.first()))),
+            (
+                "secondary_quota_pool",
+                bindings.map(|b| b.map(|v| v.second())),
+            ),
+        ] {
             self.compare(label, pools, |out, side, v| match v {
                 None => out.write_str("None"),
                 Some(p) => named(out, p, symbols[side].and_then(|s| s.pool_name(p))),

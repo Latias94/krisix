@@ -222,8 +222,9 @@ struct Worker<'a, 's, 'o, W: ?Sized> {
 
 impl<W: CrowdWorldView + ?Sized> SimdDispatch for Worker<'_, '_, '_, W> {
     type Output = Result<(), CrowdError>;
-    fn call<S: Simd>(mut self, s: S) -> Self::Output {
+    fn call<S: Simd>(self, s: S) -> Self::Output {
         let mut slots = [0usize; PAGE];
+        let mut scratch = [Lane::default(); PAGE];
         for p in self.out.pages.clone() {
             let page = self.world.page(p);
             let mut len = 0;
@@ -255,8 +256,61 @@ impl<W: CrowdWorldView + ?Sized> SimdDispatch for Worker<'_, '_, '_, W> {
                     CrowdGroup::Regiment(id) => self.world.group_order(id),
                 };
                 let scales = self.overlay.and_then(|o| o.scales(group));
-                for chunk in run.chunks(LANES) {
-                    self.score_chunk(s, p, page, chunk, order, scales)?;
+                let spec = self.world.config.as_spec();
+                let archetype = spec.archetypes[page.archetypes[run[0]].0 as usize];
+                let actions = archetype
+                    .actions
+                    .slice(spec.archetype_actions)
+                    .expect("validated compiled crowd config");
+                let lanes = &mut scratch[..run.len()];
+                for (lane, &i) in lanes.iter_mut().zip(run) {
+                    let incumbent = page.active_actions[i];
+                    *lane = Lane {
+                        incumbent,
+                        locked: self.tick < page.commit_until[i],
+                        priority: incumbent.map_or(0, |a| spec.actions[a.0 as usize].priority),
+                        ready: self.tick >= page.cooldown_until[i],
+                        best: None,
+                    };
+                }
+
+                // Arbitrarily long action lists use bounded tiles. Reuse each tile
+                // across the entire run before moving to the next authored action.
+                let mut weights = [UtilityValue::ZERO; 32];
+                for tile in actions.chunks(weights.len()) {
+                    for (&id, weight) in tile.iter().zip(&mut weights) {
+                        let base = spec.actions[usize::from(id.0)].weight;
+                        *weight = scales.map_or(base, |row| {
+                            UtilityValue::saturate_nonnegative(
+                                base.get() * row[usize::from(id.0)].get(),
+                            )
+                        });
+                    }
+                    for (chunk, block) in run.chunks(LANES).zip(lanes.chunks_mut(LANES)) {
+                        self.score_chunk(s, page, chunk, block, tile, &weights)?;
+                    }
+                }
+                for (lane, &i) in lanes.iter_mut().zip(run) {
+                    // Orders already carry final utility. Never apply local bonuses twice.
+                    if let Some(o) = order {
+                        lane.compete(o.action, o.priority, o.utility);
+                    }
+                    let action = lane.best.map(|c| CrowdActionId(c.action.0));
+                    if lane.incumbent != action {
+                        *self
+                            .out
+                            .decisions
+                            .get_mut(self.out.len)
+                            .ok_or(CapacityExceeded)? = CrowdDecision {
+                            slot: (p * PAGE + i) as u32,
+                            unit: page.ids[i],
+                            group,
+                            previous: lane.incumbent,
+                            current: action,
+                            changed: true,
+                        };
+                        self.out.len += 1;
+                    }
                 }
             }
         }
@@ -267,46 +321,29 @@ impl<W: CrowdWorldView + ?Sized> SimdDispatch for Worker<'_, '_, '_, W> {
 impl<W: CrowdWorldView + ?Sized> Worker<'_, '_, '_, W> {
     #[inline]
     fn score_chunk<S: Simd>(
-        &mut self,
+        &self,
         s: S,
-        p: usize,
         page: &CrowdPage,
         chunk: &[usize],
-        order: Option<CrowdGroupOrder>,
-        scales: Option<&[UtilityValue]>,
+        lanes: &mut [Lane],
+        actions: &[CrowdActionId],
+        weights: &[UtilityValue],
     ) -> Result<(), CrowdError> {
         let spec = self.world.config.as_spec();
         let n = chunk.len();
         debug_assert!(S::LANES >= 4 && LANES.is_multiple_of(S::LANES));
         let group = page.groups[chunk[0]];
-        let archetype = spec.archetypes[page.archetypes[chunk[0]].0 as usize];
         let mut ids = [CrowdUnitId(0); LANES];
-        let mut lanes = [Lane::default(); LANES];
         for (l, &i) in chunk.iter().enumerate() {
             ids[l] = page.ids[i];
-            let incumbent = page.active_actions[i];
-            lanes[l] = Lane {
-                incumbent,
-                locked: self.tick < page.commit_until[i],
-                priority: incumbent.map_or(0, |a| spec.actions[a.0 as usize].priority),
-                ready: self.tick >= page.cooldown_until[i],
-                best: None,
-            };
         }
         // Cache raw samples only. Keep validation and curve evaluation in authored order.
         const CACHE_SIZE: usize = 16;
         let mut keys = [InputKey(0); CACHE_SIZE];
         let mut samples = [[0.0; LANES]; CACHE_SIZE];
         let mut cached = 0;
-        for &id in archetype
-            .actions
-            .slice(spec.archetype_actions)
-            .expect("validated compiled crowd config")
-        {
+        for (&id, &weight) in actions.iter().zip(weights) {
             let action = &spec.actions[id.0 as usize];
-            let weight = scales.map_or(action.weight, |row| {
-                UtilityValue::saturate_nonnegative(action.weight.get() * row[id.0 as usize].get())
-            });
             if weight == UtilityValue::ZERO {
                 continue;
             }
@@ -374,28 +411,6 @@ impl<W: CrowdWorldView + ?Sized> Worker<'_, '_, '_, W> {
                     lane.incumbent == Some(id),
                 );
                 lane.compete(id, action.priority, utility);
-            }
-        }
-        for (lane, &i) in lanes.iter_mut().zip(chunk) {
-            // Orders already carry final utility. Never apply local bonuses twice.
-            if let Some(o) = order {
-                lane.compete(o.action, o.priority, o.utility);
-            }
-            let action = lane.best.map(|c| CrowdActionId(c.action.0));
-            if lane.incumbent != action {
-                *self
-                    .out
-                    .decisions
-                    .get_mut(self.out.len)
-                    .ok_or(CapacityExceeded)? = CrowdDecision {
-                    slot: (p * PAGE + i) as u32,
-                    unit: page.ids[i],
-                    group,
-                    previous: lane.incumbent,
-                    current: action,
-                    changed: true,
-                };
-                self.out.len += 1;
             }
         }
         Ok(())

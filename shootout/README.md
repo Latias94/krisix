@@ -12,6 +12,8 @@ cargo test --manifest-path shootout/Cargo.toml --locked
 cargo run --manifest-path shootout/Cargo.toml --locked --release
 ```
 
+Append `-- --samples` to the run command for JSON lines with task, adapter, tick, warmup, ns and alloc_delta.
+
 Only this workspace depends on the two external adapters. The lockfile resolves
 one copy of `verim 0.4.2`.
 

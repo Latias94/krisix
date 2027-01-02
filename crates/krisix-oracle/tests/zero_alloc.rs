@@ -441,7 +441,7 @@ fn steady_state_ticks_snapshots_and_error_paths_allocate_nothing() {
         chunks_x: 8,
         chunks_y: 8, // 64 tiles!
         floors: 1,
-        layers: 1,
+        layers: 2,
         origin_chunk_x: 0,
         origin_chunk_y: 0,
         update_policy: UpdatePolicy::EveryTick,
@@ -449,8 +449,9 @@ fn steady_state_ticks_snapshots_and_error_paths_allocate_nothing() {
         decay: 0.05,
         layout_skew: FieldLayoutSkew(64),
         max_portals: 4,
-        tile_pool_pages: 256,
-    };
+        tile_pool_pages: 512,
+    }
+    .with_layer_diffusion(1, 0., 0.);
     let mut big_grid = ChunkedGridField::new_owned(big_gcfg).unwrap();
     let mut big_g_base = big_grid.alloc_snapshot();
 
@@ -684,12 +685,17 @@ fn steady_state_ticks_snapshots_and_error_paths_allocate_nothing() {
     let mut dual_builder = BrainBuilder::new(1, 1);
     let shared = dual_builder.add_group_slot("enabled", SlotValue::Bool(false));
     let cooldown = dual_builder.add_cooldown_group("skills");
-    let one = dual_builder.add_quota_pool("squad", 1, krisix::brain::QuotaKeying::ByGroup);
-    let two = dual_builder.add_quota_pool("global", 1, krisix::brain::QuotaKeying::Global);
+    let one = dual_builder.add_quota_pool(
+        "squad",
+        1,
+        krisix::brain::QuotaKeying::ByGroupAndVantageCell,
+    );
+    let two = dual_builder.add_quota_pool("vantage", 1, krisix::brain::QuotaKeying::ByVantageCell);
     let scope = dual_builder.add_scope("root", None, UnhandledCompletionPolicy::Stay);
     let skill = dual_builder.add_action(
         "skill",
         ActionDraft::new(ChannelId(0))
+            .targeted(true)
             .quota_pools(two, one, TickDelta(2))
             .cooldown_group(cooldown)
             .cooldown(TickDelta(4))
@@ -703,12 +709,42 @@ fn steady_state_ticks_snapshots_and_error_paths_allocate_nothing() {
     let mut saved = squad.alloc_snapshot();
     let mut other = squad.alloc_snapshot();
     let mut dual_bytes = [0; 2048];
+    let mut dual_base = squad.alloc_snapshot();
+    let positioned = TargetKey::positioned(grid_batch_cells[0], 42);
+    let dual_world = ZeroAllocWorld {
+        candidates: core::array::from_fn(|i| Candidate {
+            target: TargetKey::positioned(grid_batch_cells[i], 42),
+        }),
+    };
+    let mut graph_reach = graph.alloc_reachable_scratch();
+    let mut nodes = [krisix_spatial::graph::ReachableNode::default(); 2];
+    let mut actor_seeds = [RankedAction::default(); 4];
+    let mut targets = [TargetKey::None; 4];
+    let mut tt = [TtEntry::EMPTY; 8];
+    let dag = search_game::Game {
+        nodes: &[
+            Max(0, &[(1, 1), (2, 0)]),
+            Max(0, &[(3, 0)]),
+            Max(0, &[(4, 1), (3, 0)]),
+            Max(0, &[(5, 0)]),
+            Leaf(5),
+            Leaf(1),
+        ],
+        reverse: false,
+    };
+    let crowd_scales = [
+        UtilityValue::try_new(0.5).unwrap(),
+        UtilityValue::ZERO,
+        UtilityValue::ONE,
+    ];
+    let other_overlay = CrowdGroupWeightOverlay::new(&crowd_compiled, &[]).unwrap();
     // ===== MEASURED HOT REGION: ZERO HEAP ALLOCATIONS PERMITTED =====
     let before = CALLS.load(Ordering::SeqCst);
 
     let group = krisix::identity::GroupId(0);
     squad.spawn_agent(AgentId(0), PhaseSlot(0)).unwrap();
     squad.register_group(group).unwrap();
+    squad.capture(&mut dual_base).unwrap();
     squad
         .set_group_slots(
             group,
@@ -720,7 +756,7 @@ fn steady_state_ticks_snapshots_and_error_paths_allocate_nothing() {
         .unwrap();
     squad
         .tick_all(
-            &world,
+            &dual_world,
             Tick(0),
             1,
             SimdMode::Auto,
@@ -732,12 +768,24 @@ fn steady_state_ticks_snapshots_and_error_paths_allocate_nothing() {
         .unwrap();
     assert_eq!(squad.live_leases(), 2);
     squad.capture(&mut saved).unwrap();
+    assert_eq!(squad.committed_slots()[0].target, positioned);
+    for l in squad.active_leases() {
+        assert_eq!(l.key.target, TargetKey::Cell(grid_batch_cells[0]));
+    }
+    let len = encode_core_delta(&dual_base, &saved, &mut dual_bytes).unwrap();
+    assert_ne!(dual_bytes[169] & 0x80, 0);
+    apply_core_delta_into(&dual_base, &dual_bytes[..len], &mut other).unwrap();
+    squad.restore(&other).unwrap();
+    assert_eq!(
+        squad.read_group_slot(group, shared.key()),
+        Ok(SlotValue::Bool(true))
+    );
     let wire = encode_core_checkpoint(&saved, &mut dual_bytes).unwrap();
     decode_core_checkpoint_into(wire, &WireLimits::DEFAULT, &mut other).unwrap();
     squad.restore(&other).unwrap();
     squad
         .tick_all(
-            &world,
+            &dual_world,
             Tick(2),
             1,
             SimdMode::Auto,
@@ -892,6 +940,29 @@ fn steady_state_ticks_snapshots_and_error_paths_allocate_nothing() {
         ),
         Ok(4)
     );
+    assert_eq!(
+        seed_actor_actions_from_iaus_into(
+            &built.brain,
+            root.0,
+            ChannelId(0),
+            AgentId(1),
+            &world,
+            SimdMode::Auto,
+            ScoringMode::Pruned,
+            &mut targets,
+            None,
+            overlay,
+            &mut finalists,
+            100,
+            &[],
+            &mut actor_seeds
+        ),
+        Ok(4)
+    );
+    for (attributed, seed) in actor_seeds.iter().zip(seeds) {
+        assert_eq!(attributed.action.actor, AgentId(1));
+        assert_eq!(attributed.action.action, seed.action);
+    }
     let mut steps = [PvStep::default(); 3];
     let mut records = [ChanceBreakdown::default(); 2];
     let mut pv = PvLine::new(&mut steps, &mut records);
@@ -916,6 +987,32 @@ fn steady_state_ticks_snapshots_and_error_paths_allocate_nothing() {
             }
         }
     }
+    let cached = tree_search_with_tt_into(
+        &dag,
+        &0,
+        StepKind::ContinueActor,
+        limit,
+        |&s| Some((s, s as u64)),
+        &mut tt,
+        &mut tree.buffers(),
+        &mut pv,
+    )
+    .unwrap();
+    assert_eq!((cached.tt_stats.hits, cached.tt_stats.cutoffs), (1, 1));
+    assert_eq!(
+        graph
+            .reachable_from_into(
+                0,
+                1,
+                |_, _, _, _| core::num::NonZeroU32::new(1),
+                &mut graph_reach,
+                &mut nodes
+            )
+            .unwrap()
+            .written,
+        2
+    );
+    assert_eq!(nodes[1].cost, 1);
     let mut reachable = [ReachableCell::default(); 8];
     assert_eq!(
         flow.reachable_from_into(flow_query_cells[0], 20, &mut reach, &mut reachable)
@@ -1433,7 +1530,10 @@ fn steady_state_ticks_snapshots_and_error_paths_allocate_nothing() {
             )
             .unwrap();
     }
-    big_grid.step_slice(Tick(0), 1024, SimdMode::Auto).unwrap();
+    big_grid
+        .set_cell(1, grid_batch_cells[0], UtilityValue::ONE)
+        .unwrap();
+    big_grid.step_slice(Tick(0), 2048, SimdMode::Auto).unwrap();
     let bg_prep = big_grid.prepare_commit(Tick(1)).unwrap();
     big_grid.publish_commit(bg_prep);
     let big_grid_target_digest = big_grid.canonical_digest();
@@ -1481,6 +1581,15 @@ fn steady_state_ticks_snapshots_and_error_paths_allocate_nothing() {
     publish_grid_delta_restore(&mut big_grid, pg_dl);
     assert_eq!(big_grid.canonical_digest(), big_grid_target_digest);
     big_grid.recycle(&mut big_g_base).unwrap();
+    assert_eq!(
+        big_grid.sample(1, grid_batch_cells[0]).unwrap().value,
+        UtilityValue::ONE
+    );
+    let n = encode_grid_checkpoint(&big_grid, &mut cp_scratch).unwrap();
+    big_grid.clear_layer(1).unwrap();
+    let prepared = prepare_grid_wire_restore(&big_grid, &cp_scratch[..n]).unwrap();
+    publish_grid_wire_restore(&mut big_grid, prepared);
+    assert_eq!(big_grid.canonical_digest(), big_grid_target_digest);
 
     // Large-N 64-query EQS pool (submit + step + stamp visibility + snapshot/restore + release).
     let big_src = StaticEqsSource(big_grid.source_stamp(), &big_eqs_targets);
@@ -1631,12 +1740,24 @@ fn steady_state_ticks_snapshots_and_error_paths_allocate_nothing() {
         let cv = ZeroAllocCrowdView { tick: t };
         let rows = [CrowdGroupWeightRow {
             group: CrowdGroup::Independent,
-            scales: &[UtilityValue::ONE, UtilityValue::ZERO, UtilityValue::ONE],
+            scales: &crowd_scales,
         }];
         let overlay = CrowdGroupWeightOverlay::new(&crowd_compiled, &rows).unwrap();
         let cplan = crowd
             .plan_tick_with_overlay(Tick(t), Some(&overlay))
             .unwrap();
+        assert!(
+            crowd
+                .run_batch_with_overlay(
+                    &cplan,
+                    cplan.worker_range(0, 2),
+                    &cv,
+                    SimdMode::Auto,
+                    &mut crowd_batches[0],
+                    Some(&other_overlay)
+                )
+                .is_err()
+        );
         for (w, out) in crowd_batches.iter_mut().enumerate() {
             crowd
                 .run_batch_with_overlay(

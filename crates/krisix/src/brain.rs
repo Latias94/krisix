@@ -915,7 +915,7 @@ fn validate_spec(spec: &BrainSpec<'_>) -> Result<(), KrisixError> {
         if action
             .cooldown_group
             .is_some_and(|id| id.0 >= spec.num_cooldown_groups)
-            || QuotaBindings::decode(action.quota_bindings.as_array()).is_err()
+            || QuotaBindings::from_raw_pair(action.quota_bindings.as_array()).is_err()
         {
             return Err(KrisixError::InvalidBrain);
         }

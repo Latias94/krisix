@@ -453,6 +453,11 @@ impl<'b, 's> Kernel<'b, 's> {
                     if eslot.key.channel != def.channel
                         || eslot.resources != def.resources
                         || def.targeted != (eslot.target != TargetKey::None)
+                        || def.quota_bindings.iter().any(|id| {
+                            !self.brain.quota_pools()[usize::from(id.0)]
+                                .keying
+                                .accepts_target(eslot.target)
+                        })
                         || !delivery_matches
                         || eslot.key.activation.0 == 0
                         || eslot.key.activation.0 >= slot.next_activation_id

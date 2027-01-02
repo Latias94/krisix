@@ -108,7 +108,8 @@ impl TreeFrame {
         budget: &mut SearchBudget,
         result: &mut SearchResult<A>,
     ) -> bool {
-        if self.kind == StepKind::Chance
+        if (entry.work.nodes == 0 && entry.work.outcomes == 0)
+            || self.kind == StepKind::Chance
             || self.path_len == 0
             || !entry.cannot_improve(self.minimizing(), self.score)
             || !entry.work.applies(self.alpha, self.beta)
@@ -375,6 +376,7 @@ fn search<M: TacticalSearchModel + ?Sized, K: Copy + Eq>(
         };
         let mut child = TreeFrame::enter(kind, alpha, beta);
         if cached
+            && ply + 1 < d
             && let Some(node) = child.node
             && let Some((key, hash)) = key_fn(next)
         {
@@ -386,7 +388,7 @@ fn search<M: TacticalSearchModel + ?Sized, K: Copy + Eq>(
                 && usize::from(entry.depth_remaining) == d - ply - 1
             {
                 result.tt_stats.hits += 1;
-                if frame.try_cutoff(entry, &mut budget, &mut result) {
+                if ply != 0 && frame.try_cutoff(entry, &mut budget, &mut result) {
                     continue;
                 }
             }

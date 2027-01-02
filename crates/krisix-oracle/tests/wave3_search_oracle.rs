@@ -552,7 +552,11 @@ fn same_decision(actual: &Run, plain: &Run) {
     assert!(actual.result.chance_expansions <= plain.result.chance_expansions);
     let stats = actual.result.tt_stats;
     assert!(stats.cutoffs <= stats.hits && stats.hits <= stats.probes);
-    assert_eq!(stats.cutoffs > 0, actual.result.nodes < plain.result.nodes);
+    assert_eq!(
+        stats.cutoffs > 0,
+        actual.result.nodes < plain.result.nodes
+            || actual.result.chance_expansions < plain.result.chance_expansions
+    );
 }
 
 fn check_reference(graph: &[Node], actual: &Run) {
@@ -956,4 +960,73 @@ fn skipping_a_roll_preserves_every_node_and_outcome_budget_boundary() {
             );
         }
     }
+}
+
+#[test]
+fn converging_root_actions_hit_without_cutting_off_the_second_line() {
+    // Both root choices lead to the same logical position and legal moves.
+    let position = Max(0, &[(3, 1), (4, 0)]);
+    for (shared, cutoffs) in [(Max(0, &[(5, 0)]), 1), (Max(1, &[]), 0)] {
+        let graph = [
+            Max(0, &[(1, 1), (2, 0)]),
+            position,
+            position,
+            Leaf(4),
+            shared,
+            Leaf(1),
+        ];
+        let game = Game {
+            nodes: &graph,
+            reverse: false,
+        };
+        let mut engine = TreeSearchEngine::new(LIMIT, 0, || 0, 0, 0).unwrap();
+        let mut steps = [PvStep::default(); 5];
+        let mut pv = PvLine::new(&mut steps, &mut []);
+        let result = engine
+            .search_with_tt(
+                &game,
+                &0,
+                StepKind::ContinueActor,
+                |&s| {
+                    let key = if s == 2 { 1 } else { s };
+                    Some((key, key as u64))
+                },
+                &mut [TtEntry::EMPTY; 8],
+                &mut pv,
+            )
+            .unwrap();
+        assert_eq!(result.tt_stats.hits, 2);
+        assert_eq!(result.tt_stats.cutoffs, cutoffs);
+        let cached = Run {
+            result,
+            steps: pv.steps().to_vec(),
+            chance: vec![],
+            truncated: pv.truncated(),
+        };
+        same_decision(&cached, &run(&graph, false, false, LIMIT, 5));
+    }
+}
+
+#[test]
+fn horizon_leaves_never_request_a_table_key() {
+    let game = Game {
+        nodes: &[Max(0, &[(1, 0)]), Max(3, &[])],
+        reverse: false,
+    };
+    let budget = SearchBudget {
+        max_depth: 1,
+        ..LIMIT
+    };
+    let mut engine = TreeSearchEngine::new(budget, 0, || 0, 0, 0).unwrap();
+    let result = engine
+        .search_with_tt(
+            &game,
+            &0,
+            StepKind::ContinueActor,
+            |_: &usize| -> Option<(usize, u64)> { panic!("truncated tree") },
+            &mut [TtEntry::EMPTY],
+            &mut PvLine::default(),
+        )
+        .unwrap();
+    assert_eq!(result.tt_stats.probes, 0);
 }

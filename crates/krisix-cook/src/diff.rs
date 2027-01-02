@@ -1071,6 +1071,48 @@ mod tests {
     }
 
     #[test]
+    fn rejects_noncanonical_core_pairs_even_when_identical() {
+        let (payload, _) = core_payload(true, None);
+        let good = envelope(&[(Kind::CORE, 1, &payload)]);
+        let corrupt = |pattern: &[u8], offset: usize, replacement: &[u8]| {
+            let mut matches = payload
+                .windows(pattern.len())
+                .enumerate()
+                .filter(|(_, v)| *v == pattern);
+            let start = matches.next().unwrap().0 + offset;
+            assert!(matches.next().is_none());
+            let mut bytes = payload.clone();
+            bytes[start..start + replacement.len()].copy_from_slice(replacement);
+            let bad = envelope(&[(Kind::CORE, 1, &bytes)]);
+            for peer in [&good, &bad] {
+                assert_eq!(
+                    diff_checkpoints(peer, &bad, &WireLimits::default(), None, DiffOptions::new()),
+                    Err(CookError::Wire(WireError::InvalidFlags))
+                );
+            }
+        };
+        // Optional deadline (tick 1 + duration 12), followed by the lease pair.
+        let execution = [
+            &[1u8][..],
+            &13u64.to_le_bytes(),
+            &1u64.to_le_bytes(),
+            &0u64.to_le_bytes(),
+        ]
+        .concat();
+        for pair in [[0u64, 1], [1, 1], [2, 1]] {
+            corrupt(&execution, 9, &pair.map(u64::to_le_bytes).concat());
+        }
+        // Pending proposal with pool 0 and a four-tick lease.
+        for pair in [[u16::MAX, 0], [0, 0], [1, 0]] {
+            corrupt(
+                &[0, 0, 255, 255, 4, 0, 0, 0],
+                0,
+                &pair.map(u16::to_le_bytes).concat(),
+            );
+        }
+    }
+
+    #[test]
     fn identical_sections_and_id_merge() {
         let (core, _) = core_payload(true, Some(12));
         let a = envelope(&[(Kind::CORE, 1, &core), (Kind::DEBUG_SYMBOLS, 1, b"meta")]);

@@ -62,43 +62,69 @@ impl SimdDispatch for ExecutedLevel {
     }
 }
 
-fn p50_p99_us(samples: &[u64]) -> (f64, f64) {
-    let mut s = samples.to_vec();
-    s.sort_unstable();
-    let n = s.len();
-    let p50 = s[(n - 1) * 50 / 100] as f64 / 1_000.0;
-    let p99 = s[(n - 1) * 99 / 100] as f64 / 1_000.0;
-    (p50, p99)
-}
-
 fn counted<T>(run: impl FnOnce() -> T) -> (T, usize) {
     let before = ALLOCS.load(Ordering::SeqCst);
     let result = run();
     (result, ALLOCS.load(Ordering::SeqCst) - before)
 }
 
-#[derive(Default)]
-struct Samples {
-    ns: Vec<u64>,
-    allocs: usize,
+struct Sample {
+    ns: u64,
+    alloc_delta: usize,
 }
 
+#[derive(Default)]
+struct Samples(Vec<Sample>);
+
 impl Samples {
-    fn measure(&mut self, run: impl FnOnce()) {
-        let (ns, allocs) = counted(|| {
+    fn measure<T>(&mut self, run: impl FnOnce() -> T) -> T {
+        let ((result, ns), alloc_delta) = counted(|| {
             let start = Instant::now();
-            run();
-            start.elapsed().as_nanos() as u64
+            let result = run();
+            (result, start.elapsed().as_nanos() as u64)
         });
-        self.ns.push(ns);
-        self.allocs += allocs;
+        self.0.push(Sample { ns, alloc_delta });
+        result
     }
 
-    fn report(&self, name: &str, setup: usize) {
-        let (p50, p99) = p50_p99_us(&self.ns);
+    fn summarize(
+        &self,
+        task: &str,
+        adapter: &str,
+        warmups: usize,
+        samples: bool,
+    ) -> (f64, f64, usize) {
+        if samples {
+            for (tick, Sample { ns, alloc_delta }) in self.0.iter().enumerate() {
+                let warmup = tick < warmups;
+                println!(
+                    r#"{{"task":"{task}","adapter":"{adapter}","tick":{tick},"warmup":{warmup},"ns":{ns},"alloc_delta":{alloc_delta}}}"#
+                );
+            }
+        }
+        let timed = &self.0[warmups..];
+        let mut ns: Vec<_> = timed.iter().map(|s| s.ns).collect();
+        ns.sort_unstable();
+        let percentile = |p: usize| ns[(ns.len() - 1) * p / 100] as f64 / 1_000.0;
+        (
+            percentile(50),
+            percentile(99),
+            timed.iter().map(|s| s.alloc_delta).sum(),
+        )
+    }
+
+    fn report(
+        &self,
+        task: &str,
+        adapter: &str,
+        name: &str,
+        setup: usize,
+        warmups: usize,
+        samples: bool,
+    ) {
+        let (p50, p99, allocs) = self.summarize(task, adapter, warmups, samples);
         println!(
-            "  {name}: p50={p50:.2}us p99={p99:.2}us setup_allocs={setup} tick_allocs={}",
-            self.allocs
+            "  {name}: p50={p50:.2}us p99={p99:.2}us setup_allocs={setup} tick_allocs={allocs}"
         );
     }
 }
@@ -154,7 +180,7 @@ impl<'a> Population<'a> {
 // Task B: 256 x 256 x 4 Masked Influence Diffusion + Snapshot/Restore
 // =========================================================================
 
-fn run_task_b(reps: usize) {
+fn run_task_b(reps: usize, samples: bool) {
     let cs = 32u16;
     let chunks = 8u16;
     let w = usize::from(cs) * usize::from(chunks);
@@ -210,72 +236,68 @@ fn run_task_b(reps: usize) {
         }
     }
 
-    let mut k_ns = vec![0u64; reps];
-    let mut hw_ns = vec![0u64; reps];
-    let mut k_snap_ns = vec![0u64; reps];
-    let mut hw_snap_ns = vec![0u64; reps];
+    let mut k_ns = Samples::default();
+    let mut hw_ns = Samples::default();
+    let mut k_snap_ns = Samples::default();
+    let mut hw_snap_ns = Samples::default();
 
-    let a0 = ALLOCS.load(Ordering::SeqCst);
     for r in 0..reps {
         let tick = (r as u64) * 2;
-        let t0 = Instant::now();
-        let _ = k_grid
-            .step_slice(Tick(tick), u32::MAX, SimdMode::Auto)
-            .unwrap();
-        let p = k_grid.prepare_commit(Tick(tick + 1)).unwrap();
-        k_grid.publish_commit(p);
-        k_ns[r] = t0.elapsed().as_nanos() as u64;
+        k_ns.measure(|| {
+            let _ = k_grid
+                .step_slice(Tick(tick), u32::MAX, SimdMode::Auto)
+                .unwrap();
+            let p = k_grid.prepare_commit(Tick(tick + 1)).unwrap();
+            k_grid.publish_commit(p);
+        });
 
-        let ts0 = Instant::now();
-        k_grid.capture(&mut k_snap).unwrap();
-        k_snap_ns[r] = ts0.elapsed().as_nanos() as u64;
+        k_snap_ns.measure(|| {
+            k_grid.capture(&mut k_snap).unwrap();
+        });
         k_grid.recycle(&mut k_snap).unwrap();
     }
-    let k_allocs = ALLOCS.load(Ordering::SeqCst) - a0;
 
-    let a1 = ALLOCS.load(Ordering::SeqCst);
-    for r in 0..reps {
-        let t0 = Instant::now();
-        for p in 0..planes {
-            let base = p * w * h;
-            for gy in 0..h {
-                for gx in 0..w {
-                    let c = hw_front[base + gy * w + gx];
-                    let n = if gy > 0 {
-                        hw_front[base + (gy - 1) * w + gx]
-                    } else {
-                        c
-                    };
-                    let s = if gy + 1 < h {
-                        hw_front[base + (gy + 1) * w + gx]
-                    } else {
-                        c
-                    };
-                    let ww = if gx > 0 {
-                        hw_front[base + gy * w + (gx - 1)]
-                    } else {
-                        c
-                    };
-                    let e = if gx + 1 < w {
-                        hw_front[base + gy * w + (gx + 1)]
-                    } else {
-                        c
-                    };
-                    let avg = n * 0.25 + s * 0.25 + e * 0.25 + ww * 0.25;
-                    let out = (c + (avg - c) * 0.5) * 0.95;
-                    hw_back[base + gy * w + gx] = if out > 0.0 { out } else { 0.0 };
+    for _ in 0..reps {
+        hw_ns.measure(|| {
+            for p in 0..planes {
+                let base = p * w * h;
+                for gy in 0..h {
+                    for gx in 0..w {
+                        let c = hw_front[base + gy * w + gx];
+                        let n = if gy > 0 {
+                            hw_front[base + (gy - 1) * w + gx]
+                        } else {
+                            c
+                        };
+                        let s = if gy + 1 < h {
+                            hw_front[base + (gy + 1) * w + gx]
+                        } else {
+                            c
+                        };
+                        let ww = if gx > 0 {
+                            hw_front[base + gy * w + (gx - 1)]
+                        } else {
+                            c
+                        };
+                        let e = if gx + 1 < w {
+                            hw_front[base + gy * w + (gx + 1)]
+                        } else {
+                            c
+                        };
+                        let avg = n * 0.25 + s * 0.25 + e * 0.25 + ww * 0.25;
+                        let out = (c + (avg - c) * 0.5) * 0.95;
+                        hw_back[base + gy * w + gx] = if out > 0.0 { out } else { 0.0 };
+                    }
                 }
             }
-        }
-        core::mem::swap(&mut hw_front, &mut hw_back);
-        hw_ns[r] = t0.elapsed().as_nanos() as u64;
+            core::mem::swap(&mut hw_front, &mut hw_back);
+        });
 
-        let ts0 = Instant::now();
-        let hw_snap_copy = hw_front.clone();
-        black_box(&hw_snap_copy);
-        hw_snap_ns[r] = ts0.elapsed().as_nanos() as u64;
+        hw_snap_ns.measure(|| {
+            let hw_snap_copy = hw_front.clone();
+            black_box(hw_snap_copy)
+        });
     }
-    let hw_allocs = ALLOCS.load(Ordering::SeqCst) - a1;
 
     // Common judge: verify final diffused peak cell agrees within 1e-6!
     let k_peak = k_grid
@@ -298,10 +320,12 @@ fn run_task_b(reps: usize) {
         "Task B judge divergence: krisix={k_peak} hw={hw_peak}"
     );
 
-    let (kp50, kp99) = p50_p99_us(&k_ns);
-    let (hp50, hp99) = p50_p99_us(&hw_ns);
-    let (ksp50, _) = p50_p99_us(&k_snap_ns);
-    let (hsp50, _) = p50_p99_us(&hw_snap_ns);
+    let (kp50, kp99, ka) = k_ns.summarize("B", "krisix_sweep", 0, samples);
+    let (hp50, hp99, ha) = hw_ns.summarize("B", "scalar_sweep", 0, samples);
+    let (ksp50, _, ksa) = k_snap_ns.summarize("B", "krisix_capture", 0, samples);
+    let (hsp50, _, hsa) = hw_snap_ns.summarize("B", "vec_clone", 0, samples);
+    let k_allocs = ka + ksa;
+    let hw_allocs = ha + hsa;
     println!(
         "[Task B: {w}x{h}x{planes} diffusion + snapshot] common_judge=PASS (peak={k_peak:.5} == {hw_peak:.5})"
     );
@@ -341,7 +365,7 @@ fn handwritten_recursive_htn(facts: &mut Vec<i32>, plan: &mut Vec<u16>) -> bool 
     }
 }
 
-fn run_task_c(reps: usize) {
+fn run_task_c(reps: usize, samples: bool) {
     let mut hb = HtnDomainBuilder::new();
     let f_depth = hb.add_int_fact("depth", 0);
     let f_gate = hb.add_int_fact("gate", 0);
@@ -381,43 +405,38 @@ fn run_task_c(reps: usize) {
     )
     .unwrap();
 
-    let mut k_ns = vec![0u64; reps];
-    let mut hw_ns = vec![0u64; reps];
+    let mut k_ns = Samples::default();
+    let mut hw_ns = Samples::default();
 
-    let a0 = ALLOCS.load(Ordering::SeqCst);
-    for (r, slot) in k_ns.iter_mut().enumerate().take(reps) {
-        let t0 = Instant::now();
-        planner
-            .begin_plan(TaskId(0), Tick(r as u64), TickDelta(5), ReplanMode::Replace)
-            .unwrap();
-        let _ = black_box(planner.step_plan(Tick(r as u64), 64));
-        let pc = planner
-            .prepare_commit(Tick((r as u64) + 1), StepCommitOutcome::None)
-            .unwrap();
-        planner.publish_commit(pc);
-        *slot = t0.elapsed().as_nanos() as u64;
+    for r in 0..reps {
+        k_ns.measure(|| {
+            planner
+                .begin_plan(TaskId(0), Tick(r as u64), TickDelta(5), ReplanMode::Replace)
+                .unwrap();
+            let _ = black_box(planner.step_plan(Tick(r as u64), 64));
+            let pc = planner
+                .prepare_commit(Tick((r as u64) + 1), StepCommitOutcome::None)
+                .unwrap();
+            planner.publish_commit(pc);
+        });
     }
-    let k_allocs = ALLOCS.load(Ordering::SeqCst) - a0;
 
-    let a1 = ALLOCS.load(Ordering::SeqCst);
     let mut last_hw_plan = Vec::new();
-    for slot in hw_ns.iter_mut().take(reps) {
-        let t0 = Instant::now();
-        let mut facts = vec![0i32, 0i32];
-        let mut plan = Vec::new();
-        assert!(handwritten_recursive_htn(&mut facts, &mut plan));
-        black_box(&plan);
-        *slot = t0.elapsed().as_nanos() as u64;
-        last_hw_plan = plan;
+    for _ in 0..reps {
+        last_hw_plan = hw_ns.measure(|| {
+            let mut facts = vec![0i32, 0i32];
+            let mut plan = Vec::new();
+            assert!(handwritten_recursive_htn(&mut facts, &mut plan));
+            black_box(plan)
+        });
     }
-    let hw_allocs = ALLOCS.load(Ordering::SeqCst) - a1;
 
     // Common judge: verify exact plan step action parity!
     let k_actions: Vec<u16> = planner.active_plan().iter().map(|s| s.action.0).collect();
     assert_eq!(k_actions, last_hw_plan, "Task C plan parity mismatch!");
 
-    let (kp50, kp99) = p50_p99_us(&k_ns);
-    let (hp50, hp99) = p50_p99_us(&hw_ns);
+    let (kp50, kp99, k_allocs) = k_ns.summarize("C", "krisix_htn", 0, samples);
+    let (hp50, hp99, hw_allocs) = hw_ns.summarize("C", "recursive_htn", 0, samples);
     println!("[Task C: HTN backtracking x{reps}] common_judge=PASS (plan={k_actions:?})");
     println!(
         "  krisix-htn (flat undo stack, F+1):     p50={kp50:.2}us p99={kp99:.2}us allocs={k_allocs}"
@@ -428,6 +447,14 @@ fn run_task_c(reps: usize) {
 }
 
 fn main() {
+    let mut samples = false;
+    for arg in std::env::args().skip(1) {
+        if arg != "--samples" {
+            eprintln!("usage: shootout [--samples]");
+            std::process::exit(2);
+        }
+        samples = true;
+    }
     let _guard = DeterministicFpGuard::enter();
     let level = dispatch_simd(SimdLevel::resolve(SimdMode::Auto), ExecutedLevel);
     println!(
@@ -435,10 +462,10 @@ fn main() {
         std::env::consts::ARCH,
         std::env::consts::OS
     );
-    utility::run(10_000, 10);
-    run_task_b(8);
-    run_task_c(200);
-    reactive::run(512, 64);
+    utility::run(10_000, 10, samples);
+    run_task_b(8, samples);
+    run_task_c(200, samples);
+    reactive::run(512, 64, samples);
     println!(
         "SHOOTOUT COMPLETE | A utility (emergent =1.9.0), B diffusion + snapshot, C HTN, D reactive (bonsai-bt =0.14.0)"
     );
@@ -446,4 +473,24 @@ fn main() {
         "A ties: (ActionId, TargetKey) ASC | A/D CountingAlloc: setup and timed tick totals shown separately"
     );
     println!("Uncovered: Cranium, bevy_stigmergy, htn-rs, BehaviorTree.CPP, dogoap");
+}
+
+#[test]
+fn summaries_exclude_warmup_but_retain_the_raw_sample() {
+    let samples = Samples(vec![
+        Sample {
+            ns: 100,
+            alloc_delta: 10,
+        },
+        Sample {
+            ns: 3000,
+            alloc_delta: 2,
+        },
+        Sample {
+            ns: 4000,
+            alloc_delta: 3,
+        },
+    ]);
+    assert_eq!(samples.summarize("A", "scalar", 1, false), (3.0, 3.0, 5));
+    assert_eq!(samples.0[0].alloc_delta, 10);
 }

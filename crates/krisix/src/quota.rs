@@ -45,7 +45,8 @@ impl QuotaBindings {
             _ => Err(KrisixError::InvalidInput),
         }
     }
-    pub(crate) fn decode(raw: [u16; 2]) -> Result<Self, KrisixError> {
+    /// Decode canonical wire words without reordering or accepting gaps.
+    pub fn from_raw_pair(raw: [u16; 2]) -> Result<Self, KrisixError> {
         if raw[1] != u16::MAX && raw[0] >= raw[1] {
             return Err(KrisixError::InvalidInput);
         }

@@ -50,7 +50,7 @@ fn normalized_bindings_and_nonempty_target_intersection() {
     assert!(QuotaBindings::from_pair(POOL, POOL).is_err());
     assert!(QuotaBindings::from_slice(&[POOL, CELL_POOL, PoolId(2)]).is_err());
     for words in [[0, 0], [1, 0], [u16::MAX, 1]] {
-        assert!(QuotaBindings::decode(words).is_err());
+        assert!(QuotaBindings::from_raw_pair(words).is_err());
     }
     let mut pools = POOLS;
     pools[0].keying = QuotaKeying::ByTargetSlot;
@@ -266,6 +266,17 @@ fn group_rows_remap_and_only_group_data_changes_in_delta() {
     k.register_group(group).unwrap();
     assert!(k.unregister_group(group).is_err());
     let plan = k.plan_tick(&EMPTY, Tick(0), 1, false).unwrap();
+    assert_eq!(plan.work_count, 1);
+    let mut batch = k.alloc_batch_output(false);
+    k.run_batch(
+        &plan,
+        0..plan.work_count,
+        &EMPTY,
+        SimdMode::Auto,
+        ScoringMode::Pruned,
+        &mut batch,
+    )
+    .unwrap();
     assert!(
         k.set_group_slots(
             group,
@@ -282,8 +293,13 @@ fn group_rows_remap_and_only_group_data_changes_in_delta() {
     assert_eq!(k.read_slot(AGENT, key), Some(SlotValue::Bool(false)));
     let mut base = k.alloc_snapshot();
     k.capture(&mut base).unwrap();
+    k.prepare_commit(&plan, core::slice::from_ref(&batch))
+        .unwrap();
     k.set_group_slots(group, &values).unwrap();
-    assert!(k.prepare_commit(&plan, &[]).is_err());
+    assert_eq!(
+        k.prepare_commit(&plan, &[batch]).unwrap_err(),
+        KrisixError::InvalidInput
+    );
     let mut target = k.alloc_snapshot();
     k.capture(&mut target).unwrap();
     let mut bytes = alloc::vec![0;core_delta_len(&base,&target).unwrap()];
@@ -292,13 +308,20 @@ fn group_rows_remap_and_only_group_data_changes_in_delta() {
     let mut dst = k.alloc_snapshot();
     apply_core_delta_into(&base, &bytes, &mut dst).unwrap();
     k.restore(&dst).unwrap();
-    k.register_group(GroupId(1)).unwrap();
     tick(&mut k, 0, 1, &EMPTY);
     assert_eq!(k.agent_scope(AGENT).unwrap().0, ScopeId(1));
     assert_eq!(k.committed_slots().len(), 1);
+    k.register_group(GroupId(1)).unwrap();
+    assert_eq!(k.read_slot(AGENT, key), Some(SlotValue::Bool(true)));
     k.unregister_group(GroupId(1)).unwrap();
     tick(&mut k, 1, 1, &EMPTY);
     assert_eq!(k.committed_slots().len(), 1);
+    target.group_stride -= 1;
+    assert!(core_delta_len(&base, &target).is_err());
+    assert!(encode_core_delta(&base, &target, &mut bytes).is_err());
+    target.group_stride = base.group_stride;
+    target.group_count = target.group_ids.len() + 1;
+    assert!(core_delta_len(&base, &target).is_err());
     let mut changed = slots;
     changed[1].initial = SlotValue::Int(1);
     assert!(k.try_hot_reload_brain(make(&changed)).is_err());
@@ -535,4 +558,119 @@ fn preemption_credits_a_matching_key_even_when_its_binding_index_changes() {
     assert_eq!(k.live_leases(), 2);
     assert_eq!(k.despawn_agents(&[AgentId(2)]), Ok(1));
     assert_eq!(k.live_leases(), 0);
+}
+
+#[test]
+fn shared_cooldown_orders_disjoint_channels_and_replays_refused_claims() {
+    let _guard = DeterministicFpGuard::enter();
+    let pools = [QuotaPoolDef {
+        keying: QuotaKeying::Global,
+        ..POOLS[0]
+    }];
+    let scopes = [ScopeDef {
+        actions: IndexRange::new(0, 3),
+        ..ROOT[0]
+    }];
+    for (x_first, quota, capacity, x_wins) in [
+        (true, None, 1, true),
+        (false, None, 1, false),
+        (true, Some(1), 0, false),
+        (true, Some(1), 1, true),
+        (false, Some(2), 0, true),
+        (false, Some(2), 1, false),
+    ] {
+        let group = Some(CooldownGroupId(0));
+        let actions = [
+            ActionDef {
+                cooldown_group: group,
+                cooldown_ticks: TickDelta(5),
+                ..action(0, 0, 1, 1, None)
+            },
+            action(
+                1,
+                0,
+                if x_first { 4 } else { 2 },
+                1,
+                (quota == Some(1)).then_some(POOL),
+            ),
+            ActionDef {
+                cooldown_group: group,
+                ..action(2, 1, 3, 2, (quota == Some(2)).then_some(POOL))
+            },
+        ];
+        let brain = CompiledBrain::bind(BrainSpec {
+            num_channels: 2,
+            num_cooldown_groups: 1,
+            quota_pools: &pools,
+            actions: &actions,
+            scope_actions: &IDS[..3],
+            ..spec(&scopes, &[])
+        })
+        .unwrap();
+        let mut k = kernel(&brain, capacity);
+        k.push_external_proposal(proposal(actions[0])).unwrap();
+        tick(&mut k, 0, 0, &EMPTY);
+        k.push_external_proposals(&[proposal(actions[1]), proposal(actions[2])])
+            .unwrap();
+        let report = tick(&mut k, 1, 0, &EMPTY);
+        assert_eq!(report.quotas_denied, u32::from(capacity == 0));
+        assert_eq!(
+            k.active_execution(AGENT, ChannelId(0)).unwrap().action,
+            IDS[usize::from(x_wins)]
+        );
+        assert_eq!(
+            k.active_execution(AGENT, ChannelId(1)).map(|e| e.action),
+            (!x_wins).then_some(IDS[2])
+        );
+        assert_eq!(
+            k.agent_cooldown(AGENT, IDS[2]),
+            Some(Tick(if x_wins { 6 } else { 0 }))
+        );
+    }
+}
+
+#[test]
+fn mixed_lease_pressure_ages_only_the_blocking_pool() {
+    let _guard = DeterministicFpGuard::enter();
+    let actions = [dual()];
+    let brain = CompiledBrain::bind(BrainSpec {
+        actions: &actions,
+        scope_actions: &IDS[..1],
+        quota_pools: &POOLS,
+        ..spec(&ROOT, &[])
+    })
+    .unwrap();
+    let mut k = kernel(&brain, 2);
+    k.spawn_agent(AgentId(2), PhaseSlot(0)).unwrap();
+    request(&mut k, 1, 1, 10);
+    request(&mut k, 2, 1, 20);
+    tick(&mut k, 0, 0, &EMPTY);
+    assert_eq!(k.agent_waiting_age(AgentId(2), POOL), Some(0));
+    assert_eq!(k.agent_waiting_age(AgentId(2), CELL_POOL), Some(1));
+}
+
+#[test]
+fn historical_enter_checks_secondary_pool_after_despawn() {
+    let _guard = DeterministicFpGuard::enter();
+    let actions = [dual()];
+    let brain = CompiledBrain::bind(BrainSpec {
+        actions: &actions,
+        scope_actions: &IDS[..1],
+        quota_pools: &POOLS,
+        ..spec(&ROOT, &[])
+    })
+    .unwrap();
+    let mut k = kernel(&brain, 2);
+    request(&mut k, 1, 1, 10);
+    tick(&mut k, 0, 0, &EMPTY);
+    k.despawn_agent(AGENT).unwrap();
+    let mut snap = k.alloc_snapshot();
+    k.capture(&mut snap).unwrap();
+    k.restore(&snap).unwrap();
+    let IntentEvent::Enter(slot, _) = &mut snap.committed_events[0] else {
+        panic!()
+    };
+    slot.target = TargetKey::Entity(10);
+    snap.canonical_digest = Some(snap.compute_canonical_digest());
+    assert_eq!(k.restore(&snap), Err(KrisixError::RestoreFailed));
 }

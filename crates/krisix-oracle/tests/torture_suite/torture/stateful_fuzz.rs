@@ -4,7 +4,7 @@
 //! - Strict `IntentEvent::Enter` / `IntentEvent::Exit` lifecycle pairing (zero phantom exits,
 //!   zero silent overwrites).
 //! - Per-agent `ResourceMask` disjointness across all orthogonal channels.
-//! - Global `QuotaPool` lease conservation (`live_leases == active quota-bearing executions`,
+//! - Global `QuotaPool` lease conservation (`live_leases == active bindings`,
 //!   per-key occupancy `<= pool.capacity`, every lease owner is live).
 //! - Post-freeze async input preservation across `plan_tick -> publish_commit`.
 //! - Full teardown zero-leak (`despawn_agent` for all live agents -> 0 live agents, 0 leases).
@@ -118,12 +118,15 @@ fn build_tight_chaos_brain() -> BuiltBrain {
             .resources(ResourceMask(0b100))
             .consideration(InputSource::Agent(InputKey(3)), ResponseCurve::identity()),
     );
-    // Action 4: Ch1, bit 0b110 (overlaps Ch1 + Ch2!), priority 11, no quota.
+    // Action 4: Ch1, bit 0b110 (overlaps Ch1 + Ch2!), priority 11, dual reservation.
+    let enemy = b.add_quota_pool("enemy", 1, krisix::brain::QuotaKeying::ByTarget);
+    let vantage = b.add_quota_pool("vantage", 1, krisix::brain::QuotaKeying::ByVantageCell);
     let a_overwatch = b.add_action(
         "overwatch",
         ActionDraft::new(ChannelId(1))
             .targeted(true)
             .priority(11)
+            .quota_pools(enemy, vantage, TickDelta(3))
             .resources(ResourceMask(0b110))
             .min_commit(TickDelta(1))
             .consideration(
@@ -215,7 +218,7 @@ fn assert_kernel_invariants(
 
     // 1. Per-agent resource-mask disjointness + active execution extraction.
     let mut actual_active: BTreeMap<(AgentId, ChannelId), ExecutionId> = BTreeMap::new();
-    let mut expected_quota_execs = 0usize;
+    let mut expected_leases = 0usize;
     let mut expected_per_key: BTreeMap<LeaseKey, u32> = BTreeMap::new();
 
     for &aid in &live_ids {
@@ -237,27 +240,35 @@ fn assert_kernel_invariants(
                 combined_mask |= def.resources;
                 actual_active.insert((aid, ch), exec.execution_id);
 
-                if let Some(pool) = def.quota_bindings.first() {
-                    expected_quota_execs += 1;
-                    let pool_def = &brain.quota_pools()[usize::from(pool.0)];
-                    let key = if pool_def.keying == krisix::brain::QuotaKeying::ByTargetSlot {
-                        match exec.target {
-                            TargetKey::Slot(slot) => LeaseKey {
-                                pool,
-                                group: None,
-                                target: TargetKey::Slot(slot),
-                            },
-                            other => panic!(
-                                "keyed_by_target_slot execution has non-Slot target {other:?} ({context})"
-                            ),
-                        }
-                    } else {
-                        LeaseKey {
-                            pool,
-                            group: None,
-                            target: TargetKey::None,
-                        }
+                assert!(
+                    exec.lease_ids[def.quota_bindings.len()..]
+                        .iter()
+                        .all(|&id| id == 0)
+                );
+                for (j, pool) in def.quota_bindings.iter().enumerate() {
+                    expected_leases += 1;
+                    use krisix::brain::QuotaKeying;
+                    let target =
+                        match (brain.quota_pools()[usize::from(pool.0)].keying, exec.target) {
+                            (QuotaKeying::ByTargetSlot, t @ TargetKey::Slot(_)) => t,
+                            (QuotaKeying::Global, _) => TargetKey::None,
+                            (QuotaKeying::ByTarget, TargetKey::Positioned { entity, .. }) => {
+                                TargetKey::Entity(entity)
+                            }
+                            (QuotaKeying::ByVantageCell, t @ TargetKey::Positioned { .. }) => {
+                                TargetKey::Cell(t.cell().unwrap())
+                            }
+                            other => panic!("unexpected binding {other:?} ({context})"),
+                        };
+                    let key = LeaseKey {
+                        pool,
+                        group: None,
+                        target,
                     };
+                    assert_ne!(exec.lease_ids[j], 0);
+                    let lease = kernel.lease_by_id(exec.lease_ids[j]).unwrap();
+                    assert_eq!(lease.key, key);
+                    assert_eq!(lease.owner, exec.feedback_key(aid, ch));
                     *expected_per_key.entry(key).or_insert(0) += 1;
                 }
             }
@@ -294,10 +305,10 @@ fn assert_kernel_invariants(
     );
     assert_eq!(
         leases.len(),
-        expected_quota_execs,
-        "LEASE LEAK/ORPHAN: live_leases={} != quota-bearing active executions={} ({context})",
+        expected_leases,
+        "LEASE LEAK/ORPHAN: live_leases={} != active bindings={} ({context})",
         leases.len(),
-        expected_quota_execs
+        expected_leases
     );
     let mut lease_counts: BTreeMap<LeaseKey, u32> = BTreeMap::new();
     for lease in &leases {
@@ -358,9 +369,21 @@ fn apply_committed_events_to_shadow(
 
 fn populate_world(rng: &mut SplitMix64, world: &mut MapWorld, agents: &[AgentId]) {
     let slots = [TargetKey::Slot(SlotId(1)), TargetKey::Slot(SlotId(2))];
+    let positions = [(1, 10), (1, 20), (2, 10)].map(|(x, id)| {
+        TargetKey::positioned(
+            krisix::identity::CellKey {
+                chunk_x: 0,
+                chunk_y: 0,
+                local_x: x,
+                local_y: 0,
+                floor: 0,
+            },
+            id,
+        )
+    });
     for &aid in agents {
         world.set_candidates(aid, ActionId(0), &slots);
-        world.set_candidates(aid, ActionId(4), &slots);
+        world.set_candidates(aid, ActionId(4), &positions);
         for k in 0..4u16 {
             let v = if rng.next_u64() % 5 == 0 {
                 0.0
@@ -368,7 +391,7 @@ fn populate_world(rng: &mut SplitMix64, world: &mut MapWorld, agents: &[AgentId]
                 rng.next_score()
             };
             world.set_input(aid, TargetKey::None, InputKey(k), v);
-            for &sl in &slots {
+            for &sl in slots.iter().chain(&positions) {
                 let tv = if rng.next_u64() % 5 == 0 {
                     0.0
                 } else {

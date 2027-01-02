@@ -241,7 +241,7 @@ impl Judge {
     }
 }
 
-pub(super) fn run(agents: usize, ticks: usize) {
+pub(super) fn run(agents: usize, ticks: usize, samples: bool) {
     let (brain, cook) = counted(brain);
     let (mut population, spawn) = counted(|| Population::new(&brain, agents, 0));
     let (mut trees, build) = counted(|| trees(agents));
@@ -312,8 +312,15 @@ pub(super) fn run(agents: usize, ticks: usize) {
         "[Task D: {agents} agents x {ticks} ticks reactive hierarchy] common_judge=PASS ({} exact actions, cooldowns + outcomes per adapter)",
         agents * ticks
     );
-    kernel_time.report("krisix StateScope + IAUS Kernel", cook + spawn);
-    bt_time.report("bonsai-bt 0.14.0 BT", build);
+    kernel_time.report(
+        "D",
+        "krisix_kernel",
+        "krisix StateScope + IAUS Kernel",
+        cook + spawn,
+        0,
+        samples,
+    );
+    bt_time.report("D", "bonsai_bt", "bonsai-bt 0.14.0 BT", build, 0, samples);
 }
 
 #[cfg(test)]
@@ -337,6 +344,6 @@ mod tests {
             assert_eq!(judge.step(outcome.observe(phase)), want, "phase={phase}");
             outcome.apply(want);
         }
-        run(512, 64);
+        run(512, 64, false);
     }
 }

@@ -1585,11 +1585,20 @@ impl RefKernel {
 
         let mut denied = vec![BTreeSet::new(); proposals.len()];
         let mut excluded = vec![false; proposals.len()];
-        let (mut winners, final_leases_after_stage4, final_next_lease_id) = loop {
-            let mut trial_leases = next.leases.clone();
-            let mut trial_next_lease_id = next.next_lease_id;
+        let blocks = |agent: &RefAgent, exits: u32, action: u16| {
+            let group = next.brain.actions[usize::from(action)].cooldown_group;
+            agent.channels.iter().enumerate().any(|(c, exec)| {
+                exits & (1 << c) != 0
+                    && exec.is_some_and(|e| {
+                        let old = &next.brain.actions[usize::from(e.action)];
+                        old.cooldown > 0
+                            && (e.action == action
+                                || group.is_some() && old.cooldown_group == group)
+                    })
+            })
+        };
+        let select = |excluded: &[bool]| {
             let mut winners: Vec<Winner> = Vec::new();
-            let mut agent_had_blocked: BTreeSet<u64> = BTreeSet::new();
 
             let mut pi = 0usize;
             while pi < proposals.len() {
@@ -1599,6 +1608,7 @@ impl RefKernel {
                     pend += 1;
                 }
                 let a = &next.agents[&aid];
+                let start = winners.len();
                 let mut decided_mask = 0u32;
                 let mut used_res = 0u32;
                 let mut preempted_so_far = 0u32;
@@ -1610,14 +1620,12 @@ impl RefKernel {
                     }
                     let cbit = 1u32 << p.channel;
                     if (decided_mask & cbit) != 0 {
-                        agent_had_blocked.insert(aid);
                         continue;
                     }
                     let retained = a.channels[usize::from(p.channel)];
                     if let Some(exec) = retained {
                         if exec.action == p.action && exec.target == p.target {
                             if (preempted_so_far & cbit) != 0 || (used_res & p.resources) != 0 {
-                                agent_had_blocked.insert(aid);
                                 continue;
                             }
                             decided_mask |= cbit;
@@ -1633,17 +1641,11 @@ impl RefKernel {
                             });
                             continue;
                         }
-                        if (exec.action == p.action
-                            && exec.target != p.target
-                            && next.brain.actions[usize::from(p.action)].cooldown > 0)
-                            || (tick < exec.commit_until && p.priority <= exec.priority)
-                        {
-                            agent_had_blocked.insert(aid);
+                        if tick < exec.commit_until && p.priority <= exec.priority {
                             continue;
                         }
                     }
                     if (used_res & p.resources) != 0 {
-                        agent_had_blocked.insert(aid);
                         continue;
                     }
                     let mut pm = if retained.is_some() { cbit } else { 0 };
@@ -1663,8 +1665,14 @@ impl RefKernel {
                             }
                         }
                     }
-                    if blocked {
-                        agent_had_blocked.insert(aid);
+                    if blocked
+                        || blocks(a, pm, p.action)
+                        || winners[start..].iter().any(|prior| {
+                            !prior.is_renewal
+                                && (blocks(a, prior.preempted_mask, p.action)
+                                    || blocks(a, pm, prior.prop.action))
+                        })
+                    {
                         continue;
                     }
                     decided_mask |= cbit;
@@ -1685,6 +1693,12 @@ impl RefKernel {
                 pi = pend;
             }
 
+            winners
+        };
+        let (mut winners, final_leases_after_stage4, final_next_lease_id) = loop {
+            let mut trial_leases = next.leases.clone();
+            let mut trial_next_lease_id = next.next_lease_id;
+            let mut winners = select(&excluded);
             // Stage 4: Global QuotaPool arbitration on `trial_leases`.
             for w in &winners {
                 if w.accepted && w.preempted_mask != 0 {
@@ -1773,12 +1787,14 @@ impl RefKernel {
                 blocked.clear();
                 for &key in &keys {
                     let credit = released.iter().filter(|l| l.key == key).count() as u32;
-                    if occupied - released.len() + keys.len() > next.max_leases
-                        || used_map.get(&key).copied().unwrap_or(0) - credit
-                            >= next.brain.pools[usize::from(key.0)].capacity
+                    if used_map.get(&key).copied().unwrap_or(0) - credit
+                        >= next.brain.pools[usize::from(key.0)].capacity
                     {
                         blocked.insert(key.0);
                     }
+                }
+                if blocked.is_empty() && occupied - released.len() + keys.len() > next.max_leases {
+                    blocked.extend(keys.iter().map(|k| k.0));
                 }
                 if blocked.is_empty() {
                     occupied = occupied - released.len() + keys.len();
@@ -1795,11 +1811,34 @@ impl RefKernel {
                     }
                     w.accepted = true;
                     w.assigned_expires = future(w.prop.quota_lease_ticks)?;
-                } else {
-                    winners[idx].accepted = false;
-                    if agent_had_blocked.contains(&aid) {
-                        excluded[winners[idx].prop_index] = true;
-                        retry_needed = true;
+                }
+            }
+
+            // Replay without all refused requests. Only newly eligible proposals
+            // can displace a refusal. Independent requests may win in a later round.
+            if winners.iter().any(|w| !w.accepted) {
+                let mut probe = excluded.clone();
+                let mut selected = vec![false; proposals.len()];
+                for w in &winners {
+                    probe[w.prop_index] = !w.accepted;
+                    selected[w.prop_index] = true;
+                }
+                for promoted in select(&probe).iter().filter(|w| !selected[w.prop_index]) {
+                    let p = promoted.prop;
+                    let agent = &next.agents[&p.agent];
+                    for w in winners
+                        .iter()
+                        .filter(|w| !w.accepted && w.prop.agent == p.agent)
+                    {
+                        if w.prop.channel == p.channel
+                            || w.prop.resources & p.resources != 0
+                            || (!promoted.is_renewal
+                                && (blocks(agent, w.preempted_mask, p.action)
+                                    || blocks(agent, promoted.preempted_mask, w.prop.action)))
+                        {
+                            excluded[w.prop_index] = true;
+                            retry_needed = true;
+                        }
                     }
                 }
             }
