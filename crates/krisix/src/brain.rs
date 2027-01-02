@@ -469,20 +469,21 @@ pub enum QuotaKeying {
     Global,
     /// Per concrete slot.
     ByTargetSlot,
-    /// Per nonempty target.
+    /// Per nonempty [quota subject](TargetKey::quota_subject).
     ByTarget,
     /// Per agent group.
     ByGroup,
-    /// Per group and nonempty target.
+    /// Per group and nonempty [quota subject](TargetKey::quota_subject).
     ByGroupAndTarget,
     /// Per group and concrete slot.
     ByGroupAndSlot,
 }
 impl QuotaKeying {
-    pub(crate) fn admits(self, target: TargetKey) -> bool {
+    /// Whether this target can be partitioned under the pool rule.
+    pub const fn accepts_target(self, target: TargetKey) -> bool {
         match self {
             Self::Global | Self::ByGroup => true,
-            Self::ByTarget | Self::ByGroupAndTarget => target != TargetKey::None,
+            Self::ByTarget | Self::ByGroupAndTarget => !matches!(target, TargetKey::None),
             Self::ByTargetSlot | Self::ByGroupAndSlot => matches!(target, TargetKey::Slot(_)),
         }
     }
@@ -851,7 +852,7 @@ fn validate_spec(spec: &BrainSpec<'_>) -> Result<(), KrisixError> {
                 return Err(KrisixError::InvalidBrain);
             };
             if action.quota_lease_ticks.0 == 0
-                || (!pdef.keying.admits(TargetKey::None) && !action.targeted)
+                || (!pdef.keying.accepts_target(TargetKey::None) && !action.targeted)
             {
                 return Err(KrisixError::InvalidBrain);
             }

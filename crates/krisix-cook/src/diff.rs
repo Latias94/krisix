@@ -831,6 +831,82 @@ mod tests {
         }
     }
 
+    #[test]
+    fn positioned_checkpoints_and_delta_report_a_vantage_only_change() {
+        use krisix::wire_codec::{
+            apply_core_delta_envelope_into, decode_core_checkpoint_into,
+            encode_core_checkpoint_owned, encode_core_delta_envelope_owned,
+        };
+        let _fp = DeterministicFpGuard::enter();
+        let mut builder = BrainBuilder::new(1, 1);
+        let scope = builder.add_scope("root", None, UnhandledCompletionPolicy::Stay);
+        let pool = builder.add_quota_pool("enemy", 1, QuotaKeying::ByTarget);
+        let action = builder.add_action(
+            "aim",
+            ActionDraft::new(ChannelId(0))
+                .targeted(true)
+                .quota(pool, TickDelta(5)),
+        );
+        builder.scope_action(scope, action);
+        let built = builder.build().unwrap();
+        let [left, right] = [7, 8].map(|local_x| {
+            let mut kernel =
+                Kernel::new_owned(&built.brain, KernelConfig::for_brain(&built.brain, 1, 1))
+                    .unwrap();
+            let agent = AgentId(1);
+            kernel.spawn_agent(agent, PhaseSlot(0)).unwrap();
+            let target = TargetKey::positioned(
+                CellKey {
+                    chunk_x: -3,
+                    chunk_y: 2,
+                    floor: 1,
+                    local_x,
+                    local_y: 9,
+                },
+                42,
+            );
+            kernel
+                .push_external_proposal(ActionProposal {
+                    agent,
+                    action: action.0,
+                    target,
+                    utility: UtilityValue::ONE,
+                    quota_pool: Some(pool.0),
+                    quota_lease_ticks: TickDelta(5),
+                    ..Default::default()
+                })
+                .unwrap();
+            let plan = kernel.plan_tick(&World, Tick(1), 0, false).unwrap();
+            let prepared = kernel.prepare_commit(&plan, &[]).unwrap();
+            kernel.publish_commit(prepared, &mut NoopTrace, None);
+            assert_eq!(kernel.committed_slots()[0].target, target);
+            let mut snap = kernel.alloc_snapshot();
+            kernel.capture_with_digest(&mut snap).unwrap();
+            let cp = encode_core_checkpoint_owned(&snap).unwrap();
+            decode_core_checkpoint_into(&cp, &WireLimits::DEFAULT, &mut snap).unwrap();
+            kernel.validate_snapshot(&snap).unwrap();
+            (snap, cp)
+        });
+        assert_ne!(left.0.intent_digest(), right.0.intent_digest());
+        let report = diff(&left.1, &right.1);
+        let changes = &report.sections[0].diffs;
+        assert!(changes.iter().any(|d| d.path.ends_with(".target")
+            && d.left.contains("local_x: 7")
+            && d.right.contains("local_x: 8")
+            && d.right.contains("entity: 42")));
+        assert!(
+            changes
+                .iter()
+                .all(|d| d.path.ends_with(".target") || d.path == "canonical_digest")
+        );
+        let delta = encode_core_delta_envelope_owned(&left.0, &right.0).unwrap();
+        let mut restored = right.0;
+        restored.mark_recycled();
+        apply_core_delta_envelope_into(&left.0, &delta, &WireLimits::DEFAULT, &mut restored)
+            .unwrap();
+        assert_eq!(encode_core_checkpoint_owned(&restored).unwrap(), right.1);
+    }
+
     // Drive real ticks to exercise the runtime writer, including all seven arrays.
     fn core_payload(combat: bool, extra: Option<u64>) -> (Vec<u8>, DebugSymbolTable) {
         let (bytes, built) = snapshot(combat, extra, 1);

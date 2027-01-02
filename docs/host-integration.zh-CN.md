@@ -286,7 +286,8 @@ let pg = grid.prepare_restore(&slot.grid)?;
 let pf = flow.prepare_restore(&slot.flow)?;
 let pgraph = graph.prepare_restore(&slot.graph)?;
 let pe = eqs.prepare_restore(&slot.eqs)?;
-let ph = planner.prepare_restore(&slot.htn)?;
+// 在回滚点核对执行中的步骤与 Core 的执行键、动作和完整目标。
+let ph = planner.prepare_restore_with_kernel(&slot.htn, &pk)?;
 let pc = crowd.prepare_restore(&slot.crowd)?;
 
 // 2. 原子发布恢复、作废废弃分支回调并裁剪待结算副作用
@@ -446,6 +447,7 @@ pub struct AiRuntime {
 5. **动态 AI LOD 与编组/目标配额**：
    - 通过 `Kernel::{set_agent_sleep, set_agent_cadence}`（`1 -> 4 -> 16`）与 `CrowdWorld::{set_group_cadence, set_group_sleep, set_units_sleep}` 在不销毁实体的前提下动态调节更新频次。
    - 通过 `SpawnOptions`（`spawn_agent_with_options`、`set_agent_group`）与 6 模式 `QuotaKeying`（`Global`、`ByTargetSlot`、`ByTarget`、`ByGroup`、`ByGroupAndTarget`、`ByGroupAndSlot`）直接表达单目标围攻上限、小队职责配额与掩体槽位独占。
+   - 用 `TargetKey::positioned(cell, entity)` 表达从指定格子作用于实体的动作。`ByTarget` 和 `ByGroupAndTarget` 与同一分区内直接指向该实体的目标共享配额。换格会启动新执行，仍受提交锁和冷却限制。
 
 ---
 

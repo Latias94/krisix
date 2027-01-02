@@ -1186,7 +1186,7 @@ pub(crate) fn score_channel_actions_with_simd<
                     let target = target_scratch[i];
                     if target != TargetKey::None
                         && required_target.is_none_or(|r| r == target)
-                        && pool.is_none_or(|p| p.keying.admits(target))
+                        && pool.is_none_or(|p| p.keying.accepts_target(target))
                     {
                         target_scratch[filled] = target;
                         filled += 1;

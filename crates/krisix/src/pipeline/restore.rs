@@ -25,7 +25,7 @@ pub(super) fn lease_hash(key: LeaseKey) -> u64 {
     match key.target {
         TargetKey::None => seed,
         TargetKey::Slot(id) => mix_key(u64::from(id.0), seed ^ 1),
-        TargetKey::Entity(id) => mix_key(id, seed ^ 2),
+        TargetKey::Entity(id) | TargetKey::Positioned { entity: id, .. } => mix_key(id, seed ^ 2),
         TargetKey::Cell(c) => mix_key(
             (u64::from(c.chunk_x as u32) << 32) | u64::from(c.chunk_y as u32),
             mix_key(

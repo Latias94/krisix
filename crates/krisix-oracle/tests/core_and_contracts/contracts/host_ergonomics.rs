@@ -666,6 +666,10 @@ fn value_types_implement_hash_consistently() {
 }
 
 fn cover_graph() -> TacticalGraphField<'static> {
+    graph_with_targets([9, 7, 8].map(|i| TargetKey::Slot(SlotId(i))))
+}
+
+fn graph_with_targets(targets: [TargetKey; 3]) -> TacticalGraphField<'static> {
     TacticalGraphField::new_owned(
         GraphConfig {
             layers: 1,
@@ -674,7 +678,7 @@ fn cover_graph() -> TacticalGraphField<'static> {
             decay: 0.05,
             layer_params: Default::default(),
         },
-        &[9, 7, 8].map(|i| TargetKey::Slot(SlotId(i))),
+        &targets,
         &[0, 0, 0, 0],
         &[],
         &[],
@@ -820,6 +824,120 @@ fn snapshot_lifecycle_and_restore_tokens_across_seven_runtimes() {
             .spawn_unit(CrowdUnitId(1), CrowdGroup::Independent, CrowdArchetypeId(0))
             .unwrap()
     );
+}
+
+#[test]
+fn positioned_finalists_stay_distinct_but_compete_with_the_bare_entity() {
+    use krisix_oracle::{
+        adapter::{MapWorld, assert_matches_reference, to_ref_brain},
+        m1_ref::RefKernel,
+    };
+    let _guard = DeterministicFpGuard::enter();
+    let [a, b] = [1, 2].map(|floor| {
+        TargetKey::positioned(
+            CellKey {
+                chunk_x: -3,
+                chunk_y: 0,
+                floor,
+                local_x: 8,
+                local_y: 1,
+            },
+            42,
+        )
+    });
+    let entity = TargetKey::Entity(42);
+    let graph = graph_with_targets([a, b, entity]);
+    let mut eqs = EqsPool::new_owned(1, 3).unwrap();
+    let stamp = graph.source_stamp();
+    let id = eqs
+        .submit(
+            EqsRequest {
+                agent: AgentId(1),
+                top_k: 3,
+                timeout: TickDelta(5),
+                ..Default::default()
+            },
+            stamp,
+            Tick(0),
+        )
+        .unwrap();
+    eqs.step_queries(Tick(0), 3, &graph, |_, _| Some(UtilityValue::ONE), &mut [])
+        .unwrap();
+    let mut snapshot = eqs.alloc_snapshot();
+    eqs.capture(&mut snapshot).unwrap();
+    let wire = encode_eqs_checkpoint_owned(&snapshot).unwrap();
+    decode_eqs_checkpoint_into(&wire, &mut snapshot).unwrap();
+    let token = eqs.prepare_restore(&snapshot).unwrap();
+    eqs.publish_restore(token);
+    let mut builder = BrainBuilder::new(1, 1);
+    let root = builder.add_scope("root", None, UnhandledCompletionPolicy::Stay);
+    let pool = builder.add_quota_pool("enemy", 1, QuotaKeying::ByTarget);
+    let aim = builder.add_action(
+        "aim",
+        ActionDraft::new(ChannelId(0))
+            .targeted(true)
+            .quota(pool, TickDelta(4)),
+    );
+    builder.scope_action(root, aim);
+    let built = builder.build().unwrap();
+    for keying in [
+        QuotaKeying::ByTarget,
+        QuotaKeying::ByGroupAndTarget,
+        QuotaKeying::ByTargetSlot,
+        QuotaKeying::ByGroupAndSlot,
+    ] {
+        let mut out = [ActionProposal::default(); 3];
+        let n = reservation_proposals_into(
+            &eqs,
+            id,
+            Tick(1),
+            stamp,
+            AgentId(1),
+            &built.brain.actions()[0],
+            keying,
+            |_| false,
+            |_| true,
+            3,
+            &mut out,
+        )
+        .unwrap();
+        if matches!(
+            keying,
+            QuotaKeying::ByTarget | QuotaKeying::ByGroupAndTarget
+        ) {
+            assert_eq!(n, 3);
+            assert_eq!(out.map(|p| p.target), [entity, a, b]);
+        } else {
+            assert_eq!(n, 0);
+        }
+    }
+    let mut k =
+        Kernel::new_owned(&built.brain, KernelConfig::for_brain(&built.brain, 3, 3)).unwrap();
+    let mut reference = RefKernel::new(to_ref_brain(&built.brain), 3);
+    let agents = [AgentId(1), AgentId(2), AgentId(3)];
+    let mut world = MapWorld::default();
+    for (agent, target) in agents.into_iter().zip([a, b, entity]) {
+        reference.spawn(agent.0, 0, 1);
+        k.spawn_agent(agent, PhaseSlot(0)).unwrap();
+        world.set_candidates(agent, aim.0, &[target]);
+    }
+    let mut batch = k.alloc_batch_output(false);
+    let report = k
+        .tick_all(
+            &world,
+            Tick(1),
+            3,
+            SimdMode::Auto,
+            ScoringMode::Pruned,
+            &mut batch,
+            &mut NoopTrace,
+            None,
+        )
+        .unwrap();
+    assert_eq!((report.quotas_granted, report.quotas_denied), (1, 2));
+    assert_eq!(k.committed_slots()[0].target, a);
+    let expected = reference.step_tick(&world.to_ref_world(), 1, 3).unwrap();
+    assert_matches_reference(&k, &agents, 0, &expected, "positioned reservation");
 }
 
 #[test]

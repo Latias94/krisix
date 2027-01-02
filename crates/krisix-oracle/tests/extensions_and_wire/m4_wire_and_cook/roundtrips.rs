@@ -453,7 +453,7 @@ fn joint_krisixcp_v1_portable_checkpoint_matches_live_trajectory_across_layout_s
     let pg = prepare_grid_wire_restore(&grid_dst, gp).unwrap();
     let pgr = graph_dst.prepare_restore(&grd_snap).unwrap();
     let pe = eqs_dst.prepare_restore(&ed_snap).unwrap();
-    let ph = htn_dst.prepare_restore(&hd_snap).unwrap();
+    let ph = htn_dst.prepare_restore_with_kernel(&hd_snap, &pk).unwrap();
 
     k_dst.publish_restore(pk);
     publish_grid_wire_restore(&mut grid_dst, pg);

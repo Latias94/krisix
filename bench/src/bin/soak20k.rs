@@ -457,7 +457,7 @@ mod soak {
                 let pg = sim.grid.prepare_restore(&g_snap).unwrap();
                 let pgraph = sim.graph.prepare_restore(&graph_snap).unwrap();
                 let pe = sim.eqs.prepare_restore(&e_snap).unwrap();
-                let ph = sim.htn.prepare_restore(&h_snap).unwrap();
+                let ph = sim.htn.prepare_restore_with_kernel(&h_snap, &pk).unwrap();
                 sim.k.publish_restore(pk);
                 sim.grid.publish_restore(pg);
                 sim.graph.publish_restore(pgraph);

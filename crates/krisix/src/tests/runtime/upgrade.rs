@@ -19,10 +19,24 @@ fn six_quota_partitions_round_trip_and_reject_overbooked_lazy_state() {
     let slot = TargetKey::Slot(SlotId(17));
     let other = TargetKey::Slot(SlotId(18));
     let entity = TargetKey::Entity(u64::MAX);
+    let [a, b] = [1, 2].map(|local_x| {
+        TargetKey::positioned(
+            CellKey {
+                chunk_x: -1,
+                chunk_y: 3,
+                floor: 0,
+                local_x,
+                local_y: 4,
+            },
+            u64::MAX,
+        )
+    });
     for (keying, targets, expected) in [
         (Global, [slot, slot, other, other], 1),
         (ByTargetSlot, [slot, slot, other, other], 2),
         (ByTarget, [entity, entity, other, other], 2),
+        (ByTarget, [a, b, entity, entity], 1),
+        (ByGroupAndTarget, [a, entity, b, b], 2),
         (ByGroup, [slot, slot, other, other], 2),
         (ByGroupAndTarget, [entity, entity, other, other], 4),
         (ByGroupAndSlot, [slot, slot, other, other], 4),
@@ -81,7 +95,7 @@ fn six_quota_partitions_round_trip_and_reject_overbooked_lazy_state() {
                 if matches!(keying, Global | ByGroup) {
                     TargetKey::None
                 } else {
-                    targets[i]
+                    targets[i].quota_subject()
                 }
             );
             assert_eq!(k.lease_by_id(l.lease_id), Some(*l));
@@ -133,6 +147,78 @@ fn six_quota_partitions_round_trip_and_reject_overbooked_lazy_state() {
             snap.leases[1].key.group = Some(GroupId(0));
             assert_eq!(k.validate_snapshot(&snap), Err(KrisixError::RestoreFailed));
         }
+    }
+}
+
+#[test]
+fn positioned_replacement_credits_its_lease_only_after_lock_and_cooldown_checks() {
+    let _guard = DeterministicFpGuard::enter();
+    let pools = [QuotaPoolDef {
+        id: POOL,
+        capacity: 1,
+        keying: QuotaKeying::ByTarget,
+    }];
+    let [a, b] = [1, 2].map(|floor| {
+        TargetKey::positioned(
+            CellKey {
+                chunk_x: -1,
+                chunk_y: 3,
+                floor,
+                local_x: 2,
+                local_y: 4,
+            },
+            42,
+        )
+    });
+    for cooldown in [0, 4] {
+        let actions = [ActionDef {
+            targeted: true,
+            min_commit_ticks: TickDelta(2),
+            cooldown_ticks: TickDelta(cooldown),
+            ..action(0, 0, 1, 0, Some(POOL))
+        }];
+        let brain = CompiledBrain::bind(BrainSpec {
+            quota_pools: &pools,
+            actions: &actions,
+            scope_actions: &IDS[..1],
+            ..spec(&ROOT, &[])
+        })
+        .unwrap();
+        let mut k = kernel(&brain, 1);
+        tick(&mut k, 0, 1, &World(&[Candidate { target: a }]));
+        let first = k.committed_slots()[0];
+        assert_eq!(first.target, a);
+        let lease = k.active_leases().next().unwrap();
+        assert_eq!(lease.key.target, TargetKey::Entity(42));
+        let candidates = [Candidate { target: b }];
+        tick(&mut k, 1, 1, &World(&candidates));
+        assert_eq!(k.committed_slots(), &[first]);
+        let report = tick(&mut k, 2, 1, &World(&candidates));
+        if cooldown != 0 {
+            assert_eq!(k.committed_slots(), &[first]);
+            assert_eq!(k.active_leases().next(), Some(lease));
+            continue;
+        }
+        let next = k.committed_slots()[0];
+        assert_eq!(next.target, b);
+        assert_ne!(next.key.execution, first.key.execution);
+        assert_eq!(
+            (
+                report.quotas_granted,
+                report.quotas_renewed,
+                report.quotas_denied
+            ),
+            (1, 0, 0)
+        );
+        let replacement = k.active_leases().next().unwrap();
+        assert_eq!(replacement.key, lease.key);
+        assert_ne!(replacement.lease_id, lease.lease_id);
+        assert_eq!(replacement.owner, next.key);
+        let mut snap = k.alloc_snapshot();
+        k.capture(&mut snap).unwrap();
+        k.validate_snapshot(&snap).unwrap();
+        snap.leases[0].key.target = b;
+        assert_eq!(k.validate_snapshot(&snap), Err(KrisixError::RestoreFailed));
     }
 }
 

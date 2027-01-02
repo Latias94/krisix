@@ -10,12 +10,12 @@ use core::{
 use krisix::{
     brain::ActionDef,
     identity::{AgentId, TargetKey},
-    intent::{ExitReason, FeedbackKey},
+    intent::{ExitReason, FeedbackKey, IntentSlot},
     pipeline::{Kernel, PreparedCommit},
     quota::ActionProposal,
     scheduler::ExtensionMandatoryItem,
     score::UtilityValue,
-    snapshot::CanonicalHasher,
+    snapshot::{CanonicalHasher, PreparedRestore},
     tick::{Tick, TickDelta},
 };
 
@@ -145,18 +145,29 @@ pub fn resolve_step_commit_outcome(
         let _ = kernel.prepared_verdicts(prepared)?;
         return Ok(StepCommitOutcome::None);
     };
-    Ok(match kernel.prepared_exit(prepared, key)? {
+    // Even a prepared success could belong to another rollback branch.
+    let exit = kernel.prepared_exit(prepared, key)?;
+    planner.verify_active_step_binding(kernel)?;
+    Ok(match exit {
         Some(ExitReason::Success) => StepCommitOutcome::StepCompleted(key),
         Some(ExitReason::Failure | ExitReason::Invalidated | ExitReason::Preempted) => {
             StepCommitOutcome::Cancelled(key)
         }
-        None => {
-            kernel
-                .validate_feedback(key)
-                .map_err(|_| HtnError::InvalidSettlement)?;
-            StepCommitOutcome::None
-        }
+        None => StepCommitOutcome::None,
     })
+}
+
+fn verify_binding(
+    key: FeedbackKey,
+    step: Option<PlanStep>,
+    slot: Option<IntentSlot>,
+) -> Result<(), HtnError> {
+    let step = step.ok_or(HtnError::InvalidSettlement)?;
+    let slot = slot.ok_or(HtnError::InvalidSettlement)?;
+    if (slot.key, slot.action, slot.target) != (key, step.action, step.target) {
+        return Err(HtnError::InvalidSettlement);
+    }
+    Ok(())
 }
 
 /// One typed host observation.
@@ -1688,6 +1699,18 @@ impl<'d, 's> HtnPlanner<'d, 's> {
         self.active_step_key
     }
 
+    /// Verify the in-flight step against the live Core branch, including the full target.
+    /// An idle planner has no binding to verify.
+    pub fn verify_active_step_binding(&self, kernel: &Kernel<'_, '_>) -> Result<(), HtnError> {
+        let Some(key) = self.active_step_key else {
+            return Ok(());
+        };
+        let slot = kernel
+            .active_execution(key.agent, key.channel)
+            .map(|exec| exec.intent_slot(key.agent, key.channel));
+        verify_binding(key, self.current_step(), slot)
+    }
+
     /// Whether Core is executing the current step.
     pub const fn is_active_step_in_flight(&self) -> bool {
         self.active_step_key.is_some()
@@ -2408,7 +2431,24 @@ impl<'d, 's> HtnPlanner<'d, 's> {
         Ok(())
     }
 
-    /// Strict validation phase of joint atomic restore (guards against corrupt/wire snapshots).
+    /// Validate an HTN snapshot against the Core restore token before publishing either.
+    /// A missing execution or mismatched action or target returns [HtnError::InvalidSettlement].
+    pub fn prepare_restore_with_kernel<'a, 'snap>(
+        &self,
+        slot: &'a HtnSnapshot<'snap>,
+        core: &PreparedRestore<'_, '_>,
+    ) -> Result<PreparedHtnRestore<'a, 'snap>, HtnError> {
+        let prepared = self.prepare_restore(slot)?;
+        if let Some(key) = slot.active_step_key {
+            let step = slot.active_plan[..slot.active_plan_len]
+                .get(slot.active_cursor)
+                .copied();
+            verify_binding(key, step, core.intent_slot(key))?;
+        }
+        Ok(prepared)
+    }
+
+    /// Validate the planner alone. Use [Self::prepare_restore_with_kernel] for a joint rollback.
     pub fn prepare_restore<'a, 'snap>(
         &self,
         slot: &'a HtnSnapshot<'snap>,
@@ -3037,23 +3077,5 @@ impl<'d, 's> HtnPlanner<'d, 's> {
 pub(crate) fn hash_plan_step(step: PlanStep, h: &mut CanonicalHasher) {
     h.update(&step.task.0.to_le_bytes());
     h.update(&step.action.0.to_le_bytes());
-    match step.target {
-        TargetKey::None => h.update(&[0]),
-        TargetKey::Entity(id) => {
-            h.update(&[1]);
-            h.update(&id.to_le_bytes());
-        }
-        TargetKey::Cell(c) => {
-            h.update(&[2]);
-            h.update(&c.chunk_x.to_le_bytes());
-            h.update(&c.chunk_y.to_le_bytes());
-            h.update(&c.floor.to_le_bytes());
-            h.update(&c.local_x.to_le_bytes());
-            h.update(&c.local_y.to_le_bytes());
-        }
-        TargetKey::Slot(s) => {
-            h.update(&[3]);
-            h.update(&s.0.to_le_bytes());
-        }
-    }
+    h.update_target_key(step.target);
 }

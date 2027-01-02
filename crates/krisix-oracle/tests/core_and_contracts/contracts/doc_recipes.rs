@@ -411,7 +411,7 @@ fn doc_recipe_host_integration_joint_lifecycle_and_d9_callback_retirement() {
     let rg = grid.prepare_restore(&snap_grid).unwrap();
     let rgr = graph.prepare_restore(&snap_graph).unwrap();
     let re = eqs.prepare_restore(&snap_eqs).unwrap();
-    let rh = planner.prepare_restore(&snap_htn).unwrap();
+    let rh = planner.prepare_restore_with_kernel(&snap_htn, &rk).unwrap();
 
     kernel.publish_restore(rk);
     grid.publish_restore(rg);

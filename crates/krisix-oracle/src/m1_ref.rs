@@ -7,18 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::reference;
 
-/// Independent target representation matching declaration tie-break order.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum RefTarget {
-    /// Untargeted.
-    None,
-    /// World entity ID.
-    Entity(u64),
-    /// Logical grid cell `(chunk_x, chunk_y, floor, local_x, local_y)`.
-    Cell(i32, i32, u16, u16, u16),
-    /// Reservable slot ID.
-    Slot(u32),
-}
+pub use crate::reference::RefTarget;
 
 /// Independent slot value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -320,7 +309,10 @@ impl RefPool {
             self.id,
             self.by_group.then_some(group),
             if self.by_target {
-                target
+                match target {
+                    RefTarget::Positioned(.., id) => RefTarget::Entity(id),
+                    other => other,
+                }
             } else {
                 RefTarget::None
             },

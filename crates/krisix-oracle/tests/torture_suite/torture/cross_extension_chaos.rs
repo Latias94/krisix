@@ -485,7 +485,7 @@ fn factorio_heavy_mode_every_tick_snapshot_and_wire_v1_zero_drift() {
         .unwrap();
         let pgr = fresh.graph.prepare_restore(&wgr).unwrap();
         let peq = fresh.eqs.prepare_restore(&weq).unwrap();
-        let ph = fresh.htn.prepare_restore(&wht).unwrap();
+        let ph = fresh.htn.prepare_restore_with_kernel(&wht, &pk).unwrap();
         fresh.k.publish_restore(pk);
         publish_grid_wire_restore(&mut fresh.grid, pg);
         fresh.graph.publish_restore(pgr);

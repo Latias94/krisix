@@ -134,3 +134,24 @@ fn digest_matches_explicit_framing() {
     .concat();
     assert_eq!(h.finalize(), *blake3::hash(&bytes).as_bytes());
 }
+
+#[test]
+fn positioned_target_matches_independent_wire_and_hash_fields() {
+    use krisix::{snapshot::CanonicalHasher, wire::WireWriter};
+    use krisix_oracle::adapter::{from_ref_target, to_ref_target};
+    let reference = reference::RefTarget::Positioned(i32::MIN, 3, 4, 5, u16::MAX, u64::MAX);
+    let target = from_ref_target(reference);
+    assert_eq!(to_ref_target(target), reference);
+    let fields = reference.fields();
+    let mut bytes = [0; 23];
+    WireWriter::new(&mut bytes).target(target).unwrap();
+    assert_eq!(bytes.as_slice(), fields.concat());
+    let mut expected = b"krisix.canonical.v1\0".to_vec();
+    for field in core::iter::once(b"test".to_vec()).chain(fields) {
+        expected.extend_from_slice(&(field.len() as u64).to_le_bytes());
+        expected.extend(field);
+    }
+    let mut actual = CanonicalHasher::new(b"test");
+    actual.update_target_key(target);
+    assert_eq!(actual.finalize(), *blake3::hash(&expected).as_bytes());
+}

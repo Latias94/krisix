@@ -1,5 +1,46 @@
 //! Scalar specifications. This module uses only the standard library.
 
+/// Independent target representation matching declaration tie-break order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RefTarget {
+    /// Untargeted.
+    None,
+    /// World entity ID.
+    Entity(u64),
+    /// Logical grid cell `(chunk_x, chunk_y, floor, local_x, local_y)`.
+    Cell(i32, i32, u16, u16, u16),
+    /// Reservable slot ID.
+    Slot(u32),
+    /// Vantage coordinates followed by the entity ID.
+    Positioned(i32, i32, u16, u16, u16, u64),
+}
+
+impl RefTarget {
+    /// Wire v1 fields in order. Concatenate for wire or length-prefix each for hashing.
+    pub fn fields(self) -> Vec<Vec<u8>> {
+        match self {
+            Self::None => vec![vec![0]],
+            Self::Entity(id) => vec![vec![1], id.to_le_bytes().to_vec()],
+            Self::Slot(id) => vec![vec![3], id.to_le_bytes().to_vec()],
+            Self::Cell(x, y, z, i, j) | Self::Positioned(x, y, z, i, j, _) => {
+                let mut fields = vec![
+                    vec![2],
+                    x.to_le_bytes().to_vec(),
+                    y.to_le_bytes().to_vec(),
+                    z.to_le_bytes().to_vec(),
+                    i.to_le_bytes().to_vec(),
+                    j.to_le_bytes().to_vec(),
+                ];
+                if let Self::Positioned(.., id) = self {
+                    fields[0][0] = 4;
+                    fields.push(id.to_le_bytes().to_vec());
+                }
+                fields
+            }
+        }
+    }
+}
+
 /// Classify a nonnegative binary32 input by bits, including negative zero.
 pub fn utility(value: f32) -> Option<f32> {
     match value.to_bits() {

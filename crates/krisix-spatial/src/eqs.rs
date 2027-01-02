@@ -65,11 +65,27 @@ fn finalist_hash(target: TargetKey) -> u64 {
         TargetKey::None => 0,
         TargetKey::Entity(id) => id,
         TargetKey::Slot(id) => u64::from(id.0) ^ (1 << 63),
-        TargetKey::Cell(c) => {
-            let chunk = (u64::from(c.chunk_x as u32) << 32) | u64::from(c.chunk_y as u32);
-            let local =
-                (u64::from(c.floor) << 32) | (u64::from(c.local_x) << 16) | u64::from(c.local_y);
-            chunk.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ local
+        TargetKey::Cell(CellKey {
+            chunk_x,
+            chunk_y,
+            floor,
+            local_x,
+            local_y,
+        })
+        | TargetKey::Positioned {
+            chunk_x,
+            chunk_y,
+            floor,
+            local_x,
+            local_y,
+            ..
+        } => {
+            let chunk = (u64::from(chunk_x as u32) << 32) | u64::from(chunk_y as u32);
+            let local = (u64::from(floor) << 32) | (u64::from(local_x) << 16) | u64::from(local_y);
+            let entity = target
+                .entity()
+                .map_or(0, |id| id.wrapping_mul(0xd6e8_feb8_6659_fd93) ^ (1 << 63));
+            chunk.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ local ^ entity
         }
     };
     x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);

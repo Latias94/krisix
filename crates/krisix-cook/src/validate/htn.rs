@@ -108,10 +108,8 @@ fn check(brain: &CompiledBrain<'_>, domain: &CompiledDomain<'_>, mut emit: impl 
     }
     for (index, e) in domain.effects().iter().enumerate() {
         if let Some((task, action)) = consumers[usize::from(e.key.0)]
-            && matches!(
-                e.op,
-                FactEffectOp::Set(FactValue::Target(TargetKey::Entity(_) | TargetKey::Cell(_)))
-            )
+            && let FactEffectOp::Set(FactValue::Target(target)) = e.op
+            && !matches!(target, TargetKey::None | TargetKey::Slot(_))
         {
             emit(Issue {
                 code: Code::HtnSlotQuotaViolation,

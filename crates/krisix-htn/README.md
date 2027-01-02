@@ -102,7 +102,7 @@ Use `ReplanMode::Replace` to switch roots. With an incumbent, `StrictlyBetter` r
 
 Retain the exact `PlanStep` submitted to Core for a new execution. Its task, action and target must match the planner's current step. Only a matching accepted action and target can start the step. Completion applies committed effects. Failure, invalidation and preemption cancel the execution.
 
-Pass `None` to check an existing execution or an idle planner. An execution with no prepared exit must still be live in Core. An idle planner requires a valid `PreparedCommit` even when its agent has no verdict.
+Pass `None` to check an existing execution or an idle planner. The planner checks the live execution's feedback key, action and full target before settling any exit. This catches rollback branches that reuse an execution ID for another vantage cell. An idle planner requires a valid `PreparedCommit` even when its agent has no verdict.
 
 ```rust
 use krisix::prelude::{Kernel, PreparedCommit, Tick};
@@ -121,6 +121,8 @@ fn prepare_planner(
 ```
 
 Publish only after all participants prepare successfully. `PreparedHtnCommit::will_publish()` reports whether the staged candidate will become active. A mutation between preparation and publication invalidates the token, including for restores.
+
+For a joint rollback, pass the token from `kernel.prepare_restore(&core_snapshot)` to `planner.prepare_restore_with_kernel(&htn_snapshot, &core_token)`. This verifies the binding against the incoming snapshot before either runtime publishes. Use `verify_active_step_binding(&kernel)` to check the live pair.
 
 ### Domain and storage
 

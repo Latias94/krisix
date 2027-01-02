@@ -121,10 +121,6 @@ pub fn reservation_proposals_into(
     let Some(results) = pool.ready_results(query_id, now) else {
         return Ok(0);
     };
-    let slots_only = matches!(
-        keying,
-        QuotaKeying::ByTargetSlot | QuotaKeying::ByGroupAndSlot
-    );
     let mut written = 0;
     for result in results {
         if written == max_proposals {
@@ -132,7 +128,7 @@ pub fn reservation_proposals_into(
         }
         let target = result.target;
         if target == TargetKey::None
-            || (slots_only && !matches!(target, TargetKey::Slot(_)))
+            || !keying.accepts_target(target)
             || out[..written].iter().any(|p| p.target == target)
             || !is_still_valid(target)
         {

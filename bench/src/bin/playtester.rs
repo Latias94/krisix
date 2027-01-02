@@ -934,7 +934,7 @@ fn extra_check_htn_rejection_cancellation_rewind() -> (bool, String) {
             check(&p, &completed);
             if attempt == 1 {
                 let pk = k.prepare_restore(&core_snap).unwrap();
-                let ph = p.prepare_restore(&snap).unwrap();
+                let ph = p.prepare_restore_with_kernel(&snap, &pk).unwrap();
                 k.publish_restore(pk);
                 p.publish_restore(ph);
                 completed.truncate(anchor_len);

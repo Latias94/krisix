@@ -70,6 +70,19 @@ use krisix_spatial::{
 };
 use verim::{fp_guard::DeterministicFpGuard, simd::SimdMode};
 
+const fn positioned(local_x: u16) -> TargetKey {
+    TargetKey::positioned(
+        CellKey {
+            chunk_x: -2,
+            chunk_y: 3,
+            floor: 4,
+            local_x,
+            local_y: 6,
+        },
+        u64::MAX,
+    )
+}
+
 struct FuzzWorld {
     seed: u64,
     tick: u64,
@@ -96,7 +109,12 @@ impl WorldView for FuzzWorld {
         let tid = match target {
             TargetKey::Slot(SlotId(s)) => u64::from(s),
             TargetKey::Entity(e) => e,
-            _ => 0,
+            TargetKey::None => 0,
+            TargetKey::Cell(_) | TargetKey::Positioned { .. } => {
+                let mut h = krisix::snapshot::CanonicalHasher::new(b"fuzz.target");
+                h.update_target_key(target);
+                u64::from_le_bytes(h.finalize()[..8].try_into().unwrap())
+            }
         };
         let mix = self.seed.wrapping_add(agent.0.wrapping_mul(31))
             ^ tid.wrapping_mul(17)
@@ -124,6 +142,7 @@ pub fn fuzz_brain() -> BuiltBrain {
     let pool = b.add_quota_pool("cover", 1, QuotaKeying::ByTargetSlot);
     b.add_transient_slot("count", SlotValue::Int(0));
     let enabled = b.add_persistent_slot("enabled", SlotValue::Bool(true));
+    b.add_persistent_slot("aim", SlotValue::Target(positioned(1)));
     b.name_channel(ChannelId(0), "movement");
     b.name_resource_bit(0, "legs");
     let root = b.add_scope("root", None, UnhandledCompletionPolicy::Stay);
@@ -519,7 +538,13 @@ impl Receivers {
                 .planners
                 .iter()
                 .enumerate()
-                .find_map(|(i, planner)| planner.prepare_restore(snap).ok().map(|token| (i, token)))
+                .find_map(|(i, planner)| {
+                    let result = match &core {
+                        Some(token) => planner.prepare_restore_with_kernel(snap, token),
+                        None => planner.prepare_restore(snap),
+                    };
+                    result.ok().map(|token| (i, token))
+                })
                 .ok_or(kind)?;
             if planners[i].is_some() {
                 return Err(kind);
@@ -910,6 +935,14 @@ pub fn generate_seed_corpus() -> SeedCorpus {
     k.spawn_agent(AgentId(2), PhaseSlot(1)).unwrap();
     let mut ks_next = k.alloc_snapshot();
     k.set_agent_group(AgentId(2), GroupId(7)).unwrap();
+    k.set_agent_slots(
+        AgentId(1),
+        &[SlotUpdate {
+            key: SlotKey::Persistent(1),
+            value: SlotValue::Target(positioned(2)),
+        }],
+    )
+    .unwrap();
     let mut batch = k.alloc_batch_output(false);
     let world = FuzzWorld { seed: 7, tick: 0 };
     k.tick_all(
@@ -1081,6 +1114,17 @@ pub fn generate_seed_corpus() -> SeedCorpus {
         h_built.encode_wire_payload().unwrap(),
         built.symbols.encode_payload().unwrap(),
     ];
+    // A second branch differs only in the vantage cell of a persistent target.
+    k.set_agent_slots(
+        AgentId(1),
+        &[SlotUpdate {
+            key: SlotKey::Persistent(1),
+            value: SlotValue::Target(positioned(3)),
+        }],
+    )
+    .unwrap();
+    k.capture_with_digest(&mut ks_next).unwrap();
+    let alternate = krisix::wire_codec::encode_core_checkpoint_owned(&ks_next).unwrap();
     let cp_seeds = vec![
         wrap_env(KRISIXCP_MAGIC, checkpoints),
         wrap_env(KRISIXCP_MAGIC, &checkpoints[..1]),
@@ -1099,6 +1143,7 @@ pub fn generate_seed_corpus() -> SeedCorpus {
         p_hset,
         p_crowd,
         p_next,
+        alternate,
     ];
     let dl_seeds = vec![
         wrap_env(KRISIXDL_MAGIC, deltas),
@@ -1140,6 +1185,11 @@ mod tests {
         .unwrap();
         assert!(bundle.crowd_config.is_some());
         seeds.assert_publication();
+        let alternate = seeds.cp.last().unwrap();
+        assert_eq!(exercise_checkpoint(alternate), Some(1));
+        let report =
+            diff_checkpoints(&seeds.cp[1], alternate, &limits, None, DiffOptions::new()).unwrap();
+        assert!(report.format_report().contains("Positioned"));
         assert!(
             diff_checkpoints(
                 &seeds.cp[0],

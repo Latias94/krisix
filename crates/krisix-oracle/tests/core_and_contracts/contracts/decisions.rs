@@ -181,6 +181,12 @@ fn effect_ids_match_on_replay_and_change_with_corrected_edges() {
         local_x: 4,
         local_y: 5,
     };
+    let positioned = edge(1, TargetKey::positioned(cell, 9), 0);
+    assert_ne!(positioned, edge(1, TargetKey::Entity(9), 0));
+    assert_ne!(
+        positioned,
+        edge(1, TargetKey::positioned(CellKey { floor: 3, ..cell }, 9), 0)
+    );
     assert_ne!(
         edge(1, TargetKey::Cell(cell), 0),
         edge(1, TargetKey::Cell(CellKey { floor: 3, ..cell }), 0)

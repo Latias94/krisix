@@ -286,7 +286,8 @@ let pg = grid.prepare_restore(&slot.grid)?;
 let pf = flow.prepare_restore(&slot.flow)?;
 let pgraph = graph.prepare_restore(&slot.graph)?;
 let pe = eqs.prepare_restore(&slot.eqs)?;
-let ph = planner.prepare_restore(&slot.htn)?;
+// Bind in-flight steps to the exact Core execution, action and target at the rollback point.
+let ph = planner.prepare_restore_with_kernel(&slot.htn, &pk)?;
 let pc = crowd.prepare_restore(&slot.crowd)?;
 
 // 2. Publish atomically, retire abandoned-branch callbacks, and trim
@@ -446,6 +447,7 @@ Once your frame loop is functionally green, apply these optional optimizations w
 5. **Dynamic AI LOD & squad/target quotas**:
    - Dial update frequency live without despawning via `Kernel::{set_agent_sleep, set_agent_cadence}` (`1 -> 4 -> 16`) and `CrowdWorld::{set_group_cadence, set_group_sleep, set_units_sleep}`.
    - Express entity-, squad-, and cover-slot quotas cleanly via `SpawnOptions` (`spawn_agent_with_options`, `set_agent_group`) and 6-mode `QuotaKeying` (`Global`, `ByTargetSlot`, `ByTarget`, `ByGroup`, `ByGroupAndTarget`, `ByGroupAndSlot`).
+   - Use `TargetKey::positioned(cell, entity)` for actions with a vantage cell. `ByTarget` and `ByGroupAndTarget` share capacity with the bare entity in the same partition. Changing cells starts a new execution, subject to commit locks and cooldowns.
 
 ---
 

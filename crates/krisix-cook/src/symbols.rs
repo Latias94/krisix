@@ -446,6 +446,51 @@ pub(crate) mod symbol_map {
     }
 }
 
+#[cfg(all(test, feature = "alloc"))]
+#[test]
+fn positioned_trace_and_intent_preserve_vantage_and_entity() {
+    use krisix::prelude::*;
+    let target = TargetKey::positioned(
+        CellKey {
+            chunk_x: -1,
+            chunk_y: 2,
+            floor: 3,
+            local_x: 4,
+            local_y: 5,
+        },
+        42,
+    );
+    let mut symbols = DebugSymbolTable::default();
+    symbols.actions.insert(ActionId(0), "aim".into());
+    let slot = IntentSlot {
+        target,
+        ..Default::default()
+    };
+    let trace = symbols.hydrate_trace(TraceEvent {
+        tick: Tick(1),
+        agent: slot.key.agent,
+        stage_id: StageId::ReadOnlyProposals,
+        detail: TraceDetail::ProposalWon {
+            channel: slot.key.channel,
+            action: slot.action,
+            target,
+            utility: UtilityValue::ONE,
+        },
+    });
+    for text in [
+        trace.summary,
+        symbols.hydrate_intent_event(IntentEvent::Enter(slot, EffectDelivery::Continuous)),
+    ] {
+        assert!(
+            text.contains("aim")
+                && text.contains("Positioned")
+                && text.contains("local_x: 4")
+                && text.contains("entity: 42"),
+            "{text}"
+        );
+    }
+}
+
 #[cfg(all(test, feature = "serde"))]
 mod serde_tests {
     use super::*;

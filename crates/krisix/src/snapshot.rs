@@ -101,13 +101,24 @@ impl CanonicalHasher {
                 floor,
                 local_x,
                 local_y,
-            }) => {
-                self.update(&[2]);
+            })
+            | TargetKey::Positioned {
+                chunk_x,
+                chunk_y,
+                floor,
+                local_x,
+                local_y,
+                ..
+            } => {
+                self.update(&[if target.entity().is_some() { 4 } else { 2 }]);
                 self.update(&chunk_x.to_le_bytes());
                 self.update(&chunk_y.to_le_bytes());
                 self.update(&floor.to_le_bytes());
                 self.update(&local_x.to_le_bytes());
                 self.update(&local_y.to_le_bytes());
+                if let Some(entity) = target.entity() {
+                    self.update(&entity.to_le_bytes());
+                }
             }
             TargetKey::Slot(SlotId(id)) => {
                 self.update(&[3]);
@@ -595,6 +606,19 @@ pub struct PreparedRestore<'a, 'snap> {
 }
 
 impl PreparedRestore<'_, '_> {
+    /// Look up a live execution in the validated snapshot before joint publication.
+    pub fn intent_slot(&self, key: crate::intent::FeedbackKey) -> Option<IntentSlot> {
+        if key.channel.0 >= self.slot.num_channels {
+            return None;
+        }
+        let index = self.slot.agents[..self.slot.agent_count]
+            .binary_search_by_key(&key.agent, |a| a.id)
+            .ok()?;
+        let flat = index * usize::from(self.slot.num_channels) + usize::from(key.channel.0);
+        let slot = self.slot.channels[flat]?.intent_slot(key.agent, key.channel);
+        (slot.key == key).then_some(slot)
+    }
+
     /// Target minimum next tick validated by this restore token.
     pub const fn min_next_tick(&self) -> Tick {
         self.slot.min_next_tick

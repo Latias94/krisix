@@ -229,7 +229,9 @@ fn joint_five_section_portable_restore_failure_injection_is_atomic_and_retryable
         let pg = prepare_grid_wire_restore(g, g_bytes).map_err(|_| "grid_prepare")?;
         let pgr = gr.prepare_restore(grs).map_err(|_| "graph_prepare")?;
         let pe = eq.prepare_restore(eqs).map_err(|_| "eqs_prepare")?;
-        let ph = h.prepare_restore(hs).map_err(|_| "htn_prepare")?;
+        let ph = h
+            .prepare_restore_with_kernel(hs, &pk)
+            .map_err(|_| "htn_prepare")?;
         if ks.min_next_tick() != capture.tick || sections.map(blake3::hash) != capture.hashes {
             return Err("capture_mismatch");
         }

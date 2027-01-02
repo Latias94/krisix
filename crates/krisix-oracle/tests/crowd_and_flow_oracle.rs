@@ -1498,7 +1498,10 @@ impl Battle<'_> {
         let graph = self.graph.prepare_restore(&s.graph).unwrap();
         let eqs = self.eqs.prepare_restore(&s.eqs).unwrap();
         let flow = self.flow.prepare_restore(&s.flow).unwrap();
-        let htn = self.planner.prepare_restore(&s.planner).unwrap();
+        let htn = self
+            .planner
+            .prepare_restore_with_kernel(&s.planner, &core)
+            .unwrap();
         let crowd = self.soldiers.prepare_restore(&s.soldiers)?;
         self.kernel.publish_restore(core);
         self.grid.publish_restore(grid);

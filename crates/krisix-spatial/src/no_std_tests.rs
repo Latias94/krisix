@@ -513,3 +513,8 @@ fn borrowed_flow_resumes_snapshot_and_wire_mid_portal_group() {
     assert_eq!(f.sample_flow(start).unwrap().cost, 8);
     assert_eq!(f.sample_flow(start).unwrap().next, FlowNext::Portal(goal));
 }
+
+#[test]
+fn eqs_target_layout_baselines() {
+    assert_eq!(core::mem::size_of::<crate::eqs::EqsResult>(), 32);
+}

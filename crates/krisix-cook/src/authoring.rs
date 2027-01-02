@@ -244,6 +244,21 @@ pub enum TargetDoc {
         /// Local row.
         local_y: u16,
     },
+    /// Act from a logical cell toward a world entity.
+    Positioned {
+        /// Chunk column.
+        chunk_x: i32,
+        /// Chunk row.
+        chunk_y: i32,
+        /// Floor index.
+        floor: u16,
+        /// Local column.
+        local_x: u16,
+        /// Local row.
+        local_y: u16,
+        /// Stable world entity.
+        entity: u64,
+    },
 }
 impl From<TargetDoc> for TargetKey {
     fn from(v: TargetDoc) -> Self {
@@ -251,6 +266,21 @@ impl From<TargetDoc> for TargetKey {
             TargetDoc::None => Self::None,
             TargetDoc::Entity(id) => Self::Entity(id),
             TargetDoc::Slot(id) => Self::Slot(SlotId(id)),
+            TargetDoc::Positioned {
+                chunk_x,
+                chunk_y,
+                floor,
+                local_x,
+                local_y,
+                entity,
+            } => Self::Positioned {
+                chunk_x,
+                chunk_y,
+                floor,
+                local_x,
+                local_y,
+                entity,
+            },
             TargetDoc::Cell {
                 chunk_x,
                 chunk_y,

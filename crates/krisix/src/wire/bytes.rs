@@ -98,17 +98,39 @@ impl<'a> WireWriter<'a> {
             }
             TargetKey::Cell(c) => {
                 self.u8(2)?;
-                self.i32(c.chunk_x)?;
-                self.i32(c.chunk_y)?;
-                self.u16(c.floor)?;
-                self.u16(c.local_x)?;
-                self.u16(c.local_y)
+                self.cell(c)
             }
             TargetKey::Slot(s) => {
                 self.u8(3)?;
                 self.u32(s.0)
             }
+            TargetKey::Positioned {
+                chunk_x,
+                chunk_y,
+                floor,
+                local_x,
+                local_y,
+                entity,
+            } => {
+                self.u8(4)?;
+                self.cell(CellKey {
+                    chunk_x,
+                    chunk_y,
+                    floor,
+                    local_x,
+                    local_y,
+                })?;
+                self.u64(entity)
+            }
         }
+    }
+
+    fn cell(&mut self, c: CellKey) -> Result<(), WireError> {
+        self.i32(c.chunk_x)?;
+        self.i32(c.chunk_y)?;
+        self.u16(c.floor)?;
+        self.u16(c.local_x)?;
+        self.u16(c.local_y)
     }
 
     /// Create a writer over caller storage.
@@ -253,16 +275,21 @@ impl<'a> WireReader<'a> {
         match self.u8()? {
             0 => Ok(TargetKey::None),
             1 => Ok(TargetKey::Entity(self.u64()?)),
-            2 => Ok(TargetKey::Cell(CellKey {
-                chunk_x: self.i32()?,
-                chunk_y: self.i32()?,
-                floor: self.u16()?,
-                local_x: self.u16()?,
-                local_y: self.u16()?,
-            })),
+            2 => Ok(TargetKey::Cell(self.cell()?)),
             3 => Ok(TargetKey::Slot(SlotId(self.u32()?))),
+            4 => Ok(TargetKey::positioned(self.cell()?, self.u64()?)),
             _ => Err(WireError::InvalidFlags),
         }
+    }
+
+    fn cell(&mut self) -> Result<CellKey, WireError> {
+        Ok(CellKey {
+            chunk_x: self.i32()?,
+            chunk_y: self.i32()?,
+            floor: self.u16()?,
+            local_x: self.u16()?,
+            local_y: self.u16()?,
+        })
     }
 
     /// Borrow the next len bytes and advance the cursor.

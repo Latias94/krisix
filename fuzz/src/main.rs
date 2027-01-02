@@ -90,6 +90,7 @@ fn main() {
         fuzz_wire_krisixdl(s);
     }
     fuzz_checkpoint_diff(&cp_seeds[0], &cp_seeds[0]);
+    fuzz_checkpoint_diff(&cp_seeds[1], cp_seeds.last().unwrap());
 
     for i in 0..iters {
         let bn = rng.mutate(&bn_seeds[i % bn_seeds.len()]);

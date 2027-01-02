@@ -917,7 +917,11 @@ mod target_fact_tests {
             local_x: 0,
             local_y: 0,
         };
-        for bad in [TargetKey::Entity(7), TargetKey::Cell(cell)] {
+        for bad in [
+            TargetKey::Entity(7),
+            TargetKey::Cell(cell),
+            TargetKey::positioned(cell, 7),
+        ] {
             for (default, write) in [(bad, None), (TargetKey::None, Some(bad))] {
                 let (built, domain) = assets(default, write);
                 assert_eq!(

@@ -35,7 +35,7 @@ use krisix_htn::{
     },
 };
 use krisix_oracle::{
-    adapter::SplitMix64,
+    adapter::{SplitMix64, to_ref_target},
     m3_ref::{
         RefCond, RefEff, RefFact, RefMethod, RefStep, RefTarget, RefTask, ref_plan_exhaustive,
     },
@@ -125,15 +125,6 @@ fn finish_and_publish(
             }
             other => return (other, t),
         }
-    }
-}
-
-fn to_ref_target(tk: TargetKey) -> RefTarget {
-    match tk {
-        TargetKey::None => RefTarget::None,
-        TargetKey::Entity(e) => RefTarget::Entity(e),
-        TargetKey::Cell(c) => RefTarget::Cell(c.chunk_x, c.chunk_y, c.floor, c.local_x, c.local_y),
-        TargetKey::Slot(s) => RefTarget::Slot(s.0),
     }
 }
 

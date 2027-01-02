@@ -81,7 +81,38 @@ fn byte_primitives_roundtrip_and_reject_noncanonical_or_truncated_data() {
         Err(WireError::InvalidFlags)
     );
     assert_eq!(WireReader::new(&[2]).bool(), Err(WireError::InvalidFlags));
-    assert_eq!(WireReader::new(&[4]).target(), Err(WireError::InvalidFlags));
+    assert_eq!(WireReader::new(&[5]).target(), Err(WireError::InvalidFlags));
+}
+
+#[test]
+fn positioned_wire_v1_preserves_the_full_target() {
+    const CELL: CellKey = CellKey {
+        chunk_x: -2,
+        chunk_y: 3,
+        floor: 4,
+        local_x: 5,
+        local_y: 6,
+    };
+    const ENTITY: u64 = 0x0807_0605_0403_0201;
+    const TARGET: TargetKey = TargetKey::positioned(CELL, ENTITY);
+    assert_eq!(TARGET.cell(), TargetKey::Cell(CELL).cell());
+    assert_eq!(TARGET.entity(), TargetKey::Entity(ENTITY).entity());
+    assert_eq!(TARGET.quota_subject(), TargetKey::Entity(ENTITY));
+    let mut bytes = [0; 23];
+    WireWriter::new(&mut bytes).target(TARGET).unwrap();
+    assert_eq!(
+        bytes,
+        [
+            4, 254, 255, 255, 255, 3, 0, 0, 0, 4, 0, 5, 0, 6, 0, 1, 2, 3, 4, 5, 6, 7, 8
+        ]
+    );
+    assert_eq!(WireReader::new(&bytes).target(), Ok(TARGET));
+    for len in 0..bytes.len() {
+        assert_eq!(
+            WireReader::new(&bytes[..len]).target(),
+            Err(WireError::OutOfBounds)
+        );
+    }
 }
 
 #[test]

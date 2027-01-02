@@ -474,8 +474,11 @@ impl<'a> World<'a> {
         let pk = self.core.prepare_restore(&core).unwrap();
         let pg = self.graph.prepare_restore(&graph).unwrap();
         let pe = self.eqs.prepare_restore(&eqs).unwrap();
-        let ph: [_; 3] =
-            core::array::from_fn(|i| self.planners[i].prepare_restore(&snaps[i]).unwrap());
+        let ph: [_; 3] = core::array::from_fn(|i| {
+            self.planners[i]
+                .prepare_restore_with_kernel(&snaps[i], &pk)
+                .unwrap()
+        });
         let pflow = prepare_flow_wire_restore(&self.flow, section(SectionKind::SPATIAL_FLOW_FIELD))
             .unwrap();
         let pcrowd =

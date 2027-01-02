@@ -78,7 +78,9 @@ fn joint_core_spatial_htn_transaction_failure_injection_and_rollback_chaos() {
         let pk = kernel.prepare_restore(&ks).map_err(|_| "core")?;
         let pg = grid.prepare_restore(&gs).map_err(|_| "grid")?;
         let pe = eqs.prepare_restore(&es).map_err(|_| "eqs")?;
-        let ph = htn.prepare_restore(&bad_hs).map_err(|_| "htn")?;
+        let ph = htn
+            .prepare_restore_with_kernel(&bad_hs, &pk)
+            .map_err(|_| "htn")?;
         kernel.publish_restore(pk);
         grid.publish_restore(pg);
         eqs.publish_restore(pe);
@@ -309,7 +311,9 @@ fn joint_core_spatial_htn_transaction_failure_injection_and_rollback_chaos() {
             let rpk = kernel.prepare_restore(&k_ring[rslot]).unwrap();
             let rpg = grid.prepare_restore(&g_ring[rslot]).unwrap();
             let rpe = eqs.prepare_restore(&e_ring[rslot]).unwrap();
-            let rph = htn.prepare_restore(&h_ring[rslot]).unwrap();
+            let rph = htn
+                .prepare_restore_with_kernel(&h_ring[rslot], &rpk)
+                .unwrap();
             kernel.publish_restore(rpk);
             grid.publish_restore(rpg);
             eqs.publish_restore(rpe);

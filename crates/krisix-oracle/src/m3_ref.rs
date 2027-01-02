@@ -6,18 +6,7 @@
 
 use core::cmp::Ordering;
 
-/// Independent reference target identity.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum RefTarget {
-    /// No target.
-    None,
-    /// Entity ID.
-    Entity(u64),
-    /// Grid cell `(chunk_x, chunk_y, floor, local_x, local_y)`.
-    Cell(i32, i32, u16, u16, u16),
-    /// Slot ID.
-    Slot(u32),
-}
+pub use crate::reference::RefTarget;
 
 /// Independent reference fact value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

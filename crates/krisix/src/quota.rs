@@ -177,13 +177,13 @@ pub(crate) fn lease_key_for_proposal(
     target: TargetKey,
 ) -> Option<LeaseKey> {
     use QuotaKeying::*;
-    keying.admits(target).then_some(LeaseKey {
+    keying.accepts_target(target).then_some(LeaseKey {
         pool,
         group: matches!(keying, ByGroup | ByGroupAndTarget | ByGroupAndSlot).then_some(agent_group),
         target: if matches!(keying, Global | ByGroup) {
             TargetKey::None
         } else {
-            target
+            target.quota_subject()
         },
     })
 }

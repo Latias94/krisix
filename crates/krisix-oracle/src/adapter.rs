@@ -157,6 +157,14 @@ pub fn to_ref_target(t: TargetKey) -> RefTarget {
             local_y,
         }) => RefTarget::Cell(chunk_x, chunk_y, floor, local_x, local_y),
         TargetKey::Slot(SlotId(id)) => RefTarget::Slot(id),
+        TargetKey::Positioned {
+            chunk_x,
+            chunk_y,
+            floor,
+            local_x,
+            local_y,
+            entity,
+        } => RefTarget::Positioned(chunk_x, chunk_y, floor, local_x, local_y, entity),
     }
 }
 
@@ -508,6 +516,16 @@ pub fn from_ref_target(t: RefTarget) -> TargetKey {
             local_y,
         }),
         RefTarget::Slot(id) => TargetKey::Slot(SlotId(id)),
+        RefTarget::Positioned(chunk_x, chunk_y, floor, local_x, local_y, entity) => {
+            TargetKey::Positioned {
+                chunk_x,
+                chunk_y,
+                floor,
+                local_x,
+                local_y,
+                entity,
+            }
+        }
     }
 }
 

@@ -638,6 +638,57 @@ fn crowd_authoring_reports_local_build_errors() {
     assert_eq!(error.subject, "crowd.actions[march].weight");
 }
 
+#[cfg(feature = "htn")]
+#[test]
+fn positioned_authoring_round_trips_through_serde_and_wire_v1_bundle() {
+    use crate::{
+        authoring::*,
+        prelude::{DecodeOptions, decode_bundle},
+    };
+    use serde::Deserialize;
+    let _fp = krisix::prelude::DeterministicFpGuard::enter();
+    let mut doc = authoring_document();
+    let target = TargetDoc::Positioned {
+        chunk_x: -1,
+        chunk_y: 2,
+        floor: 3,
+        local_x: 4,
+        local_y: 5,
+        entity: u64::MAX,
+    };
+    let TaskKindDoc::Primitive(step) = &mut doc.htn.as_mut().unwrap().tasks[1].kind else {
+        panic!()
+    };
+    step.target = target;
+    doc.brain.quota_pools[0].keying = QuotaKeyingDoc::ByGroupAndTarget;
+    let copy = BundleDocument::deserialize(doc.serialize(Probe).unwrap()).unwrap();
+    assert_eq!(doc, copy);
+    let built = copy.compile().unwrap();
+    let decoded = decode_bundle(
+        built.cooked.as_bytes(),
+        &WireLimits::default(),
+        DecodeOptions::new(),
+    )
+    .unwrap();
+    let domain = decoded.htn_domain.unwrap();
+    let krisix_htn::domain::TaskDef::Primitive { default_target, .. } = domain.tasks()[1] else {
+        panic!()
+    };
+    assert_eq!(
+        default_target,
+        TargetKey::positioned(
+            krisix::identity::CellKey {
+                chunk_x: -1,
+                chunk_y: 2,
+                floor: 3,
+                local_x: 4,
+                local_y: 5
+            },
+            u64::MAX
+        )
+    );
+}
+
 #[test]
 fn authoring_round_trip_preserves_order_bindings_and_cooked_bytes() {
     use crate::prelude::{BundleDocument, DecodeOptions, decode_bundle};

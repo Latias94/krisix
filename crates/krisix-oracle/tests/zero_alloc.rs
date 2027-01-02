@@ -159,6 +159,19 @@ fn steady_state_ticks_snapshots_and_error_paths_allocate_nothing() {
     let pool = builder.add_quota_pool("cover", 1, krisix::brain::QuotaKeying::ByTargetSlot);
     let _tr = builder.add_transient_slot("t0", SlotValue::Int(0));
     let _pe = builder.add_persistent_slot("p0", SlotValue::Int(0));
+    builder.add_persistent_slot(
+        "aim",
+        SlotValue::Target(TargetKey::positioned(
+            CellKey {
+                chunk_x: -1,
+                chunk_y: 2,
+                floor: 3,
+                local_x: 4,
+                local_y: 5,
+            },
+            42,
+        )),
+    );
     let root = builder.add_scope("root", None, UnhandledCompletionPolicy::Fault);
     let act_cover = builder.add_action(
         "take_cover",
@@ -622,6 +635,8 @@ fn steady_state_ticks_snapshots_and_error_paths_allocate_nothing() {
     let mut handshake = Kernel::new_owned(&built.brain, config).unwrap();
     handshake.spawn_agent(AgentId(1), PhaseSlot(0)).unwrap();
     let mut handshake_batch = handshake.alloc_batch_output(false);
+    let mut handshake_snapshot = handshake.alloc_snapshot();
+    let mut inflight = htn.alloc_snapshot();
     let mut owned_callbacks = CallbackEpochTable::new_owned(8);
     let mut owned_effects =
         EffectDeliveryReconciler::new_owned(8, 8, EdgeOverflowPolicy::SuppressNew);
@@ -996,6 +1011,13 @@ fn steady_state_ticks_snapshots_and_error_paths_allocate_nothing() {
     let hp_acc = htn.prepare_commit(Tick(2), outcome).unwrap();
     handshake.publish_commit(core, &mut trace, None);
     htn.publish_commit(hp_acc);
+    htn.verify_active_step_binding(&handshake).unwrap();
+    handshake.capture(&mut handshake_snapshot).unwrap();
+    htn.capture(&mut inflight).unwrap();
+    let restore = handshake.prepare_restore(&handshake_snapshot).unwrap();
+    let _ = htn
+        .prepare_restore_with_kernel(&inflight, &restore)
+        .unwrap();
     let hp2 = htn
         .prepare_commit(Tick(3), StepCommitOutcome::StepCompleted(htn_key))
         .unwrap();

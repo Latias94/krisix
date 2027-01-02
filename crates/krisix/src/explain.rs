@@ -354,7 +354,7 @@ impl Kernel<'_, '_> {
                         || a.quota_pool.is_some_and(|pool| {
                             !brain.quota_pools()[usize::from(pool.0)]
                                 .keying
-                                .admits(target)
+                                .accepts_target(target)
                         })
                     {
                         disposition = FilteredByQuotaKey;

@@ -398,3 +398,9 @@ fn route_mixed_domains_to_stack_slots_without_roster_order() {
         Err(crate::HtnError::Wire(krisix::wire::WireError::Unsorted))
     ));
 }
+
+#[test]
+fn htn_target_layout_baselines() {
+    assert_eq!(core::mem::size_of::<crate::FactValue>(), 24);
+    assert_eq!(core::mem::size_of::<crate::planner::PlanStep>(), 32);
+}

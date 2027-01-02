@@ -56,6 +56,20 @@ static B1_CANDS: [Candidate; 4] = [
     },
 ];
 
+#[inline]
+fn target_salt(target: TargetKey) -> u64 {
+    match target {
+        TargetKey::None => 0,
+        TargetKey::Slot(SlotId(s)) => u64::from(s),
+        TargetKey::Entity(e) => e,
+        TargetKey::Cell(_) | TargetKey::Positioned { .. } => {
+            let mut h = krisix::snapshot::CanonicalHasher::new(b"bench.target");
+            h.update_target_key(target);
+            u64::from_le_bytes(h.finalize()[..8].try_into().unwrap())
+        }
+    }
+}
+
 struct BenchWorld {
     tick: u64,
 }
@@ -68,11 +82,7 @@ impl WorldView for BenchWorld {
         target: TargetKey,
         input: InputKey,
     ) -> Result<NormalizedScore, KrisixError> {
-        let tid = match target {
-            TargetKey::Slot(SlotId(s)) => u64::from(s),
-            TargetKey::Entity(e) => e,
-            _ => 0,
-        };
+        let tid = target_salt(target);
         let mix = agent.0.wrapping_mul(0x9E37_79B9_7F4A_7C15)
             ^ tid.wrapping_mul(0xBF58_476D_1CE4_E5B9)
             ^ u64::from(input.0).wrapping_mul(0x94D0_49BB_1331_11EB)
@@ -122,11 +132,7 @@ impl WorldView for BatchBenchWorld {
             let chunk_n = (n - offset).min(8);
             let mut hi = [0u32; 8];
             for i in 0..chunk_n {
-                let tid = match targets[offset + i] {
-                    TargetKey::Slot(SlotId(s)) => u64::from(s),
-                    TargetKey::Entity(e) => e,
-                    _ => 0,
-                };
+                let tid = target_salt(targets[offset + i]);
                 let mix = base ^ tid.wrapping_mul(0xBF58_476D_1CE4_E5B9);
                 hi[i] = (mix >> 48) as u32;
             }
@@ -1071,13 +1077,8 @@ fn bench_b10(mut graph: TacticalGraphField<'_>) {
                 2_048,
                 &graph,
                 |ctx, tgt| {
-                    let s = match tgt {
-                        TargetKey::Slot(SlotId(x)) => {
-                            (((u64::from(x) ^ ctx.agent.0.wrapping_mul(17)) % 97) + 1) as f32
-                                / 100.0
-                        }
-                        _ => 0.1,
-                    };
+                    let s = (((target_salt(tgt) ^ ctx.agent.0.wrapping_mul(17)) % 97) + 1) as f32
+                        / 100.0;
                     UtilityValue::try_new(s).ok()
                 },
                 &mut wakes,
@@ -1460,7 +1461,10 @@ impl Colony<'_> {
         let grid = self.grid.prepare_restore(&slot.grid).unwrap();
         let graph = self.graph.prepare_restore(&slot.graph).unwrap();
         let eqs = self.eqs.prepare_restore(&slot.eqs).unwrap();
-        let htn = self.htn.prepare_restore(&slot.htn).unwrap();
+        let htn = self
+            .htn
+            .prepare_restore_with_kernel(&slot.htn, &core)
+            .unwrap();
         self.core.publish_restore(core);
         self.grid.publish_restore(grid);
         self.graph.publish_restore(graph);

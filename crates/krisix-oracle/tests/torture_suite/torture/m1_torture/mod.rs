@@ -78,6 +78,11 @@ impl WorldView for Procedural10kWorld {
         let salt = match target {
             TargetKey::None => 0,
             TargetKey::Entity(e) => e,
+            TargetKey::Positioned { .. } => {
+                let mut h = krisix::snapshot::CanonicalHasher::new(b"torture.target");
+                h.update_target_key(target);
+                u64::from_le_bytes(h.finalize()[..8].try_into().unwrap())
+            }
             TargetKey::Slot(SlotId(s)) => u64::from(s) + 1000,
             TargetKey::Cell(c) => (c.local_x as u64) << 16 | (c.local_y as u64),
         };

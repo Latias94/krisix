@@ -792,6 +792,7 @@ impl<'b, 's> Kernel<'b, 's> {
                         {
                             self_freed_slots[self_freed_len] = exec.lease_slot;
                             self_freed_len += 1;
+                            // A new vantage can replace the same entity lease without renewing the execution.
                             if lease.key == req.key {
                                 self_freed_same_key += 1;
                             }
@@ -898,7 +899,7 @@ impl<'b, 's> Kernel<'b, 's> {
             let Some(pool_def) = brain.quota_pools().get(usize::from(pool_id.0)) else {
                 return Err(KrisixError::InvalidInput);
             };
-            if !pool_def.keying.admits(p.target) {
+            if !pool_def.keying.accepts_target(p.target) {
                 return Err(KrisixError::InvalidInput);
             }
         }

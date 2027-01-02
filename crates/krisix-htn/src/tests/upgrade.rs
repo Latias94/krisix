@@ -15,6 +15,10 @@ impl WorldView for World {
 }
 
 fn settlement_brain() -> CompiledBrain<'static> {
+    settlement_brain_with_target(false)
+}
+
+fn settlement_brain_with_target(targeted: bool) -> CompiledBrain<'static> {
     use krisix::brain::{BrainSpec, ScopeDef};
     const fn action(id: u16, priority: u16) -> ActionDef {
         ActionDef {
@@ -37,6 +41,13 @@ fn settlement_brain() -> CompiledBrain<'static> {
         }
     }
     const ACTIONS: [ActionDef; 2] = [action(0, 1), action(1, 2)];
+    const TARGETED: [ActionDef; 2] = [
+        ActionDef {
+            targeted: true,
+            ..ACTIONS[0]
+        },
+        ACTIONS[1],
+    ];
     const SCOPES: [ScopeDef; 1] = [ScopeDef {
         id: ScopeId(0),
         parent: None,
@@ -52,7 +63,7 @@ fn settlement_brain() -> CompiledBrain<'static> {
         default_cadence_period: 1,
         scopes: &SCOPES,
         scope_actions: &[ActionId(0), ActionId(1)],
-        actions: &ACTIONS,
+        actions: if targeted { &TARGETED } else { &ACTIONS },
         considerations: &[],
         lut_table: &[],
         transitions: &[],
@@ -276,6 +287,110 @@ fn handshake_matches_the_pair_and_tracks_the_exact_execution() {
         p.resolve_step_commit_outcome(&k, &done, None),
         Ok(StepCompleted(key))
     );
+}
+
+#[test]
+fn mixed_positioned_branches_cannot_restore_or_settle_the_same_feedback_key() {
+    let _guard = DeterministicFpGuard::enter();
+    let brain = settlement_brain_with_target(true);
+    let mut task = primitive(0, 0, 0, 0);
+    if let TaskDef::Primitive { target_fact, .. } = &mut task {
+        *target_fact = Some(FactKey(0));
+    }
+    let domain = CompiledDomain::bind_owned(DomainSpec {
+        facts: &[fact(FactValue::Target(TargetKey::None))],
+        tasks: &[task],
+        methods: &[],
+        subtasks: &[],
+        conditions: &[],
+        effects: &[],
+    })
+    .unwrap();
+    let branch = |local_x| {
+        let target = TargetKey::positioned(
+            CellKey {
+                chunk_x: -1,
+                chunk_y: 2,
+                floor: 3,
+                local_x,
+                local_y: 5,
+            },
+            42,
+        );
+        let mut p = HtnPlanner::new_owned(&domain, LIMITS, AgentId(7)).unwrap();
+        p.set_fact(FactKey(0), FactValue::Target(target)).unwrap();
+        p.begin_plan(TaskId(0), Tick(0), TickDelta(10), ReplanMode::Replace)
+            .unwrap();
+        assert_eq!(p.step_plan(Tick(0), 16).0, PlanOutcome::Ready);
+        p.commit(Tick(1), StepCommitOutcome::None).unwrap();
+        let mut k = Kernel::new_owned(&brain, KernelConfig::for_brain(&brain, 1, 1)).unwrap();
+        k.spawn_agent(p.agent(), PhaseSlot(0)).unwrap();
+        let plan = k.plan_tick(&World, Tick(2), 0, false).unwrap();
+        k.push_external_proposal(
+            p.propose_current_step(&brain.actions()[0], UtilityValue::ONE, false)
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        let core = k.prepare_commit(&plan, &[]).unwrap();
+        let outcome = p
+            .resolve_step_commit_outcome(&k, &core, p.current_step())
+            .unwrap();
+        let htn = p.prepare_commit(Tick(2), outcome).unwrap();
+        let _ = k.publish_commit(core, &mut NoopTrace, None);
+        p.publish_commit(htn);
+        assert_eq!(p.verify_active_step_binding(&k), Ok(()));
+        (k, p)
+    };
+    let (mut k, a) = branch(1);
+    let (_, b) = branch(2);
+    let key = a.active_step_key().unwrap();
+    assert_eq!(b.active_step_key(), Some(key));
+    assert_eq!(
+        b.verify_active_step_binding(&k),
+        Err(HtnError::InvalidSettlement)
+    );
+    let mut ks = k.alloc_snapshot();
+    k.capture(&mut ks).unwrap();
+    let mut hs = b.alloc_snapshot();
+    b.capture(&mut hs).unwrap();
+    let restore = k.prepare_restore(&ks).unwrap();
+    assert!(a.prepare_restore(&hs).is_ok());
+    assert_eq!(
+        a.prepare_restore_with_kernel(&hs, &restore).unwrap_err(),
+        HtnError::InvalidSettlement
+    );
+    a.capture(&mut hs).unwrap();
+    assert!(b.prepare_restore_with_kernel(&hs, &restore).is_ok());
+    for status in [None, Some(TaskStatus::Success)] {
+        if let Some(status) = status {
+            k.push_feedback(ActionFeedback { key, status }).unwrap();
+        }
+        let plan = k.plan_tick(&World, Tick(3), 0, false).unwrap();
+        let mut batch = k.alloc_batch_output(false);
+        k.run_batch(
+            &plan,
+            0..plan.work_count,
+            &World,
+            SimdMode::Auto,
+            ScoringMode::Pruned,
+            &mut batch,
+        )
+        .unwrap();
+        let core = k.prepare_commit(&plan, &[batch]).unwrap();
+        assert_eq!(
+            b.resolve_step_commit_outcome(&k, &core, None),
+            Err(HtnError::InvalidSettlement)
+        );
+        assert_eq!(
+            a.resolve_step_commit_outcome(&k, &core, None),
+            Ok(if status.is_some() {
+                StepCompleted(key)
+            } else {
+                StepCommitOutcome::None
+            })
+        );
+    }
 }
 
 fn fact(default: FactValue) -> FactDef {
