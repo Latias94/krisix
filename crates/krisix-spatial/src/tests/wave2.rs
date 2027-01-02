@@ -742,7 +742,7 @@ fn reservations_revalidate_and_rank_fallbacks_by_quota_keying() {
         brain::{ActionDef, ActionDeliveryPolicy, Aggregation, IndexRange},
         identity::{ActionId, ChannelId, PoolId},
         intent::ResourceMask,
-        quota::ActionProposal,
+        quota::{ActionProposal, QuotaBindings},
     };
     let action = ActionDef {
         id: ActionId(1),
@@ -757,8 +757,9 @@ fn reservations_revalidate_and_rank_fallbacks_by_quota_keying() {
         considerations: IndexRange::default(),
         min_commit_ticks: TickDelta(0),
         cooldown_ticks: TickDelta(0),
+        cooldown_group: None,
         max_duration_ticks: None,
-        quota_pool: Some(PoolId(3)),
+        quota_bindings: QuotaBindings::from_single(Some(PoolId(3))),
         quota_lease_ticks: TickDelta(4),
         delivery: ActionDeliveryPolicy::Continuous,
     };
@@ -830,7 +831,7 @@ fn reservations_revalidate_and_rank_fallbacks_by_quota_keying() {
     assert!(out[2].is_incumbent);
     assert!(
         out.iter()
-            .all(|p| p.quota_pool == action.quota_pool && p.resources == action.resources)
+            .all(|p| p.quota_bindings == action.quota_bindings && p.resources == action.resources)
     );
     for (keying, target) in [
         (QuotaKeying::ByGroupAndSlot, slot),
@@ -856,7 +857,7 @@ fn reservations_revalidate_and_rank_fallbacks_by_quota_keying() {
         build_slot_reservation_proposal(
             AgentId(9),
             &ActionDef {
-                quota_pool: None,
+                quota_bindings: QuotaBindings::NONE,
                 ..action
             },
             SlotId(2),
