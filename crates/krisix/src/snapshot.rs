@@ -4,7 +4,7 @@ use crate::{
     brain::{CompiledBrain, SlotValue},
     buf::MutBuf,
     error::KrisixError,
-    identity::{CellKey, SlotId, TargetKey},
+    identity::{CellKey, GroupId, SlotId, TargetKey},
     intent::{ActionFeedback, IntentEvent, IntentSlot},
     quota::{ActionProposal, LeaseRecord},
     scheduler::{AgentEvent, AgentInvalidation, ExtensionMandatoryItem, MandatoryLimits},
@@ -144,6 +144,10 @@ pub struct SnapshotRequirements {
     pub transient_slots: usize,
     /// `max_agents * persistent_slots.len()`.
     pub persistent_slots: usize,
+    /// Registered group capacity.
+    pub max_groups: usize,
+    /// Group value capacity.
+    pub group_slots: usize,
     /// `max_agents * actions.len()`.
     pub cooldown_slots: usize,
     /// `max_agents * quota_pools.len()`.
@@ -172,6 +176,34 @@ impl SnapshotRequirements {
         max_external_proposals: usize,
         max_committed_events: usize,
     ) -> Result<Self, KrisixError> {
+        let groups = if brain.group_slots().is_empty() {
+            0
+        } else {
+            max_agents
+        };
+        Self::compute_with_groups(
+            brain,
+            groups,
+            max_agents,
+            max_leases,
+            mandatory,
+            max_external_proposals,
+            max_committed_events,
+        )
+    }
+    /// Compute storage with an explicit registered group limit.
+    pub fn compute_with_groups(
+        brain: &CompiledBrain<'_>,
+        max_groups: usize,
+        max_agents: usize,
+        max_leases: usize,
+        mandatory: MandatoryLimits,
+        max_external_proposals: usize,
+        max_committed_events: usize,
+    ) -> Result<Self, KrisixError> {
+        if max_groups > u32::MAX as usize {
+            return Err(KrisixError::CapacityExceeded);
+        }
         let ch = usize::from(brain.num_channels());
         let tr = brain.transient_slots().len();
         let pe = brain.persistent_slots().len();
@@ -179,6 +211,10 @@ impl SnapshotRequirements {
         let qp = brain.quota_pools().len();
         let req = Self {
             max_agents,
+            max_groups,
+            group_slots: max_groups
+                .checked_mul(brain.group_slots().len())
+                .ok_or(KrisixError::CapacityExceeded)?,
             channel_slots: max_agents
                 .checked_mul(ch)
                 .ok_or(KrisixError::CapacityExceeded)?,
@@ -212,6 +248,8 @@ impl SnapshotRequirements {
                 .map_err(|_| KrisixError::CapacityExceeded)
         }
         array::<AgentHeader>(self.max_agents)?;
+        array::<GroupId>(self.max_groups)?;
+        array::<SlotValue>(self.group_slots)?;
         array::<Option<ActiveExecution>>(self.channel_slots)?;
         array::<SlotValue>(self.transient_slots.max(self.persistent_slots))?;
         array::<Tick>(self.cooldown_slots)?;
@@ -239,6 +277,10 @@ pub struct SnapshotBuffers<'s> {
     pub persistent_slots: &'s mut [SlotValue],
     /// Action cooldown storage (`>= max_agents * actions`).
     pub cooldowns: &'s mut [Tick],
+    /// Preallocated group slots.
+    pub group_slots: &'s mut [SlotValue],
+    /// Preallocated group ids.
+    pub group_ids: &'s mut [GroupId],
     /// Quota waiting-age storage (`>= max_agents * quota_pools`).
     pub waiting_ages: &'s mut [u32],
     /// Live global quota lease storage (`>= max_leases`).
@@ -289,6 +331,10 @@ pub struct KrisixSnapshot<'s> {
     pub(crate) transient_slots: MutBuf<'s, SlotValue>,
     pub(crate) persistent_slots: MutBuf<'s, SlotValue>,
     pub(crate) cooldowns: MutBuf<'s, Tick>,
+    pub(crate) group_count: usize,
+    pub(crate) group_stride: usize,
+    pub(crate) group_slots: MutBuf<'s, SlotValue>,
+    pub(crate) group_ids: MutBuf<'s, GroupId>,
     pub(crate) waiting_ages: MutBuf<'s, u32>,
     pub(crate) leases: MutBuf<'s, LeaseRecord>,
     pub(crate) pending_feedback: MutBuf<'s, ActionFeedback>,
@@ -310,6 +356,8 @@ impl<'s> KrisixSnapshot<'s> {
             || buffers.channels.len() < req.channel_slots
             || buffers.transient_slots.len() < req.transient_slots
             || buffers.persistent_slots.len() < req.persistent_slots
+            || buffers.group_ids.len() < req.max_groups
+            || buffers.group_slots.len() < req.group_slots
             || buffers.cooldowns.len() < req.cooldown_slots
             || buffers.waiting_ages.len() < req.waiting_age_slots
             || buffers.leases.len() < req.max_leases
@@ -331,6 +379,8 @@ impl<'s> KrisixSnapshot<'s> {
             next_activation_id: 1,
             next_execution_id: 1,
             next_lease_id: 1,
+            group_count: 0,
+            group_stride: 0,
             num_channels: 0,
             transient_stride: 0,
             persistent_stride: 0,
@@ -351,6 +401,8 @@ impl<'s> KrisixSnapshot<'s> {
             persistent_slots: MutBuf::borrowed(
                 &mut buffers.persistent_slots[..req.persistent_slots],
             ),
+            group_ids: MutBuf::borrowed(&mut buffers.group_ids[..req.max_groups]),
+            group_slots: MutBuf::borrowed(&mut buffers.group_slots[..req.group_slots]),
             cooldowns: MutBuf::borrowed(&mut buffers.cooldowns[..req.cooldown_slots]),
             waiting_ages: MutBuf::borrowed(&mut buffers.waiting_ages[..req.waiting_age_slots]),
             leases: MutBuf::borrowed(&mut buffers.leases[..req.max_leases]),
@@ -397,6 +449,10 @@ impl<'s> KrisixSnapshot<'s> {
     /// Number of live agents.
     pub const fn agent_count(&self) -> usize {
         self.agent_count
+    }
+    /// Number of registered groups.
+    pub const fn group_count(&self) -> usize {
+        self.group_count
     }
     /// Number of active leases.
     pub const fn lease_count(&self) -> usize {
@@ -490,6 +546,12 @@ impl<'s> KrisixSnapshot<'s> {
                 h.update(&age.to_le_bytes());
             }
         }
+        hash_groups(
+            &mut h,
+            &self.group_ids[..self.group_count],
+            &self.group_slots,
+            self.group_stride,
+        );
         h.update(&(self.lease_count as u64).to_le_bytes());
         for lease in &self.leases[..self.lease_count] {
             hash_lease(&mut h, lease);
@@ -515,6 +577,8 @@ impl<'s> KrisixSnapshot<'s> {
         self.num_channels = 0;
         self.transient_stride = 0;
         self.persistent_stride = 0;
+        self.group_stride = 0;
+        self.group_count = 0;
         self.cooldown_stride = 0;
         self.waiting_age_stride = 0;
         self.agent_count = 0;
@@ -551,6 +615,8 @@ impl KrisixSnapshot<'static> {
             next_activation_id: 1,
             next_execution_id: 1,
             next_lease_id: 1,
+            group_count: 0,
+            group_stride: 0,
             num_channels: 0,
             transient_stride: 0,
             persistent_stride: 0,
@@ -569,6 +635,8 @@ impl KrisixSnapshot<'static> {
             channels: MutBuf::owned_filled(req.channel_slots, None),
             transient_slots: MutBuf::owned_filled(req.transient_slots, SlotValue::Bool(false)),
             persistent_slots: MutBuf::owned_filled(req.persistent_slots, SlotValue::Bool(false)),
+            group_ids: MutBuf::owned_filled(req.max_groups, GroupId(0)),
+            group_slots: MutBuf::owned_filled(req.group_slots, SlotValue::Bool(false)),
             cooldowns: MutBuf::owned_filled(req.cooldown_slots, Tick(0)),
             waiting_ages: MutBuf::owned_filled(req.waiting_age_slots, 0),
             leases: MutBuf::owned_filled(req.max_leases, LeaseRecord::default()),

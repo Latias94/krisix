@@ -1138,7 +1138,16 @@ pub(crate) fn score_channel_actions_with_simd<
             .actions()
             .get(usize::from(aid.0))
             .ok_or(KrisixError::InvalidBrain)?;
-        if action.channel != channel || !is_action_ready(aid) {
+        if action.channel != channel
+            || !is_action_ready(aid)
+            || incumbent.is_some_and(|inc| {
+                inc.action != aid
+                    && brain
+                        .actions()
+                        .get(usize::from(inc.action.0))
+                        .is_some_and(|old| old.exit_blocks(action))
+            })
+        {
             continue;
         }
         if let Some(lock) = commit_lock
@@ -1195,15 +1204,6 @@ pub(crate) fn score_channel_actions_with_simd<
                         .filter(|inc| inc.action == aid && action.cooldown_ticks.0 > 0)
                         .map(|inc| inc.target)
                 });
-            let pool = action
-                .quota_pool
-                .map(|id| {
-                    brain
-                        .quota_pools()
-                        .get(usize::from(id.0))
-                        .ok_or(KrisixError::InvalidBrain)
-                })
-                .transpose()?;
             let mut cursor = Some(0);
             while let Some(start) = cursor {
                 let page = candidate_page(world, agent, aid, start, target_scratch)?;
@@ -1213,7 +1213,11 @@ pub(crate) fn score_channel_actions_with_simd<
                     let target = target_scratch[i];
                     if target != TargetKey::None
                         && required_target.is_none_or(|r| r == target)
-                        && pool.is_none_or(|p| p.keying.accepts_target(target))
+                        && action.quota_bindings.iter().all(|p| {
+                            brain.quota_pools()[usize::from(p.0)]
+                                .keying
+                                .accepts_target(target)
+                        })
                     {
                         target_scratch[filled] = target;
                         filled += 1;
@@ -1322,6 +1326,7 @@ pub fn score_scope_top_k_into<W: WorldView + ?Sized>(
                 let value = slots.ok_or(KrisixError::InvalidInput)?(key)?;
                 let def = match key {
                     SlotKey::Transient(i) => brain.transient_slots().get(usize::from(i)),
+                    SlotKey::Group(i) => brain.group_slots().get(usize::from(i)),
                     SlotKey::Persistent(i) => brain.persistent_slots().get(usize::from(i)),
                 };
                 if !def.is_some_and(|d| d.initial.same_kind(value)) {

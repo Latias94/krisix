@@ -71,6 +71,17 @@ impl<'a> Walk<'a, '_, '_> {
                 s.pool_name(PoolId(i))
             })
         })?;
+        let stride = self.count("group_stride")?;
+        let groups = self.count("group_count")?;
+        self.keyed("groups", "GroupId", groups, Reader::u32, |w| {
+            w.read(Reader::u32)?;
+            w.slots(
+                "group_slot",
+                stride,
+                value,
+                DebugSymbolTable::group_slot_name,
+            )
+        })?;
         let leases = self.count("lease_count")?;
         self.keyed("leases", "LeaseId", leases, Reader::u64, |w| {
             w.read(Reader::u64)?;
@@ -172,7 +183,8 @@ impl<'a> Walk<'a, '_, '_> {
             w.field("started_tick", Reader::u64)?;
             w.field("commit_until", Reader::u64)?;
             w.field("deadline", |r| optional(r, Reader::u64))?;
-            w.field("lease_id", Reader::u64)?;
+            w.field("lease_ids[0]", Reader::u64)?;
+            w.field("lease_ids[1]", Reader::u64)?;
             Ok(())
         })
     }
@@ -207,11 +219,16 @@ impl<'a> Walk<'a, '_, '_> {
         self.field("utility", float)?;
         self.field("is_incumbent", Reader::bool)?;
         let symbols = self.symbols;
-        let pools = self.read(|r| optional(r, |r| Ok(PoolId(r.u16()?))))?;
-        self.compare("quota_pool", pools, |out, side, v| match v {
-            None => out.write_str("None"),
-            Some(p) => named(out, p, symbols[side].and_then(|s| s.pool_name(p))),
-        });
+        for label in ["quota_pool", "secondary_quota_pool"] {
+            let pools = self.read(|r| {
+                let id = r.u16()?;
+                Ok((id != u16::MAX).then_some(PoolId(id)))
+            })?;
+            self.compare(label, pools, |out, side, v| match v {
+                None => out.write_str("None"),
+                Some(p) => named(out, p, symbols[side].and_then(|s| s.pool_name(p))),
+            });
+        }
         self.field("quota_lease_ticks", Reader::u32)?;
         Ok(())
     }

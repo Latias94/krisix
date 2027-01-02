@@ -125,8 +125,9 @@ pub mod prelude {
     };
     pub use crate::world::{
         CrowdActionCount, CrowdBatchOutput, CrowdCommitReport, CrowdDecision, CrowdGroupCadence,
-        CrowdGroupOrder, CrowdGroupSummary, CrowdPage, CrowdPlan, CrowdUnitState, CrowdWorld,
-        CrowdWorldBuffers, CrowdWorldConfig, CrowdWorldView, PreparedCrowdCommit,
+        CrowdGroupOrder, CrowdGroupSummary, CrowdGroupWeightOverlay, CrowdGroupWeightRow,
+        CrowdPage, CrowdPlan, CrowdUnitState, CrowdWorld, CrowdWorldBuffers, CrowdWorldConfig,
+        CrowdWorldView, PreparedCrowdCommit,
         snapshot::{CrowdSnapshot, CrowdSnapshotBuffers, PreparedCrowdRestore},
         wire_section::{
             CrowdConfigBuffers, PreparedCrowdWireRestore, crowd_checkpoint_len,

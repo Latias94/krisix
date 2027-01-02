@@ -130,8 +130,9 @@ fn pure_no_std_kernel_lifecycle_checkpoint_and_delta_roundtrip() {
         hysteresis_additive: UtilityValue::ZERO,
         min_commit_ticks: TickDelta(1),
         max_duration_ticks: Some(TickDelta(4)),
+        cooldown_group: None,
         cooldown_ticks: TickDelta(0),
-        quota_pool: Some(PoolId(0)),
+        quota_bindings: crate::quota::QuotaBindings::from_single(Some(PoolId(0))),
         quota_lease_ticks: TickDelta(3),
         delivery: ActionDeliveryPolicy::DeduplicatedEdge,
     }];
@@ -157,12 +158,15 @@ fn pure_no_std_kernel_lifecycle_checkpoint_and_delta_roundtrip() {
         lut_table: &[],
         slot_writes: &slot_writes,
         transient_slots: &[],
+        group_slots: &[],
+        num_cooldown_groups: 0,
         persistent_slots: &persistent_slots,
         quota_pools: &quota_pools,
     })
     .unwrap();
 
     let cfg = KernelConfig {
+        max_groups: 0,
         max_agents: 2,
         max_leases: 4,
         max_external_proposals: 2,
@@ -264,7 +268,10 @@ fn pure_no_std_kernel_lifecycle_checkpoint_and_delta_roundtrip() {
             sleep_bits: &mut sleep_bits,
             channels: &mut channels,
             transient_slots: &mut transient_slots,
+            group_slots: &mut [],
+            group_ids: &mut [],
             persistent_slots: &mut persistent_slots_buf,
+            group_cooldowns: &mut [],
             cooldowns: &mut cooldowns,
             waiting_ages: &mut waiting_ages,
             leases: &mut leases,
@@ -322,6 +329,8 @@ fn pure_no_std_kernel_lifecycle_checkpoint_and_delta_roundtrip() {
                     agents: &mut s_agents,
                     channels: &mut s_channels,
                     transient_slots: &mut s_tr,
+                    group_slots: &mut [],
+                    group_ids: &mut [],
                     persistent_slots: &mut s_pe,
                     cooldowns: &mut s_cd,
                     waiting_ages: &mut s_wa,

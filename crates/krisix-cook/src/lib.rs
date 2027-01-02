@@ -318,8 +318,8 @@ pub mod prelude {
     pub use crate::{
         BundleExtras, CookedBundle, DecodeOptions, DecodedBundle, ExtractedSymbols,
         builder::{
-            ActionDraft, ActionHandle, BrainBuilder, BuiltBrain, LutHandle, PersistentSlotHandle,
-            PoolHandle, ScopeHandle, TransientSlotHandle,
+            ActionDraft, ActionHandle, BrainBuilder, BuiltBrain, GroupSlotHandle, LutHandle,
+            PersistentSlotHandle, PoolHandle, ScopeHandle, TransientSlotHandle,
         },
         cook_brain, cook_bundle, decode_bundle,
         diff::{
@@ -961,6 +961,39 @@ mod target_fact_tests {
     }
 
     #[test]
+    fn dual_vantage_constraint_propagates_through_copy_chain() {
+        let _fp = DeterministicFpGuard::enter();
+        let mut builder = BrainBuilder::new(1, 1);
+        let root = builder.add_scope("root", None, UnhandledCompletionPolicy::Stay);
+        let enemy = builder.add_quota_pool("enemy", 1, QuotaKeying::ByTarget);
+        let cell = builder.add_quota_pool("vantage", 1, QuotaKeying::ByGroupAndVantageCell);
+        let aim = builder.add_action(
+            "aim",
+            ActionDraft::new(ChannelId(0))
+                .targeted(true)
+                .quota_pools(enemy, cell, TickDelta(2)),
+        );
+        builder.scope_action(root, aim);
+        let brain = builder.build().unwrap();
+        let mut domain = HtnDomainBuilder::new();
+        let src = domain.add_target_fact("src", TargetKey::Entity(7));
+        let mid = domain.add_target_fact("mid", TargetKey::None);
+        let dst = domain.add_target_fact("dst", TargetKey::None);
+        domain.add_primitive(
+            "aim",
+            PrimitiveDraft::new(aim.0)
+                .target_fact(dst)
+                .effect(mid.copy_from(src))
+                .effect(dst.copy_from(mid)),
+        );
+        let domain = domain.build().unwrap();
+        assert_eq!(
+            cook_bundle(&brain, BundleExtras::new().with_htn_domain(&domain)),
+            Err(CookError::CrossAssetMismatch)
+        );
+    }
+
+    #[test]
     fn slot_quota_allows_slot_and_unset_defaults_and_writes() {
         let _fp = DeterministicFpGuard::enter();
         for default in [TargetKey::None, TargetKey::Slot(SlotId(7))] {
@@ -1043,8 +1076,8 @@ mod target_fact_tests {
         assert_eq!(
             h.finalize(),
             [
-                113, 170, 8, 153, 34, 12, 8, 109, 91, 241, 174, 121, 255, 125, 168, 223, 207, 248,
-                71, 249, 119, 153, 136, 148, 242, 196, 24, 13, 26, 104, 64, 53
+                241, 122, 65, 217, 110, 134, 148, 47, 153, 164, 101, 25, 214, 226, 23, 221, 180,
+                103, 129, 44, 184, 175, 249, 161, 193, 181, 90, 165, 108, 15, 65, 174
             ]
         );
     }

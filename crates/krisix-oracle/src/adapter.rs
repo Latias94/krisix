@@ -178,10 +178,11 @@ pub fn to_ref_slot_val(v: SlotValue) -> RefSlotVal {
     }
 }
 
-fn slot_parts(key: SlotKey) -> (bool, u16) {
+fn slot_parts(key: SlotKey) -> (u8, u16) {
     match key {
-        SlotKey::Persistent(i) => (true, i),
-        SlotKey::Transient(i) => (false, i),
+        SlotKey::Persistent(i) => (1, i),
+        SlotKey::Group(i) => (2, i),
+        SlotKey::Transient(i) => (0, i),
     }
 }
 fn ref_pool(p: &krisix::brain::QuotaPoolDef) -> RefPool {
@@ -189,8 +190,12 @@ fn ref_pool(p: &krisix::brain::QuotaPoolDef) -> RefPool {
     RefPool {
         id: p.id.0,
         capacity: p.capacity,
-        by_group: matches!(p.keying, ByGroup | ByGroupAndSlot | ByGroupAndTarget),
+        by_group: matches!(
+            p.keying,
+            ByGroup | ByGroupAndSlot | ByGroupAndTarget | ByGroupAndVantageCell
+        ),
         by_target: !matches!(p.keying, Global | ByGroup),
+        vantage: matches!(p.keying, ByVantageCell | ByGroupAndVantageCell),
         slots_only: matches!(p.keying, ByTargetSlot | ByGroupAndSlot),
     }
 }
@@ -281,7 +286,9 @@ pub fn to_ref_brain(brain: &CompiledBrain<'_>) -> RefBrain {
                 min_commit: a.min_commit_ticks.0,
                 cooldown: a.cooldown_ticks.0,
                 max_duration: a.max_duration_ticks.map(|d| d.0),
-                quota_pool: a.quota_pool.map(|p| p.0),
+                quota_pools: [a.quota_bindings.first(), a.quota_bindings.second()]
+                    .map(|p| p.map(|id| id.0)),
+                cooldown_group: a.cooldown_group.map(|g| g.0),
                 quota_lease_ticks: a.quota_lease_ticks.0,
                 delivery: match a.delivery {
                     ActionDeliveryPolicy::Continuous => RefDeliveryPolicy::Continuous,
@@ -317,7 +324,7 @@ pub fn to_ref_brain(brain: &CompiledBrain<'_>) -> RefBrain {
                         .unwrap()
                         .iter()
                         .map(|w| RefSlotWrite {
-                            persistent: slot_parts(w.key).0,
+                            persistent: slot_parts(w.key).0 == 1,
                             index: slot_parts(w.key).1,
                             op: match w.op {
                                 SlotWriteOp::Set(v) => RefSlotWriteOp::Set(to_ref_slot_val(v)),
@@ -362,7 +369,7 @@ pub fn to_ref_brain(brain: &CompiledBrain<'_>) -> RefBrain {
                             },
                             TransitionTrigger::OnSlotEquals { key, expected } => {
                                 RefTrigger::OnSlotEquals {
-                                    persistent: slot_parts(key).0,
+                                    kind: slot_parts(key).0,
                                     index: slot_parts(key).1,
                                     expected: to_ref_slot_val(expected),
                                 }
@@ -414,6 +421,11 @@ pub fn to_ref_brain(brain: &CompiledBrain<'_>) -> RefBrain {
             .iter()
             .map(|d| to_ref_slot_val(d.initial))
             .collect(),
+        group_inits: brain
+            .group_slots()
+            .iter()
+            .map(|d| to_ref_slot_val(d.initial))
+            .collect(),
         persistent_inits: brain
             .persistent_slots()
             .iter()
@@ -452,7 +464,7 @@ pub fn extract_kernel_state(
         let exec = kernel
             .active_execution(owner.agent, owner.channel)
             .expect("orphan lease");
-        assert_eq!(exec.lease_id, lease.lease_id);
+        assert!(exec.lease_ids.contains(&lease.lease_id));
         assert_eq!(exec.activation_id, owner.activation);
         assert_eq!(exec.execution_id, owner.execution);
         let record = RefLease {
@@ -477,22 +489,22 @@ pub fn extract_kernel_state(
             let Some(exec) = kernel.active_execution(id, ChannelId(c)) else {
                 continue;
             };
-            let Some(pool) = kernel.brain().actions()[usize::from(exec.action.0)].quota_pool else {
-                assert_eq!(exec.lease_id, 0);
-                continue;
-            };
-            let expected = ref_pool(&kernel.brain().quota_pools()[usize::from(pool.0)])
-                .partition(
-                    kernel.agent_group(id).unwrap().0,
-                    to_ref_target(exec.target),
-                )
-                .unwrap();
-            let lease = &leases[&exec.lease_id];
-            assert_eq!(
-                lease.owner,
-                (id.0, exec.activation_id.0, c, exec.execution_id.0)
-            );
-            assert_eq!(lease.key, expected);
+            let bindings = kernel.brain().actions()[usize::from(exec.action.0)].quota_bindings;
+            assert!(exec.lease_ids[bindings.len()..].iter().all(|&id| id == 0));
+            for (j, pool) in bindings.iter().enumerate() {
+                let expected = ref_pool(&kernel.brain().quota_pools()[usize::from(pool.0)])
+                    .partition(
+                        kernel.agent_group(id).unwrap().0,
+                        to_ref_target(exec.target),
+                    )
+                    .unwrap();
+                let lease = &leases[&exec.lease_ids[j]];
+                assert_eq!(
+                    lease.owner,
+                    (id.0, exec.activation_id.0, c, exec.execution_id.0)
+                );
+                assert_eq!(lease.key, expected);
+            }
         }
     }
     RefCommittedState {

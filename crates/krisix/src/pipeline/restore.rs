@@ -106,7 +106,11 @@ impl<'b, 's> Kernel<'b, 's> {
         let ac_stride = self.brain.actions().len();
         let qp_stride = self.brain.quota_pools().len();
 
-        if self.live_agents > slot.agents.len()
+        let group_stride = self.brain.group_slots().len();
+        let values = group_stride * self.live_groups;
+        if self.live_groups > slot.group_ids.len()
+            || values > slot.group_slots.len()
+            || self.live_agents > slot.agents.len()
             || self.live_agents * num_ch > slot.channels.len()
             || self.live_agents * tr_stride > slot.transient_slots.len()
             || self.live_agents * pe_stride > slot.persistent_slots.len()
@@ -123,9 +127,14 @@ impl<'b, 's> Kernel<'b, 's> {
             return Err(KrisixError::CapacityExceeded);
         }
 
+        slot.group_stride = group_stride;
+        slot.group_count = self.live_groups;
+        slot.group_ids[..self.live_groups].copy_from_slice(&self.group_ids[..self.live_groups]);
+        slot.group_slots[..values].copy_from_slice(&self.group_slots[..values]);
         for (dst, entry) in self.id_map[..self.live_agents].iter().enumerate() {
             let src = entry.idx.0 as usize;
             slot.agents[dst] = self.agents[src];
+            slot.agents[dst].group_row = NO_GROUP_ROW;
             slot.channels[dst * num_ch..(dst + 1) * num_ch]
                 .copy_from_slice(&self.channels[src * num_ch..(src + 1) * num_ch]);
             if tr_stride > 0 {
@@ -240,6 +249,15 @@ impl<'b, 's> Kernel<'b, 's> {
             || slot.persistent_stride != self.brain.persistent_slots().len()
             || slot.cooldown_stride != self.brain.actions().len()
             || slot.waiting_age_stride != self.brain.quota_pools().len()
+            || slot.group_stride != self.brain.group_slots().len()
+            || slot.group_count > self.config.max_groups
+            || slot.group_count > slot.group_ids.len()
+            || slot.group_count * slot.group_stride > slot.group_slots.len()
+            || !slot.group_ids[..slot.group_count].is_sorted_by(|a, b| a < b)
+            || slot.group_slots[..slot.group_count * slot.group_stride]
+                .iter()
+                .zip(self.brain.group_slots().iter().cycle())
+                .any(|(&v, d)| !d.initial.same_kind(v))
             || slot.agent_count > self.config.max_agents
             || slot.lease_count > self.leases.len()
             || slot.pending_feedback_len > self.pending_feedback.len()
@@ -360,8 +378,18 @@ impl<'b, 's> Kernel<'b, 's> {
                             return Err(KrisixError::RestoreFailed);
                         }
 
-                        if let Some(pool) = def.quota_pool {
-                            if exec.lease_id == 0 {
+                        if exec.lease_ids[def.quota_bindings.len()..]
+                            .iter()
+                            .any(|&id| id != 0)
+                            || (exec.lease_ids[1] != 0
+                                && exec.lease_ids[0].checked_add(1) != Some(exec.lease_ids[1]))
+                        {
+                            return Err(KrisixError::RestoreFailed);
+                        }
+                        let mut expires = None;
+                        for (j, pool) in def.quota_bindings.iter().enumerate() {
+                            let id = exec.lease_ids[j];
+                            if id == 0 {
                                 return Err(KrisixError::RestoreFailed);
                             }
                             let pool_def = &self.brain.quota_pools()[usize::from(pool.0)];
@@ -371,12 +399,15 @@ impl<'b, 's> Kernel<'b, 's> {
                                 return Err(KrisixError::RestoreFailed);
                             };
                             let Ok(lpos) = slot.leases[..slot.lease_count]
-                                .binary_search_by_key(&exec.lease_id, |l| l.lease_id)
+                                .binary_search_by_key(&id, |l| l.lease_id)
                             else {
                                 return Err(KrisixError::RestoreFailed);
                             };
                             let lease = slot.leases[lpos];
-                            if lease.key != expected_key
+                            if expires
+                                .replace(lease.expires_at)
+                                .is_some_and(|prev| prev != lease.expires_at)
+                                || lease.key != expected_key
                                 || lease.owner != exec.feedback_key(a.id, ChannelId(c as u8))
                                 || lease.expires_at
                                     > max_lease_expires(slot.min_next_tick, def.quota_lease_ticks)
@@ -384,8 +415,6 @@ impl<'b, 's> Kernel<'b, 's> {
                                 return Err(KrisixError::RestoreFailed);
                             }
                             matched_leases += 1;
-                        } else if exec.lease_id != 0 {
-                            return Err(KrisixError::RestoreFailed);
                         }
                     }
                 }
@@ -516,6 +545,12 @@ impl<'b, 's> Kernel<'b, 's> {
         self.next_execution_id = slot.next_execution_id;
         self.next_lease_id = slot.next_lease_id;
         self.live_agents = slot.agent_count;
+        self.live_groups = slot.group_count;
+        self.group_ids[..self.live_groups].copy_from_slice(&slot.group_ids[..self.live_groups]);
+        let len = self.live_groups * slot.group_stride;
+        self.group_slots[..len].copy_from_slice(&slot.group_slots[..len]);
+        let cg = usize::from(self.brain.num_cooldown_groups());
+        self.group_cooldowns[..self.live_agents * cg].fill(Tick(0));
         self.live_leases = slot.lease_count;
         self.planned_tick = None;
 
@@ -545,6 +580,7 @@ impl<'b, 's> Kernel<'b, 's> {
         for i in 0..slot.agent_count {
             let hdr = slot.agents[i];
             self.agents[i] = hdr;
+            self.agents[i].group_row = self.group_row(hdr.group);
             self.id_map[i] = IdMapEntry {
                 id: hdr.id,
                 idx: AgentIdx(i as u32),
@@ -556,14 +592,16 @@ impl<'b, 's> Kernel<'b, 's> {
                 let flat = i * num_ch + c;
                 let mut exec_opt = slot.channels[flat];
                 if let Some(ref mut exec) = exec_opt {
-                    exec.lease_slot = if exec.lease_id != 0 {
-                        self.leases[..slot.lease_count]
-                            .binary_search_by_key(&exec.lease_id, |l| l.lease_id)
-                            .map(|pos| pos as u32)
-                            .unwrap_or(NO_LEASE_SLOT)
-                    } else {
-                        NO_LEASE_SLOT
-                    };
+                    exec.lease_slots = exec.lease_ids.map(|id| {
+                        if id != 0 {
+                            self.leases[..slot.lease_count]
+                                .binary_search_by_key(&id, |l| l.lease_id)
+                                .map(|pos| pos as u32)
+                                .unwrap_or(NO_LEASE_SLOT)
+                        } else {
+                            NO_LEASE_SLOT
+                        }
+                    });
                     if let Some(dl) = exec.deadline {
                         let _ = self.exec_heap.upsert(
                             &mut self.exec_heap_nodes,
@@ -597,6 +635,14 @@ impl<'b, 's> Kernel<'b, 's> {
             if ac_stride > 0 {
                 self.cooldowns[i * ac_stride..(i + 1) * ac_stride]
                     .copy_from_slice(&slot.cooldowns[i * ac_stride..(i + 1) * ac_stride]);
+                if cg > 0 {
+                    for (j, a) in self.brain.actions().iter().enumerate() {
+                        if let Some(g) = a.cooldown_group {
+                            let deadline = &mut self.group_cooldowns[i * cg + usize::from(g.0)];
+                            *deadline = (*deadline).max(self.cooldowns[i * ac_stride + j]);
+                        }
+                    }
+                }
             }
             if qp_stride > 0 {
                 self.waiting_ages[i * qp_stride..(i + 1) * qp_stride]

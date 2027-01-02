@@ -253,6 +253,8 @@ fn reports_and_assets_serialize_with_stable_field_names() {
             "quota_pools",
             "transient_slots",
             "persistent_slots",
+            "group_slots",
+            "cooldown_groups",
             "inputs",
             "channels",
             "resource_bits",
@@ -393,6 +395,8 @@ fn authoring_document() -> crate::authoring::BundleDocument {
         min_commit: 1,
         cooldown: 2,
         max_duration: Some(10),
+        cooldown_group: None,
+        secondary_quota_pool: None,
         quota_pool: Some("spots".into()),
         quota_lease_ticks: 5,
         delivery: DeliveryDoc::Continuous,
@@ -426,6 +430,8 @@ fn authoring_document() -> crate::authoring::BundleDocument {
             name: "ready".into(),
             initial: SlotValueDoc::Bool(true),
         }],
+        group_slots: vec![],
+        cooldown_groups: vec![],
         persistent_slots: vec![SlotDoc {
             name: "count".into(),
             initial: SlotValueDoc::Int(1),
@@ -744,4 +750,62 @@ fn authoring_round_trip_preserves_order_bindings_and_cooked_bytes() {
             .to_string()
             .contains("schema_version")
     );
+}
+
+#[test]
+fn shared_slots_bindings_and_cooldown_domains_serialize_and_validate() {
+    use crate::{
+        authoring::*,
+        compatibility::{AssetCompatibility::*, classify_brain_compatibility},
+    };
+    use serde::Deserialize;
+    let _fp = krisix::prelude::DeterministicFpGuard::enter();
+    let mut doc = authoring_document().brain;
+    doc.group_slots.push(SlotDoc {
+        name: "alert".into(),
+        initial: SlotValueDoc::Bool(true),
+    });
+    doc.cooldown_groups.push("spells".into());
+    doc.actions[0].considerations[0].source = InputSourceDoc::Slot("alert".into());
+    doc.actions[0].cooldown_group = Some("spells".into());
+    doc.quota_pools.push(QuotaPoolDoc {
+        name: "cover".into(),
+        capacity: 1,
+        keying: QuotaKeyingDoc::ByGroupAndVantageCell,
+    });
+    doc.actions[0].secondary_quota_pool = Some("cover".into());
+    assert!(doc.compile().is_err());
+    doc.quota_pools[0].keying = QuotaKeyingDoc::ByTarget;
+    let restored = BrainDocument::deserialize(doc.serialize(Probe).unwrap()).unwrap();
+    assert_eq!(doc, restored);
+    let old = restored.compile().unwrap();
+    assert_eq!(old.brain.actions()[0].quota_bindings.len(), 2);
+    assert_eq!(
+        DebugSymbolTable::decode_payload(&old.symbols.encode_payload().unwrap()).unwrap(),
+        old.symbols
+    );
+    doc.actions[0].cooldown += 1;
+    assert_eq!(
+        classify_brain_compatibility(&old.brain, &doc.compile().unwrap().brain),
+        ParametersOnly
+    );
+    doc.actions[0].cooldown_group = None;
+    assert_eq!(
+        classify_brain_compatibility(&old.brain, &doc.compile().unwrap().brain),
+        RebuildRequired
+    );
+    doc.actions[0].cooldown_group = Some("spells".into());
+    doc.group_slots[0].initial = SlotValueDoc::Bool(false);
+    assert_eq!(
+        classify_brain_compatibility(&old.brain, &doc.compile().unwrap().brain),
+        RebuildRequired
+    );
+    doc.transitions[0].slot_writes[0] = SlotWriteDoc {
+        slot: "alert".into(),
+        op: SlotWriteOpDoc::Set(SlotValueDoc::Bool(true)),
+    };
+    assert!(doc.compile().is_err());
+    doc.transitions[0].slot_writes.clear();
+    doc.actions[0].secondary_quota_pool = Some("spots".into());
+    assert!(doc.compile().is_err());
 }

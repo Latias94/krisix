@@ -246,13 +246,13 @@ fn check_laws(w: &World<'_>) {
                 continue;
             };
             let action = &core.brain().actions()[usize::from(exec.action.0)];
-            let Some(pool) = action.quota_pool else {
-                assert_eq!(exec.lease_id, 0);
+            let Some(pool) = action.quota_bindings.first() else {
+                assert_eq!(exec.lease_ids[0], 0);
                 continue;
             };
             let lease = core
                 .active_leases()
-                .find(|l| l.lease_id == exec.lease_id)
+                .find(|l| l.lease_id == exec.lease_ids[0])
                 .unwrap();
             assert!(lease.active && lease.lease_id != 0);
             assert_eq!(lease.owner, exec.feedback_key(agent, channel));

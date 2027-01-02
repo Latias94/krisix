@@ -41,6 +41,7 @@ pub trait CrowdWorldView {
 /// Immutable binding to a particular planning generation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CrowdPlan {
+    overlay_hash: Option<[u8; 32]>,
     instance_id: u64,
     plan_gen: u64,
     /// Evaluation time.
@@ -50,6 +51,11 @@ pub struct CrowdPlan {
 }
 
 impl CrowdPlan {
+    /// Content hash frozen for all batches of this plan.
+    pub const fn overlay_hash(&self) -> Option<[u8; 32]> {
+        self.overlay_hash
+    }
+
     /// Contiguous partition for one of 1 through 16 workers. Invalid workers get no pages.
     pub fn worker_range(&self, worker_idx: usize, num_workers: usize) -> Range<usize> {
         if worker_idx >= num_workers || num_workers > WORKERS {
@@ -207,6 +213,7 @@ impl Lane {
 }
 
 struct Worker<'a, 's, 'o, W: ?Sized> {
+    overlay: Option<&'a CrowdGroupWeightOverlay<'a>>,
     world: &'a CrowdWorld<'s>,
     view: &'a W,
     tick: Tick,
@@ -247,8 +254,9 @@ impl<W: CrowdWorldView + ?Sized> SimdDispatch for Worker<'_, '_, '_, W> {
                     CrowdGroup::Independent => None,
                     CrowdGroup::Regiment(id) => self.world.group_order(id),
                 };
+                let scales = self.overlay.and_then(|o| o.scales(group));
                 for chunk in run.chunks(LANES) {
-                    self.score_chunk(s, p, page, chunk, order)?;
+                    self.score_chunk(s, p, page, chunk, order, scales)?;
                 }
             }
         }
@@ -265,6 +273,7 @@ impl<W: CrowdWorldView + ?Sized> Worker<'_, '_, '_, W> {
         page: &CrowdPage,
         chunk: &[usize],
         order: Option<CrowdGroupOrder>,
+        scales: Option<&[UtilityValue]>,
     ) -> Result<(), CrowdError> {
         let spec = self.world.config.as_spec();
         let n = chunk.len();
@@ -295,6 +304,12 @@ impl<W: CrowdWorldView + ?Sized> Worker<'_, '_, '_, W> {
             .expect("validated compiled crowd config")
         {
             let action = &spec.actions[id.0 as usize];
+            let weight = scales.map_or(action.weight, |row| {
+                UtilityValue::saturate_nonnegative(action.weight.get() * row[id.0 as usize].get())
+            });
+            if weight == UtilityValue::ZERO {
+                continue;
+            }
             let axes = action
                 .considerations
                 .slice(spec.considerations)
@@ -353,7 +368,7 @@ impl<W: CrowdWorldView + ?Sized> Worker<'_, '_, '_, W> {
             for (lane, value) in lanes[..n].iter_mut().zip(values) {
                 let utility = iaus::apply_weight_and_hysteresis_raw(
                     NormalizedScore::clamp_finite(value),
-                    action.weight,
+                    weight,
                     action.hysteresis_multiplier,
                     action.hysteresis_additive,
                     lane.incumbent == Some(id),
@@ -401,6 +416,15 @@ impl CrowdWorld<'_> {
     /// Returns [`CrowdError::InvalidState`] if `tick` is `u64::MAX`, regresses below
     /// [`Self::min_next_tick`], or plan generations wrap.
     pub fn plan_tick(&mut self, tick: Tick) -> Result<CrowdPlan, CrowdError> {
+        self.plan_tick_with_overlay(tick, None)
+    }
+    /// Bind an optional immutable overlay to this plan and its worker batches.
+    pub fn plan_tick_with_overlay(
+        &mut self,
+        tick: Tick,
+        overlay: Option<&CrowdGroupWeightOverlay<'_>>,
+    ) -> Result<CrowdPlan, CrowdError> {
+        let overlay_hash = overlay.map(|o| o.validate(&self.config)).transpose()?;
         if tick.0 == u64::MAX || tick < self.min_next_tick {
             return Err(InvalidState);
         }
@@ -408,6 +432,7 @@ impl CrowdWorld<'_> {
         self.planned_tick = Some(tick);
         self.bump_epoch();
         Ok(CrowdPlan {
+            overlay_hash,
             instance_id: self.instance_id,
             plan_gen: self.plan_gen,
             tick,
@@ -437,10 +462,23 @@ impl CrowdWorld<'_> {
         simd_mode: SimdMode,
         out: &mut CrowdBatchOutput<'_>,
     ) -> Result<(), CrowdError> {
+        self.run_batch_with_overlay(plan, page_range, world, simd_mode, out, None)
+    }
+    /// Score a disjoint page range with the overlay frozen at planning time.
+    pub fn run_batch_with_overlay<W: CrowdWorldView + ?Sized>(
+        &self,
+        plan: &CrowdPlan,
+        page_range: Range<usize>,
+        world: &W,
+        simd_mode: SimdMode,
+        out: &mut CrowdBatchOutput<'_>,
+        overlay: Option<&CrowdGroupWeightOverlay<'_>>,
+    ) -> Result<(), CrowdError> {
         out.completed = None;
         out.len = 0;
         out.evaluated = 0;
-        if !self.valid_plan(plan)
+        if overlay.map(|o| o.validate(&self.config)).transpose()? != plan.overlay_hash
+            || !self.valid_plan(plan)
             || page_range.start > page_range.end
             || page_range.end > plan.page_count
         {
@@ -450,6 +488,7 @@ impl CrowdWorld<'_> {
         dispatch_simd(
             SimdLevel::resolve(simd_mode),
             Worker {
+                overlay,
                 world: self,
                 view: world,
                 tick: plan.tick,

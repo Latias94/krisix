@@ -17,7 +17,8 @@ use crate::{
     world::WorldView,
 };
 
-/// Sentinel value indicating no associated lease slot.
+/// Use schema defaults when the agent has no registered group row.
+pub(crate) const NO_GROUP_ROW: u32 = u32::MAX;
 pub(crate) const NO_LEASE_SLOT: u32 = u32::MAX;
 
 /// Generation-stamped transient slot entry.
@@ -62,10 +63,10 @@ pub struct ActiveExecution {
     pub commit_until: Tick,
     /// Optional absolute execution timeout tick.
     pub deadline: Option<Tick>,
-    /// Internal lease table index (`NO_LEASE_SLOT` if none).
-    pub(crate) lease_slot: u32,
-    /// Authoritative lease identifier (`0` if none).
-    pub lease_id: u64,
+    /// Derived lease table indices in binding order, padded with `NO_LEASE_SLOT`.
+    pub(crate) lease_slots: [u32; 2],
+    /// Authoritative lease IDs in binding order, padded with zero.
+    pub lease_ids: [u64; 2],
 }
 
 // Snapshot restore may relocate a lease without changing its logical owner.
@@ -80,12 +81,18 @@ impl PartialEq for ActiveExecution {
             && self.started_tick == other.started_tick
             && self.commit_until == other.commit_until
             && self.deadline == other.deadline
-            && self.lease_id == other.lease_id
+            && self.lease_ids == other.lease_ids
     }
 }
 impl Eq for ActiveExecution {}
 
 impl ActiveExecution {
+    pub(crate) fn leases(self) -> impl Iterator<Item = (u32, u64)> {
+        self.lease_slots
+            .into_iter()
+            .zip(self.lease_ids)
+            .take_while(|&(slot, _)| slot != NO_LEASE_SLOT)
+    }
     /// Build the exact [FeedbackKey] identifying this execution.
     #[inline]
     pub const fn feedback_key(&self, agent: AgentId, channel: ChannelId) -> FeedbackKey {
@@ -116,6 +123,7 @@ pub struct AgentHeader {
     pub id: AgentId,
     /// Current quota partition.
     pub group: GroupId,
+    pub(crate) group_row: u32,
     /// Stable cadence slot preserved across dense `swap_remove`.
     pub phase_slot: PhaseSlot,
     /// Positive optional cadence period (`>= 1`).
@@ -135,6 +143,7 @@ impl Default for AgentHeader {
         Self {
             id: AgentId(0),
             group: GroupId(0),
+            group_row: NO_GROUP_ROW,
             phase_slot: PhaseSlot(0),
             cadence_period: 1,
             active_scope: ScopeId(0),
@@ -309,9 +318,8 @@ pub(crate) fn apply_slot_write(
     agent_persistent: &mut [SlotValue],
     write: SlotWrite,
 ) -> Result<(), KrisixError> {
-    let (persistent, slot_index) = write.key.parts();
-    let idx = usize::from(slot_index);
-    if persistent {
+    if let SlotKey::Persistent(slot_index) = write.key {
+        let idx = usize::from(slot_index);
         let slot = agent_persistent
             .get_mut(idx)
             .ok_or(KrisixError::InvalidBrain)?;
@@ -325,7 +333,8 @@ pub(crate) fn apply_slot_write(
                 }
             }
         }
-    } else {
+    } else if let SlotKey::Transient(slot_index) = write.key {
+        let idx = usize::from(slot_index);
         let current = read_transient_slot(brain, activation, agent_transient, slot_index)
             .ok_or(KrisixError::InvalidBrain)?;
         let next = match write.op {
@@ -342,6 +351,8 @@ pub(crate) fn apply_slot_write(
             stamp: activation,
             value: next,
         };
+    } else {
+        return Err(KrisixError::InvalidBrain);
     }
     Ok(())
 }
@@ -385,6 +396,7 @@ pub(crate) struct TransitionContext<'a, W: WorldView + ?Sized> {
     pub completion: Option<(ChannelId, ActionId, TaskStatus)>,
     pub event_code: Option<u32>,
     pub transient: &'a [TransientSlotEntry],
+    pub group: &'a [SlotValue],
     pub persistent: &'a [SlotValue],
     /// Intrusive staged transition pool for Stage 1 transition writes already applied this tick.
     pub staged_transitions_pool: &'a [crate::pipeline::StagedTransitionNode],
@@ -399,17 +411,20 @@ pub(crate) fn read_effective_slot<W: WorldView + ?Sized>(
     ctx: &TransitionContext<'_, W>,
     key: SlotKey,
 ) -> Result<SlotValue, KrisixError> {
-    let (persistent, slot_index) = key.parts();
-    let idx = usize::from(slot_index);
-    let mut val = if persistent {
-        ctx.persistent
-            .get(idx)
-            .copied()
-            .ok_or(KrisixError::InvalidBrain)?
-    } else {
-        read_transient_slot(brain, ctx.activation, ctx.transient, slot_index)
-            .ok_or(KrisixError::InvalidBrain)?
-    };
+    let mut val = match key {
+        SlotKey::Group(i) => {
+            let idx = usize::from(i);
+            return ctx
+                .group
+                .get(idx)
+                .copied()
+                .or_else(|| brain.group_slots().get(idx).map(|d| d.initial))
+                .ok_or(KrisixError::InvalidBrain);
+        }
+        SlotKey::Persistent(i) => ctx.persistent.get(usize::from(i)).copied(),
+        SlotKey::Transient(i) => read_transient_slot(brain, ctx.activation, ctx.transient, i),
+    }
+    .ok_or(KrisixError::InvalidBrain)?;
     let mut cursor = ctx.staged_transitions_head;
     while cursor != crate::pipeline::NO_STAGED_TRANSITION {
         let Some(&node) = ctx.staged_transitions_pool.get(cursor as usize) else {
@@ -418,7 +433,7 @@ pub(crate) fn read_effective_slot<W: WorldView + ?Sized>(
         cursor = node.next;
         let tr_idx = node.tr_idx;
         let tr_act = node.activation;
-        if !persistent && tr_act != ctx.activation {
+        if matches!(key, SlotKey::Transient(_)) && tr_act != ctx.activation {
             continue;
         }
         let Some(tr) = brain.transitions().get(tr_idx as usize) else {

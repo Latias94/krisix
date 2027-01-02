@@ -221,8 +221,8 @@ impl<'b, 's> Kernel<'b, 's> {
                         ExitReason::Failure
                     };
                     self.stage_channel_exit(dense, stamp, fb.key.channel, reason);
-                    if exec.lease_slot != NO_LEASE_SLOT {
-                        self.stage1_lease_released_gen[exec.lease_slot as usize] = stamp;
+                    for (slot, _) in exec.leases() {
+                        self.stage1_lease_released_gen[slot as usize] = stamp;
                     }
                     self.mark_mandatory_agent(dense, stamp, &mut work_len);
                     self.stage_completion_routing(
@@ -259,6 +259,9 @@ impl<'b, 's> Kernel<'b, 's> {
                     let (_, _, exited) =
                         self.effective_agent_scope_and_exit(dense, stamp, lease.owner.channel);
                     if !exited && exec.execution_id == lease.owner.execution {
+                        for (slot, _) in exec.leases() {
+                            self.stage1_lease_released_gen[slot as usize] = stamp;
+                        }
                         self.stage_channel_exit(
                             dense,
                             stamp,
@@ -295,8 +298,8 @@ impl<'b, 's> Kernel<'b, 's> {
             let (_, _, exited) = self.effective_agent_scope_and_exit(dense, stamp, ch);
             if !exited {
                 self.stage_channel_exit(dense, stamp, ch, ExitReason::Invalidated);
-                if exec.lease_slot != NO_LEASE_SLOT {
-                    self.stage1_lease_released_gen[exec.lease_slot as usize] = stamp;
+                for (slot, _) in exec.leases() {
+                    self.stage1_lease_released_gen[slot as usize] = stamp;
                 }
                 self.mark_mandatory_agent(dense, stamp, &mut work_len);
             }
@@ -614,7 +617,6 @@ impl<'b, 's> Kernel<'b, 's> {
                 let brain = kernel.brain();
                 let plan = self.plan;
                 let actions = brain.actions();
-                let ac_stride = actions.len();
 
                 #[derive(Clone, Copy)]
                 struct ScopeChannelCache {
@@ -702,9 +704,6 @@ impl<'b, 's> Kernel<'b, 's> {
                     if !cache.valid || cache.scope != eff_scope {
                         cached_scope_actions = cache.refresh(brain, eff_scope)?;
                     }
-                    let agent_cooldowns =
-                        &kernel.cooldowns[dense * ac_stride..(dense + 1) * ac_stride];
-
                     let slots = kernel.scoring_slots(dense, Some(plan), self.world);
                     let mut ch_mask = cache.ch_mask;
                     while ch_mask != 0 {
@@ -714,16 +713,8 @@ impl<'b, 's> Kernel<'b, 's> {
                         let (incumbent, commit_lock) =
                             kernel.channel_competition(dense, channel, exited_mask, plan.tick);
                         let policy = selection.competition(incumbent.is_some());
-                        let is_ready = |aid: ActionId| -> bool {
-                            if plan.tick < agent_cooldowns[usize::from(aid.0)] {
-                                return false;
-                            }
-                            if exited_mask == 0 {
-                                return true;
-                            }
-                            !kernel.exited_with_cooldown(dense, exited_mask, aid)
-                        };
-
+                        let is_ready =
+                            |aid: ActionId| kernel.action_ready(dense, aid, plan.tick, exited_mask);
                         let ch_actions = if cache.contiguous {
                             let (start, end) = cache.ranges[usize::from(c)];
                             &cached_scope_actions[start as usize..end as usize]
@@ -770,7 +761,7 @@ impl<'b, 's> Kernel<'b, 's> {
                                 resources: action_def.resources,
                                 utility: cand.utility,
                                 is_incumbent: cand.is_incumbent,
-                                quota_pool: action_def.quota_pool,
+                                quota_bindings: action_def.quota_bindings,
                                 quota_lease_ticks: action_def.quota_lease_ticks,
                             })?;
                             if self.out.trace_enabled {
@@ -814,10 +805,17 @@ impl<'b, 's> Kernel<'b, 's> {
         aid: ActionId,
     ) -> bool {
         let def = &self.brain.actions()[usize::from(aid.0)];
-        def.cooldown_ticks.0 > 0
-            && exited_mask & (1 << def.channel.0) != 0
-            && self.channels[self.channel_flat_index(dense, def.channel)]
-                .is_some_and(|exec| exec.action == aid)
+        let mut mask = exited_mask;
+        while mask != 0 {
+            let channel = ChannelId(mask.trailing_zeros() as u8);
+            mask &= mask - 1;
+            if self.channels[self.channel_flat_index(dense, channel)]
+                .is_some_and(|e| self.brain.actions()[usize::from(e.action.0)].exit_blocks(def))
+            {
+                return true;
+            }
+        }
+        false
     }
 
     fn alloc_staged_activation_id(&mut self) -> Result<ActivationId, KrisixError> {
@@ -924,8 +922,8 @@ impl<'b, 's> Kernel<'b, 's> {
             let (_, _, exited) = self.effective_agent_scope_and_exit(dense, stamp, ch);
             if !exited {
                 self.stage_channel_exit(dense, stamp, ch, reason);
-                if exec.lease_slot != NO_LEASE_SLOT {
-                    self.stage1_lease_released_gen[exec.lease_slot as usize] = stamp;
+                for (slot, _) in exec.leases() {
+                    self.stage1_lease_released_gen[slot as usize] = stamp;
                 }
             }
         }
@@ -994,6 +992,7 @@ impl<'b, 's> Kernel<'b, 's> {
             completion: Some((channel, action, status)),
             event_code: None,
             transient: &self.transient_slots[dense * tr_stride..(dense + 1) * tr_stride],
+            group: self.group_values(dense),
             persistent: &self.persistent_slots[dense * pe_stride..(dense + 1) * pe_stride],
             staged_transitions_pool: &self.staged_transitions[..self.staged_transitions_len],
             staged_transitions_head: head,
@@ -1045,6 +1044,7 @@ impl<'b, 's> Kernel<'b, 's> {
                 completion: None,
                 event_code,
                 transient: &self.transient_slots[dense * tr_stride..(dense + 1) * tr_stride],
+                group: self.group_values(dense),
                 persistent: &self.persistent_slots[dense * pe_stride..(dense + 1) * pe_stride],
                 staged_transitions_pool: &self.staged_transitions[..self.staged_transitions_len],
                 staged_transitions_head: head,

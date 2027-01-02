@@ -17,7 +17,8 @@ fn compatible(old: &CompiledBrain<'_>, new: &CompiledBrain<'_>) -> bool {
             a.id == b.id
                 && a.channel == b.channel
                 && a.targeted == b.targeted
-                && a.quota_pool == b.quota_pool
+                && a.quota_bindings == b.quota_bindings
+                && a.cooldown_group == b.cooldown_group
                 && a.delivery == b.delivery
         })
         && old.quota_pools().len() == new.quota_pools().len()
@@ -27,6 +28,8 @@ fn compatible(old: &CompiledBrain<'_>, new: &CompiledBrain<'_>) -> bool {
             .zip(new.quota_pools())
             .all(|(a, b)| a.keying == b.keying)
         && kinds_match(old.transient_slots(), new.transient_slots())
+        && old.group_slots() == new.group_slots()
+        && old.num_cooldown_groups() == new.num_cooldown_groups()
         && kinds_match(old.persistent_slots(), new.persistent_slots())
 }
 
@@ -73,10 +76,10 @@ impl Kernel<'static, 'static> {
                 {
                     return Err(invalid);
                 }
-                if def.quota_pool.is_some() {
-                    let lease = self.leases.get(exec.lease_slot as usize).ok_or(invalid)?;
+                for (slot, id) in exec.leases() {
+                    let lease = self.leases.get(slot as usize).ok_or(invalid)?;
                     if !lease.active
-                        || lease.lease_id != exec.lease_id
+                        || lease.lease_id != id
                         || lease.owner != exec.feedback_key(agent.id, def.channel)
                         || lease.expires_at
                             > restore::max_lease_expires(self.min_next_tick, def.quota_lease_ticks)

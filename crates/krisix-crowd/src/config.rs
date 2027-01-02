@@ -251,6 +251,11 @@ impl<'a> CompiledCrowdConfig<'a> {
         self.hash
     }
 
+    /// All local actions in dense ID order.
+    pub fn actions(&self) -> &[CrowdActionDef] {
+        &self.actions
+    }
+
     /// Borrow all five tables.
     pub fn as_spec(&self) -> CrowdConfigSpec<'_> {
         CrowdConfigSpec {

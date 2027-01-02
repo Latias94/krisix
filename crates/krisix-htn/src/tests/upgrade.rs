@@ -33,9 +33,10 @@ fn settlement_brain_with_target(targeted: bool) -> CompiledBrain<'static> {
             hysteresis_additive: UtilityValue::ZERO,
             considerations: IndexRange::new(0, 0),
             min_commit_ticks: TickDelta(0),
+            cooldown_group: None,
             cooldown_ticks: TickDelta(0),
             max_duration_ticks: None,
-            quota_pool: None,
+            quota_bindings: krisix::quota::QuotaBindings::NONE,
             quota_lease_ticks: TickDelta(0),
             delivery: ActionDeliveryPolicy::Continuous,
         }
@@ -69,6 +70,8 @@ fn settlement_brain_with_target(targeted: bool) -> CompiledBrain<'static> {
         transitions: &[],
         slot_writes: &[],
         transient_slots: &[],
+        group_slots: &[],
+        num_cooldown_groups: 0,
         persistent_slots: &[],
         quota_pools: &[],
     })

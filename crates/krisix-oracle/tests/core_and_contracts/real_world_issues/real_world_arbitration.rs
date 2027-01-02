@@ -196,7 +196,7 @@ fn idempotent_lease_renewal_survives_original_expiry_without_consuming_extra_tok
         );
         let cur = k.active_execution(a, ChannelId(0)).unwrap();
         assert_eq!(cur.execution_id, orig_exec.execution_id);
-        assert_eq!(cur.lease_id, orig_exec.lease_id);
+        assert_eq!(cur.lease_ids, orig_exec.lease_ids);
     }
 }
 

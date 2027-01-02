@@ -237,7 +237,7 @@ fn assert_kernel_invariants(
                 combined_mask |= def.resources;
                 actual_active.insert((aid, ch), exec.execution_id);
 
-                if let Some(pool) = def.quota_pool {
+                if let Some(pool) = def.quota_bindings.first() {
                     expected_quota_execs += 1;
                     let pool_def = &brain.quota_pools()[usize::from(pool.0)];
                     let key = if pool_def.keying == krisix::brain::QuotaKeying::ByTargetSlot {
@@ -583,7 +583,9 @@ fn stateful_tight_capacity_sequence_fuzz_with_invariants_and_full_teardown() {
                             priority: 10,
                             resources: ResourceMask(0b001),
                             utility: UtilityValue::try_new(0.85).unwrap(),
-                            quota_pool: Some(PoolId(1)),
+                            quota_bindings: krisix::quota::QuotaBindings::from_single(Some(
+                                PoolId(1),
+                            )),
                             quota_lease_ticks: TickDelta(3),
                             is_incumbent: false,
                         },
@@ -595,7 +597,9 @@ fn stateful_tight_capacity_sequence_fuzz_with_invariants_and_full_teardown() {
                             priority: 12,
                             resources: ResourceMask(0b011),
                             utility: UtilityValue::try_new(0.92).unwrap(),
-                            quota_pool: Some(PoolId(0)),
+                            quota_bindings: krisix::quota::QuotaBindings::from_single(Some(
+                                PoolId(0),
+                            )),
                             quota_lease_ticks: TickDelta(2),
                             is_incumbent: false,
                         },
@@ -607,7 +611,9 @@ fn stateful_tight_capacity_sequence_fuzz_with_invariants_and_full_teardown() {
                             priority: 8,
                             resources: ResourceMask(0b010),
                             utility: UtilityValue::try_new(0.75).unwrap(),
-                            quota_pool: Some(PoolId(0)),
+                            quota_bindings: krisix::quota::QuotaBindings::from_single(Some(
+                                PoolId(0),
+                            )),
                             quota_lease_ticks: TickDelta(2),
                             is_incumbent: false,
                         },

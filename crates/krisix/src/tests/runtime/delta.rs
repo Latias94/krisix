@@ -71,6 +71,8 @@ fn sparse_delta_preserves_all_queues_and_ten_tick_trajectory() {
         scope_actions: &IDS[..1],
         quota_pools: &pools,
         transient_slots: &slots,
+        group_slots: &[],
+        num_cooldown_groups: 0,
         persistent_slots: &slots,
         slot_writes: &writes,
         ..spec(&scopes, &edges)
@@ -260,6 +262,8 @@ fn delta_detects_isolated_row_changes_and_ignores_lease_placement() {
         scope_actions: &IDS[..1],
         quota_pools: &pools,
         transient_slots: &slots,
+        group_slots: &[],
+        num_cooldown_groups: 0,
         persistent_slots: &slots,
         ..spec(&ROOT, &[])
     })
@@ -269,7 +273,7 @@ fn delta_detects_isolated_row_changes_and_ignores_lease_placement() {
     let base = capture(&k);
     let mut target = capture(&k);
     let mut dst = k.alloc_snapshot();
-    target.channels[0].as_mut().unwrap().lease_slot = 123;
+    target.channels[0].as_mut().unwrap().lease_slots[0] = 123;
     assert_eq!(delta(&base, &target), delta(&base, &base));
     for edit in 0..6 {
         k.capture_with_digest(&mut target).unwrap();

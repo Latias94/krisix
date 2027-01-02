@@ -193,7 +193,7 @@ fn p0_3_p0_5_p1_6_to_p1_12_p2_16_audit_lockins() {
             resources: ResourceMask(0),
             utility: UtilityValue::ONE,
             is_incumbent: false,
-            quota_pool: Some(PoolId(99)),
+            quota_bindings: krisix::quota::QuotaBindings::from_single(Some(PoolId(99))),
             quota_lease_ticks: TickDelta(2),
         };
         assert_eq!(
@@ -243,7 +243,7 @@ fn p0_3_p0_5_p1_6_to_p1_12_p2_16_audit_lockins() {
             resources: ResourceMask(0),
             utility: UtilityValue::ONE,
             is_incumbent: false,
-            quota_pool: Some(pool.0),
+            quota_bindings: krisix::quota::QuotaBindings::from_single(Some(pool.0)),
             quota_lease_ticks: TickDelta(2),
         };
         k_self.push_external_proposal(valid_ext).unwrap();
@@ -381,7 +381,10 @@ fn p0_4_no_std_from_buffers_handles_oversized_slices_and_dirty_reuse() {
         sleep_bits: &mut sleep_bits,
         channels: &mut channels,
         transient_slots: &mut transient,
+        group_slots: &mut [],
+        group_ids: &mut [],
         persistent_slots: &mut persistent,
+        group_cooldowns: &mut [],
         cooldowns: &mut cooldowns,
         waiting_ages: &mut waiting_ages,
         leases: &mut leases,

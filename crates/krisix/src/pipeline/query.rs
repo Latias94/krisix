@@ -34,6 +34,7 @@ impl Kernel<'_, '_> {
             completion: None,
             event_code: None,
             transient: &self.transient_slots[dense * tr..(dense + 1) * tr],
+            group: self.group_values(dense),
             persistent: &self.persistent_slots[dense * pe..(dense + 1) * pe],
             staged_transitions_pool: &self.staged_transitions,
             staged_transitions_head: plan.map_or(NO_STAGED_TRANSITION, |p| {
@@ -158,10 +159,7 @@ impl Kernel<'_, '_> {
             .ok_or(KrisixError::InvalidBrain)?;
         let slots = self.scoring_slots(dense, plan, world);
         let (incumbent, lock) = self.channel_competition(dense, channel, exited, tick);
-        let ready = |id: ActionId| {
-            tick >= self.cooldowns[dense * brain.actions().len() + usize::from(id.0)]
-                && !self.exited_with_cooldown(dense, exited, id)
-        };
+        let ready = |id| self.action_ready(dense, id, tick, exited);
         iaus::score_ranked(
             brain,
             ids,

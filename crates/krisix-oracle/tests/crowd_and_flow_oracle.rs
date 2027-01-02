@@ -1770,3 +1770,120 @@ fn seven_participant_battle_projection_atomic_restore_and_five_frame_replay() {
     battle.flow.recycle(&mut saved.flow).unwrap();
     battle.soldiers.recycle(&mut saved.soldiers).unwrap();
 }
+
+#[test]
+fn group_weights_bind_workers_and_veto_local_reads_without_scaling_orders() {
+    let _fp = DeterministicFpGuard::enter();
+    let config = rules().0;
+    let zero = CrowdGroupWeightRow {
+        group: CrowdGroup::Regiment(AgentId(0)),
+        scales: &[UtilityValue::ZERO; 4],
+    };
+    let scale = [
+        util(3.0),
+        UtilityValue::ZERO,
+        UtilityValue::ZERO,
+        UtilityValue::ZERO,
+    ];
+    let boost = CrowdGroupWeightRow {
+        group: CrowdGroup::Regiment(AgentId(1)),
+        scales: &scale,
+    };
+    for bad in [
+        [zero, zero],
+        [boost, zero],
+        [
+            zero,
+            CrowdGroupWeightRow {
+                scales: &[],
+                ..boost
+            },
+        ],
+    ] {
+        assert!(CrowdGroupWeightOverlay::new(&config, &bad).is_err());
+    }
+    let rows = [zero, boost];
+    let overlay = CrowdGroupWeightOverlay::new(&config, &rows).unwrap();
+    let other = CrowdGroupWeightOverlay::new(&config, &[]).unwrap();
+    let mut changed = config.actions().to_vec();
+    changed[0].weight = util(9.0);
+    let foreign = CompiledCrowdConfig::bind(CrowdConfigSpec {
+        actions: &changed,
+        ..config.as_spec()
+    })
+    .unwrap();
+    let wrong = CrowdGroupWeightOverlay::new(&foreign, &rows).unwrap();
+    assert!(
+        crowd(1, 1)
+            .plan_tick_with_overlay(Tick(0), Some(&wrong))
+            .is_err()
+    );
+    struct Check;
+    impl CrowdWorldView for Check {
+        fn read_unit_input(
+            &self,
+            _: CrowdUnitId,
+            g: CrowdGroup,
+            k: InputKey,
+        ) -> Result<NormalizedScore, CrowdError> {
+            assert_ne!(g, CrowdGroup::Regiment(AgentId(0)));
+            if g == CrowdGroup::Regiment(AgentId(1)) {
+                assert!(k.0 < 2);
+            }
+            Ok(NormalizedScore::ONE)
+        }
+    }
+    let mut baseline = None;
+    for workers in 1..=16 {
+        let mut w = crowd(4096, 1);
+        populate(&mut w, 4096);
+        w.set_group_order(AgentId(0), order(2, 1, 0.1)).unwrap();
+        w.set_group_order(AgentId(1), order(1, 2, 2.)).unwrap();
+        let before = crowd_bytes(&w);
+        let plan = w.plan_tick_with_overlay(Tick(0), Some(&overlay)).unwrap();
+        assert_eq!(plan.overlay_hash(), Some(overlay.content_hash()));
+        assert_eq!(crowd_bytes(&w), before);
+        let mut batches = Vec::new();
+        for i in (0..workers).rev() {
+            let range = plan.worker_range(i, workers);
+            let mut out = w.alloc_batch_output(range.len());
+            assert!(
+                w.run_batch(&plan, range.clone(), &Check, SimdMode::Auto, &mut out)
+                    .is_err()
+            );
+            assert!(
+                w.run_batch_with_overlay(
+                    &plan,
+                    range.clone(),
+                    &Check,
+                    SimdMode::Auto,
+                    &mut out,
+                    Some(&other)
+                )
+                .is_err()
+            );
+            w.run_batch_with_overlay(
+                &plan,
+                range,
+                &Check,
+                SimdMode::Auto,
+                &mut out,
+                Some(&overlay),
+            )
+            .unwrap();
+            batches.push(out);
+        }
+        let prepared = w.prepare_commit(&plan, &batches).unwrap();
+        w.publish_commit(prepared, &batches);
+        assert_eq!(
+            w.unit_state(CrowdUnitId(0)).unwrap().active_action,
+            Some(CrowdActionId(2))
+        );
+        assert_eq!(
+            w.unit_state(CrowdUnitId(17)).unwrap().active_action,
+            Some(CrowdActionId(0))
+        );
+        let result = (w.canonical_digest(), crowd_bytes(&w));
+        assert_eq!(baseline.get_or_insert_with(|| result.clone()), &result);
+    }
+}

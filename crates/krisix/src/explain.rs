@@ -398,7 +398,7 @@ impl Kernel<'_, '_> {
             let same_action = incumbent.is_some_and(|e| e.action == id);
             let locked =
                 incumbent.is_some_and(|e| tick < e.commit_until && a.priority <= e.priority);
-            let reason = if self.agent_cooldown(agent, id).is_some_and(|cd| tick < cd) {
+            let reason = if !self.committed_ready(agent, id, tick) {
                 OnCooldown
             } else if locked && !same_action {
                 CommitLocked
@@ -421,7 +421,7 @@ impl Kernel<'_, '_> {
                     } else if same_action && !is_incumbent && a.cooldown_ticks.0 > 0 {
                         disposition = OnCooldown;
                     } else if a.targeted && target == TargetKey::None
-                        || a.quota_pool.is_some_and(|pool| {
+                        || a.quota_bindings.iter().any(|pool| {
                             !brain.quota_pools()[usize::from(pool.0)]
                                 .keying
                                 .accepts_target(target)

@@ -68,6 +68,8 @@ categories! {
         HtnTargetMismatch,
         /// Non-slot target for a slot-keyed quota.
         HtnSlotQuotaViolation,
+        /// Missing cell for a vantage-keyed quota.
+        HtnVantageQuotaViolation,
         /// Unreferenced planner fact.
         HtnUnusedFact,
         /// No decomposition is available.

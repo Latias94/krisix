@@ -42,9 +42,10 @@ fn action(id: u16, channel: u8, priority: u16, mask: u32, quota_pool: Option<Poo
         hysteresis_additive: UtilityValue::ZERO,
         considerations: IndexRange::new(0, 0),
         min_commit_ticks: TickDelta(0),
+        cooldown_group: None,
         cooldown_ticks: TickDelta(0),
         max_duration_ticks: None,
-        quota_pool,
+        quota_bindings: crate::quota::QuotaBindings::from_single(quota_pool),
         quota_lease_ticks: TickDelta(if quota_pool.is_some() { 5 } else { 0 }),
         delivery: ActionDeliveryPolicy::Continuous,
     }
@@ -56,7 +57,7 @@ fn proposal(a: ActionDef) -> ActionProposal {
         channel: a.channel,
         priority: a.priority,
         resources: a.resources,
-        quota_pool: a.quota_pool,
+        quota_bindings: a.quota_bindings,
         quota_lease_ticks: a.quota_lease_ticks,
         utility: UtilityValue::ONE,
         ..ActionProposal::default()
@@ -140,7 +141,7 @@ fn quota_denials_unblock_same_channel_fallback_and_sibling_renewal() {
     assert_eq!(k.active_execution(AGENT, ChannelId(1)), Some(sibling));
     assert!(
         k.active_leases()
-            .any(|l| l.lease_id == sibling.lease_id && l.expires_at == Tick(6))
+            .any(|l| l.lease_id == sibling.lease_ids[0] && l.expires_at == Tick(6))
     );
     assert_eq!(k.agent_waiting_age(AGENT, POOL), Some(1));
 }
@@ -706,6 +707,8 @@ fn per_agent_arbitration_sort_matches_global_order_across_four_channels_and_reve
         transitions: &[],
         slot_writes: &[],
         transient_slots: &[],
+        group_slots: &[],
+        num_cooldown_groups: 0,
         persistent_slots: &[],
         quota_pools: &[],
     })
@@ -729,7 +732,7 @@ fn per_agent_arbitration_sort_matches_global_order_across_four_channels_and_reve
                     resources: ResourceMask(0),
                     utility: UtilityValue::try_new(2.0).unwrap(),
                     is_incumbent: false,
-                    quota_pool: None,
+                    quota_bindings: crate::quota::QuotaBindings::NONE,
                     quota_lease_ticks: TickDelta(0),
                 })
                 .unwrap();
@@ -803,6 +806,8 @@ fn shared_arc_kernel_is_static_and_bit_exact_with_borrowed() {
             transitions: [].into(),
             slot_writes: [].into(),
             transient_slots: [].into(),
+            group_slots: [].into(),
+            num_cooldown_groups: 0,
             persistent_slots: [].into(),
             quota_pools: [].into(),
         })
@@ -1711,3 +1716,5 @@ mod diagnostics;
 mod rollback;
 mod selection;
 mod upgrade;
+
+mod wave5a;

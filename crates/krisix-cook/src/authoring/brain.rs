@@ -15,7 +15,9 @@ choices!(
     ByTarget,
     ByGroup,
     ByGroupAndTarget,
-    ByGroupAndSlot
+    ByGroupAndSlot,
+    ByVantageCell,
+    ByGroupAndVantageCell
 );
 choices!(
     DeliveryDoc,
@@ -78,6 +80,12 @@ pub struct BrainDocument {
     /// Slots preserved across activations.
     #[serde(default)]
     pub persistent_slots: Vec<SlotDoc>,
+    /// Host-managed slots.
+    #[serde(default)]
+    pub group_slots: Vec<SlotDoc>,
+    /// Named cooldown domains in ID order.
+    #[serde(default)]
+    pub cooldown_groups: Vec<String>,
     /// Scope declarations.
     pub scopes: Vec<ScopeDoc>,
     /// Action declarations.
@@ -177,6 +185,10 @@ pub struct ActionDoc {
     pub max_duration: Option<u32>,
     /// Pool name.
     pub quota_pool: Option<String>,
+    /// Optional second pool sharing the same duration.
+    pub secondary_quota_pool: Option<String>,
+    /// Optional cooldown group name.
+    pub cooldown_group: Option<String>,
     /// Lease duration in ticks.
     #[serde(default)]
     pub quota_lease_ticks: u32,
@@ -398,6 +410,13 @@ impl BrainDocument {
                 b.add_persistent_slot(&v.name, v.initial.lower()?).key(),
             )?;
         }
+        for v in &self.group_slots {
+            slots.insert(&v.name, b.add_group_slot(&v.name, v.initial.lower()?).key())?;
+        }
+        let mut cooldowns = Names::new("cooldown group");
+        for name in &self.cooldown_groups {
+            cooldowns.insert(name, b.add_cooldown_group(name))?;
+        }
         let mut actions = Names::new("action");
         for a in &self.actions {
             let fields = ActionFields {
@@ -430,6 +449,12 @@ impl BrainDocument {
                 .delivery(a.delivery.into());
             if let Some(t) = a.max_duration {
                 draft = draft.max_duration(TickDelta(t));
+            }
+            if let Some(g) = cooldowns.optional(&a.cooldown_group)? {
+                draft = draft.cooldown_group(g);
+            }
+            if let Some(p) = pools.optional(&a.secondary_quota_pool)? {
+                draft = draft.secondary_quota_pool(p);
             }
             if let Some(pool) = pools.optional(&a.quota_pool)? {
                 draft = draft.quota(pool, TickDelta(a.quota_lease_ticks));

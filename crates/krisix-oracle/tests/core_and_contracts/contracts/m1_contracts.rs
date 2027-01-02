@@ -377,6 +377,8 @@ fn bind_and_cook_validation_reject_invalid_graphs_cycles_and_bad_domains() {
         transitions: &[],
         slot_writes: &[],
         transient_slots: &[],
+        group_slots: &[],
+        num_cooldown_groups: 0,
         persistent_slots: &[],
         quota_pools: &[],
     };

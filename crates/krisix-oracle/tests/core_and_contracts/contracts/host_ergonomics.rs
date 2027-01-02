@@ -880,6 +880,44 @@ fn positioned_finalists_stay_distinct_but_compete_with_the_bare_entity() {
     );
     builder.scope_action(root, aim);
     let built = builder.build().unwrap();
+    let dual = krisix::brain::ActionDef {
+        quota_bindings: QuotaBindings::from_pair(PoolId(0), PoolId(1)).unwrap(),
+        ..built.brain.actions()[0]
+    };
+    let mut out = [ActionProposal::default(); 3];
+    assert!(
+        reservation_proposals_into(
+            &eqs,
+            id,
+            Tick(1),
+            stamp,
+            AgentId(1),
+            &dual,
+            QuotaKeying::ByTarget,
+            |_| false,
+            |_| true,
+            3,
+            &mut out
+        )
+        .is_err()
+    );
+    assert_eq!(
+        reservation_proposals_into(
+            &eqs,
+            id,
+            Tick(1),
+            stamp,
+            AgentId(1),
+            &dual,
+            [QuotaKeying::ByTarget, QuotaKeying::ByVantageCell],
+            |_| false,
+            |_| true,
+            3,
+            &mut out
+        ),
+        Ok(2)
+    );
+    assert_eq!([out[0].target, out[1].target], [a, b]);
     for keying in [
         QuotaKeying::ByTarget,
         QuotaKeying::ByGroupAndTarget,
@@ -1033,7 +1071,8 @@ fn ranked_cover_falls_back_in_one_commit_and_matches_intent_stage() {
                     priority: p.priority,
                     resources: p.resources.0,
                     utility: p.utility.get(),
-                    quota_pool: p.quota_pool.map(|pool| pool.0),
+                    quota_pools: [p.quota_bindings.first(), p.quota_bindings.second()]
+                        .map(|p| p.map(|id| id.0)),
                     quota_lease_ticks: p.quota_lease_ticks.0,
                 })
                 .unwrap();
@@ -1426,4 +1465,84 @@ fn authored_commander_consumes_next_frame_crowd_feedback_and_reloads_live() {
         }])
         .unwrap();
     assert!(changed.executing_conditions_failed);
+}
+
+#[test]
+fn dual_reservations_with_group_inputs_match_independent_reference() {
+    use krisix_oracle::{
+        adapter::{MapWorld, assert_matches_reference, to_ref_brain},
+        m1_ref::{RefKernel, RefSlotVal},
+    };
+    let _guard = DeterministicFpGuard::enter();
+    let mut builder = BrainBuilder::new(1, 1);
+    let root = builder.add_scope("root", None, UnhandledCompletionPolicy::Stay);
+    let enabled = builder.add_group_slot("enabled", SlotValue::Bool(false));
+    let enemy = builder.add_quota_pool("enemy", 1, QuotaKeying::ByTarget);
+    let cell = builder.add_quota_pool("cell", 1, QuotaKeying::ByGroupAndVantageCell);
+    let cooldown = builder.add_cooldown_group("reload");
+    let aim = builder.add_action(
+        "aim",
+        ActionDraft::new(ChannelId(0))
+            .targeted(true)
+            .quota_pools(cell, enemy, TickDelta(3))
+            .cooldown_group(cooldown)
+            .cooldown(TickDelta(2))
+            .consideration(enabled.as_input(), ResponseCurve::identity()),
+    );
+    let wait = builder.add_action(
+        "wait",
+        ActionDraft::new(ChannelId(0))
+            .cooldown_group(cooldown)
+            .consideration(enabled.as_input(), ResponseCurve::identity()),
+    );
+    builder.scope_action(root, aim);
+    builder.scope_action(root, wait);
+    let built = builder.build().unwrap();
+    let mut k =
+        Kernel::new_owned(&built.brain, KernelConfig::for_brain(&built.brain, 3, 4)).unwrap();
+    let mut reference = RefKernel::new(to_ref_brain(&built.brain), 4);
+    let agents = [AgentId(1), AgentId(2), AgentId(3)];
+    let mut world = MapWorld::default();
+    for (agent, (floor, target)) in agents.into_iter().zip([(1, 10), (1, 20), (2, 20)]) {
+        reference.spawn(agent.0, 0, 1);
+        k.spawn_agent(agent, PhaseSlot(0)).unwrap();
+        let cell = CellKey {
+            chunk_x: 0,
+            chunk_y: 0,
+            local_x: 1,
+            local_y: 1,
+            floor,
+        };
+        world.set_candidates(agent, aim.0, &[TargetKey::positioned(cell, target)]);
+    }
+    k.register_group(GroupId(0)).unwrap();
+    let mut batch = k.alloc_batch_output(false);
+    for time in [0, 1, 2, 5, 6, 7] {
+        let on = time != 0;
+        k.set_group_slots(
+            GroupId(0),
+            &[SlotUpdate {
+                key: enabled.key(),
+                value: SlotValue::Bool(on),
+            }],
+        )
+        .unwrap();
+        reference.groups.insert(0, vec![RefSlotVal::Bool(on)]);
+        k.tick_all(
+            &world,
+            Tick(time),
+            3,
+            SimdMode::Auto,
+            ScoringMode::Pruned,
+            &mut batch,
+            &mut NoopTrace,
+            None,
+        )
+        .unwrap();
+        let expected = reference.step_tick(&world.to_ref_world(), time, 3).unwrap();
+        assert_matches_reference(&k, &agents, 0, &expected, "dual quota and group state");
+        if time == 1 {
+            assert_eq!(k.live_leases(), 4);
+        }
+    }
 }

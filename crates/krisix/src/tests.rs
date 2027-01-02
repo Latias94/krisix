@@ -42,6 +42,8 @@ fn spec<'a>(scopes: &'a [ScopeDef], transitions: &'a [TransitionDef]) -> BrainSp
         lut_table: &[],
         slot_writes: &[],
         transient_slots: &[],
+        group_slots: &[],
+        num_cooldown_groups: 0,
         persistent_slots: &[],
         quota_pools: &[],
     }
@@ -98,20 +100,20 @@ fn execution_equality_ignores_only_physical_lease_placement() {
         started_tick: Tick(7),
         commit_until: Tick(8),
         deadline: Some(Tick(9)),
-        lease_slot: 0,
-        lease_id: 10,
+        lease_slots: [0, 0],
+        lease_ids: [10, 0],
     };
     assert_eq!(
         exec,
         ActiveExecution {
-            lease_slot: 42,
+            lease_slots: [42, 0],
             ..exec
         }
     );
     assert_ne!(
         exec,
         ActiveExecution {
-            lease_id: 11,
+            lease_ids: [11, 0],
             ..exec
         }
     );
@@ -140,6 +142,7 @@ fn requirements_reject_reserved_indices_and_unrepresentable_merged_count() {
     {
         let config = KernelConfig {
             max_agents,
+            max_groups: 0,
             max_leases,
             max_external_proposals,
             mandatory: MandatoryLimits::default(),

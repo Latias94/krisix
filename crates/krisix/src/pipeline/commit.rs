@@ -202,20 +202,20 @@ impl<'b, 's> Kernel<'b, 's> {
                 let prop = self.merged_proposals[w.proposal_index as usize];
 
                 if w.is_same_pair_renewal {
-                    if w.assigned_lease_slot != NO_LEASE_SLOT {
-                        let lslot = w.assigned_lease_slot as usize;
+                    for j in 0..prop.quota_bindings.len() {
+                        let lslot = w.lease_slots[j] as usize;
                         debug_assert!(
                             self.leases[lslot].active
-                                && self.leases[lslot].lease_id == w.assigned_lease_id
+                                && self.leases[lslot].lease_id == w.lease_ids()[j]
                         );
                         // Idempotent renewal of existing lease.
-                        self.leases[lslot].expires_at = w.assigned_lease_expires;
+                        self.leases[lslot].expires_at = w.lease_expiry(tick, &prop);
                         let _ = self.lease_heap.upsert(
                             &mut self.lease_heap_nodes,
                             &mut self.lease_heap_pos,
                             DeadlineEntry {
-                                deadline: w.assigned_lease_expires,
-                                handle: w.assigned_lease_slot,
+                                deadline: w.lease_expiry(tick, &prop),
+                                handle: w.lease_slots[j],
                                 generation: self.leases[lslot].lease_id,
                             },
                         );
@@ -246,8 +246,8 @@ impl<'b, 's> Kernel<'b, 's> {
                     started_tick: tick,
                     commit_until,
                     deadline,
-                    lease_slot: w.assigned_lease_slot,
-                    lease_id: w.assigned_lease_id,
+                    lease_slots: w.lease_slots,
+                    lease_ids: w.lease_ids(),
                 };
 
                 let flat = self.channel_flat_index(dense, prop.channel);
@@ -265,10 +265,7 @@ impl<'b, 's> Kernel<'b, 's> {
                 }
 
                 // Install newly granted global quota lease if any.
-                if w.assigned_lease_slot != NO_LEASE_SLOT {
-                    let pool_id = prop
-                        .quota_pool
-                        .expect("granted lease slot belongs to validated quota pool");
+                for (j, pool_id) in prop.quota_bindings.iter().enumerate() {
                     let pool_def = &self.brain.quota_pools()[usize::from(pool_id.0)];
                     let key = lease_key_for_proposal(
                         pool_id,
@@ -278,17 +275,17 @@ impl<'b, 's> Kernel<'b, 's> {
                     )
                     .expect("granted lease slot has validated quota key");
                     self.install_lease_slot(
-                        w.assigned_lease_slot,
+                        w.lease_slots[j],
                         LeaseRecord {
-                            lease_id: w.assigned_lease_id,
+                            lease_id: w.lease_ids()[j],
                             key,
                             owner: new_exec.feedback_key(prop.agent, prop.channel),
-                            expires_at: w.assigned_lease_expires,
+                            expires_at: w.lease_expiry(tick, &prop),
                             active: true,
                         },
                     );
-                    if w.assigned_lease_id >= max_assigned_lease_id {
-                        max_assigned_lease_id = w.assigned_lease_id.saturating_add(1);
+                    if w.lease_ids()[j] >= max_assigned_lease_id {
+                        max_assigned_lease_id = w.lease_ids()[j].saturating_add(1);
                     }
                 }
 
@@ -615,8 +612,14 @@ impl<'b, 's> Kernel<'b, 's> {
         let i = usize::from(action.0);
         let cd = self.brain.actions()[i].cooldown_ticks;
         if cd.0 > 0 {
-            self.cooldowns[dense * self.brain.actions().len() + i] =
-                Tick(tick.0.saturating_add(u64::from(cd.0)));
+            let until = Tick(tick.0.saturating_add(u64::from(cd.0)));
+            let own = &mut self.cooldowns[dense * self.brain.actions().len() + i];
+            *own = (*own).max(until);
+            if let Some(g) = self.brain.actions()[i].cooldown_group {
+                let shared = &mut self.group_cooldowns
+                    [dense * usize::from(self.brain.num_cooldown_groups()) + usize::from(g.0)];
+                *shared = (*shared).max(until);
+            }
         }
     }
 
@@ -633,9 +636,17 @@ impl<'b, 's> Kernel<'b, 's> {
             if w.decision == Decision::Blocked {
                 continue;
             }
-            if let Some(pool) = self.merged_proposals[w.proposal_index as usize].quota_pool
-                && !w.is_same_pair_renewal
+            if w.is_same_pair_renewal {
+                continue;
+            }
+            for (j, pool) in self.merged_proposals[w.proposal_index as usize]
+                .quota_bindings
+                .iter()
+                .enumerate()
             {
+                if !w.accepted() && w.denied_pool_mask & (1 << j) == 0 {
+                    continue;
+                }
                 self.lease_occupancy_scratch[len] = (
                     LeaseKey {
                         pool,
@@ -815,41 +826,43 @@ impl<'b, 's> Kernel<'b, 's> {
                 agent,
                 channel,
                 action,
-                quota_pool,
+                quota_bindings,
                 ..
             } = self.merged_proposals[w.proposal_index as usize];
-            let Some(pool) = quota_pool else {
-                continue;
-            };
-            if w.decision == Decision::Blocked {
-                continue;
+            for (j, pool) in quota_bindings.iter().enumerate() {
+                if !w.accepted() && w.denied_pool_mask & (1 << j) == 0 {
+                    continue;
+                }
+                if w.decision == Decision::Blocked {
+                    continue;
+                }
+                let lease_id = w.lease_ids()[j];
+                let detail = if !w.accepted() {
+                    TraceDetail::QuotaDenied {
+                        pool,
+                        channel,
+                        action,
+                        waiting_age: self.waiting_ages[w.agent_idx.0 as usize
+                            * self.brain.quota_pools().len()
+                            + usize::from(pool.0)],
+                    }
+                } else if w.is_same_pair_renewal {
+                    TraceDetail::QuotaRenewed {
+                        pool,
+                        channel,
+                        action,
+                        lease_id,
+                    }
+                } else {
+                    TraceDetail::QuotaGranted {
+                        pool,
+                        channel,
+                        action,
+                        lease_id,
+                    }
+                };
+                emit(agent, StageId::GlobalQuotaArbitration, detail);
             }
-            let lease_id = w.assigned_lease_id;
-            let detail = if !w.accepted() {
-                TraceDetail::QuotaDenied {
-                    pool,
-                    channel,
-                    action,
-                    waiting_age: self.waiting_ages[w.agent_idx.0 as usize
-                        * self.brain.quota_pools().len()
-                        + usize::from(pool.0)],
-                }
-            } else if w.is_same_pair_renewal {
-                TraceDetail::QuotaRenewed {
-                    pool,
-                    channel,
-                    action,
-                    lease_id,
-                }
-            } else {
-                TraceDetail::QuotaGranted {
-                    pool,
-                    channel,
-                    action,
-                    lease_id,
-                }
-            };
-            emit(agent, StageId::GlobalQuotaArbitration, detail);
         }
     }
 }

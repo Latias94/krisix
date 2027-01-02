@@ -60,6 +60,11 @@ pub struct GroupId(pub u32);
 #[repr(transparent)]
 pub struct SlotId(pub u32);
 
+/// A shared cooldown domain within a brain.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(transparent)]
+pub struct CooldownGroupId(pub u16);
+
 /// Shared quota pool.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(transparent)]

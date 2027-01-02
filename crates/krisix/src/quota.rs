@@ -1,14 +1,81 @@
 //! Local `ResourceMask` conflict resolution and global ordered `QuotaPool` arbitration (ADR-0005).
 
-use core::cmp::Ordering;
-
 use crate::{
     brain::QuotaKeying,
+    error::KrisixError,
     identity::{ActionId, AgentId, AgentIdx, ChannelId, GroupId, PoolId, TargetKey},
     intent::{FeedbackKey, ResourceMask},
     score::UtilityValue,
     tick::{Tick, TickDelta},
 };
+use core::cmp::Ordering;
+
+/// Up to two distinct global quota pools in ascending ID order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(transparent)]
+pub struct QuotaBindings([u16; 2]);
+impl Default for QuotaBindings {
+    fn default() -> Self {
+        Self::NONE
+    }
+}
+impl QuotaBindings {
+    /// No reservations.
+    pub const NONE: Self = Self([u16::MAX; 2]);
+    /// Bind one pool. The reserved sentinel denotes absence.
+    pub const fn from_single(id: Option<PoolId>) -> Self {
+        match id {
+            Some(p) => Self([p.0, u16::MAX]),
+            None => Self::NONE,
+        }
+    }
+    /// Sort two distinct, non-sentinel pool IDs.
+    pub fn from_pair(a: PoolId, b: PoolId) -> Result<Self, KrisixError> {
+        if a == b || a.0 == u16::MAX || b.0 == u16::MAX {
+            return Err(KrisixError::InvalidInput);
+        }
+        Ok(Self([a.0.min(b.0), a.0.max(b.0)]))
+    }
+    /// Normalize up to two distinct pool IDs.
+    pub fn from_slice(ids: &[PoolId]) -> Result<Self, KrisixError> {
+        match ids {
+            [] => Ok(Self::NONE),
+            [a] if a.0 != u16::MAX => Ok(Self::from_single(Some(*a))),
+            [a, b] => Self::from_pair(*a, *b),
+            _ => Err(KrisixError::InvalidInput),
+        }
+    }
+    pub(crate) fn decode(raw: [u16; 2]) -> Result<Self, KrisixError> {
+        if raw[1] != u16::MAX && raw[0] >= raw[1] {
+            return Err(KrisixError::InvalidInput);
+        }
+        Ok(Self(raw))
+    }
+    /// Number of required leases.
+    pub const fn len(self) -> usize {
+        (self.0[0] != u16::MAX) as usize + (self.0[1] != u16::MAX) as usize
+    }
+    /// Whether no lease is needed.
+    pub const fn is_empty(self) -> bool {
+        self.0[0] == u16::MAX
+    }
+    /// First bound pool.
+    pub fn first(self) -> Option<PoolId> {
+        (!self.is_empty()).then_some(PoolId(self.0[0]))
+    }
+    /// Second bound pool.
+    pub fn second(self) -> Option<PoolId> {
+        (self.0[1] != u16::MAX).then_some(PoolId(self.0[1]))
+    }
+    /// Canonical wire words, padded with u16::MAX.
+    pub const fn as_array(self) -> [u16; 2] {
+        self.0
+    }
+    /// Bound pools in canonical order.
+    pub fn iter(self) -> impl ExactSizeIterator<Item = PoolId> {
+        self.0.into_iter().take(self.len()).map(PoolId)
+    }
+}
 
 /// Unified lease key covering both exclusive per-`SlotId` slots and shared `PoolId` token pools.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -72,9 +139,9 @@ pub struct ActionProposal {
     pub utility: UtilityValue,
     /// Whether this proposal renews the currently active execution on `channel`.
     pub is_incumbent: bool,
-    /// Optional quota pool requirement.
-    pub quota_pool: Option<PoolId>,
-    /// Lease duration when `quota_pool` is `Some`.
+    /// Atomic quota pool requirements.
+    pub quota_bindings: QuotaBindings,
+    /// Lease duration shared by all bindings.
     pub quota_lease_ticks: TickDelta,
 }
 
@@ -89,7 +156,7 @@ impl Default for ActionProposal {
             resources: ResourceMask(0),
             utility: UtilityValue::ZERO,
             is_incumbent: false,
-            quota_pool: None,
+            quota_bindings: QuotaBindings::NONE,
             quota_lease_ticks: TickDelta(0),
         }
     }
@@ -124,10 +191,11 @@ pub struct StagedQuotaRequest {
     pub(crate) priority: u16,
     pub(crate) waiting_age: u32,
     pub(crate) utility: UtilityValue,
-    pub(crate) key: LeaseKey,
+    pub(crate) keys: [LeaseKey; 2],
+    pub(crate) count: usize,
     pub(crate) lease_ticks: TickDelta,
-    /// Existing lease slot if this proposal is an idempotent renewal by the live owner.
-    pub(crate) renew_slot: Option<u32>,
+    /// True if this proposal is an idempotent renewal by the live owner.
+    pub(crate) renewal: bool,
 }
 
 impl Default for StagedQuotaRequest {
@@ -142,9 +210,10 @@ impl Default for StagedQuotaRequest {
             priority: 0,
             waiting_age: 0,
             utility: UtilityValue::ZERO,
-            key: LeaseKey::default(),
+            keys: [LeaseKey::default(); 2],
+            count: 0,
             lease_ticks: TickDelta(0),
-            renew_slot: None,
+            renewal: false,
         }
     }
 }
@@ -177,11 +246,20 @@ pub(crate) fn lease_key_for_proposal(
     target: TargetKey,
 ) -> Option<LeaseKey> {
     use QuotaKeying::*;
-    keying.accepts_target(target).then_some(LeaseKey {
+    if !keying.accepts_target(target) {
+        return None;
+    }
+    Some(LeaseKey {
         pool,
-        group: matches!(keying, ByGroup | ByGroupAndTarget | ByGroupAndSlot).then_some(agent_group),
+        group: matches!(
+            keying,
+            ByGroup | ByGroupAndTarget | ByGroupAndSlot | ByGroupAndVantageCell
+        )
+        .then_some(agent_group),
         target: if matches!(keying, Global | ByGroup) {
             TargetKey::None
+        } else if matches!(keying, ByVantageCell | ByGroupAndVantageCell) {
+            TargetKey::Cell(target.cell()?)
         } else {
             target.quota_subject()
         },

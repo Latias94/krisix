@@ -112,6 +112,16 @@ transition to idle, sets the global cooldown to the current tick plus the old
 action's delay. Renewal keeps both deadlines. Sleeping skips evaluation and
 retains absolute deadlines.
 
+## Per-tick group weights
+
+Build a `CrowdGroupWeightOverlay` from rows in strictly increasing `CrowdGroup`
+order. Each row supplies one scale per compiled action ID. Pass the overlay to
+`plan_tick_with_overlay` and every `run_batch_with_overlay` for that tick.
+Workers reject mismatched configuration or content hashes. Missing groups
+keep their local weights, and a zero scale skips the action before sampling
+inputs. Group orders retain their supplied utility. To replay a tick, supply
+the same overlay again. Checkpoints omit these host inputs.
+
 ## Group schedules and commander feedback
 
 `set_group_cadence` schedules every homogeneous run in a group, including

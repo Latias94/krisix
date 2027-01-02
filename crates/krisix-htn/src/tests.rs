@@ -282,9 +282,10 @@ fn invalidation_survives_wire_restore_until_core_settlement() {
         hysteresis_additive: UtilityValue::ZERO,
         considerations: IndexRange::new(0, 1),
         min_commit_ticks: TickDelta(0),
+        cooldown_group: None,
         cooldown_ticks: TickDelta(0),
         max_duration_ticks: None,
-        quota_pool: None,
+        quota_bindings: krisix::quota::QuotaBindings::NONE,
         quota_lease_ticks: TickDelta(0),
         delivery: ActionDeliveryPolicy::Continuous,
     };

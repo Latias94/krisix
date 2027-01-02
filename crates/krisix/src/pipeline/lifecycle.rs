@@ -96,6 +96,7 @@ impl<'b, 's> Kernel<'b, 's> {
             cadence_period,
             active_scope,
             group: opts.group,
+            group_row: self.group_row(opts.group),
             activation_id: activation,
             last_optional_tick: u64::MAX,
             sleeping: false,
@@ -127,6 +128,8 @@ impl<'b, 's> Kernel<'b, 's> {
         }
 
         let ac = self.brain.actions().len();
+        let cg = usize::from(self.brain.num_cooldown_groups());
+        self.group_cooldowns[dense * cg..(dense + 1) * cg].fill(Tick(0));
         self.cooldowns[dense * ac..(dense + 1) * ac].fill(Tick(0));
 
         let qp = self.brain.quota_pools().len();
@@ -160,7 +163,9 @@ impl<'b, 's> Kernel<'b, 's> {
                     &mut self.exec_heap_pos,
                     flat as u32,
                 );
-                self.release_lease_if_matching(exec.lease_slot, exec.lease_id);
+                for (slot, id) in exec.leases() {
+                    self.release_lease_if_matching(slot, id);
+                }
             }
         }
 
@@ -211,6 +216,9 @@ impl<'b, 's> Kernel<'b, 's> {
             if ac > 0 {
                 self.cooldowns
                     .copy_within(last * ac..(last + 1) * ac, dense * ac);
+                let cg = usize::from(self.brain.num_cooldown_groups());
+                self.group_cooldowns
+                    .copy_within(last * cg..(last + 1) * cg, dense * cg);
             }
             let qp = self.brain.quota_pools().len();
             if qp > 0 {
@@ -308,17 +316,17 @@ impl<'b, 's> Kernel<'b, 's> {
                         &mut self.exec_heap_pos,
                         flat as u32,
                     );
-                    if exec.lease_slot != NO_LEASE_SLOT {
-                        let lslot = exec.lease_slot as usize;
+                    for (slot, id) in exec.leases() {
+                        let lslot = slot as usize;
                         if lslot < self.leases.len()
                             && self.leases[lslot].active
-                            && self.leases[lslot].lease_id == exec.lease_id
+                            && self.leases[lslot].lease_id == id
                         {
                             self.leases[lslot].active = false;
                             self.lease_heap.remove(
                                 &mut self.lease_heap_nodes,
                                 &mut self.lease_heap_pos,
-                                exec.lease_slot,
+                                slot,
                             );
                             leases_released = true;
                         }
@@ -405,6 +413,9 @@ impl<'b, 's> Kernel<'b, 's> {
             if ac > 0 {
                 self.cooldowns
                     .copy_within(src * ac..(src + 1) * ac, dst * ac);
+                let cg = usize::from(self.brain.num_cooldown_groups());
+                self.group_cooldowns
+                    .copy_within(src * cg..(src + 1) * cg, dst * cg);
             }
             if qp > 0 {
                 self.waiting_ages
@@ -640,6 +651,109 @@ impl<'b, 's> Kernel<'b, 's> {
         self.bump_epoch();
         Ok(())
     }
+    pub(super) fn group_row(&self, group: GroupId) -> u32 {
+        self.group_ids[..self.live_groups]
+            .binary_search(&group)
+            .map_or(NO_GROUP_ROW, |i| i as u32)
+    }
+    pub(super) fn group_values(&self, dense: usize) -> &[SlotValue] {
+        let row = self.agents[dense].group_row;
+        if row == NO_GROUP_ROW {
+            return &[];
+        }
+        let start = row as usize * self.brain.group_slots().len();
+        &self.group_slots[start..start + self.brain.group_slots().len()]
+    }
+    fn refresh_group_rows(&mut self) {
+        for i in 0..self.live_agents {
+            self.agents[i].group_row = self.group_row(self.agents[i].group);
+        }
+        self.planned_tick = None;
+        self.bump_epoch();
+    }
+    /// Register a group and initialize its shared slots, including for existing agents.
+    pub fn register_group(&mut self, group: GroupId) -> Result<(), KrisixError> {
+        let n = self.live_groups;
+        let Err(i) = self.group_ids[..n].binary_search(&group) else {
+            return Err(KrisixError::InvalidInput);
+        };
+        if n == self.group_ids.len() {
+            return Err(KrisixError::CapacityExceeded);
+        }
+        let stride = self.brain.group_slots().len();
+        self.group_ids.copy_within(i..n, i + 1);
+        self.group_ids[i] = group;
+        self.group_slots
+            .copy_within(i * stride..n * stride, (i + 1) * stride);
+        for (j, d) in self.brain.group_slots().iter().enumerate() {
+            self.group_slots[i * stride + j] = d.initial;
+        }
+        self.live_groups += 1;
+        self.refresh_group_rows();
+        Ok(())
+    }
+    /// Remove a registered group with no live members.
+    pub fn unregister_group(&mut self, group: GroupId) -> Result<(), KrisixError> {
+        let n = self.live_groups;
+        let i = self.group_ids[..n]
+            .binary_search(&group)
+            .map_err(|_| KrisixError::InvalidInput)?;
+        if self.agents[..self.live_agents]
+            .iter()
+            .any(|a| a.group == group)
+        {
+            return Err(KrisixError::InvalidInput);
+        }
+        let stride = self.brain.group_slots().len();
+        self.group_ids.copy_within(i + 1..n, i);
+        self.group_slots
+            .copy_within((i + 1) * stride..n * stride, i * stride);
+        self.live_groups -= 1;
+        self.refresh_group_rows();
+        Ok(())
+    }
+    /// Atomically assign shared values. Later updates win on duplicate keys.
+    pub fn set_group_slots(
+        &mut self,
+        group: GroupId,
+        updates: &[SlotUpdate],
+    ) -> Result<(), KrisixError> {
+        let row = self.group_ids[..self.live_groups]
+            .binary_search(&group)
+            .map_err(|_| KrisixError::InvalidInput)?;
+        let defs = self.brain.group_slots();
+        for u in updates {
+            let SlotKey::Group(i) = u.key else {
+                return Err(KrisixError::InvalidInput);
+            };
+            if !defs
+                .get(usize::from(i))
+                .is_some_and(|d| d.initial.same_kind(u.value))
+            {
+                return Err(KrisixError::InvalidInput);
+            }
+        }
+        for u in updates {
+            if let SlotKey::Group(i) = u.key {
+                self.group_slots[row * defs.len() + usize::from(i)] = u.value;
+            }
+        }
+        self.planned_tick = None;
+        self.bump_epoch();
+        Ok(())
+    }
+    /// Read a shared slot, falling back to its initial value for unregistered groups.
+    pub fn read_group_slot(&self, group: GroupId, key: SlotKey) -> Result<SlotValue, KrisixError> {
+        let SlotKey::Group(i) = key else {
+            return Err(KrisixError::InvalidInput);
+        };
+        let defs = self.brain.group_slots();
+        let i = usize::from(i);
+        let def = defs.get(i).ok_or(KrisixError::InvalidInput)?;
+        Ok(self.group_ids[..self.live_groups]
+            .binary_search(&group)
+            .map_or(def.initial, |row| self.group_slots[row * defs.len() + i]))
+    }
     /// Current quota group.
     pub fn agent_group(&self, id: AgentId) -> Option<GroupId> {
         Some(self.agents[id_map_find(&self.id_map[..self.live_agents], id)?.0 as usize].group)
@@ -656,6 +770,7 @@ impl<'b, 's> Kernel<'b, 's> {
             return Err(KrisixError::InvalidInput);
         }
         self.agents[idx].group = group;
+        self.agents[idx].group_row = self.group_row(group);
         self.bump_epoch();
         self.planned_tick = None;
         Ok(())
@@ -663,6 +778,7 @@ impl<'b, 's> Kernel<'b, 's> {
     /// Read a committed slot with activation resets applied.
     pub fn read_slot(&self, agent: AgentId, key: SlotKey) -> Option<SlotValue> {
         match key {
+            SlotKey::Group(_) => self.read_group_slot(self.agent_group(agent)?, key).ok(),
             SlotKey::Persistent(i) => self.agent_persistent_slot(agent, i),
             SlotKey::Transient(i) => self.agent_transient_slot(agent, i),
         }
@@ -678,6 +794,7 @@ impl<'b, 's> Kernel<'b, 's> {
             .0 as usize;
         for u in updates {
             let def = match u.key {
+                SlotKey::Group(_) => None,
                 SlotKey::Transient(i) => self.brain.transient_slots().get(usize::from(i)),
                 SlotKey::Persistent(i) => self.brain.persistent_slots().get(usize::from(i)),
             };
@@ -687,6 +804,7 @@ impl<'b, 's> Kernel<'b, 's> {
         }
         for &SlotUpdate { key, value } in updates {
             match key {
+                SlotKey::Group(_) => unreachable!(),
                 SlotKey::Transient(i) => {
                     self.transient_slots
                         [idx * self.brain.transient_slots().len() + usize::from(i)] =

@@ -5,7 +5,7 @@ use alloc::{collections::BTreeMap, format, string::String, vec::Vec};
 
 #[cfg(feature = "alloc")]
 use krisix::{
-    identity::{ActionId, InputKey, PoolId, ScopeId},
+    identity::{ActionId, CooldownGroupId, InputKey, PoolId, ScopeId},
     intent::{IntentEvent, IntentSlot},
     wire::{WireError, WireReader},
     world::TraceEvent,
@@ -40,6 +40,12 @@ pub struct DebugSymbolTable {
     /// Persistent slot names keyed by slot index.
     #[cfg_attr(feature = "serde", serde(with = "symbol_map"))]
     pub persistent_slots: BTreeMap<u16, String>,
+    /// Host-managed slot names.
+    #[cfg_attr(feature = "serde", serde(default, with = "symbol_map"))]
+    pub group_slots: BTreeMap<u16, String>,
+    /// Shared cooldown domains.
+    #[cfg_attr(feature = "serde", serde(default, with = "symbol_map"))]
+    pub cooldown_groups: BTreeMap<CooldownGroupId, String>,
     /// Optional input axis names keyed by `InputKey`.
     #[cfg_attr(feature = "serde", serde(with = "symbol_map"))]
     pub inputs: BTreeMap<InputKey, String>,
@@ -258,7 +264,15 @@ impl DebugSymbolTable {
             .filter_map(move |(&bit, name)| (mask & (1 << bit) != 0).then_some(name.as_str()))
     }
 
-    /// Encode the fourteen maps in schema order with native-width little-endian IDs.
+    /// Resolve a group slot label.
+    pub fn group_slot_name(&self, i: u16) -> Option<&str> {
+        self.group_slots.get(&i).map(String::as_str)
+    }
+    /// Resolve a cooldown group label.
+    pub fn cooldown_group_name(&self, id: CooldownGroupId) -> Option<&str> {
+        self.cooldown_groups.get(&id).map(String::as_str)
+    }
+    /// Encode the sixteen maps in schema order with native-width little-endian IDs.
     pub fn encode_payload(&self) -> Result<Vec<u8>, CookError> {
         let mut out = Vec::new();
         write_map(&mut out, &self.scopes)?;
@@ -266,6 +280,8 @@ impl DebugSymbolTable {
         write_map(&mut out, &self.quota_pools)?;
         write_map(&mut out, &self.transient_slots)?;
         write_map(&mut out, &self.persistent_slots)?;
+        write_map(&mut out, &self.group_slots)?;
+        write_map(&mut out, &self.cooldown_groups)?;
         write_map(&mut out, &self.inputs)?;
         write_map(&mut out, &self.channels)?;
         write_map(&mut out, &self.resource_bits)?;
@@ -286,6 +302,8 @@ impl DebugSymbolTable {
             quota_pools: read_map(&mut reader)?,
             transient_slots: read_map(&mut reader)?,
             persistent_slots: read_map(&mut reader)?,
+            group_slots: read_map(&mut reader)?,
+            cooldown_groups: read_map(&mut reader)?,
             inputs: read_map(&mut reader)?,
             channels: read_map(&mut reader)?,
             resource_bits: read_map(&mut reader)?,
@@ -338,6 +356,12 @@ mod ids {
     symbol_id!(u32, u32, identity, identity);
     symbol_id!(ScopeId, u16, |k: ScopeId| k.0, ScopeId);
     symbol_id!(ActionId, u16, |k: ActionId| k.0, ActionId);
+    symbol_id!(
+        CooldownGroupId,
+        u16,
+        |k: CooldownGroupId| k.0,
+        CooldownGroupId
+    );
     symbol_id!(PoolId, u16, |k: PoolId| k.0, PoolId);
     symbol_id!(InputKey, u16, |k: InputKey| k.0, InputKey);
 }
@@ -606,6 +630,8 @@ mod serde_tests {
             ("quota_pools", Node::Pairs(vec![(3, "cover")])),
             ("transient_slots", Node::Pairs(vec![(4, "flag")])),
             ("persistent_slots", Node::Pairs(vec![(5, "kills")])),
+            ("group_slots", Node::Pairs(vec![(5, "shared")])),
+            ("cooldown_groups", Node::Pairs(vec![(2, "skills")])),
             ("inputs", Node::Pairs(vec![(6, "hp")])),
             ("channels", Node::Pairs(vec![(7, "extra")])),
             ("resource_bits", Node::Pairs(vec![(7, "extra")])),
@@ -643,6 +669,8 @@ mod serde_tests {
             "quota_pools",
             "transient_slots",
             "persistent_slots",
+            "group_slots",
+            "cooldown_groups",
             "inputs",
         ] {
             let dup_field = Node::Map(vec![

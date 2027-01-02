@@ -1,9 +1,12 @@
 //! Flat compiled brain definitions, semantic validation, and canonical identity.
 
+pub use crate::quota::QuotaBindings;
 use crate::{
     buf::RoBuf,
     error::KrisixError,
-    identity::{ActionId, ChannelId, InputKey, PoolId, ProbeKind, ScopeId, TargetKey},
+    identity::{
+        ActionId, ChannelId, CooldownGroupId, InputKey, PoolId, ProbeKind, ScopeId, TargetKey,
+    },
     intent::{ResourceMask, UnhandledCompletionPolicy},
     score::{NormalizedScore, UtilityValue},
     snapshot::CanonicalHasher,
@@ -55,7 +58,7 @@ impl IndexRange {
     }
 }
 
-/// Deterministic value stored in a transient or persistent scope slot.
+/// Deterministic value stored in an agent or group slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SlotValue {
     /// Boolean flag.
@@ -106,7 +109,7 @@ impl SlotValue {
 /// Declared slot schema entry with its canonical initial value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SlotDef {
-    /// Initial value applied on agent spawn or fresh scope activation (for transient slots).
+    /// Default value at spawn, scope activation or group registration.
     pub initial: SlotValue,
 }
 
@@ -117,25 +120,29 @@ pub enum SlotKey {
     Transient(u16),
     /// Retained across activations.
     Persistent(u16),
+    /// Read-only host group blackboard.
+    Group(u16),
 }
 impl SlotKey {
-    pub(crate) fn parts(self) -> (bool, u16) {
+    pub(crate) fn parts(self) -> (u8, u16) {
         match self {
-            Self::Transient(i) => (false, i),
-            Self::Persistent(i) => (true, i),
+            Self::Transient(i) => (0, i),
+            Self::Persistent(i) => (1, i),
+            Self::Group(i) => (2, i),
         }
     }
     fn definition(self, spec: &BrainSpec<'_>) -> Result<SlotDef, KrisixError> {
         match self {
             Self::Transient(i) => spec.transient_slots.get(usize::from(i)),
+            Self::Group(i) => spec.group_slots.get(usize::from(i)),
             Self::Persistent(i) => spec.persistent_slots.get(usize::from(i)),
         }
         .copied()
         .ok_or(KrisixError::InvalidBrain)
     }
     fn hash_into(self, h: &mut CanonicalHasher) {
-        let (persistent, index) = self.parts();
-        h.update(&[persistent as u8]);
+        let (tag, index) = self.parts();
+        h.update(&[tag]);
         h.update(&index.to_le_bytes());
     }
 }
@@ -346,12 +353,22 @@ pub struct ActionDef {
     pub cooldown_ticks: TickDelta,
     /// Optional absolute execution deadline offset from start tick (`>= 1` when `Some`).
     pub max_duration_ticks: Option<TickDelta>,
-    /// Optional global quota pool required for commit.
-    pub quota_pool: Option<PoolId>,
-    /// Lease duration in ticks when `quota_pool` is `Some` (must be `>= 1`).
+    /// Atomic reservations required for commit.
+    pub quota_bindings: QuotaBindings,
+    /// Shared cooldown domain, if any.
+    pub cooldown_group: Option<CooldownGroupId>,
+    /// Lease duration in ticks for all bound pools (must be `>= 1`).
     pub quota_lease_ticks: TickDelta,
     /// Delivery semantics reported on `IntentEvent::Enter`.
     pub delivery: ActionDeliveryPolicy,
+}
+
+impl ActionDef {
+    pub(crate) fn exit_blocks(&self, next: &Self) -> bool {
+        self.cooldown_ticks.0 > 0
+            && (self.id == next.id
+                || self.cooldown_group.is_some() && self.cooldown_group == next.cooldown_group)
+    }
 }
 
 /// Comparison operator for input and slot thresholds.
@@ -402,7 +419,7 @@ pub enum TransitionTrigger {
         /// Threshold in `[0, 1]`.
         threshold: NormalizedScore,
     },
-    /// Fire when a transient or persistent slot equals `expected`.
+    /// Fire when an agent or group slot equals `expected`.
     OnSlotEquals {
         /// Source slot.
         key: SlotKey,
@@ -477,11 +494,30 @@ pub enum QuotaKeying {
     ByGroupAndTarget,
     /// Per group and concrete slot.
     ByGroupAndSlot,
+    /// Per vantage cell.
+    ByVantageCell,
+    /// Per group and vantage cell.
+    ByGroupAndVantageCell,
 }
 impl QuotaKeying {
+    /// Whether the two rules admit at least one common target kind.
+    pub fn intersects(self, other: Self) -> bool {
+        use QuotaKeying::*;
+        !matches!(
+            (self, other),
+            (
+                ByTargetSlot | ByGroupAndSlot,
+                ByVantageCell | ByGroupAndVantageCell
+            ) | (
+                ByVantageCell | ByGroupAndVantageCell,
+                ByTargetSlot | ByGroupAndSlot
+            )
+        )
+    }
     /// Whether this target can be partitioned under the pool rule.
     pub const fn accepts_target(self, target: TargetKey) -> bool {
         match self {
+            Self::ByVantageCell | Self::ByGroupAndVantageCell => target.cell().is_some(),
             Self::Global | Self::ByGroup => true,
             Self::ByTarget | Self::ByGroupAndTarget => !matches!(target, TargetKey::None),
             Self::ByTargetSlot | Self::ByGroupAndSlot => matches!(target, TargetKey::Slot(_)),
@@ -526,6 +562,10 @@ pub struct BrainSpec<'a> {
     pub transient_slots: &'a [SlotDef],
     /// Persistent slot declarations (kept across scope entries).
     pub persistent_slots: &'a [SlotDef],
+    /// Host-driven group schema.
+    pub group_slots: &'a [SlotDef],
+    /// Number of shared cooldown groups.
+    pub num_cooldown_groups: u16,
     /// Global quota pool definitions.
     pub quota_pools: &'a [QuotaPoolDef],
 }
@@ -546,6 +586,10 @@ pub struct CompiledBrain<'a> {
     slot_writes: RoBuf<'a, SlotWrite>,
     transient_slots: RoBuf<'a, SlotDef>,
     persistent_slots: RoBuf<'a, SlotDef>,
+    /// Host-driven group schema.
+    group_slots: RoBuf<'a, SlotDef>,
+    /// Number of shared cooldown groups.
+    num_cooldown_groups: u16,
     quota_pools: RoBuf<'a, QuotaPoolDef>,
 }
 
@@ -577,6 +621,10 @@ pub struct OwnedBrainSpec {
     pub transient_slots: alloc::boxed::Box<[SlotDef]>,
     /// Persistent slot declarations.
     pub persistent_slots: alloc::boxed::Box<[SlotDef]>,
+    /// Host-driven group schema.
+    pub group_slots: alloc::boxed::Box<[SlotDef]>,
+    /// Number of shared cooldown groups.
+    pub num_cooldown_groups: u16,
     /// Global quota pool definitions.
     pub quota_pools: alloc::boxed::Box<[QuotaPoolDef]>,
 }
@@ -605,6 +653,8 @@ impl<'a> CompiledBrain<'a> {
             slot_writes: RoBuf::borrowed(spec.slot_writes),
             transient_slots: RoBuf::borrowed(spec.transient_slots),
             persistent_slots: RoBuf::borrowed(spec.persistent_slots),
+            group_slots: RoBuf::borrowed(spec.group_slots),
+            num_cooldown_groups: spec.num_cooldown_groups,
             quota_pools: RoBuf::borrowed(spec.quota_pools),
         })
     }
@@ -681,7 +731,15 @@ impl<'a> CompiledBrain<'a> {
         &self.transient_slots
     }
 
-    /// Persistent slot declarations.
+    /// Host-managed group slot declarations.
+    pub fn group_slots(&self) -> &[SlotDef] {
+        &self.group_slots
+    }
+    /// Number of shared cooldown groups.
+    pub fn num_cooldown_groups(&self) -> u16 {
+        self.num_cooldown_groups
+    }
+    /// Persistent agent slot schema.
     pub fn persistent_slots(&self) -> &[SlotDef] {
         &self.persistent_slots
     }
@@ -712,6 +770,8 @@ impl<'a> CompiledBrain<'a> {
             slot_writes: &self.slot_writes,
             transient_slots: &self.transient_slots,
             persistent_slots: &self.persistent_slots,
+            group_slots: &self.group_slots,
+            num_cooldown_groups: self.num_cooldown_groups,
             quota_pools: &self.quota_pools,
         }
     }
@@ -740,6 +800,8 @@ impl CompiledBrain<'static> {
             slot_writes: &owned.slot_writes,
             transient_slots: &owned.transient_slots,
             persistent_slots: &owned.persistent_slots,
+            group_slots: &owned.group_slots,
+            num_cooldown_groups: owned.num_cooldown_groups,
             quota_pools: &owned.quota_pools,
         };
         validate_spec(&spec)?;
@@ -758,6 +820,8 @@ impl CompiledBrain<'static> {
             slot_writes: RoBuf::owned(owned.slot_writes),
             transient_slots: RoBuf::owned(owned.transient_slots),
             persistent_slots: RoBuf::owned(owned.persistent_slots),
+            group_slots: RoBuf::owned(owned.group_slots),
+            num_cooldown_groups: owned.num_cooldown_groups,
             quota_pools: RoBuf::owned(owned.quota_pools),
         })
     }
@@ -811,6 +875,7 @@ fn validate_spec(spec: &BrainSpec<'_>) -> Result<(), KrisixError> {
         || spec.actions.len() > usize::from(u16::MAX)
         || spec.quota_pools.len() > usize::from(u16::MAX)
         || spec.transient_slots.len() > usize::from(u16::MAX)
+        || spec.group_slots.len() > usize::from(u16::MAX)
         || spec.persistent_slots.len() > usize::from(u16::MAX)
     {
         return Err(KrisixError::InvalidBrain);
@@ -847,10 +912,22 @@ fn validate_spec(spec: &BrainSpec<'_>) -> Result<(), KrisixError> {
         if action.max_duration_ticks == Some(TickDelta(0)) {
             return Err(KrisixError::InvalidBrain);
         }
-        if let Some(pool) = action.quota_pool {
+        if action
+            .cooldown_group
+            .is_some_and(|id| id.0 >= spec.num_cooldown_groups)
+            || QuotaBindings::decode(action.quota_bindings.as_array()).is_err()
+        {
+            return Err(KrisixError::InvalidBrain);
+        }
+        let mut first = None;
+        for pool in action.quota_bindings.iter() {
             let Some(pdef) = spec.quota_pools.get(usize::from(pool.0)) else {
                 return Err(KrisixError::InvalidBrain);
             };
+            if first.is_some_and(|k| !pdef.keying.intersects(k)) {
+                return Err(KrisixError::InvalidBrain);
+            }
+            first = Some(pdef.keying);
             if action.quota_lease_ticks.0 == 0
                 || (!pdef.keying.accepts_target(TargetKey::None) && !action.targeted)
             {
@@ -872,6 +949,9 @@ fn validate_spec(spec: &BrainSpec<'_>) -> Result<(), KrisixError> {
 
     // Validate slot writes.
     for write in spec.slot_writes {
+        if matches!(write.key, SlotKey::Group(_)) {
+            return Err(KrisixError::InvalidBrain);
+        }
         let def = write.key.definition(spec)?;
         match write.op {
             SlotWriteOp::Set(val) => {
@@ -1146,13 +1226,10 @@ fn compute_brain_hash(spec: &BrainSpec<'_>) -> [u8; 32] {
                 h.update(&d.0.to_le_bytes());
             }
         }
-        match a.quota_pool {
-            None => h.update(&[0]),
-            Some(p) => {
-                h.update(&[1]);
-                h.update(&p.0.to_le_bytes());
-            }
+        for word in a.quota_bindings.as_array() {
+            h.update(&word.to_le_bytes());
         }
+        h.update(&a.cooldown_group.map_or(u16::MAX, |g| g.0).to_le_bytes());
         h.update(&a.quota_lease_ticks.0.to_le_bytes());
         h.update(&[match a.delivery {
             ActionDeliveryPolicy::Continuous => 0,
@@ -1327,6 +1404,11 @@ fn compute_brain_hash(spec: &BrainSpec<'_>) -> [u8; 32] {
         s.initial.hash_into(&mut h);
     }
 
+    h.update(&spec.num_cooldown_groups.to_le_bytes());
+    h.update(&(spec.group_slots.len() as u64).to_le_bytes());
+    for s in spec.group_slots {
+        s.initial.hash_into(&mut h);
+    }
     h.update(&(spec.quota_pools.len() as u64).to_le_bytes());
     for p in spec.quota_pools {
         h.update(&p.id.0.to_le_bytes());

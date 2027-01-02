@@ -10,6 +10,7 @@ fn differential_10k_agents_run_and_dense_subset_matches_independent_reference() 
     // 1. Full 10,000-agent kernel run verifying staggered cadence, sleep wakes, quotas, and zero errors.
     let n10k = 10_000usize;
     let cfg10k = KernelConfig {
+        max_groups: 0,
         max_agents: n10k,
         max_leases: 256,
         max_external_proposals: 64,

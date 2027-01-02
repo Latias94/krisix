@@ -64,6 +64,12 @@ impl<'b, 's> Kernel<'b, 's> {
             }
         }
 
+        hash_groups(
+            &mut h,
+            &self.group_ids[..self.live_groups],
+            &self.group_slots,
+            self.brain.group_slots().len(),
+        );
         // Active leases hashed in `O(L)` linear time via `active_lease_slots` (`lease_id ASC`).
         h.update(&(self.live_leases as u64).to_le_bytes());
         for &slot in &self.active_lease_slots[..self.live_leases] {
@@ -200,8 +206,15 @@ impl<'b, 's> Kernel<'b, 's> {
             hash_proposal(&proposals[w.proposal_index as usize], &mut h);
             h.update(&w.preempted_mask.to_le_bytes());
             h.update(&[u8::from(w.is_same_pair_renewal), u8::from(w.accepted())]);
-            h.update(&w.assigned_lease_id.to_le_bytes());
-            h.update(&w.assigned_lease_expires.0.to_le_bytes());
+            for id in w.lease_ids() {
+                h.update(&id.to_le_bytes());
+            }
+            h.update(&[w.denied_pool_mask]);
+            h.update(
+                &w.lease_expiry(tick, &proposals[w.proposal_index as usize])
+                    .0
+                    .to_le_bytes(),
+            );
         }
         h.finalize()
     }
@@ -245,12 +258,8 @@ fn hash_proposal(p: &ActionProposal, h: &mut CanonicalHasher) {
     h.update(&p.priority.to_le_bytes());
     h.update(&p.resources.0.to_le_bytes());
     h.update(&p.utility.to_bits().to_le_bytes());
-    match p.quota_pool {
-        None => h.update(&[0]),
-        Some(pid) => {
-            h.update(&[1]);
-            h.update(&pid.0.to_le_bytes());
-        }
+    for word in p.quota_bindings.as_array() {
+        h.update(&word.to_le_bytes());
     }
     h.update(&p.quota_lease_ticks.0.to_le_bytes());
 }
@@ -358,7 +367,9 @@ pub(crate) fn hash_execution(h: &mut CanonicalHasher, exec: ActiveExecution) {
             h.update(&d.0.to_le_bytes());
         }
     }
-    h.update(&exec.lease_id.to_le_bytes());
+    for id in exec.lease_ids {
+        h.update(&id.to_le_bytes());
+    }
 }
 
 pub(crate) fn hash_lease(h: &mut CanonicalHasher, lease: &LeaseRecord) {
@@ -421,5 +432,20 @@ pub(crate) fn hash_queues(
     h.update(&(committed_events.len() as u64).to_le_bytes());
     for ev in committed_events {
         hash_intent_event(ev, h);
+    }
+}
+
+pub(crate) fn hash_groups(
+    h: &mut CanonicalHasher,
+    ids: &[GroupId],
+    slots: &[SlotValue],
+    stride: usize,
+) {
+    h.update(&(ids.len() as u64).to_le_bytes());
+    for (i, id) in ids.iter().enumerate() {
+        h.update(&id.0.to_le_bytes());
+        for v in &slots[i * stride..(i + 1) * stride] {
+            v.hash_into(h);
+        }
     }
 }

@@ -664,13 +664,13 @@ fn softmax_binds_nonzero_channel_and_post_transition_scope_through_publication()
         [1_502_946_550, 1_170_495_954, 911_583_172, 709_941_620]
     );
     let expected = [
-        "d7d3bae34304ede30a12484116ccf06cc8f19739721864b1720d14504cc36641",
+        "f62eac8cd52a0c5ed4d25c8eefbe93c6d1463f8565d2f5a5ea333b6724074678",
         "08522d81ad936f15d5f7515501e3566456f84ad9b84ed7af8ab979fd369f8b18",
-        "2f632f2ee646e40a351364ca607f99d469075a9126aad387a661d4909788fafb",
-        "24e5e480d263d4d1e0c5a6b633f1446c6a62be6e6daf7571ba98f0a6976a62e6",
-        "16b3500125d82a6be2bb8d674596c5e25ec9e73c8419c9c37aad047f574cd0b2",
-        "cc8679f66b22c8c68b19743aeb56c783b31387f2e08d6ddaba10ee29935c550c",
-        "e2eb41eed92b78608c6e73f3220975abcfe7c493e39d636be7c57f102c01b137",
+        "9ee2962eaba63618253ca9e604091476ac09d0fbc86f85416a46d3bed922bd77",
+        "6cfa05e95b6500986ac9d1fab3ba3993a45787f953ae7ea23178bae7496fc410",
+        "d921e68abf830c09c3d7293ca9f2e2b4a85fa2bc2c8609f2c80fb87155454719",
+        "5d3060f760097e3551841e5a8ee28b09e2e1b2beb7a9ef712ccdf8f991e7641c",
+        "67192dd97258ca4c73f3b788b52905ec86c3f853c55c8d261aab572a747f943a",
     ];
     for simd in [SimdMode::Scalar4, SimdMode::Auto, SimdMode::Wide4] {
         let mut k = Kernel::new_owned(&brain, KernelConfig::for_brain(&brain, 1, 0)).unwrap();

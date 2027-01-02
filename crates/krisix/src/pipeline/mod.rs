@@ -44,7 +44,7 @@ use crate::{
     },
     snapshot::{CanonicalHasher, KrisixSnapshot, SnapshotRequirements, StageDigestEntry, StageId},
     state::{
-        ActiveExecution, AgentHeader, IdMapEntry, NO_LEASE_SLOT, TransientSlotEntry,
+        ActiveExecution, AgentHeader, IdMapEntry, NO_GROUP_ROW, NO_LEASE_SLOT, TransientSlotEntry,
         TransitionContext, TransitionFilter, apply_slot_write, bitset_get, bitset_set, id_map_find,
         id_map_find_monotonic, id_map_insert, id_map_remove_and_rebind, read_transient_slot,
         select_best_transition, sleep_bitset_words,
@@ -95,6 +95,8 @@ impl Default for StagedTransitionNode {
 pub struct KernelConfig {
     /// Maximum simultaneous live agents.
     pub max_agents: usize,
+    /// Registered group capacity.
+    pub max_groups: usize,
     /// Maximum simultaneous live global quota leases.
     pub max_leases: usize,
     /// Maximum simultaneous external proposals submitted in one tick (e.g. HTN/spatial extensions).
@@ -104,6 +106,11 @@ pub struct KernelConfig {
 }
 
 impl KernelConfig {
+    /// Reserve rows for host-managed group state.
+    pub const fn with_max_groups(mut self, n: usize) -> Self {
+        self.max_groups = n;
+        self
+    }
     /// Default single-agent or small-scenario helper configuration.
     ///
     /// Note: assumes at most 2 active channels per agent for `max_feedback` / `max_due_deadlines`.
@@ -113,6 +120,7 @@ impl KernelConfig {
         let ml = u32::try_from(max_leases).unwrap_or(u32::MAX);
         Self {
             max_agents,
+            max_groups: 0,
             max_leases,
             max_external_proposals: max_agents,
             mandatory: MandatoryLimits {
@@ -133,6 +141,11 @@ impl KernelConfig {
         let ch = u32::from(brain.num_channels()).max(1);
         Self {
             max_agents,
+            max_groups: if brain.group_slots().is_empty() {
+                0
+            } else {
+                max_agents
+            },
             max_leases,
             max_external_proposals: max_agents.saturating_mul(usize::from(brain.num_channels())),
             mandatory: MandatoryLimits {
@@ -193,6 +206,12 @@ pub struct KernelRequirements {
     pub transient_slots: usize,
     /// `max_agents * persistent_slots`.
     pub persistent_slots: usize,
+    /// Registered group capacity.
+    pub max_groups: usize,
+    /// Group value capacity.
+    pub group_slots: usize,
+    /// Derived shared cooldown capacity.
+    pub group_cooldowns: usize,
     /// `max_agents * actions`.
     pub cooldown_slots: usize,
     /// `max_agents * quota_pools`.
@@ -219,7 +238,7 @@ pub struct KernelRequirements {
     pub max_committed_events: usize,
     /// Readonly heap walk stack capacity.
     pub heap_walk_stack: usize,
-    /// Stage 4 lease occupancy scratch capacity (`max_leases + max_merged_proposals`).
+    /// Stage 4 lease occupancy scratch capacity (`max_leases + 2 * max_merged_proposals`).
     pub lease_occupancy_scratch: usize,
     /// Staged trace merge buffer capacity.
     pub trace_scratch: usize,
@@ -271,7 +290,11 @@ impl KernelRequirements {
             .ok_or(KrisixError::CapacityExceeded)?;
         let lease_occupancy_scratch = config
             .max_leases
-            .checked_add(max_merged_proposals)
+            .checked_add(
+                max_merged_proposals
+                    .checked_mul(2)
+                    .ok_or(KrisixError::CapacityExceeded)?,
+            )
             .ok_or(KrisixError::CapacityExceeded)?
             .max(1);
         let trace_scratch = batch
@@ -353,8 +376,9 @@ impl KernelRequirements {
             }
             cap
         };
-        let snapshot = SnapshotRequirements::compute(
+        let snapshot = SnapshotRequirements::compute_with_groups(
             brain,
+            config.max_groups,
             config.max_agents,
             config.max_leases,
             config.mandatory,
@@ -366,6 +390,12 @@ impl KernelRequirements {
             channel_slots,
             transient_slots: snapshot.transient_slots,
             persistent_slots: snapshot.persistent_slots,
+            max_groups: snapshot.max_groups,
+            group_slots: snapshot.group_slots,
+            group_cooldowns: config
+                .max_agents
+                .checked_mul(usize::from(brain.num_cooldown_groups()))
+                .ok_or(KrisixError::CapacityExceeded)?,
             cooldown_slots: snapshot.cooldown_slots,
             waiting_age_slots: snapshot.waiting_age_slots,
             sleep_words: sleep_bitset_words(config.max_agents),
@@ -405,7 +435,7 @@ impl KernelRequirements {
         array::<IntentSlot>(self.channel_slots)?;
         array::<TransientSlotEntry>(self.transient_slots)?;
         array::<SlotValue>(self.persistent_slots.max(self.transient_slots))?;
-        array::<Tick>(self.cooldown_slots)?;
+        array::<Tick>(self.cooldown_slots.max(self.group_cooldowns))?;
         array::<u32>(
             self.waiting_age_slots
                 .max(self.max_leases)
@@ -885,6 +915,25 @@ impl Decision {
 }
 
 impl LocalWinner {
+    fn lease_ids(&self) -> [u64; 2] {
+        let first = self.first_lease_id;
+        [
+            first,
+            if first != 0 && self.lease_slots[1] != NO_LEASE_SLOT {
+                first + 1
+            } else {
+                0
+            },
+        ]
+    }
+    fn lease_expiry(&self, tick: Tick, p: &ActionProposal) -> Tick {
+        if self.first_lease_id == 0 {
+            Tick(0)
+        } else {
+            tick.checked_add(p.quota_lease_ticks)
+                .expect("validated in quota arbitration")
+        }
+    }
     #[inline(always)]
     fn accepted(&self) -> bool {
         self.decision == Decision::Accepted
@@ -897,17 +946,16 @@ pub struct LocalWinner {
     conflict_mask: u32,
     /// Pre-assigned execution ID for accepted winners (`ExecutionId(0)` when denied/blocked).
     assigned_execution: ExecutionId,
-    /// Assigned lease ID (for newly granted or renewed leases).
-    assigned_lease_id: u64,
-    /// Assigned absolute lease expiry tick.
-    assigned_lease_expires: Tick,
+    /// Dual grants always allocate a contiguous pair, in binding order.
+    first_lease_id: u64,
     /// Index into `Kernel::merged_proposals`.
     proposal_index: u32,
     agent_idx: AgentIdx,
     /// Bitmask of channels preempted if this proposal is accepted.
     preempted_mask: u32,
     /// Granted/renewed lease slot assigned in Stage 4 (`NO_LEASE_SLOT` if none).
-    assigned_lease_slot: u32,
+    lease_slots: [u32; 2],
+    denied_pool_mask: u8,
     /// Whether this proposal renews the exact live execution on its channel.
     is_same_pair_renewal: bool,
     decision: Decision,
@@ -932,6 +980,12 @@ pub struct KernelBuffers<'s> {
     pub persistent_slots: &'s mut [SlotValue],
     /// Per-agent action cooldown ticks (`>= cooldown_slots`).
     pub cooldowns: &'s mut [Tick],
+    /// Preallocated group cooldowns.
+    pub group_cooldowns: &'s mut [Tick],
+    /// Preallocated group slots.
+    pub group_slots: &'s mut [SlotValue],
+    /// Preallocated group ids.
+    pub group_ids: &'s mut [GroupId],
     /// Per-agent per-pool quota waiting ages (`>= waiting_age_slots`).
     pub waiting_ages: &'s mut [u32],
     /// Global quota lease table (`>= max_leases`).
@@ -1036,6 +1090,10 @@ pub struct Kernel<'b, 's> {
     transient_slots: MutBuf<'s, TransientSlotEntry>,
     persistent_slots: MutBuf<'s, SlotValue>,
     cooldowns: MutBuf<'s, Tick>,
+    live_groups: usize,
+    group_cooldowns: MutBuf<'s, Tick>,
+    group_slots: MutBuf<'s, SlotValue>,
+    group_ids: MutBuf<'s, GroupId>,
     waiting_ages: MutBuf<'s, u32>,
     leases: MutBuf<'s, LeaseRecord>,
     active_lease_slots: MutBuf<'s, u32>,
@@ -1135,6 +1193,7 @@ impl<'b> Kernel<'b, 'static> {
             next_activation_id: 1,
             next_execution_id: 1,
             next_lease_id: 1,
+            live_groups: 0,
             live_agents: 0,
             live_leases: 0,
             plan_gen: 0,
@@ -1163,6 +1222,9 @@ impl<'b> Kernel<'b, 'static> {
                 TransientSlotEntry::default(),
             ),
             persistent_slots: MutBuf::owned_filled(req.persistent_slots, SlotValue::Bool(false)),
+            group_ids: MutBuf::owned_filled(req.max_groups, GroupId(0)),
+            group_slots: MutBuf::owned_filled(req.group_slots, SlotValue::Bool(false)),
+            group_cooldowns: MutBuf::owned_filled(req.group_cooldowns, Tick(0)),
             cooldowns: MutBuf::owned_filled(req.cooldown_slots, Tick(0)),
             waiting_ages: MutBuf::owned_filled(req.waiting_age_slots, 0u32),
             leases: MutBuf::owned_filled(req.max_leases, LeaseRecord::default()),
@@ -1427,7 +1489,44 @@ impl<'b, 's> Kernel<'b, 's> {
         if aid >= ac_stride {
             return None;
         }
-        Some(self.cooldowns[idx.0 as usize * ac_stride + aid])
+        Some(self.effective_cooldown(idx.0 as usize, action))
+    }
+    fn effective_cooldown(&self, dense: usize, id: ActionId) -> Tick {
+        let i = usize::from(id.0);
+        let own = self.cooldowns[dense * self.brain.actions().len() + i];
+        self.brain.actions()[i].cooldown_group.map_or(own, |g| {
+            own.max(
+                self.group_cooldowns
+                    [dense * usize::from(self.brain.num_cooldown_groups()) + usize::from(g.0)],
+            )
+        })
+    }
+    pub(crate) fn committed_ready(&self, agent: AgentId, id: ActionId, tick: Tick) -> bool {
+        id_map_find(&self.id_map[..self.live_agents], agent)
+            .is_some_and(|idx| self.action_ready(idx.0 as usize, id, tick, 0))
+    }
+    fn action_ready(&self, dense: usize, id: ActionId, tick: Tick, exited: u32) -> bool {
+        if tick < self.effective_cooldown(dense, id) || self.exited_with_cooldown(dense, exited, id)
+        {
+            return false;
+        }
+        let def = &self.brain.actions()[usize::from(id.0)];
+        if def.cooldown_group.is_none() {
+            return true;
+        }
+        let ch = usize::from(self.brain.num_channels());
+        !self.channels[dense * ch..(dense + 1) * ch]
+            .iter()
+            .enumerate()
+            .any(|(i, e)| {
+                exited & (1 << i) == 0
+                    && e.is_some_and(|old| {
+                        old.action != id
+                            && (i == usize::from(def.channel.0)
+                                || old.resources.intersects(def.resources))
+                            && self.brain.actions()[usize::from(old.action.0)].exit_blocks(def)
+                    })
+            })
     }
 
     /// Number of queued host feedback items waiting for commit.
@@ -1753,6 +1852,9 @@ impl<'b, 's> Kernel<'b, 's> {
             || buffers.channels.len() < req.channel_slots
             || buffers.transient_slots.len() < req.transient_slots
             || buffers.persistent_slots.len() < req.persistent_slots
+            || buffers.group_ids.len() < req.max_groups
+            || buffers.group_slots.len() < req.group_slots
+            || buffers.group_cooldowns.len() < req.group_cooldowns
             || buffers.cooldowns.len() < req.cooldown_slots
             || buffers.waiting_ages.len() < req.waiting_age_slots
             || buffers.leases.len() < req.max_leases
@@ -1817,6 +1919,7 @@ impl<'b, 's> Kernel<'b, 's> {
             next_activation_id: 1,
             next_execution_id: 1,
             next_lease_id: 1,
+            live_groups: 0,
             live_agents: 0,
             live_leases: 0,
             plan_gen: 0,
@@ -1844,6 +1947,9 @@ impl<'b, 's> Kernel<'b, 's> {
             persistent_slots: MutBuf::borrowed(
                 &mut buffers.persistent_slots[..req.persistent_slots],
             ),
+            group_ids: MutBuf::borrowed(&mut buffers.group_ids[..req.max_groups]),
+            group_slots: MutBuf::borrowed(&mut buffers.group_slots[..req.group_slots]),
+            group_cooldowns: MutBuf::borrowed(&mut buffers.group_cooldowns[..req.group_cooldowns]),
             cooldowns: MutBuf::borrowed(&mut buffers.cooldowns[..req.cooldown_slots]),
             waiting_ages: MutBuf::borrowed(&mut buffers.waiting_ages[..req.waiting_age_slots]),
             leases: MutBuf::borrowed(leases),

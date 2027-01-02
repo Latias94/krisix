@@ -524,12 +524,12 @@ fn m4_portable_wire_v1_roundtrip_is_bit_exact_across_simd_modes_and_isa() {
         (
             "M4_CP_WIRE_HASH",
             base.0,
-            "f48ad0c1f4415a88c8e4598701a87b37273663f3299e82af736dfc28cf7fb410",
+            "9122e66bfadf66ce6cba31210467dbaf366cbd09c491809a60d9f66cd4a7ad06",
         ),
         (
             "M4_CP_CORE_DIGEST",
             base.1,
-            "9ca559e50fe6981265706264c83a1ca194d6c8ea23ddac7e2414b7ecd4d52c18",
+            "2fbe2d68550c857c948a19884191750ff47406b01e667bc40e787682e98c9e8f",
         ),
         (
             "M4_CP_GRID_DIGEST",

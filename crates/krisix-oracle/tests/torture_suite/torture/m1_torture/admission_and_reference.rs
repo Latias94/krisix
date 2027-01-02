@@ -40,6 +40,7 @@ fn mandatory_five_class_admission_runs_with_zero_optional_and_fails_closed_on_ov
 
     // Exact tight MandatoryLimits: 1 feedback + 2 events/inv + 1 due deadline + 1 expiring lease + 1 ext = 6.
     let cfg = KernelConfig {
+        max_groups: 0,
         max_agents: 5,
         max_leases: 4,
         max_external_proposals: 2,
@@ -502,7 +503,7 @@ fn reference_matches_cross_pool_release_and_always_before_event() {
             resources: def.resources,
             utility: UtilityValue::try_new(util).unwrap(),
             is_incumbent: false,
-            quota_pool: def.quota_pool,
+            quota_bindings: def.quota_bindings,
             quota_lease_ticks: def.quota_lease_ticks,
         })
         .unwrap();
@@ -515,7 +516,8 @@ fn reference_matches_cross_pool_release_and_always_before_event() {
                 priority: def.priority,
                 resources: def.resources.0,
                 utility: util,
-                quota_pool: def.quota_pool.map(|p| p.0),
+                quota_pools: [def.quota_bindings.first(), def.quota_bindings.second()]
+                    .map(|p| p.map(|id| id.0)),
                 quota_lease_ticks: def.quota_lease_ticks.0,
             })
             .unwrap();

@@ -68,9 +68,10 @@ fn main() -> Result<(), KrisixError> {
         hysteresis_additive: UtilityValue::ZERO,
         considerations: IndexRange::new(0, 1),
         min_commit_ticks: TickDelta(0),
+        cooldown_group: None,
         cooldown_ticks: TickDelta(0),
         max_duration_ticks: None,
-        quota_pool: None,
+        quota_bindings: krisix::quota::QuotaBindings::NONE,
         quota_lease_ticks: TickDelta(0),
         delivery: ActionDeliveryPolicy::Continuous,
     }];
@@ -95,6 +96,8 @@ fn main() -> Result<(), KrisixError> {
         transitions: &[],
         slot_writes: &[],
         transient_slots: &[],
+        group_slots: &[],
+        num_cooldown_groups: 0,
         persistent_slots: &[],
         quota_pools: &[],
     })?;
@@ -142,6 +145,25 @@ cargo run -p krisix --features alloc --example hello_kernel
 - **Single-commit 7-stage pipeline**: `plan_tick -> run_batch -> prepare_commit / publish_commit` guarantees worker-count and merge-order invariance across `1..=16` workers, mandatory-before-optional admission, atomic `despawn_agents`, and `TraceOff == TraceOn`.
 - **Host-owned snapshots & Wire v1**: zero-alloc hot snapshots (`KrisixSnapshot`), portable `KRISIXBN` brains, `KRISIXCP` checkpoints, and `KRISIXDL` sparse deltas with canonical BLAKE3 digests independent of physical memory layout.
 - **Companion extensions**: pair with [`krisix-spatial`](https://crates.io/crates/krisix-spatial), [`krisix-htn`](https://crates.io/crates/krisix-htn), [`krisix-crowd`](https://crates.io/crates/krisix-crowd), and [`krisix-cook`](https://crates.io/crates/krisix-cook).
+
+## Reservations, group state and cooldowns
+
+Use `QuotaBindings::from_pair` for an action that needs two simultaneous
+leases. Budget two entries in `max_leases` for each such execution. A
+`Positioned(cell, entity)` target can reserve the entity with `ByTarget` and
+the cell with `ByVantageCell`. Moving to another cell replaces both leases.
+Only an exact action and target match renews the existing pair.
+
+Declare shared slots in `BrainSpec::group_slots`. With group slots present,
+`KernelConfig::for_brain` reserves one row per possible agent. Use
+`with_max_groups` to change this limit or to enable rows with `uniform`.
+Register groups and call `set_group_slots` before planning. Members of an
+unregistered group read the schema defaults. Transitions may read group
+slots but only the host may update them.
+
+Actions with the same `CooldownGroupId` share a deadline per agent across
+channels. Each exit contributes its own `cooldown_ticks`. The latest deadline
+wins, including after restoring a checkpoint.
 
 ## Cargo Features
 

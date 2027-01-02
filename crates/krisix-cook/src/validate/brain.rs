@@ -136,13 +136,32 @@ impl BrainBuilder {
             if a.max_duration_ticks == Some(TickDelta(0)) {
                 out.error(Invalid, name, "Maximum duration must be positive");
             }
-            if let Some(id) = a.quota_pool {
+            if a.cooldown_group
+                .is_some_and(|g| g.0 >= self.num_cooldown_groups)
+            {
+                out.error(Invalid, name, "Unknown cooldown group");
+            }
+            if a.secondary_quota_pool.is_some()
+                && (a.quota_pool.is_none() || a.quota_pool == a.secondary_quota_pool)
+            {
+                out.error(
+                    Invalid,
+                    name,
+                    "Secondary quota requires a distinct primary pool",
+                );
+            }
+            let mut first = None;
+            for id in [a.quota_pool, a.secondary_quota_pool].into_iter().flatten() {
                 if a.quota_lease_ticks.0 == 0 {
                     out.error(Invalid, name, "Quota lease must be positive");
                 }
                 let index = usize::from(id.0);
                 if let Some(pool) = self.quota_pools.get(index) {
                     pools[index] = true;
+                    if first.is_some_and(|k| !pool.keying.intersects(k)) {
+                        out.error(Invalid, name, "Quota pools have no common target kind");
+                    }
+                    first = Some(pool.keying);
                     if !matches!(pool.keying, QuotaKeying::Global | QuotaKeying::ByGroup)
                         && !a.targeted
                     {
@@ -198,6 +217,7 @@ impl BrainBuilder {
 
     fn initial(&self, key: SlotKey) -> Option<SlotValue> {
         match key {
+            SlotKey::Group(i) => self.group_slots.get(usize::from(i)),
             SlotKey::Persistent(i) => self.persistent_slots.get(usize::from(i)),
             SlotKey::Transient(i) => self.transient_slots.get(usize::from(i)),
         }
@@ -248,7 +268,9 @@ impl BrainBuilder {
                 SlotWriteOp::Set(value) => value,
                 SlotWriteOp::AddInt(_) => SlotValue::Int(0),
             };
-            if self.initial(w.key).is_none_or(|v| !v.same_kind(expected)) {
+            if matches!(w.key, SlotKey::Group(_))
+                || self.initial(w.key).is_none_or(|v| !v.same_kind(expected))
+            {
                 out.error(Invalid, &subject, format!("Invalid slot write[{i}]"));
             }
         }

@@ -24,6 +24,73 @@ fn next_id() -> Result<u64, CrowdError> {
     }
 }
 
+/// Local action scales for a single group, indexed by global action ID.
+#[derive(Debug, Clone, Copy)]
+pub struct CrowdGroupWeightRow<'a> {
+    /// Group to override.
+    pub group: CrowdGroup,
+    /// Nonnegative scales in compiled action order.
+    pub scales: &'a [UtilityValue],
+}
+/// Borrowed per-tick weight overrides, independent of snapshot state.
+#[derive(Debug, Clone, Copy)]
+pub struct CrowdGroupWeightOverlay<'a> {
+    config_hash: [u8; 32],
+    content_hash: [u8; 32],
+    rows: &'a [CrowdGroupWeightRow<'a>],
+}
+impl<'a> CrowdGroupWeightOverlay<'a> {
+    /// Validate strictly increasing groups and one scale per compiled action.
+    pub fn new(
+        config: &CompiledCrowdConfig<'_>,
+        rows: &'a [CrowdGroupWeightRow<'a>],
+    ) -> Result<Self, CrowdError> {
+        if !rows.is_sorted_by(|a, b| a.group < b.group) {
+            return Err(InvalidInput);
+        }
+        let config_hash = config.config_hash();
+        let mut h = krisix::snapshot::CanonicalHasher::new(b"crowd.group.weights.v1");
+        h.update(&config_hash);
+        h.update(&(rows.len() as u64).to_le_bytes());
+        for row in rows {
+            if row.scales.len() != config.actions().len() {
+                return Err(InvalidInput);
+            }
+            match row.group {
+                CrowdGroup::Independent => h.update(&[0]),
+                CrowdGroup::Regiment(id) => {
+                    h.update(&[1]);
+                    h.update(&id.0.to_le_bytes());
+                }
+            }
+            for v in row.scales {
+                h.update(&v.to_bits().to_le_bytes());
+            }
+        }
+        Ok(Self {
+            config_hash,
+            content_hash: h.finalize(),
+            rows,
+        })
+    }
+    /// Canonical identity including the compiled configuration.
+    pub fn content_hash(&self) -> [u8; 32] {
+        self.content_hash
+    }
+    fn scales(&self, group: CrowdGroup) -> Option<&'a [UtilityValue]> {
+        self.rows
+            .binary_search_by_key(&group, |r| r.group)
+            .ok()
+            .map(|i| self.rows[i].scales)
+    }
+    fn validate(&self, config: &CompiledCrowdConfig<'_>) -> Result<[u8; 32], CrowdError> {
+        if self.config_hash != config.config_hash() {
+            return Err(InvalidInput);
+        }
+        Ok(self.content_hash)
+    }
+}
+
 /// A projected commander decision, eligible alongside local actions.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CrowdGroupOrder {

@@ -217,6 +217,7 @@ fn steady_state_ticks_snapshots_and_error_paths_allocate_nothing() {
     let built = builder.build().unwrap();
 
     let config = KernelConfig {
+        max_groups: 0,
         max_agents: 8,
         max_leases: 8,
         max_external_proposals: 4,
@@ -680,9 +681,76 @@ fn steady_state_ticks_snapshots_and_error_paths_allocate_nothing() {
     };
     let mut tree = TreeSearchEngine::new(limit, 2, || 0, 0, 0).unwrap();
     let mut beam = BeamSearchEngine::new(limit, 2, || 0, 0, 0).unwrap();
+    let mut dual_builder = BrainBuilder::new(1, 1);
+    let shared = dual_builder.add_group_slot("enabled", SlotValue::Bool(false));
+    let cooldown = dual_builder.add_cooldown_group("skills");
+    let one = dual_builder.add_quota_pool("squad", 1, krisix::brain::QuotaKeying::ByGroup);
+    let two = dual_builder.add_quota_pool("global", 1, krisix::brain::QuotaKeying::Global);
+    let scope = dual_builder.add_scope("root", None, UnhandledCompletionPolicy::Stay);
+    let skill = dual_builder.add_action(
+        "skill",
+        ActionDraft::new(ChannelId(0))
+            .quota_pools(two, one, TickDelta(2))
+            .cooldown_group(cooldown)
+            .cooldown(TickDelta(4))
+            .consideration(shared.as_input(), ResponseCurve::identity()),
+    );
+    dual_builder.scope_action(scope, skill);
+    let dual = dual_builder.build().unwrap();
+    let mut squad =
+        Kernel::new_owned(&dual.brain, KernelConfig::for_brain(&dual.brain, 1, 2)).unwrap();
+    let mut dual_batch = squad.alloc_batch_output(false);
+    let mut saved = squad.alloc_snapshot();
+    let mut other = squad.alloc_snapshot();
+    let mut dual_bytes = [0; 2048];
     // ===== MEASURED HOT REGION: ZERO HEAP ALLOCATIONS PERMITTED =====
     let before = CALLS.load(Ordering::SeqCst);
 
+    let group = krisix::identity::GroupId(0);
+    squad.spawn_agent(AgentId(0), PhaseSlot(0)).unwrap();
+    squad.register_group(group).unwrap();
+    squad
+        .set_group_slots(
+            group,
+            &[krisix::brain::SlotUpdate {
+                key: shared.key(),
+                value: SlotValue::Bool(true),
+            }],
+        )
+        .unwrap();
+    squad
+        .tick_all(
+            &world,
+            Tick(0),
+            1,
+            SimdMode::Auto,
+            ScoringMode::Pruned,
+            &mut dual_batch,
+            &mut trace,
+            None,
+        )
+        .unwrap();
+    assert_eq!(squad.live_leases(), 2);
+    squad.capture(&mut saved).unwrap();
+    let wire = encode_core_checkpoint(&saved, &mut dual_bytes).unwrap();
+    decode_core_checkpoint_into(wire, &WireLimits::DEFAULT, &mut other).unwrap();
+    squad.restore(&other).unwrap();
+    squad
+        .tick_all(
+            &world,
+            Tick(2),
+            1,
+            SimdMode::Auto,
+            ScoringMode::Pruned,
+            &mut dual_batch,
+            &mut trace,
+            None,
+        )
+        .unwrap();
+    assert_eq!(squad.live_leases(), 0);
+    assert_eq!(squad.agent_cooldown(AgentId(0), skill.0), Some(Tick(6)));
+    squad.despawn_agent(AgentId(0)).unwrap();
+    squad.unregister_group(group).unwrap();
     let scales = [UtilityValue::try_new(3.0).unwrap(), UtilityValue::ONE];
     let weights = ActionWeightOverlay::new(&built.brain, &scales).unwrap();
     let overlay = Some(&weights);
@@ -1561,10 +1629,24 @@ fn steady_state_ticks_snapshots_and_error_paths_allocate_nothing() {
         .unwrap();
     for t in 0..3u64 {
         let cv = ZeroAllocCrowdView { tick: t };
-        let cplan = crowd.plan_tick(Tick(t)).unwrap();
+        let rows = [CrowdGroupWeightRow {
+            group: CrowdGroup::Independent,
+            scales: &[UtilityValue::ONE, UtilityValue::ZERO, UtilityValue::ONE],
+        }];
+        let overlay = CrowdGroupWeightOverlay::new(&crowd_compiled, &rows).unwrap();
+        let cplan = crowd
+            .plan_tick_with_overlay(Tick(t), Some(&overlay))
+            .unwrap();
         for (w, out) in crowd_batches.iter_mut().enumerate() {
             crowd
-                .run_batch(&cplan, cplan.worker_range(w, 2), &cv, SimdMode::Auto, out)
+                .run_batch_with_overlay(
+                    &cplan,
+                    cplan.worker_range(w, 2),
+                    &cv,
+                    SimdMode::Auto,
+                    out,
+                    Some(&overlay),
+                )
                 .unwrap();
         }
         let cp = crowd.prepare_commit(&cplan, &crowd_batches).unwrap();

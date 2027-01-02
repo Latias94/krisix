@@ -114,7 +114,7 @@ fn hostile_input_atomic_rejection_gauntlet_across_all_crates() {
             priority: 10,
             resources: ResourceMask::NONE,
             utility: UtilityValue::ONE,
-            quota_pool: Some(pool.0),
+            quota_bindings: krisix::quota::QuotaBindings::from_single(Some(pool.0)),
             quota_lease_ticks: TickDelta(3),
             is_incumbent: false,
         },
@@ -126,7 +126,7 @@ fn hostile_input_atomic_rejection_gauntlet_across_all_crates() {
             priority: 5,
             resources: ResourceMask::NONE,
             utility: UtilityValue::ONE,
-            quota_pool: None,
+            quota_bindings: krisix::quota::QuotaBindings::NONE,
             quota_lease_ticks: TickDelta(0),
             is_incumbent: false,
         },
@@ -138,7 +138,7 @@ fn hostile_input_atomic_rejection_gauntlet_across_all_crates() {
             priority: 5,
             resources: ResourceMask::NONE,
             utility: UtilityValue::ZERO, // zero utility rejected!
-            quota_pool: None,
+            quota_bindings: krisix::quota::QuotaBindings::NONE,
             quota_lease_ticks: TickDelta(0),
             is_incumbent: false,
         },
@@ -150,7 +150,7 @@ fn hostile_input_atomic_rejection_gauntlet_across_all_crates() {
             priority: 5,
             resources: ResourceMask::NONE,
             utility: UtilityValue::ONE,
-            quota_pool: None,
+            quota_bindings: krisix::quota::QuotaBindings::NONE,
             quota_lease_ticks: TickDelta(0),
             is_incumbent: false,
         },
@@ -162,7 +162,7 @@ fn hostile_input_atomic_rejection_gauntlet_across_all_crates() {
             priority: 10,
             resources: ResourceMask::NONE,
             utility: UtilityValue::ONE,
-            quota_pool: Some(pool.0),
+            quota_bindings: krisix::quota::QuotaBindings::from_single(Some(pool.0)),
             quota_lease_ticks: TickDelta(0), // quota requires positive lease ticks!
             is_incumbent: false,
         },
@@ -645,8 +645,8 @@ fn check_pending_proposal_restore(built: &BuiltBrain, cfg: KernelConfig, valid: 
         for field in encoded[88..120].as_chunks::<8>().0 {
             h.update(field);
         }
-        // No agents, leases, feedback, events, invalidations or extension wakes.
-        for _ in 0..6 {
+        // No agents, groups, leases, feedback, events, invalidations or extension wakes.
+        for _ in 0..7 {
             h.update(&0u64.to_le_bytes());
         }
         h.update(&1u64.to_le_bytes());
@@ -657,14 +657,15 @@ fn check_pending_proposal_restore(built: &BuiltBrain, cfg: KernelConfig, valid: 
         h.update(&prop.priority.to_le_bytes());
         h.update(&prop.resources.0.to_le_bytes());
         h.update(&prop.utility.to_bits().to_le_bytes());
-        h.update(&[1]);
-        h.update(&prop.quota_pool.unwrap().0.to_le_bytes());
+        for id in prop.quota_bindings.as_array() {
+            h.update(&id.to_le_bytes());
+        }
         h.update(&prop.quota_lease_ticks.0.to_le_bytes());
         h.update(&0u64.to_le_bytes()); // no committed events
         let mut payload = encoded.clone();
         payload[32..64].copy_from_slice(&h.finalize());
-        // A slot proposal occupies 34 bytes before the empty committed-event count.
-        let start = payload.len() - 4 - 34;
+        // A slot proposal occupies 35 bytes before the empty committed-event count.
+        let start = payload.len() - 4 - 35;
         payload[start + 22..start + 26].copy_from_slice(&prop.utility.to_bits().to_le_bytes());
         if let TargetKey::Entity(id) = prop.target {
             payload[start + 11] = 1;

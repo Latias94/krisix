@@ -318,6 +318,8 @@ fn compare_and_score_staged_slots_and_preview_enter_in_new_scope() {
         actions: &actions,
         considerations: &considerations,
         scope_actions: &IDS[..1],
+        group_slots: &[],
+        num_cooldown_groups: 0,
         persistent_slots: &slots,
         transient_slots: &transient,
         slot_writes: &writes,
@@ -594,7 +596,7 @@ fn reload_rejects_lease_beyond_new_bound_without_mutation() {
     assert_eq!(k.canonical_digest(), before);
     let after = k.active_execution(AGENT, ChannelId(0)).unwrap();
     assert_eq!(after, exec);
-    assert_eq!(after.lease_slot, exec.lease_slot);
+    assert_eq!(after.lease_slots[0], exec.lease_slots[0]);
     assert_eq!(k.active_leases().collect::<Vec<_>>(), leases);
 }
 
@@ -696,9 +698,9 @@ fn reload_is_atomic_and_rebuilds_live_deadlines_and_masks() {
     let replacement = k.active_execution(AGENT, ChannelId(0)).unwrap();
     assert_ne!(replacement.execution_id, e.execution_id);
     assert_eq!(replacement.deadline, Some(Tick(4)));
-    assert_eq!(k.lease_by_id(e.lease_id), None);
+    assert_eq!(k.lease_by_id(e.lease_ids[0]), None);
     assert_eq!(
-        k.lease_by_id(replacement.lease_id).unwrap().owner,
+        k.lease_by_id(replacement.lease_ids[0]).unwrap().owner,
         replacement.feedback_key(AGENT, ChannelId(0))
     );
 }

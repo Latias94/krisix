@@ -30,7 +30,7 @@ use crate::{
         ActionFeedback, EffectDelivery, EffectId, ExitReason, FeedbackKey, IntentEvent, IntentSlot,
         ResourceMask, TaskStatus, UnhandledCompletionPolicy,
     },
-    quota::{ActionProposal, LeaseKey, LeaseRecord},
+    quota::{ActionProposal, LeaseKey, LeaseRecord, QuotaBindings},
     scheduler::{AgentEvent, AgentInvalidation, ExtensionMandatoryItem, MandatoryLimits},
     score::{NormalizedScore, UtilityValue},
     snapshot::KrisixSnapshot,
@@ -56,7 +56,7 @@ impl WireWriter<'_> {
     }
     fn slot_key(&mut self, key: SlotKey) -> Result<(), WireError> {
         let (p, i) = key.parts();
-        self.bool(p)?;
+        self.u8(p)?;
         self.u16(i)
     }
     fn slot_value(&mut self, v: SlotValue) -> Result<(), WireError> {
@@ -108,12 +108,8 @@ impl WireWriter<'_> {
         self.u32(p.resources.0)?;
         self.u32(p.utility.to_bits())?;
         self.bool(p.is_incumbent)?;
-        match p.quota_pool {
-            None => self.u8(0)?,
-            Some(pid) => {
-                self.u8(1)?;
-                self.u16(pid.0)?;
-            }
+        for id in p.quota_bindings.as_array() {
+            self.u16(id)?;
         }
         self.u32(p.quota_lease_ticks.0)
     }
@@ -141,11 +137,12 @@ impl WireReader<'_> {
 
     #[cfg(feature = "alloc")]
     fn slot_key(&mut self) -> Result<SlotKey, KrisixError> {
-        Ok(if self.bool()? {
-            SlotKey::Persistent(self.u16()?)
-        } else {
-            SlotKey::Transient(self.u16()?)
-        })
+        match self.u8()? {
+            0 => Ok(SlotKey::Transient(self.u16()?)),
+            1 => Ok(SlotKey::Persistent(self.u16()?)),
+            2 => Ok(SlotKey::Group(self.u16()?)),
+            _ => Err(WireError::InvalidFlags.into()),
+        }
     }
     #[cfg(feature = "alloc")]
     fn compare_op(&mut self) -> Result<CompareOp, KrisixError> {
@@ -199,11 +196,7 @@ impl WireReader<'_> {
         let resources = ResourceMask(self.u32()?);
         let utility = self.utility_value()?;
         let is_incumbent = self.bool()?;
-        let quota_pool = match self.u8()? {
-            0 => None,
-            1 => Some(PoolId(self.u16()?)),
-            _ => return Err(KrisixError::Wire(WireError::InvalidFlags)),
-        };
+        let quota_bindings = QuotaBindings::decode([self.u16()?, self.u16()?])?;
         let quota_lease_ticks = TickDelta(self.u32()?);
         Ok(ActionProposal {
             agent,
@@ -214,7 +207,7 @@ impl WireReader<'_> {
             resources,
             utility,
             is_incumbent,
-            quota_pool,
+            quota_bindings,
             quota_lease_ticks,
         })
     }
@@ -293,13 +286,10 @@ fn write_brain(brain: &CompiledBrain<'_>, w: &mut WireWriter<'_>) -> Result<(), 
                 w.u32(d.0)?;
             }
         }
-        match a.quota_pool {
-            None => w.u8(0)?,
-            Some(p) => {
-                w.u8(1)?;
-                w.u16(p.0)?;
-            }
+        for id in a.quota_bindings.as_array() {
+            w.u16(id)?;
         }
+        w.u16(a.cooldown_group.map_or(u16::MAX, |g| g.0))?;
         w.u32(a.quota_lease_ticks.0)?;
         w.u8(match a.delivery {
             ActionDeliveryPolicy::Continuous => 0,
@@ -485,6 +475,11 @@ fn write_brain(brain: &CompiledBrain<'_>, w: &mut WireWriter<'_>) -> Result<(), 
         w.slot_value(s.initial)?;
     }
 
+    w.u16(brain.num_cooldown_groups())?;
+    w.count(brain.group_slots().len())?;
+    for d in brain.group_slots() {
+        w.slot_value(d.initial)?;
+    }
     // Quota pools
     let pools = brain.quota_pools();
     w.u32(u32::try_from(pools.len()).map_err(|_| WireError::Overflow)?)?;
@@ -603,11 +598,9 @@ pub fn decode_brain_payload_owned(payload: &[u8]) -> Result<CompiledBrain<'stati
             1 => Some(TickDelta(r.u32()?)),
             _ => return Err(KrisixError::Wire(WireError::InvalidFlags)),
         };
-        let quota_pool = match r.u8()? {
-            0 => None,
-            1 => Some(PoolId(r.u16()?)),
-            _ => return Err(KrisixError::Wire(WireError::InvalidFlags)),
-        };
+        let quota_bindings = QuotaBindings::decode([r.u16()?, r.u16()?])?;
+        let cg = r.u16()?;
+        let cooldown_group = (cg != u16::MAX).then_some(crate::identity::CooldownGroupId(cg));
         let quota_lease_ticks = TickDelta(r.u32()?);
         let delivery = match r.u8()? {
             0 => ActionDeliveryPolicy::Continuous,
@@ -629,7 +622,8 @@ pub fn decode_brain_payload_owned(payload: &[u8]) -> Result<CompiledBrain<'stati
             min_commit_ticks,
             cooldown_ticks,
             max_duration_ticks,
-            quota_pool,
+            quota_bindings,
+            cooldown_group,
             quota_lease_ticks,
             delivery,
         });
@@ -799,6 +793,17 @@ pub fn decode_brain_payload_owned(payload: &[u8]) -> Result<CompiledBrain<'stati
         });
     }
 
+    let num_cooldown_groups = r.u16()?;
+    let gs_count = read_len(&mut r, 2)?;
+    if gs_count > max_u16 {
+        return Err(KrisixError::InvalidBrain);
+    }
+    let mut group_slots = Vec::with_capacity(gs_count.min(PREALLOC_CAP));
+    for _ in 0..gs_count {
+        group_slots.push(SlotDef {
+            initial: r.slot_value()?,
+        });
+    }
     let qp_count = read_len(&mut r, 7)?;
     if qp_count > max_u16 {
         return Err(KrisixError::InvalidBrain);
@@ -817,6 +822,8 @@ pub fn decode_brain_payload_owned(payload: &[u8]) -> Result<CompiledBrain<'stati
                     3 => ByGroup,
                     4 => ByGroupAndTarget,
                     5 => ByGroupAndSlot,
+                    6 => ByVantageCell,
+                    7 => ByGroupAndVantageCell,
                     _ => return Err(WireError::InvalidFlags.into()),
                 }
             },
@@ -838,6 +845,8 @@ pub fn decode_brain_payload_owned(payload: &[u8]) -> Result<CompiledBrain<'stati
         slot_writes: slot_writes.into_boxed_slice(),
         transient_slots: transient_slots.into_boxed_slice(),
         persistent_slots: persistent_slots.into_boxed_slice(),
+        group_slots: group_slots.into_boxed_slice(),
+        num_cooldown_groups,
         quota_pools: quota_pools.into_boxed_slice(),
     })?;
 
@@ -1009,8 +1018,10 @@ fn write_agent(record: AgentRecord<'_>, w: &mut WireWriter<'_>) -> Result<(), Wi
                         w.u64(d.0)?;
                     }
                 }
-                // Exclude derived `lease_slot`; emit authoritative `lease_id` only!
-                w.u64(exec.lease_id)?;
+                // Only logical IDs survive slot relocation.
+                for id in exec.lease_ids {
+                    w.u64(id)?;
+                }
             }
         }
     }
@@ -1036,6 +1047,7 @@ fn read_agent(
     dst.agents[i] = AgentHeader {
         id,
         group: GroupId(r.u32()?),
+        group_row: crate::state::NO_GROUP_ROW,
         phase_slot: PhaseSlot(r.u32()?),
         cadence_period: r.u32()?,
         active_scope: ScopeId(r.u16()?),
@@ -1060,7 +1072,10 @@ fn read_agent(
                     1 => Some(Tick(r.u64()?)),
                     _ => return Err(KrisixError::Wire(WireError::InvalidFlags)),
                 };
-                let lease_id = r.u64()?;
+                let lease_ids = [r.u64()?, r.u64()?];
+                if lease_ids[1] != 0 && (lease_ids[0] == 0 || lease_ids[0] >= lease_ids[1]) {
+                    return Err(WireError::InvalidFlags.into());
+                }
                 Some(ActiveExecution {
                     execution_id,
                     activation_id,
@@ -1071,8 +1086,8 @@ fn read_agent(
                     started_tick,
                     commit_until,
                     deadline,
-                    lease_slot: NO_LEASE_SLOT,
-                    lease_id,
+                    lease_slots: [NO_LEASE_SLOT; 2],
+                    lease_ids,
                 })
             }
             _ => return Err(KrisixError::Wire(WireError::InvalidFlags)),
@@ -1100,10 +1115,20 @@ const INVALIDATIONS: u8 = 1 << 3;
 const EXT_MANDATORY: u8 = 1 << 4;
 const PROPOSALS: u8 = 1 << 5;
 const COMMITTED: u8 = 1 << 6;
-const ALL_ARRAYS: u8 = 0x7f;
+const GROUPS: u8 = 1 << 7;
+const ALL_ARRAYS: u8 = u8::MAX;
+fn same_groups(a: &KrisixSnapshot<'_>, b: &KrisixSnapshot<'_>) -> bool {
+    a.group_stride == b.group_stride
+        && a.group_ids[..a.group_count] == b.group_ids[..b.group_count]
+        && a.group_slots[..a.group_count * a.group_stride]
+            == b.group_slots[..b.group_count * b.group_stride]
+}
 
 fn changed_arrays(base: &KrisixSnapshot<'_>, target: &KrisixSnapshot<'_>) -> u8 {
     let mut flags = 0;
+    if !same_groups(base, target) {
+        flags |= GROUPS;
+    }
     if base.leases[..base.lease_count] != target.leases[..target.lease_count] {
         flags |= LEASES;
     }
@@ -1145,6 +1170,16 @@ fn write_arrays(
     flags: u8,
     w: &mut WireWriter<'_>,
 ) -> Result<(), WireError> {
+    if flags & GROUPS != 0 {
+        w.count(snap.group_stride)?;
+        w.count(snap.group_count)?;
+        for (i, id) in snap.group_ids[..snap.group_count].iter().enumerate() {
+            w.u32(id.0)?;
+            for &v in &snap.group_slots[row(i, snap.group_stride)] {
+                w.slot_value(v)?;
+            }
+        }
+    }
     if flags & LEASES != 0 {
         w.count(snap.lease_count)?;
         for i in 0..snap.lease_count {
@@ -1270,6 +1305,40 @@ fn read_arrays(
     base: Option<&KrisixSnapshot<'_>>,
     flags: u8,
 ) -> Result<(), KrisixError> {
+    let changed = flags & GROUPS != 0;
+    let (stride, count) = if changed {
+        (r.count()?, r.count()?)
+    } else {
+        let s = base.ok_or(WireError::InvalidFlags)?;
+        (s.group_stride, s.group_count)
+    };
+    if stride > usize::from(u16::MAX) || base.is_some_and(|s| s.group_stride != stride) {
+        return Err(WireError::InvalidFlags.into());
+    }
+    let len = stride.checked_mul(count).ok_or(WireError::Overflow)?;
+    if count > dst.group_ids.len() || len > dst.group_slots.len() {
+        return Err(KrisixError::CapacityExceeded);
+    }
+    dst.group_count = count;
+    dst.group_stride = stride;
+    if changed {
+        for i in 0..count {
+            let id = GroupId(r.u32()?);
+            if i > 0 && dst.group_ids[i - 1] >= id {
+                return Err(WireError::Unsorted.into());
+            }
+            dst.group_ids[i] = id;
+            for v in &mut dst.group_slots[row(i, stride)] {
+                *v = r.slot_value()?;
+            }
+        }
+        if base.is_some_and(|s| same_groups(s, dst)) {
+            return Err(WireError::InvalidFlags.into());
+        }
+    } else if let Some(s) = base {
+        dst.group_ids[..count].copy_from_slice(&s.group_ids[..count]);
+        dst.group_slots[..len].copy_from_slice(&s.group_slots[..len]);
+    }
     dst.lease_count = read_array(
         r,
         &mut dst.leases,
@@ -1688,7 +1757,7 @@ fn copy_agent(src: AgentRecord<'_>, dst: &mut KrisixSnapshot<'_>, i: usize) {
     let channels = &mut dst.channels[row(i, usize::from(dst.num_channels))];
     channels.copy_from_slice(src.channels);
     for exec in channels.iter_mut().flatten() {
-        exec.lease_slot = NO_LEASE_SLOT;
+        exec.lease_slots = [NO_LEASE_SLOT; 2];
     }
     dst.transient_slots[row(i, dst.transient_stride)].copy_from_slice(src.transient);
     dst.persistent_slots[row(i, dst.persistent_stride)].copy_from_slice(src.persistent);
@@ -1796,9 +1865,6 @@ fn read_core_delta(
     dst.next_lease_id = r.u64()?;
     (dst.max_leases, dst.mandatory) = read_limits(r)?;
     let flags = r.u8()?;
-    if flags & !ALL_ARRAYS != 0 {
-        return Err(WireError::InvalidFlags.into());
-    }
     layout.bind(dst);
     merge_agents(base, r, dst)?;
     read_arrays(r, dst, Some(base), flags)?;

@@ -444,6 +444,7 @@ fn core_delta_multi_hop_chain_and_all_seven_aux_queue_capacities() {
     let _guard = DeterministicFpGuard::enter();
     let built = build_rich_core_brain();
     let base_cfg = KernelConfig {
+        max_groups: 0,
         max_agents: 8,
         max_leases: 6,
         max_external_proposals: 4,
@@ -541,7 +542,7 @@ fn core_delta_multi_hop_chain_and_all_seven_aux_queue_capacities() {
                 resources: act0.resources,
                 utility: UtilityValue::try_new(5.0).unwrap(),
                 is_incumbent: false,
-                quota_pool: act0.quota_pool,
+                quota_bindings: act0.quota_bindings,
                 quota_lease_ticks: act0.quota_lease_ticks,
             })
             .unwrap();
@@ -564,7 +565,7 @@ fn core_delta_multi_hop_chain_and_all_seven_aux_queue_capacities() {
         resources: act1.resources,
         utility: UtilityValue::ONE,
         is_incumbent: false,
-        quota_pool: act1.quota_pool,
+        quota_bindings: act1.quota_bindings,
         quota_lease_ticks: act1.quota_lease_ticks,
     };
     for i in 0..2u32 {
@@ -671,6 +672,7 @@ fn core_delta_multi_hop_chain_and_all_seven_aux_queue_capacities() {
         (
             "committed_events_via_small_agents",
             KernelConfig {
+                max_groups: 0,
                 max_agents: 1,
                 ..base_cfg
             },

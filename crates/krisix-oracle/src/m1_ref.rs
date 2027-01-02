@@ -46,7 +46,7 @@ pub enum RefSlotWriteOp {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum RefInputSource {
     /// Slot lifetime and index.
-    Slot(bool, u16),
+    Slot(u8, u16),
     /// Agent-only input key.
     Agent(u16),
     /// Target-paired input key.
@@ -171,10 +171,12 @@ pub struct RefAction {
     pub min_commit: u32,
     /// Cooldown duration after exit.
     pub cooldown: u32,
+    /// Shared cooldown domain.
+    pub cooldown_group: Option<u16>,
     /// Optional absolute execution deadline.
     pub max_duration: Option<u32>,
-    /// Optional quota pool ID.
-    pub quota_pool: Option<u16>,
+    /// Bound pool IDs.
+    pub quota_pools: [Option<u16>; 2],
     /// Quota lease duration.
     pub quota_lease_ticks: u32,
     /// Delivery policy for committed `Enter` edges.
@@ -230,15 +232,15 @@ pub enum RefTrigger {
     },
     /// Match slot value.
     OnSlotEquals {
-        /// Persistent or transient.
-        persistent: bool,
+        /// Transient, persistent or group.
+        kind: u8,
         /// Slot index.
         index: u16,
         /// Expected value.
         expected: RefSlotVal,
     },
     /// Numeric slot predicate (lifetime, index, comparison, bound).
-    OnSlotCompare(bool, u16, RefCmpOp, RefSlotVal),
+    OnSlotCompare(u8, u16, RefCmpOp, RefSlotVal),
     /// Unconditional.
     Always,
 }
@@ -294,6 +296,8 @@ pub struct RefPool {
     pub by_target: bool,
     /// Restrict concrete targets to slots.
     pub slots_only: bool,
+    /// Project the vantage cell.
+    pub vantage: bool,
 }
 
 /// Pool, optional group and target partition.
@@ -308,7 +312,13 @@ impl RefPool {
         Some((
             self.id,
             self.by_group.then_some(group),
-            if self.by_target {
+            if self.vantage {
+                match target {
+                    RefTarget::Positioned(x, y, f, u, v, _) => RefTarget::Cell(x, y, f, u, v),
+                    RefTarget::Cell(..) => target,
+                    _ => return None,
+                }
+            } else if self.by_target {
                 match target {
                     RefTarget::Positioned(.., id) => RefTarget::Entity(id),
                     other => other,
@@ -336,6 +346,8 @@ pub struct RefBrain {
     pub transient_inits: Vec<RefSlotVal>,
     /// Persistent initial values.
     pub persistent_inits: Vec<RefSlotVal>,
+    /// Group defaults.
+    pub group_inits: Vec<RefSlotVal>,
     /// Global quota pools.
     pub pools: Vec<RefPool>,
 }
@@ -499,7 +511,7 @@ fn score_with_slots(
     target: RefTarget,
     is_incumbent: bool,
     world: &RefWorld,
-    read: impl Fn(bool, u16) -> Option<RefSlotVal>,
+    read: impl Fn(u8, u16) -> Option<RefSlotVal>,
 ) -> Result<Option<f32>, &'static str> {
     let mut acc = 1.0_f32;
     for c in &action.considerations {
@@ -595,7 +607,7 @@ pub struct RefExec {
     /// Optional deadline.
     pub deadline: Option<u64>,
     /// Associated lease ID (`0` = none).
-    pub lease_id: u64,
+    pub lease_ids: [u64; 2],
 }
 
 /// Active quota lease in the independent reference model.
@@ -742,8 +754,8 @@ pub struct RefExternalProposal {
     pub resources: u32,
     /// Strict positive utility score.
     pub utility: f32,
-    /// Optional quota pool (must match `RefAction::quota_pool`).
-    pub quota_pool: Option<u16>,
+    /// Bound pools in ID order.
+    pub quota_pools: [Option<u16>; 2],
     /// Quota lease ticks (must match `RefAction::quota_lease_ticks`).
     pub quota_lease_ticks: u32,
 }
@@ -767,6 +779,8 @@ pub struct RefCommittedState {
 /// Independent pure-`std` reference interpreter mirroring the complete M1 specification.
 #[derive(Debug, Clone)]
 pub struct RefKernel {
+    /// Registered group rows.
+    pub groups: BTreeMap<u32, Vec<RefSlotVal>>,
     /// Bound brain specification.
     pub brain: RefBrain,
     /// Live agents keyed strictly by `AgentId`.
@@ -800,6 +814,7 @@ impl RefKernel {
     pub fn new(brain: RefBrain, max_leases: usize) -> Self {
         Self {
             brain,
+            groups: BTreeMap::new(),
             agents: BTreeMap::new(),
             leases: BTreeMap::new(),
             max_leases,
@@ -827,14 +842,14 @@ impl RefKernel {
         if prop.channel != def.channel
             || prop.resources != def.resources
             || prop.priority != def.priority
-            || prop.quota_pool != def.quota_pool
+            || prop.quota_pools != def.quota_pools
             || prop.quota_lease_ticks != def.quota_lease_ticks
             || def.targeted != (prop.target != RefTarget::None)
             || u == 0.0
         {
             return Err("InvalidInput");
         }
-        if let Some(pid) = prop.quota_pool {
+        for pid in prop.quota_pools.into_iter().flatten() {
             let Some(pdef) = self.brain.pools.get(usize::from(pid)) else {
                 return Err("InvalidInput");
             };
@@ -880,8 +895,8 @@ impl RefKernel {
     pub fn despawn(&mut self, id: u64) {
         if let Some(a) = self.agents.remove(&id) {
             for exec in a.channels.into_iter().flatten() {
-                if exec.lease_id != 0 {
-                    self.leases.remove(&exec.lease_id);
+                for id in exec.lease_ids {
+                    self.leases.remove(&id);
                 }
             }
         }
@@ -903,6 +918,32 @@ impl RefKernel {
         }
     }
 
+    fn read_slot(&self, a: &RefAgent, kind: u8, i: u16) -> RefSlotVal {
+        match kind {
+            0 => self.read_transient(a, i),
+            1 => a.persistent[usize::from(i)],
+            2 => self.groups.get(&a.group).unwrap_or(&self.brain.group_inits)[usize::from(i)],
+            _ => unreachable!(),
+        }
+    }
+    fn ready(&self, a: &RefAgent, id: u16, tick: u64) -> bool {
+        let def = &self.brain.actions[usize::from(id)];
+        if tick < a.cooldowns[usize::from(id)] {
+            return false;
+        }
+        let Some(group) = def.cooldown_group else {
+            return true;
+        };
+        // Scan authoritative per-action deadlines independently of the kernel cache.
+        !self.brain.actions.iter().any(|b| {
+            b.cooldown_group == Some(group)
+                && (tick < a.cooldowns[usize::from(b.id)]
+                    || (b.id != id
+                        && b.cooldown > 0
+                        && (b.channel == def.channel || b.resources & def.resources != 0)
+                        && a.channels[usize::from(b.channel)].is_some_and(|e| e.action == b.id)))
+        })
+    }
     fn select_transition(
         &self,
         agent: &RefAgent,
@@ -960,23 +1001,15 @@ impl RefKernel {
                         }
                     }
                     RefTrigger::OnSlotEquals {
-                        persistent,
+                        kind,
                         index,
                         expected,
                     } => {
-                        let actual = if persistent {
-                            agent.persistent[usize::from(index)]
-                        } else {
-                            self.read_transient(agent, index)
-                        };
+                        let actual = self.read_slot(agent, kind, index);
                         actual == expected
                     }
-                    RefTrigger::OnSlotCompare(persistent, index, op, expected) => {
-                        let actual = if persistent {
-                            agent.persistent[usize::from(index)]
-                        } else {
-                            self.read_transient(agent, index)
-                        };
+                    RefTrigger::OnSlotCompare(kind, index, op, expected) => {
+                        let actual = self.read_slot(agent, kind, index);
                         let ordering = match (actual, expected) {
                             (RefSlotVal::Int(x), RefSlotVal::Int(y)) => x.cmp(&y),
                             (RefSlotVal::Score(x), RefSlotVal::Score(y)) => x.cmp(&y),
@@ -1057,8 +1090,8 @@ impl RefKernel {
             if let Some(a) = k.agents.get_mut(&agent_id)
                 && let Some(exec) = a.channels[usize::from(ch)].take()
             {
-                if exec.lease_id != 0 {
-                    k.leases.remove(&exec.lease_id);
+                for id in exec.lease_ids {
+                    k.leases.remove(&id);
                 }
                 let cd = k.brain.actions[usize::from(exec.action)].cooldown;
                 if cd > 0 {
@@ -1395,7 +1428,7 @@ impl RefKernel {
             resources: u32,
             utility: f32,
             is_incumbent: bool,
-            quota_pool: Option<u16>,
+            quota_pools: [Option<u16>; 2],
             quota_lease_ticks: u32,
         }
         let mut proposals: Vec<Prop> = Vec::new();
@@ -1415,7 +1448,7 @@ impl RefKernel {
                 let mut best: Option<Prop> = None;
                 for &act_id in &scope_def.actions {
                     let act = &next.brain.actions[usize::from(act_id)];
-                    if act.channel != c || tick < a.cooldowns[usize::from(act_id)] {
+                    if act.channel != c || !next.ready(a, act_id, tick) {
                         continue;
                     }
                     let targets: Vec<RefTarget> = if !act.targeted {
@@ -1431,11 +1464,11 @@ impl RefKernel {
                         if act.targeted && target == RefTarget::None {
                             continue;
                         }
-                        if let Some(pool) = act.quota_pool
-                            && next.brain.pools[usize::from(pool)]
+                        if act.quota_pools.into_iter().flatten().any(|pool| {
+                            next.brain.pools[usize::from(pool)]
                                 .partition(a.group, target)
                                 .is_none()
-                        {
+                        }) {
                             continue;
                         }
                         if let Some((la, lt, lp)) = commit_lock
@@ -1451,11 +1484,7 @@ impl RefKernel {
                         }
                         let is_inc = inc == Some((act_id, target));
                         let Some(u) = score_with_slots(act, aid, target, is_inc, world, |p, i| {
-                            Some(if p {
-                                a.persistent[usize::from(i)]
-                            } else {
-                                next.read_transient(a, i)
-                            })
+                            Some(next.read_slot(a, p, i))
                         })?
                         else {
                             continue;
@@ -1469,7 +1498,7 @@ impl RefKernel {
                             resources: act.resources,
                             utility: u,
                             is_incumbent: is_inc,
-                            quota_pool: act.quota_pool,
+                            quota_pools: act.quota_pools,
                             quota_lease_ticks: act.quota_lease_ticks,
                         };
                         let better = match best {
@@ -1501,7 +1530,7 @@ impl RefKernel {
             let Some(a) = next.agents.get(&ep.agent) else {
                 continue;
             };
-            if a.sleeping || tick < a.cooldowns[usize::from(ep.action)] {
+            if a.sleeping || !next.ready(a, ep.action, tick) {
                 continue;
             }
             let act_def = &next.brain.actions[usize::from(ep.action)];
@@ -1526,7 +1555,7 @@ impl RefKernel {
                 resources: ep.resources,
                 utility: reference::utility(ep.utility).ok_or("InvalidInput")?,
                 is_incumbent,
-                quota_pool: ep.quota_pool,
+                quota_pools: ep.quota_pools,
                 quota_lease_ticks: ep.quota_lease_ticks,
             });
         }
@@ -1538,10 +1567,8 @@ impl RefKernel {
             prop: Prop,
             preempted_mask: u32,
             is_renewal: bool,
-            renew_lease_id: Option<u64>,
-            quota_key: Option<RefLeaseKey>,
             accepted: bool,
-            assigned_lease_id: u64,
+            lease_ids: [u64; 2],
             assigned_expires: u64,
             prop_index: usize,
         }
@@ -1556,6 +1583,7 @@ impl RefKernel {
                 .then_with(|| a.target.cmp(&b.target))
         });
 
+        let mut denied = vec![BTreeSet::new(); proposals.len()];
         let mut excluded = vec![false; proposals.len()];
         let (mut winners, final_leases_after_stage4, final_next_lease_id) = loop {
             let mut trial_leases = next.leases.clone();
@@ -1594,26 +1622,12 @@ impl RefKernel {
                             }
                             decided_mask |= cbit;
                             used_res |= p.resources;
-                            let renew_id = if p.quota_pool.is_some()
-                                && exec.lease_id != 0
-                                && trial_leases.contains_key(&exec.lease_id)
-                            {
-                                Some(exec.lease_id)
-                            } else {
-                                None
-                            };
-                            let qk = p.quota_pool.and_then(|pid| {
-                                let pdef = next.brain.pools[usize::from(pid)];
-                                pdef.partition(a.group, p.target)
-                            });
                             winners.push(Winner {
                                 prop: p,
                                 preempted_mask: 0,
                                 is_renewal: true,
-                                renew_lease_id: renew_id,
-                                quota_key: qk,
-                                accepted: p.quota_pool.is_none(),
-                                assigned_lease_id: renew_id.unwrap_or(0),
+                                accepted: true,
+                                lease_ids: exec.lease_ids,
                                 assigned_expires: 0,
                                 prop_index: abs_idx,
                             });
@@ -1653,29 +1667,17 @@ impl RefKernel {
                         agent_had_blocked.insert(aid);
                         continue;
                     }
-                    let qk = if let Some(pid) = p.quota_pool {
-                        let pdef = next.brain.pools[usize::from(pid)];
-                        let Some(key) = pdef.partition(a.group, p.target) else {
-                            agent_had_blocked.insert(aid);
-                            continue;
-                        };
-                        Some(key)
-                    } else {
-                        None
-                    };
                     decided_mask |= cbit;
                     used_res |= p.resources;
-                    if qk.is_none() {
+                    if p.quota_pools[0].is_none() {
                         preempted_so_far |= pm;
                     }
                     winners.push(Winner {
                         prop: p,
                         preempted_mask: pm,
                         is_renewal: false,
-                        renew_lease_id: None,
-                        quota_key: qk,
-                        accepted: qk.is_none(),
-                        assigned_lease_id: 0,
+                        accepted: p.quota_pools[0].is_none(),
+                        lease_ids: [0; 2],
                         assigned_expires: 0,
                         prop_index: abs_idx,
                     });
@@ -1690,9 +1692,10 @@ impl RefKernel {
                     for c in 0..next.brain.num_channels {
                         if (w.preempted_mask & (1u32 << c)) != 0
                             && let Some(exec) = a.channels[usize::from(c)]
-                            && exec.lease_id != 0
                         {
-                            trial_leases.remove(&exec.lease_id);
+                            for id in exec.lease_ids {
+                                trial_leases.remove(&id);
+                            }
                         }
                     }
                 }
@@ -1705,9 +1708,7 @@ impl RefKernel {
             }
 
             for w in &mut winners {
-                if let Some(lid) = w.renew_lease_id {
-                    w.accepted = true;
-                    w.assigned_lease_id = lid;
+                if w.is_renewal && w.lease_ids[0] != 0 {
                     w.assigned_expires = future(w.prop.quota_lease_ticks)?;
                 }
             }
@@ -1715,14 +1716,21 @@ impl RefKernel {
             let mut req_indices: Vec<usize> = winners
                 .iter()
                 .enumerate()
-                .filter(|(_, w)| w.quota_key.is_some() && w.renew_lease_id.is_none())
+                .filter(|(_, w)| !w.accepted)
                 .map(|(i, _)| i)
                 .collect();
             req_indices.sort_by(|&ia, &ib| {
                 let a = winners[ia].prop;
                 let b = winners[ib].prop;
-                let age_a = next.agents[&a.agent].waiting_ages[usize::from(a.quota_pool.unwrap())];
-                let age_b = next.agents[&b.agent].waiting_ages[usize::from(b.quota_pool.unwrap())];
+                let age = |p: Prop| {
+                    p.quota_pools
+                        .into_iter()
+                        .flatten()
+                        .map(|id| next.agents[&p.agent].waiting_ages[usize::from(id)])
+                        .max()
+                        .unwrap()
+                };
+                let (age_a, age_b) = (age(a), age(b));
                 b.priority
                     .cmp(&a.priority)
                     .then_with(|| age_b.cmp(&age_a))
@@ -1735,46 +1743,58 @@ impl RefKernel {
 
             let mut retry_needed = false;
             for idx in req_indices {
-                let key = winners[idx].quota_key.unwrap();
-                let pm = winners[idx].preempted_mask;
-                let aid = winners[idx].prop.agent;
-                let mut self_freed_ids = Vec::new();
-                let mut self_freed_same = 0u32;
-                if pm != 0 {
-                    let a = &next.agents[&aid];
-                    for c in 0..next.brain.num_channels {
-                        if (pm & (1u32 << c)) != 0
-                            && let Some(exec) = a.channels[usize::from(c)]
-                            && exec.lease_id != 0
-                            && let Some(lease) = trial_leases.get(&exec.lease_id)
-                        {
-                            self_freed_ids.push((exec.lease_id, lease.key));
-                            if lease.key == key {
-                                self_freed_same += 1;
+                let w = &mut winners[idx];
+                let aid = w.prop.agent;
+                let a = &next.agents[&aid];
+                let keys: Vec<_> = w
+                    .prop
+                    .quota_pools
+                    .into_iter()
+                    .flatten()
+                    .map(|pool| {
+                        next.brain.pools[usize::from(pool)]
+                            .partition(a.group, w.prop.target)
+                            .unwrap()
+                    })
+                    .collect();
+                let mut released = Vec::new();
+                for (c, e) in a.channels.iter().enumerate() {
+                    if w.preempted_mask & (1 << c) != 0
+                        && let Some(e) = e
+                    {
+                        for id in e.lease_ids {
+                            if let Some(l) = trial_leases.get(&id) {
+                                released.push(*l);
                             }
                         }
                     }
                 }
-                let cap = next.brain.pools[usize::from(key.0)].capacity;
-                let used = used_map
-                    .get(&key)
-                    .copied()
-                    .unwrap_or(0)
-                    .saturating_sub(self_freed_same);
-                if used < cap && occupied - self_freed_ids.len() < next.max_leases {
-                    occupied = occupied - self_freed_ids.len() + 1;
-                    for (fid, fkey) in self_freed_ids {
-                        trial_leases.remove(&fid);
-                        if let Some(cnt) = used_map.get_mut(&fkey) {
-                            *cnt = cnt.saturating_sub(1);
-                        }
+                let blocked = &mut denied[w.prop_index];
+                blocked.clear();
+                for &key in &keys {
+                    let credit = released.iter().filter(|l| l.key == key).count() as u32;
+                    if occupied - released.len() + keys.len() > next.max_leases
+                        || used_map.get(&key).copied().unwrap_or(0) - credit
+                            >= next.brain.pools[usize::from(key.0)].capacity
+                    {
+                        blocked.insert(key.0);
                     }
-                    let lid = trial_next_lease_id;
-                    trial_next_lease_id += 1;
-                    *used_map.entry(key).or_default() += 1;
-                    winners[idx].accepted = true;
-                    winners[idx].assigned_lease_id = lid;
-                    winners[idx].assigned_expires = future(winners[idx].prop.quota_lease_ticks)?;
+                }
+                if blocked.is_empty() {
+                    occupied = occupied - released.len() + keys.len();
+                    for l in released {
+                        trial_leases.remove(&l.lease_id);
+                        *used_map.get_mut(&l.key).unwrap() -= 1;
+                    }
+                    for (j, key) in keys.into_iter().enumerate() {
+                        *used_map.entry(key).or_default() += 1;
+                        w.lease_ids[j] = trial_next_lease_id;
+                        trial_next_lease_id = trial_next_lease_id
+                            .checked_add(1)
+                            .ok_or("CapacityExceeded")?;
+                    }
+                    w.accepted = true;
+                    w.assigned_expires = future(w.prop.quota_lease_ticks)?;
                 } else {
                     winners[idx].accepted = false;
                     if agent_had_blocked.contains(&aid) {
@@ -1794,10 +1814,8 @@ impl RefKernel {
                             prop: p,
                             preempted_mask: 0,
                             is_renewal: false,
-                            renew_lease_id: None,
-                            quota_key: None,
                             accepted: false,
-                            assigned_lease_id: 0,
+                            lease_ids: [0; 2],
                             assigned_expires: 0,
                             prop_index: abs_idx,
                         });
@@ -1835,8 +1853,8 @@ impl RefKernel {
                     if (preempt_union & (1u32 << c)) != 0 {
                         let a = next.agents.get_mut(&agent).unwrap();
                         if let Some(old) = a.channels[usize::from(c)].take() {
-                            if old.lease_id != 0 {
-                                next.leases.remove(&old.lease_id);
+                            for id in old.lease_ids {
+                                next.leases.remove(&id);
                             }
                             let cd = next.brain.actions[usize::from(old.action)].cooldown;
                             if cd > 0 {
@@ -1859,14 +1877,11 @@ impl RefKernel {
             let mut granted_pools: BTreeSet<u16> = BTreeSet::new();
             let mut denied_pools: BTreeSet<u16> = BTreeSet::new();
             for w in &winners[wi..end] {
-                if let Some(pid) = w.prop.quota_pool
-                    && !w.is_renewal
-                {
-                    if w.accepted {
-                        granted_pools.insert(pid);
-                    } else {
-                        denied_pools.insert(pid);
-                    }
+                if w.accepted && !w.is_renewal {
+                    granted_pools.extend(w.prop.quota_pools.into_iter().flatten());
+                }
+                if !w.accepted {
+                    denied_pools.extend(&denied[w.prop_index]);
                 }
             }
             {
@@ -1888,10 +1903,10 @@ impl RefKernel {
                     continue;
                 }
                 if w.is_renewal {
-                    if w.assigned_lease_id != 0
-                        && let Some(l) = next.leases.get_mut(&w.assigned_lease_id)
-                    {
-                        l.expires_at = w.assigned_expires;
+                    for id in w.lease_ids {
+                        if let Some(l) = next.leases.get_mut(&id) {
+                            l.expires_at = w.assigned_expires;
+                        }
                     }
                     continue;
                 }
@@ -1908,15 +1923,17 @@ impl RefKernel {
                     priority: w.prop.priority,
                     commit_until: future(act_def.min_commit)?,
                     deadline: act_def.max_duration.map(future).transpose()?,
-                    lease_id: w.assigned_lease_id,
+                    lease_ids: w.lease_ids,
                 };
                 a.channels[usize::from(w.prop.channel)] = Some(exec);
-                if w.assigned_lease_id != 0 {
-                    let key = w.quota_key.unwrap();
+                for (j, pool) in w.prop.quota_pools.into_iter().flatten().enumerate() {
+                    let key = next.brain.pools[usize::from(pool)]
+                        .partition(a.group, w.prop.target)
+                        .unwrap();
                     next.leases.insert(
-                        w.assigned_lease_id,
+                        w.lease_ids[j],
                         RefLease {
-                            lease_id: w.assigned_lease_id,
+                            lease_id: w.lease_ids[j],
                             key,
                             owner: (w.prop.agent, a.activation_id, w.prop.channel, exec_id),
                             expires_at: w.assigned_expires,
@@ -2022,7 +2039,7 @@ pub fn ref_top_k(
         };
         for &target in targets {
             if action.targeted && target == RefTarget::None
-                || action.quota_pool.is_some_and(|pool| {
+                || action.quota_pools.into_iter().flatten().any(|pool| {
                     brain.pools[usize::from(pool)]
                         .partition(0, target)
                         .is_none()

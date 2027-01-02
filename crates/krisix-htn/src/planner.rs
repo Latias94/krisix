@@ -1857,7 +1857,7 @@ impl<'d, 's> HtnPlanner<'d, 's> {
         }
         if action_def.id != step.action
             || utility == UtilityValue::ZERO
-            || (action_def.quota_pool.is_some() && action_def.quota_lease_ticks.0 == 0)
+            || (!action_def.quota_bindings.is_empty() && action_def.quota_lease_ticks.0 == 0)
         {
             return Err(HtnError::InvalidDomain);
         }
@@ -1876,7 +1876,7 @@ impl<'d, 's> HtnPlanner<'d, 's> {
             resources: action_def.resources,
             utility,
             is_incumbent,
-            quota_pool: action_def.quota_pool,
+            quota_bindings: action_def.quota_bindings,
             quota_lease_ticks: action_def.quota_lease_ticks,
         }))
     }

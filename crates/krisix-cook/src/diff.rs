@@ -832,6 +832,47 @@ mod tests {
     }
 
     #[test]
+    fn group_only_diff_uses_stable_ids_and_named_slots() {
+        let _fp = DeterministicFpGuard::enter();
+        let mut builder = BrainBuilder::new(1, 1);
+        builder.add_scope("root", None, UnhandledCompletionPolicy::Stay);
+        let slot = builder.add_group_slot("alarm", SlotValue::Int(0));
+        let built = builder.build().unwrap();
+        let mut k =
+            Kernel::new_owned(&built.brain, KernelConfig::for_brain(&built.brain, 1, 0)).unwrap();
+        k.register_group(GroupId(88)).unwrap();
+        let [a, b] = [3, 4].map(|v| {
+            k.set_group_slots(
+                GroupId(88),
+                &[SlotUpdate {
+                    key: slot.key(),
+                    value: SlotValue::Int(v),
+                }],
+            )
+            .unwrap();
+            let mut s = k.alloc_snapshot();
+            k.capture(&mut s).unwrap();
+            krisix::wire_codec::encode_core_checkpoint_owned(&s).unwrap()
+        });
+        let report = diff_checkpoints(
+            &a,
+            &b,
+            &WireLimits::default(),
+            Some(&built.symbols),
+            DiffOptions::new(),
+        )
+        .unwrap();
+        assert!(
+            report.sections[0]
+                .diffs
+                .iter()
+                .any(|d| d.path.contains("88")
+                    && d.path.ends_with("group_slot[0]")
+                    && d.right.contains("alarm")),
+            "{report:?}"
+        );
+    }
+    #[test]
     fn positioned_checkpoints_and_delta_report_a_vantage_only_change() {
         use krisix::wire_codec::{
             apply_core_delta_envelope_into, decode_core_checkpoint_into,
@@ -841,17 +882,18 @@ mod tests {
         let mut builder = BrainBuilder::new(1, 1);
         let scope = builder.add_scope("root", None, UnhandledCompletionPolicy::Stay);
         let pool = builder.add_quota_pool("enemy", 1, QuotaKeying::ByTarget);
+        let cell = builder.add_quota_pool("cell", 1, QuotaKeying::ByVantageCell);
         let action = builder.add_action(
             "aim",
             ActionDraft::new(ChannelId(0))
                 .targeted(true)
-                .quota(pool, TickDelta(5)),
+                .quota_pools(pool, cell, TickDelta(5)),
         );
         builder.scope_action(scope, action);
         let built = builder.build().unwrap();
         let [left, right] = [7, 8].map(|local_x| {
             let mut kernel =
-                Kernel::new_owned(&built.brain, KernelConfig::for_brain(&built.brain, 1, 1))
+                Kernel::new_owned(&built.brain, KernelConfig::for_brain(&built.brain, 1, 2))
                     .unwrap();
             let agent = AgentId(1);
             kernel.spawn_agent(agent, PhaseSlot(0)).unwrap();
@@ -871,7 +913,8 @@ mod tests {
                     action: action.0,
                     target,
                     utility: UtilityValue::ONE,
-                    quota_pool: Some(pool.0),
+                    quota_bindings: krisix::quota::QuotaBindings::from_pair(pool.0, cell.0)
+                        .unwrap(),
                     quota_lease_ticks: TickDelta(5),
                     ..Default::default()
                 })
@@ -1014,7 +1057,7 @@ mod tests {
             k.push_external_proposal(ActionProposal {
                 agent,
                 utility: UtilityValue::ONE,
-                quota_pool: Some(pool.0),
+                quota_bindings: krisix::quota::QuotaBindings::from_single(Some(pool.0)),
                 quota_lease_ticks: TickDelta(4),
                 ..Default::default()
             })

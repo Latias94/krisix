@@ -36,7 +36,8 @@ pub fn classify_brain_compatibility(
             a.id == b.id
                 && a.channel == b.channel
                 && a.targeted == b.targeted
-                && a.quota_pool == b.quota_pool
+                && a.quota_bindings == b.quota_bindings
+                && a.cooldown_group == b.cooldown_group
                 && a.delivery == b.delivery
         })
         && old
@@ -45,6 +46,8 @@ pub fn classify_brain_compatibility(
             .map(|p| p.keying)
             .eq(new.quota_pools().iter().map(|p| p.keying))
         && kinds_match(old.transient_slots(), new.transient_slots())
+        && old.group_slots() == new.group_slots()
+        && old.num_cooldown_groups() == new.num_cooldown_groups()
         && kinds_match(old.persistent_slots(), new.persistent_slots())
     {
         AssetCompatibility::ParametersOnly
@@ -116,6 +119,8 @@ mod tests {
                 transitions: &[],
                 slot_writes: &[],
                 transient_slots: &[],
+                group_slots: &[],
+                num_cooldown_groups: 0,
                 persistent_slots: slots,
                 quota_pools: &[],
             })

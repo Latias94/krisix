@@ -8,8 +8,22 @@ use krisix::{
     tick::Tick,
 };
 
+/// Keying rules in binding order. Supply a pair for dual reservations.
+#[derive(Debug, Clone, Copy)]
+pub struct ReservationKeying(QuotaKeying, Option<QuotaKeying>);
+impl From<QuotaKeying> for ReservationKeying {
+    fn from(k: QuotaKeying) -> Self {
+        Self(k, None)
+    }
+}
+impl From<[QuotaKeying; 2]> for ReservationKeying {
+    fn from([a, b]: [QuotaKeying; 2]) -> Self {
+        Self(a, Some(b))
+    }
+}
+
 fn validate_reservation_action(action: &ActionDef) -> Result<(), SpatialError> {
-    if !action.targeted || action.quota_pool.is_none() || action.quota_lease_ticks.0 == 0 {
+    if !action.targeted || action.quota_bindings.is_empty() || action.quota_lease_ticks.0 == 0 {
         return Err(SpatialError::InvalidField);
     }
     Ok(())
@@ -52,13 +66,13 @@ fn build_proposal(
         resources: action_def.resources,
         utility,
         is_incumbent,
-        quota_pool: action_def.quota_pool,
+        quota_bindings: action_def.quota_bindings,
         quota_lease_ticks: action_def.quota_lease_ticks,
     }
 }
 
-/// Convert the best eligible finalist into a reservation for the action's quota pool.
-/// Pass that pool's keying and check live target eligibility in the callback.
+/// Convert the best eligible finalist into a reservation for all bound pools.
+/// Pass the keying rules in ascending pool ID order and check live target eligibility in the callback.
 #[allow(clippy::too_many_arguments)]
 pub fn propose_reservation_from_eqs(
     pool: &EqsPool<'_>,
@@ -67,7 +81,7 @@ pub fn propose_reservation_from_eqs(
     source_stamp: SourceStamp,
     agent: AgentId,
     action_def: &ActionDef,
-    keying: QuotaKeying,
+    keying: impl Into<ReservationKeying>,
     is_incumbent: impl Fn(TargetKey) -> bool,
     is_still_valid: impl FnMut(TargetKey) -> bool,
 ) -> Result<Option<ActionProposal>, SpatialError> {
@@ -89,6 +103,7 @@ pub fn propose_reservation_from_eqs(
 }
 
 /// Write ranked, distinct fallback proposals for one targeted action and agent.
+/// Supply a single keying or an array of both keyings in binding order.
 /// Submit the returned prefix together via the kernel's external proposal batch.
 /// The output must fit the requested maximum. Expired or superseded queries yield zero.
 #[allow(clippy::too_many_arguments)]
@@ -99,13 +114,17 @@ pub fn reservation_proposals_into(
     source_stamp: SourceStamp,
     agent: AgentId,
     action_def: &ActionDef,
-    keying: QuotaKeying,
+    keying: impl Into<ReservationKeying>,
     is_incumbent: impl Fn(TargetKey) -> bool,
     mut is_still_valid: impl FnMut(TargetKey) -> bool,
     max_proposals: usize,
     out: &mut [ActionProposal],
 ) -> Result<usize, SpatialError> {
     validate_reservation_action(action_def)?;
+    let keying = keying.into();
+    if keying.1.is_some() != action_def.quota_bindings.second().is_some() {
+        return Err(SpatialError::InvalidField);
+    }
     if out.len() < max_proposals {
         return Err(SpatialError::CapacityExceeded);
     }
@@ -128,7 +147,8 @@ pub fn reservation_proposals_into(
         }
         let target = result.target;
         if target == TargetKey::None
-            || !keying.accepts_target(target)
+            || !keying.0.accepts_target(target)
+            || keying.1.is_some_and(|k| !k.accepts_target(target))
             || out[..written].iter().any(|p| p.target == target)
             || !is_still_valid(target)
         {

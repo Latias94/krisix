@@ -171,7 +171,7 @@ fn zero_speculative_poisoning_forced_rejection_at_every_step_and_exec_invalidati
             resources: blocker_def.resources,
             utility: UtilityValue::try_new(1.0).unwrap(),
             is_incumbent: false,
-            quota_pool: blocker_def.quota_pool,
+            quota_bindings: blocker_def.quota_bindings,
             quota_lease_ticks: blocker_def.quota_lease_ticks,
         };
         kernel.push_external_proposal(prop_block).unwrap();

@@ -68,9 +68,10 @@
 //!     hysteresis_additive: UtilityValue::ZERO,
 //!     considerations: IndexRange::new(0, 1),
 //!     min_commit_ticks: TickDelta(0),
+//!     cooldown_group: None,
 //!     cooldown_ticks: TickDelta(0),
 //!     max_duration_ticks: None,
-//!     quota_pool: None,
+//!     quota_bindings: krisix::quota::QuotaBindings::NONE,
 //!     quota_lease_ticks: TickDelta(0),
 //!     delivery: ActionDeliveryPolicy::Continuous,
 //! }];
@@ -96,6 +97,8 @@
 //!     transitions: &[],
 //!     slot_writes: &[],
 //!     transient_slots: &[],
+//!     group_slots: &[],
+//!     num_cooldown_groups: 0,
 //!     persistent_slots: &[],
 //!     quota_pools: &[],
 //! })?;
@@ -198,8 +201,8 @@ pub mod prelude {
         explain::*,
         iaus::{ActionWeightOverlay, MAX_TOP_K, ScoredCandidate, ScoringMode, SelectionPolicy},
         identity::{
-            ActionId, ActivationId, AgentId, CellKey, ChannelId, ExecutionId, GroupId, InputKey,
-            PhaseSlot, PoolId, ProbeKind, ScopeId, SlotId, TargetKey,
+            ActionId, ActivationId, AgentId, CellKey, ChannelId, CooldownGroupId, ExecutionId,
+            GroupId, InputKey, PhaseSlot, PoolId, ProbeKind, ScopeId, SlotId, TargetKey,
         },
         intent::{
             ActionFeedback, EffectDelivery, EffectId, ExitReason, FeedbackKey, IntentEvent,
@@ -210,7 +213,7 @@ pub mod prelude {
             KernelRequirements, PreparedCommit, PreparedProposalVerdict, SpawnOptions,
             StageDigestBuffer, TickCommitReport, TickOptions, TickPlan, VerdictOutcome,
         },
-        quota::{ActionProposal, LeaseKey, LeaseRecord},
+        quota::{ActionProposal, LeaseKey, LeaseRecord, QuotaBindings},
         reconcile::*,
         scheduler::{AgentEvent, AgentInvalidation, ExtensionMandatoryItem, MandatoryLimits},
         score::{NormalizedScore, UtilityValue},

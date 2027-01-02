@@ -76,9 +76,10 @@ fn main() -> Result<(), Box<dyn core::error::Error>> {
         hysteresis_additive: UtilityValue::ZERO,
         considerations: IndexRange::new(0, 1),
         min_commit_ticks: TickDelta(2),
+        cooldown_group: None,
         cooldown_ticks: TickDelta(1),
         max_duration_ticks: None,
-        quota_pool: Some(PoolId(0)),
+        quota_bindings: krisix::quota::QuotaBindings::from_single(Some(PoolId(0))),
         quota_lease_ticks: TickDelta(4),
         delivery: ActionDeliveryPolicy::Continuous,
     }];
@@ -110,6 +111,8 @@ fn main() -> Result<(), Box<dyn core::error::Error>> {
         transitions: &[],
         slot_writes: &[],
         transient_slots: &[],
+        group_slots: &[],
+        num_cooldown_groups: 0,
         persistent_slots: &[],
         quota_pools: &quota_pools,
     })?;

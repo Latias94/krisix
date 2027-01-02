@@ -1,5 +1,5 @@
 //! Name-referenced documents for offline compilation. Lists assign IDs in declaration
-//! order. Each namespace is independent except that both slot lifetimes share one.
+//! order. Each namespace is independent except that all three slot kinds share one.
 use crate::{prelude::*, validate::DiagnosticCode as Code};
 use alloc::{collections::BTreeMap, format, string::String, vec::Vec};
 use krisix::{

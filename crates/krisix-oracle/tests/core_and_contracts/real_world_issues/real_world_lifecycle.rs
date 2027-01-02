@@ -525,7 +525,7 @@ fn audit_p0_2_post_freeze_pending_inputs_survive_publish() {
         resources: ResourceMask::NONE,
         utility: UtilityValue::ONE,
         is_incumbent: false,
-        quota_pool: None,
+        quota_bindings: krisix::quota::QuotaBindings::NONE,
         quota_lease_ticks: TickDelta(0),
     })
     .unwrap();

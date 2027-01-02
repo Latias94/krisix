@@ -57,7 +57,13 @@ pub(crate) fn lower_builder(builder: BrainBuilder) -> Result<BuiltBrain, CookErr
             min_commit_ticks: draft.min_commit_ticks,
             cooldown_ticks: draft.cooldown_ticks,
             max_duration_ticks: draft.max_duration_ticks,
-            quota_pool: draft.quota_pool,
+            quota_bindings: match (draft.quota_pool, draft.secondary_quota_pool) {
+                (Some(a), Some(b)) => krisix::quota::QuotaBindings::from_pair(a, b)
+                    .map_err(|_| CookError::InvalidBrain)?,
+                (pool, None) => krisix::quota::QuotaBindings::from_single(pool),
+                _ => return Err(CookError::InvalidBrain),
+            },
+            cooldown_group: draft.cooldown_group,
             quota_lease_ticks: draft.quota_lease_ticks,
             delivery: draft.delivery,
         });
@@ -113,6 +119,8 @@ pub(crate) fn lower_builder(builder: BrainBuilder) -> Result<BuiltBrain, CookErr
         slot_writes: slot_writes.into_boxed_slice(),
         transient_slots: builder.transient_slots.into_boxed_slice(),
         persistent_slots: builder.persistent_slots.into_boxed_slice(),
+        group_slots: builder.group_slots.into_boxed_slice(),
+        num_cooldown_groups: builder.num_cooldown_groups,
         quota_pools: quota_pools.into_boxed_slice(),
     };
 

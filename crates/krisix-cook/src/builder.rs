@@ -10,7 +10,7 @@ use krisix::{
         QuotaKeying, ResponseCurve, SlotDef, SlotKey, SlotValue, SlotWrite, SlotWriteOp,
         TransitionTrigger,
     },
-    identity::{ActionId, ChannelId, PoolId, ProbeKind, ScopeId},
+    identity::{ActionId, ChannelId, CooldownGroupId, PoolId, ProbeKind, ScopeId},
     intent::{ResourceMask, UnhandledCompletionPolicy},
     score::{NormalizedScore, UtilityValue},
     tick::TickDelta,
@@ -43,6 +43,10 @@ pub struct TransientSlotHandle(pub u16);
 #[cfg(feature = "alloc")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PersistentSlotHandle(pub u16);
+/// Read-only group blackboard slot.
+#[cfg(feature = "alloc")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct GroupSlotHandle(pub u16);
 
 #[cfg(feature = "alloc")]
 macro_rules! slot_methods {
@@ -67,6 +71,23 @@ macro_rules! slot_methods {
                     expected,
                 }
             }
+            /// Read a boolean or score slot for utility scoring.
+            pub const fn as_input(self) -> InputSource {
+                InputSource::Slot { key: self.key() }
+            }
+        }
+    };
+}
+#[cfg(feature = "alloc")]
+slot_methods!(TransientSlotHandle, Transient);
+#[cfg(feature = "alloc")]
+slot_methods!(PersistentSlotHandle, Persistent);
+#[cfg(feature = "alloc")]
+slot_methods!(GroupSlotHandle, Group);
+#[cfg(feature = "alloc")]
+macro_rules! writable_slot {
+    ($handle:ident) => {
+        impl $handle {
             /// Replace the slot value.
             pub const fn set(self, value: SlotValue) -> SlotWrite {
                 SlotWrite {
@@ -81,17 +102,13 @@ macro_rules! slot_methods {
                     op: SlotWriteOp::AddInt(delta),
                 }
             }
-            /// Read a boolean or score slot for utility scoring.
-            pub const fn as_input(self) -> InputSource {
-                InputSource::Slot { key: self.key() }
-            }
         }
     };
 }
 #[cfg(feature = "alloc")]
-slot_methods!(TransientSlotHandle, Transient);
+writable_slot!(TransientSlotHandle);
 #[cfg(feature = "alloc")]
-slot_methods!(PersistentSlotHandle, Persistent);
+writable_slot!(PersistentSlotHandle);
 
 /// Handle to baked samples in the originating Core or Crowd builder.
 #[cfg(feature = "alloc")]
@@ -148,6 +165,8 @@ pub struct ActionDraft {
     pub(crate) cooldown_ticks: TickDelta,
     pub(crate) max_duration_ticks: Option<TickDelta>,
     pub(crate) quota_pool: Option<PoolId>,
+    pub(crate) secondary_quota_pool: Option<PoolId>,
+    pub(crate) cooldown_group: Option<CooldownGroupId>,
     pub(crate) quota_lease_ticks: TickDelta,
     pub(crate) delivery: ActionDeliveryPolicy,
 }
@@ -170,6 +189,8 @@ impl ActionDraft {
             cooldown_ticks: TickDelta(0),
             max_duration_ticks: None,
             quota_pool: None,
+            secondary_quota_pool: None,
+            cooldown_group: None,
             quota_lease_ticks: TickDelta(0),
             delivery: ActionDeliveryPolicy::Continuous,
         }
@@ -265,6 +286,20 @@ impl ActionDraft {
         self
     }
 
+    /// Require both pools atomically for one lease duration.
+    pub fn quota_pools(self, first: PoolHandle, second: PoolHandle, ticks: TickDelta) -> Self {
+        self.quota(first, ticks).secondary_quota_pool(second)
+    }
+    /// Add a second pool to a primary quota.
+    pub fn secondary_quota_pool(mut self, pool: PoolHandle) -> Self {
+        self.secondary_quota_pool = Some(pool.0);
+        self
+    }
+    /// Share the exit cooldown with other actions in this group.
+    pub fn cooldown_group(mut self, id: CooldownGroupId) -> Self {
+        self.cooldown_group = Some(id);
+        self
+    }
     /// Set committed intent delivery semantics.
     pub fn delivery(mut self, delivery: ActionDeliveryPolicy) -> Self {
         self.delivery = delivery;
@@ -325,6 +360,8 @@ pub struct BrainBuilder {
     pub(crate) lut_table: Vec<NormalizedScore>,
     pub(crate) transient_slots: Vec<SlotDef>,
     pub(crate) persistent_slots: Vec<SlotDef>,
+    pub(crate) group_slots: Vec<SlotDef>,
+    pub(crate) num_cooldown_groups: u16,
     pub(crate) quota_pools: Vec<PoolDraft>,
     pub(crate) symbols: DebugSymbolTable,
     pub(crate) overflowed: bool,
@@ -348,6 +385,8 @@ impl BrainBuilder {
             lut_table: Vec::new(),
             transient_slots: Vec::new(),
             persistent_slots: Vec::new(),
+            group_slots: Vec::new(),
+            num_cooldown_groups: 0,
             quota_pools: Vec::new(),
             symbols: DebugSymbolTable::default(),
             overflowed: false,
@@ -422,6 +461,29 @@ impl BrainBuilder {
         PersistentSlotHandle(idx)
     }
 
+    /// Declare a host-managed group slot.
+    pub fn add_group_slot(&mut self, name: &str, initial: SlotValue) -> GroupSlotHandle {
+        if self.group_slots.len() >= usize::from(u16::MAX) {
+            self.overflowed = true;
+            return GroupSlotHandle(u16::MAX);
+        }
+        let idx = self.group_slots.len() as u16;
+        self.group_slots.push(SlotDef { initial });
+        self.symbols.group_slots.insert(idx, String::from(name));
+        GroupSlotHandle(idx)
+    }
+
+    /// Register a cooldown group and return its dense ID.
+    pub fn add_cooldown_group(&mut self, name: &str) -> CooldownGroupId {
+        let id = CooldownGroupId(self.num_cooldown_groups);
+        if id.0 == u16::MAX {
+            self.overflowed = true;
+            return id;
+        }
+        self.num_cooldown_groups += 1;
+        self.symbols.cooldown_groups.insert(id, String::from(name));
+        id
+    }
     /// Register a validated lookup table (at least 2 samples).
     pub fn add_lut(&mut self, samples: &[NormalizedScore]) -> Result<LutHandle, CookError> {
         append_lut(&mut self.lut_table, samples)
@@ -443,10 +505,13 @@ impl BrainBuilder {
             return ActionHandle(ActionId(u16::MAX));
         }
         let id = ActionId(self.actions.len() as u16);
-        if let Some(pool) = draft.quota_pool
-            && usize::from(pool.0) >= self.quota_pools.len()
+        for pool in [draft.quota_pool, draft.secondary_quota_pool]
+            .into_iter()
+            .flatten()
         {
-            self.reject_handle(name, pool);
+            if usize::from(pool.0) >= self.quota_pools.len() {
+                self.reject_handle(name, pool);
+            }
         }
         self.actions.push(draft);
         self.symbols.actions.insert(id, String::from(name));

@@ -632,7 +632,7 @@ fn expanded_independent_reference_models_match_production_core_htn_and_deltas() 
         resources: def_a.resources,
         utility: UtilityValue::try_new(2.0).unwrap(),
         is_incumbent: false,
-        quota_pool: def_a.quota_pool,
+        quota_bindings: def_a.quota_bindings,
         quota_lease_ticks: def_a.quota_lease_ticks,
     };
     kernel.push_external_proposal(prop_def).unwrap();
@@ -645,7 +645,7 @@ fn expanded_independent_reference_models_match_production_core_htn_and_deltas() 
             priority: def_a.priority,
             resources: def_a.resources.0,
             utility: 2.0,
-            quota_pool: None,
+            quota_pools: [None; 2],
             quota_lease_ticks: 0,
         })
         .unwrap();
