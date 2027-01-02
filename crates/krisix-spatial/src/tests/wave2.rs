@@ -59,6 +59,9 @@ fn layer_override_validation_and_wire_canonicalization() {
     let raw = grid_config().with_layer_diffusion(1, -0.0, f32::from_bits(1));
     let zero = grid_config().with_layer_diffusion(1, 0.0, 0.0);
     assert_eq!(raw.logical_config_hash(), zero.logical_config_hash());
+    assert!(raw.is_layer_static(1));
+    assert!(!raw.is_layer_static(0));
+    assert!(!zero.with_layer_diffusion(1, 0.0, 0.5).is_layer_static(1));
     assert_ne!(
         raw.logical_config_hash(),
         grid_config().logical_config_hash()
@@ -77,6 +80,45 @@ fn layer_override_validation_and_wire_canonicalization() {
     let mut bad = bytes;
     bad[31] = 2;
     assert!(decode_grid_config(&bad, FieldLayoutSkew(0), 32).is_err());
+}
+
+#[test]
+fn static_tiles_keep_both_physical_pages_through_mixed_publication() {
+    let _guard = DeterministicFpGuard::enter();
+    // Four spares cover exactly the dynamic layer, even across a layer boundary.
+    let cfg = GridConfig {
+        tile_pool_pages: 20,
+        ..grid_config()
+    }
+    .with_layer_diffusion(0, 0.0, 0.0);
+    let mut g = ChunkedGridField::new_owned(cfg).unwrap();
+    g.fill_open_layer(0, UtilityValue::ONE).unwrap();
+    let mut before = g.alloc_snapshot();
+    let mut after = g.alloc_snapshot();
+    g.capture(&mut before).unwrap();
+    assert_eq!(g.step_slice(Tick(0), 128, SimdMode::Auto), Ok(128));
+    assert_eq!(g.cow_copy_count(), 4);
+    g.commit(Tick(1)).unwrap();
+    g.capture(&mut after).unwrap();
+    assert_eq!(&before.front_pages[..4], &after.front_pages[..4]);
+    assert_eq!(&before.back_pages[..4], &after.back_pages[..4]);
+    for &page in &after.back_pages[..4] {
+        assert!(g.wire_page(page).iter().all(|&v| v == 0.0));
+    }
+    assert_eq!(&after.back_pages[4..], &before.front_pages[4..]);
+    g.recycle(&mut before).unwrap();
+    g.step_slice(Tick(1), 65, SimdMode::Auto).unwrap();
+    assert!(g.is_slice_in_progress());
+    let rev = g.revision();
+    // A static front edit still needs all four shared pages. The dynamic
+    // slice has used one spare, so the failure must leave progress intact.
+    assert_eq!(g.clear_layer(0), Err(SpatialError::CapacityExceeded));
+    assert!(g.is_slice_in_progress());
+    assert_eq!(g.revision(), rev);
+    g.recycle(&mut after).unwrap();
+    g.clear_layer(0).unwrap();
+    assert!(!g.is_slice_in_progress());
+    assert_eq!(g.revision().0, rev.0 + 1);
 }
 
 #[test]

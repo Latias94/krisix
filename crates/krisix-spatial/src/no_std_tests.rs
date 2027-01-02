@@ -6,7 +6,10 @@ use crate::{
         EqsBuffers, EqsPool, EqsQuerySlot, EqsRequest, EqsRequirements, EqsRestartPolicy,
         EqsResult, EqsSnapshot, EqsSnapshotBuffers,
     },
-    graph::{GraphBuffers, GraphConfig, GraphSnapshot, GraphSnapshotBuffers, TacticalGraphField},
+    graph::{
+        GraphBuffers, GraphConfig, GraphReachableScratch, GraphSnapshot, GraphSnapshotBuffers,
+        ReachableNode, TacticalGraphField,
+    },
     grid::{
         ChunkedGridField, FloorPortal, GridBuffers, GridConfig, GridSnapshot, GridSnapshotBuffers,
     },
@@ -204,6 +207,35 @@ fn pure_no_std_grid_graph_eqs_and_grid_delta_roundtrip() {
         .unwrap();
     graph.step_slice(Tick(0), 4).unwrap();
     let gp = graph.prepare_commit(Tick(1)).unwrap();
+    let mut out = [ReachableNode::default(); 2];
+    let (mut distances, mut heap, mut positions) = ([0; 2], [0; 2], [0; 2]);
+    for (d, h, p) in [(1, 2, 2), (2, 1, 2), (2, 2, 1), (2, 2, 2)] {
+        let mut scratch = GraphReachableScratch::from_buffers(
+            &mut distances[..d],
+            &mut heap[..h],
+            &mut positions[..p],
+        );
+        let result = graph.reachable_from_into(
+            0,
+            5,
+            |_, _, _, _| core::num::NonZeroU32::new(5),
+            &mut scratch,
+            &mut out,
+        );
+        if d.min(h).min(p) < 2 {
+            assert_eq!(result, Err(crate::SpatialError::CapacityExceeded));
+        } else {
+            assert_eq!(result.unwrap().written, 2);
+            assert_eq!(
+                out[1],
+                ReachableNode {
+                    node_index: 1,
+                    target: nodes[1],
+                    cost: 5
+                }
+            );
+        }
+    }
     graph.publish_commit(gp);
     let mut sfv = [0.0_f32; 2];
     let mut sbv = [0.0_f32; 2];

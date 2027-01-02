@@ -256,6 +256,32 @@ impl GridConfig {
             })
     }
 
+    /// Whether the effective canonical rates leave this layer unchanged during a pass.
+    pub fn is_layer_static(&self, layer: u8) -> bool {
+        let rates = self.layer_diffusion(layer);
+        canon_nonneg_f32(rates.diffusion) == 0.0 && canon_nonneg_f32(rates.decay) == 0.0
+    }
+
+    pub(crate) fn is_static_tile(&self, tile: usize) -> bool {
+        self.is_layer_static((tile / (self.tiles_per_floor() * usize::from(self.floors))) as u8)
+    }
+
+    // Static back storage is scratch for rebasing. The logical back prefix
+    // always aliases the front of the particular snapshot being read.
+    pub(crate) fn logical_tile_page(
+        &self,
+        front: &[u32],
+        back: &[u32],
+        ti: usize,
+        read_back: bool,
+    ) -> u32 {
+        if read_back && !self.is_static_tile(ti) {
+            back[ti]
+        } else {
+            front[ti]
+        }
+    }
+
     /// Validate geometry, numerical parameters, origin range, and update cadence.
     pub fn validate_logical(&self) -> Result<(), SpatialError> {
         if self.chunk_size < 2
@@ -331,6 +357,7 @@ impl GridConfig {
 
     /// Compute the minimum `tile_pool_pages` required for front+back double buffering (`2 * total_tiles`).
     ///
+    /// Origin changes use every back page as scratch, including static layers.
     /// Hosts maintaining a snapshot history ring should add extra spare pages for Tile-CoW writes.
     pub fn min_tile_pool_pages(&self) -> Result<usize, SpatialError> {
         self.total_tiles()?
@@ -1498,12 +1525,17 @@ impl<'s> ChunkedGridField<'s> {
         let tpf = self.config.tiles_per_floor();
         let stride = self.tile_stride;
 
+        let cells_per_layer = floors * cells_per_floor;
         let mut cursor = start_cursor;
         while cursor < end_cursor {
-            let layer = cursor / (floors * cells_per_floor);
+            let layer = cursor / cells_per_layer;
+            if self.config.is_layer_static(layer as u8) {
+                cursor = end_cursor.min((layer + 1) * cells_per_layer);
+                continue;
+            }
             let LayerDiffusion { diffusion, decay } = self.config.layer_diffusion(layer as u8);
             let retain = 1.0 - decay;
-            let rem_l = cursor % (floors * cells_per_floor);
+            let rem_l = cursor % cells_per_layer;
             let floor = rem_l / cells_per_floor;
             let rem_f = rem_l % cells_per_floor;
             let gy = rem_f / width;
@@ -1537,18 +1569,6 @@ impl<'s> ChunkedGridField<'s> {
 
                 let tile_c = tile_plane + cy * chunks_x + cx;
                 let fp_c = self.front_pages[tile_c] as usize;
-                // Publication swaps every tile. Even identity layers must detach and
-                // write the entire charged segment, including zero-valued walls.
-                if diffusion == 0.0 && decay == 0.0 {
-                    let bp = self.ensure_unique_back_page(tile_c)? as usize;
-                    let offset = ly * cs + lx_start;
-                    let src = fp_c * stride + offset;
-                    self.page_data
-                        .copy_within(src..src + seg_len, bp * stride + offset);
-                    self.pool_epoch = self.pool_epoch.wrapping_add(1);
-                    gx_cur += seg_len;
-                    continue;
-                }
                 let fp_n = self.front_pages[tile_plane + cy_n * chunks_x + cx] as usize;
                 let fp_s = self.front_pages[tile_plane + cy_s * chunks_x + cx] as usize;
                 let row_off_c = fp_c * stride + ly * cs;
@@ -1695,7 +1715,6 @@ impl<'s> ChunkedGridField<'s> {
                 let dst_off = bp * stride + ly * cs + lx_start;
                 self.page_data[dst_off..dst_off + seg_len]
                     .copy_from_slice(&self.row_out[..seg_len]);
-                self.pool_epoch = self.pool_epoch.wrapping_add(1);
                 gx_cur += seg_len;
             }
             cursor += row_span;
@@ -1704,9 +1723,9 @@ impl<'s> ChunkedGridField<'s> {
         self.slice_cursor = end_cursor;
         if transfers != 0 {
             self.apply_portals_to_back(portal_end)?;
-            // Even a blocked transfer or a partial sum invalidates wire tokens.
-            self.pool_epoch = self.pool_epoch.wrapping_add(1);
         }
+        // Cursor progress alone invalidates wire tokens, even on static layers.
+        self.pool_epoch = self.pool_epoch.wrapping_add(1);
         if end_cursor == total_work && portal_end == portal_work {
             self.slice_in_progress = false;
             self.slice_cursor = 0;
@@ -1770,10 +1789,13 @@ impl<'s> ChunkedGridField<'s> {
         );
         if prepared.publish_staged {
             assert!(self.has_staged_commit, "staged commit missing");
-            for t in 0..self.total_tiles {
-                let tmp = self.front_pages[t];
-                self.front_pages[t] = self.back_pages[t];
-                self.back_pages[t] = tmp;
+            let tiles = self.config.tiles_per_floor() * usize::from(self.config.floors);
+            for layer in 0..self.config.layers {
+                if !self.config.is_layer_static(layer) {
+                    let start = usize::from(layer) * tiles;
+                    self.front_pages[start..start + tiles]
+                        .swap_with_slice(&mut self.back_pages[start..start + tiles]);
+                }
             }
             self.revision = prepared.next_revision;
             self.has_staged_commit = false;
@@ -2065,7 +2087,7 @@ impl<'s> ChunkedGridField<'s> {
             for ly in 0..cs {
                 for ti in row..row + cols {
                     let f = self.wire_page(front[ti]);
-                    let b = self.wire_page(back[ti]);
+                    let b = self.wire_page(self.config.logical_tile_page(front, back, ti, true));
                     for local in ly * cs..(ly + 1) * cs {
                         h.update(&canon_nonneg_f32(f[local]).to_bits().to_le_bytes());
                         if linear < back_count {
@@ -2121,15 +2143,17 @@ impl<'s> ChunkedGridField<'s> {
     }
 
     pub(crate) fn wire_tile_page(&self, ti: usize, back: bool) -> u32 {
-        if back {
-            self.back_pages[ti]
-        } else {
-            self.front_pages[ti]
-        }
+        self.config
+            .logical_tile_page(&self.front_pages, &self.back_pages, ti, back)
     }
 
     pub(crate) fn wire_tile_shared(&self, ti: usize, back: bool) -> bool {
-        self.page_refs[self.wire_tile_page(ti, back) as usize] > 1
+        let page = if back {
+            self.back_pages[ti]
+        } else {
+            self.front_pages[ti]
+        };
+        self.page_refs[page as usize] > 1
     }
 
     pub(crate) fn wire_tile_mut(&mut self, ti: usize, back: bool) -> &mut [f32] {
@@ -2257,8 +2281,14 @@ impl<'s> ChunkedGridField<'s> {
         let cols = usize::from(self.config.chunks_x);
         let width = self.config.width();
         let band = width * cs;
+        let cells_per_layer = width * self.config.height() * usize::from(self.config.floors);
         let mut needed = 0;
         while start < end {
+            let layer = start / cells_per_layer;
+            if self.config.is_layer_static(layer as u8) {
+                start = (layer + 1) * cells_per_layer;
+                continue;
+            }
             let base = start / band * cols;
             let stop = end.min(start - start % band + band);
             let first = start % width / cs;
@@ -2312,6 +2342,9 @@ impl<'s> ChunkedGridField<'s> {
         while cursor < portal_end {
             let group = self.portal_group(cursor, portal_end);
             cursor += group.entries.len();
+            if self.config.is_layer_static(group.layer as u8) {
+                continue;
+            }
             let to = group.entries[0].to;
             let (f, y, x) = self.cell_to_local(to).expect("validated portal");
             if !group.complete || self.open_mask[self.mask_index(f, y, x)] == 0 {
@@ -2464,6 +2497,10 @@ impl<'s> ChunkedGridField<'s> {
             let group = self.portal_group(self.portal_cursor, limit);
             let next = self.portal_cursor + group.entries.len();
             let layer = group.layer;
+            if self.config.is_layer_static(layer as u8) {
+                self.portal_cursor = next;
+                continue;
+            }
             let LayerDiffusion { diffusion, decay } = self.config.layer_diffusion(layer as u8);
             let retain = 1.0 - decay;
             let (tf, ty, tx) = self

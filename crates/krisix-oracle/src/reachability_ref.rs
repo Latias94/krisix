@@ -1,4 +1,4 @@
-//! Forward shortest paths on a two-floor 6 by 6 fixture with 3 by 3 chunks.
+//! Scalar forward shortest paths for grids and directed graphs.
 
 /// Return flat indices and costs in settlement order, breaking ties by logical cell key.
 // Dense scalar Dijkstra. Scan every unsettled vertex and test adjacency by
@@ -40,6 +40,33 @@ pub fn reachable(
                 _ => continue,
             };
             dist[v] = dist[v].min(dist[u] + scale * u64::from(terrain[v]));
+        }
+    }
+    result
+}
+
+/// Dense Dijkstra on an explicit list of traversable, priced directed edges.
+/// Scan all vertices to settle each minimum independently of CSR and heap order.
+pub fn graph_reachable(
+    keys: &[u64],
+    edges: &[(usize, usize, u32)],
+    start: usize,
+    budget: u32,
+) -> Vec<(usize, u32)> {
+    let mut distances = vec![u64::MAX; keys.len()];
+    let mut settled = vec![false; keys.len()];
+    let mut result = Vec::new();
+    distances[start] = 0;
+    while let Some(from) = (0..keys.len())
+        .filter(|&i| !settled[i] && distances[i] <= u64::from(budget))
+        .min_by_key(|&i| (distances[i], keys[i]))
+    {
+        settled[from] = true;
+        result.push((from, distances[from] as u32));
+        for &(source, to, cost) in edges {
+            if source == from && !settled[to] {
+                distances[to] = distances[to].min(distances[from] + u64::from(cost));
+            }
         }
     }
     result

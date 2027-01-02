@@ -3,6 +3,7 @@
 use crate::{
     FieldLayoutSkew, FieldRevision, SpatialError,
     buf::{MutBuf, check_layout},
+    frontier::{Frontier, NONE},
     grid::{FREE_PAGE_BIT, MAX_REFS, init_pages},
 };
 use SpatialError::{CapacityExceeded, InvalidField};
@@ -12,8 +13,7 @@ use krisix::{identity::CellKey, snapshot::CanonicalHasher, tick::Tick};
 /// Infinite cost in a committed flow field.
 pub const FLOW_UNREACHABLE: u64 = u64::MAX;
 /// Sentinel for an absent successor or inactive portal group.
-pub const FLOW_PORTAL_NONE: u32 = u32::MAX;
-const NONE: u32 = FLOW_PORTAL_NONE;
+pub const FLOW_PORTAL_NONE: u32 = NONE;
 const UNSEEN: u8 = 0;
 const OPEN: u8 = 1;
 const SETTLED: u8 = 2;
@@ -665,68 +665,6 @@ impl PreparedFlowCommit {
     /// Whether publication will make a staged result visible.
     pub const fn will_publish(&self) -> bool {
         self.will_publish
-    }
-}
-
-// Both searches use decrease-key with independent storage and tie breaks.
-struct Frontier<'a, F> {
-    heap: &'a mut [u32],
-    positions: &'a mut [u32],
-    len: &'a mut usize,
-    key: F,
-}
-
-impl<K: Ord, F: Fn(u32) -> K> Frontier<'_, F> {
-    fn heap_key(&self, pos: usize) -> K {
-        (self.key)(self.heap[pos])
-    }
-
-    fn swap_heap(&mut self, a: usize, b: usize) {
-        self.heap.swap(a, b);
-        self.positions[self.heap[a] as usize] = a as u32;
-        self.positions[self.heap[b] as usize] = b as u32;
-    }
-
-    // Only insertions and decreases can change a frontier key.
-    fn upsert(&mut self, i: u32) {
-        let pos = self.positions[i as usize];
-        let mut k = if pos == NONE {
-            let k = *self.len;
-            *self.len += 1;
-            self.heap[k] = i;
-            self.positions[i as usize] = k as u32;
-            k
-        } else {
-            pos as usize
-        };
-        while k != 0 {
-            let parent = (k - 1) / 2;
-            if self.heap_key(parent) <= self.heap_key(k) {
-                break;
-            }
-            self.swap_heap(k, parent);
-            k = parent;
-        }
-    }
-
-    fn pop(&mut self) -> u32 {
-        let i = self.heap[0];
-        *self.len -= 1;
-        self.swap_heap(0, *self.len);
-        self.positions[i as usize] = NONE;
-        let mut k = 0;
-        while k < *self.len / 2 {
-            let mut child = k * 2 + 1;
-            if child + 1 < *self.len && self.heap_key(child + 1) < self.heap_key(child) {
-                child += 1;
-            }
-            if self.heap_key(k) <= self.heap_key(child) {
-                break;
-            }
-            self.swap_heap(k, child);
-            k = child;
-        }
-        i
     }
 }
 

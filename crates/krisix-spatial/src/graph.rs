@@ -1,6 +1,7 @@
 //! Sparse Compressed Sparse Row (CSR) `TacticalGraphField` sharing `FieldSample`,
 //! `FieldRevision`, and `CandidateSource` with `ChunkedGridField`.
 
+use core::num::NonZeroU32;
 use krisix::{
     identity::TargetKey,
     score::{NormalizedScore, UtilityValue},
@@ -11,7 +12,9 @@ use verim::math::canonicalize_zero_f32;
 
 use crate::{
     CandidateSource, FieldRevision, FieldSample, FieldSourceId, LayerDiffusion, MAX_LAYERS,
-    SourceStamp, SpatialError, UpdatePolicy, buf::MutBuf,
+    SourceStamp, SpatialError, UpdatePolicy,
+    buf::MutBuf,
+    frontier::{Frontier, NONE},
 };
 
 #[inline(always)]
@@ -88,6 +91,58 @@ pub struct GraphRequirements {
     pub edges: usize,
     /// Length for `front_values` and `back_values` (`layers * node_count`).
     pub values: usize,
+}
+
+/// A node in a forward movement query, including the start.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ReachableNode {
+    /// Index in the graph's CSR node table.
+    pub node_index: u32,
+    /// Stable target associated with this node.
+    pub target: TargetKey,
+    /// Minimum movement cost from the start.
+    pub cost: u32,
+}
+
+/// Result of a bounded forward graph query.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GraphReachableReport {
+    /// Length of the output prefix in (cost, target) order.
+    pub written: usize,
+    /// At least one additional node was reachable within the budget.
+    pub truncated: bool,
+    /// Field revision observed by the query.
+    pub revision: FieldRevision,
+}
+
+/// Required storage for [GraphReachableScratch].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GraphReachableScratchRequirements {
+    /// Entries required in each of the three buffers.
+    pub nodes: usize,
+}
+
+/// Reusable forward search workspace independent of graph diffusion.
+#[derive(Debug)]
+pub struct GraphReachableScratch<'s> {
+    distances: MutBuf<'s, u64>,
+    heap: MutBuf<'s, u32>,
+    positions: MutBuf<'s, u32>,
+}
+
+impl<'s> GraphReachableScratch<'s> {
+    /// Borrow arrays whose lengths are checked by [TacticalGraphField::reachable_from_into].
+    pub fn from_buffers(
+        distances: &'s mut [u64],
+        heap: &'s mut [u32],
+        positions: &'s mut [u32],
+    ) -> Self {
+        Self {
+            distances: MutBuf::borrowed(distances),
+            heap: MutBuf::borrowed(heap),
+            positions: MutBuf::borrowed(positions),
+        }
+    }
 }
 
 /// Caller-supplied mutable slices for `#![no_std]` [TacticalGraphField::from_buffers].
@@ -938,6 +993,105 @@ impl<'s> TacticalGraphField<'s> {
     /// Return whether `node_idx` is currently open (`false` if blocked or out of bounds).
     pub fn is_node_open(&self, node_idx: usize) -> bool {
         self.open_nodes.get(node_idx).copied().unwrap_or(0) != 0
+    }
+
+    /// Array sizes for a forward graph query.
+    pub const fn reachable_scratch_requirements(&self) -> GraphReachableScratchRequirements {
+        GraphReachableScratchRequirements {
+            nodes: self.node_count,
+        }
+    }
+
+    /// Allocate reusable storage for forward queries on this graph.
+    #[cfg(feature = "alloc")]
+    pub fn alloc_reachable_scratch(&self) -> GraphReachableScratch<'static> {
+        GraphReachableScratch {
+            distances: MutBuf::owned_filled(self.node_count, u64::MAX),
+            heap: MutBuf::owned_filled(self.node_count, 0),
+            positions: MutBuf::owned_filled(self.node_count, NONE),
+        }
+    }
+
+    /// Write the lowest (cost, target) prefix within the inclusive movement budget.
+    /// The open start node costs zero. For each open, nonzero-coupling edge,
+    /// `edge_cost(from, row_offset, to, coupling)` supplies a positive movement
+    /// cost or `None` to skip it. Offsets are zero-based within the original CSR row.
+    ///
+    /// Returns [SpatialError::InvalidField] for an invalid or blocked start and
+    /// [SpatialError::CapacityExceeded] if any scratch array is too short.
+    pub fn reachable_from_into(
+        &self,
+        start_node: usize,
+        max_cost: u32,
+        mut edge_cost: impl FnMut(u32, u32, u32, NormalizedScore) -> Option<NonZeroU32>,
+        scratch: &mut GraphReachableScratch<'_>,
+        out: &mut [ReachableNode],
+    ) -> Result<GraphReachableReport, SpatialError> {
+        if !self.is_node_open(start_node) {
+            return Err(SpatialError::InvalidField);
+        }
+        let GraphReachableScratch {
+            distances,
+            heap,
+            positions,
+        } = scratch;
+        let n = self.node_count;
+        if distances.len() < n || heap.len() < n || positions.len() < n {
+            return Err(SpatialError::CapacityExceeded);
+        }
+        distances[..n].fill(u64::MAX);
+        positions[..n].fill(NONE);
+        distances[start_node] = 0;
+        heap[0] = start_node as u32;
+        positions[start_node] = 0;
+        let mut len = 1;
+        let mut written = 0;
+        while len != 0 && written < out.len() {
+            let from = Frontier {
+                heap,
+                positions,
+                len: &mut len,
+                key: |i| (distances[i as usize], self.nodes[i as usize]),
+            }
+            .pop();
+            let u = from as usize;
+            let cost = distances[u];
+            out[written] = ReachableNode {
+                node_index: from,
+                target: self.nodes[u],
+                cost: cost as u32,
+            };
+            written += 1;
+            // Positive costs settle all predecessors before any tied destination.
+            // Relax the final output row too, so truncation is exact.
+            let first = self.row_offsets[u];
+            for edge in first..self.row_offsets[u + 1] {
+                let to = self.col_indices[edge as usize];
+                let coupling = self.edge_weights[edge as usize];
+                if !self.is_node_open(to as usize) || coupling == NormalizedScore::ZERO {
+                    continue;
+                }
+                let Some(price) = edge_cost(from, edge - first, to, coupling) else {
+                    continue;
+                };
+                let next = cost + u64::from(price.get());
+                if next <= u64::from(max_cost) && next < distances[to as usize] {
+                    distances[to as usize] = next;
+                    Frontier {
+                        heap,
+                        positions,
+                        len: &mut len,
+                        key: |i| (distances[i as usize], self.nodes[i as usize]),
+                    }
+                    .upsert(to);
+                }
+            }
+        }
+        Ok(GraphReachableReport {
+            written,
+            truncated: len != 0,
+            revision: self.revision,
+        })
     }
 
     /// Convenience standalone commit (`prepare_commit` + `publish_commit`).

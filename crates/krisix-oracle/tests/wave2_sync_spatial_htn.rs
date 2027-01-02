@@ -1,10 +1,10 @@
 //! Independent forward shortest paths and synchronous query publication contracts.
 #![forbid(unsafe_code)]
 
-use core::num::NonZeroU16;
+use core::num::{NonZeroU16, NonZeroU32};
 use krisix::{
     identity::{ActionId, AgentId, CellKey, TargetKey},
-    score::UtilityValue,
+    score::{NormalizedScore, UtilityValue},
     tick::{Tick, TickDelta},
 };
 use krisix_htn::prelude::*;
@@ -121,6 +121,95 @@ fn bounded_forward_search_matches_independent_prefixes() {
     assert!(!reachable(7, 14).iter().any(|r| r.cell == key(14)));
 }
 
+#[test]
+fn weighted_graph_prefixes_match_scalar_dijkstra_during_diffusion() {
+    let _fp = DeterministicFpGuard::enter();
+    // Node 2 wins the cost-2 tie despite following node 1 in the CSR table.
+    let keys = [30, 80, 10, 50, 40, 60, 70, 20, 90];
+    let nodes = keys.map(TargetKey::Entity);
+    let rows = [0, 8, 10, 12, 13, 13, 13, 13, 14, 14];
+    let cols = [1, 4, 5, 1, 2, 3, 6, 7, 0, 3, 3, 1, 2, 8];
+    let mut weights = [NormalizedScore::ONE; 14];
+    weights[2] = NormalizedScore::ZERO;
+    weights[8] = NormalizedScore::try_new(0.25).unwrap();
+    let mut graph = TacticalGraphField::new_owned(
+        GraphConfig {
+            diffusion: 0.5,
+            ..GraphConfig::default()
+        },
+        &nodes,
+        &rows,
+        &cols,
+        &weights,
+    )
+    .unwrap();
+    graph.set_node_blocked(4, true).unwrap();
+    graph.set_node_value(0, 1, UtilityValue::ONE).unwrap();
+    let prices = [9, 1, 1, 2, 2, 8, 0, u32::MAX, 13, 1, 3, 4, 1, 1];
+    let price = |from: u32, offset: u32, to: u32, weight: NormalizedScore| {
+        let edge = (rows[from as usize] + offset) as usize;
+        assert_eq!((to, weight), (cols[edge], weights[edge]));
+        assert_ne!(to, 4);
+        assert_ne!(weight, NormalizedScore::ZERO);
+        NonZeroU32::new(prices[edge])
+    };
+    // Explicit adjacency excludes blocked 4, uncoupled 5 and callback-filtered 6.
+    // The path through 7 exceeds u32::MAX by one when starting at 0.
+    let edges = [
+        (0, 1, 9),
+        (0, 1, 2),
+        (0, 2, 2),
+        (0, 3, 8),
+        (0, 7, u32::MAX),
+        (1, 0, 13),
+        (1, 3, 1),
+        (2, 3, 3),
+        (2, 1, 4),
+        (3, 2, 1),
+        (7, 8, 1),
+    ];
+    assert_eq!(graph.reachable_scratch_requirements().nodes, keys.len());
+    let mut owned = graph.alloc_reachable_scratch();
+    let (mut d, mut h, mut p) = ([0; 9], [0; 9], [0; 9]);
+    let mut borrowed = GraphReachableScratch::from_buffers(&mut d, &mut h, &mut p);
+    let mut out = [ReachableNode::default(); 9];
+    let revision = graph.revision();
+    for (work, scratch) in [(1, &mut borrowed), (100, &mut owned)] {
+        graph.step_slice(Tick(4), work).unwrap();
+        let before = graph.canonical_digest();
+        for start in [0, 1, 2, 3, 7, 8] {
+            for budget in [0, 1, 2, 3, 12, 13, u32::MAX] {
+                let expected: Vec<_> =
+                    krisix_oracle::reachability_ref::graph_reachable(&keys, &edges, start, budget)
+                        .into_iter()
+                        .map(|(i, cost)| ReachableNode {
+                            node_index: i as u32,
+                            target: nodes[i],
+                            cost,
+                        })
+                        .collect();
+                for cap in 0..=out.len() {
+                    let report = graph
+                        .reachable_from_into(start, budget, price, scratch, &mut out[..cap])
+                        .unwrap();
+                    assert_eq!(report.revision, revision);
+                    assert_eq!(report.truncated, expected.len() > cap);
+                    assert_eq!(&out[..report.written], &expected[..expected.len().min(cap)]);
+                }
+            }
+        }
+        for bad in [4, nodes.len(), usize::MAX] {
+            assert_eq!(
+                graph.reachable_from_into(bad, 10, price, scratch, &mut out),
+                Err(SpatialError::InvalidField)
+            );
+        }
+        assert_eq!(graph.canonical_digest(), before);
+    }
+    assert_eq!(graph.commit(Tick(4)).unwrap(), revision);
+    assert_eq!(graph.commit(Tick(5)).unwrap().0, revision.0 + 1);
+}
+
 fn grid() -> ChunkedGridField<'static> {
     ChunkedGridField::new_owned(
         GridConfig {
@@ -174,7 +263,7 @@ fn static_layer_survives_partial_cow_wire_and_page_swaps() {
             .add_portal(FloorPortal {
                 from: c,
                 to: destination,
-                weight: krisix::score::NormalizedScore::ONE,
+                weight: NormalizedScore::ONE,
             })
             .unwrap();
     }
@@ -191,7 +280,25 @@ fn static_layer_survives_partial_cow_wire_and_page_swaps() {
     restore_grid_wire(&mut peer, &encode_grid_checkpoint_owned(&g).unwrap()).unwrap();
     let copies = g.cow_copy_count();
     g.finish_slices(Tick(0), 3, SimdMode::Auto).unwrap();
-    assert!(g.cow_copy_count() > copies);
+    assert_eq!(g.cow_copy_count(), copies);
+    let delta = encode_grid_delta_owned(&snap, &g).unwrap();
+    let mut peer_base = peer.alloc_snapshot();
+    peer.capture(&mut peer_base).unwrap();
+    restore_grid_delta(&mut peer, &delta).unwrap();
+    assert_eq!(peer.canonical_digest(), g.canonical_digest());
+    assert_eq!(peer.cow_copy_count(), 0);
+    peer.restore(&peer_base).unwrap();
+    peer.recycle(&mut peer_base).unwrap();
+    // Finish the static cells before the dynamic portal detaches its destination.
+    assert_eq!(g.step_slice(Tick(0), 64, SimdMode::Auto).unwrap(), 64);
+    assert_eq!(g.cow_copy_count(), copies);
+    assert_eq!(g.step_slice(Tick(0), 1, SimdMode::Auto).unwrap(), 1);
+    assert_eq!(g.cow_copy_count(), copies + 1);
+    let before_static_portal = g.cow_copy_count();
+    assert_eq!(g.step_slice(Tick(0), 1, SimdMode::Auto).unwrap(), 1);
+    assert_eq!(g.cow_copy_count(), before_static_portal);
+    g.commit(Tick(1)).unwrap();
+    assert_eq!(g.cow_copy_count(), before_static_portal);
     g.restore(&snap).unwrap();
     assert_eq!(g.canonical_digest(), peer.canonical_digest());
     g.recycle(&mut snap).unwrap();
@@ -226,6 +333,133 @@ fn static_layer_survives_partial_cow_wire_and_page_swaps() {
     g.clear_layer(1).unwrap();
     assert_eq!(g.sample(1, c).unwrap().value, UtilityValue::ZERO);
     assert_eq!(g.clear_layer(2), Err(SpatialError::InvalidField));
+}
+
+#[test]
+fn static_only_pass_uses_no_spares_and_preserves_rebase_scratch() {
+    let _fp = DeterministicFpGuard::enter();
+    let cfg = GridConfig {
+        chunks_x: 2,
+        max_portals: 2,
+        tile_pool_pages: 4,
+        update_policy: UpdatePolicy::DirtyEvent,
+        ..GridConfig::default()
+    };
+    assert!(cfg.is_layer_static(0));
+    assert_eq!(cfg.min_tile_pool_pages().unwrap(), 4);
+    let mut g = ChunkedGridField::new_owned(cfg).unwrap();
+    let kept = g.local_to_cell(0, 0, 2).unwrap();
+    g.set_cell(0, kept, UtilityValue::ONE).unwrap();
+    for x in [0, 1] {
+        g.add_portal(FloorPortal {
+            from: g.local_to_cell(0, 0, x).unwrap(),
+            to: kept,
+            weight: NormalizedScore::ONE,
+        })
+        .unwrap();
+    }
+    let mut snapshot = g.alloc_snapshot();
+    g.capture(&mut snapshot).unwrap();
+    let rev = g.revision();
+    assert_eq!(g.free_pages(), 0);
+    for t in 0..2 {
+        assert_eq!(g.step_slice(Tick(t), 8, SimdMode::Auto).unwrap(), 8);
+        assert_eq!(g.step_slice(Tick(t), 1, SimdMode::Auto).unwrap(), 1);
+        assert_eq!(g.portal_cursor(), 1);
+        if t == 0 {
+            g.mark_dirty();
+        }
+        assert_eq!(g.step_slice(Tick(t), 1, SimdMode::Auto).unwrap(), 1);
+        assert_eq!(g.commit(Tick(t)).unwrap().0, rev.0 + t);
+        assert_eq!(g.commit(Tick(t + 1)).unwrap().0, rev.0 + t + 1);
+        assert_eq!(g.sample(0, kept).unwrap().value, UtilityValue::ONE);
+        assert_eq!(g.cow_copy_count(), 0);
+    }
+    assert!(!g.should_start_update(Tick(2)));
+    g.recycle(&mut snapshot).unwrap();
+    g.shift_origin(1, 0).unwrap();
+    assert_eq!(g.sample(0, kept).unwrap().value, UtilityValue::ONE);
+    let exposed = g.local_to_cell(0, 0, 2).unwrap();
+    assert_eq!(g.sample(0, exposed).unwrap().value, UtilityValue::ZERO);
+}
+
+// Wire v1 fixture: one open 2x2 tile, first cell completed, no portals.
+// Recompute the digest independently so a forged back value passes hashing.
+fn partial_tile_digest(cp: &[u8]) -> [u8; 32] {
+    let mut h = krisix::snapshot::CanonicalHasher::new(b"spatial.grid.v1");
+    for range in [0..32, 64..72, 72..76, 76..80, 80..83, 83..91, 103..107] {
+        h.update(&cp[range]);
+    }
+    for value in cp[115..135].as_chunks::<4>().0 {
+        h.update(value);
+    }
+    h.update(&0u64.to_le_bytes());
+    h.finalize()
+}
+
+#[test]
+fn static_wire_checks_merged_front_even_with_a_matching_forged_digest() {
+    let _fp = DeterministicFpGuard::enter();
+    // One spare suffices for the front write under a retained snapshot.
+    let cfg = GridConfig {
+        tile_pool_pages: 3,
+        ..GridConfig::default()
+    };
+    let mut g = ChunkedGridField::new_owned(cfg).unwrap();
+    let key = g.local_to_cell(0, 0, 0).unwrap();
+    g.set_cell(0, key, UtilityValue::ONE).unwrap();
+    g.step_slice(Tick(0), 1, SimdMode::Auto).unwrap();
+    let mut base = g.alloc_snapshot();
+    g.capture(&mut base).unwrap();
+    let before = g.canonical_digest();
+    let mut peer = ChunkedGridField::new_owned(cfg).unwrap();
+    restore_grid_wire(&mut peer, &encode_grid_checkpoint_owned(&g).unwrap()).unwrap();
+    let mut retained = peer.alloc_snapshot();
+    peer.capture(&mut retained).unwrap();
+    g.set_cell(0, key, UtilityValue::try_new(2.0).unwrap())
+        .unwrap();
+    assert!(!g.is_slice_in_progress());
+    g.step_slice(Tick(1), 1, SimdMode::Auto).unwrap();
+    let cp = encode_grid_checkpoint_owned(&g).unwrap();
+    let dl = encode_grid_delta_owned(&base, &g).unwrap();
+    assert_eq!(partial_tile_digest(&cp), g.canonical_digest());
+    assert_eq!(&cp[115..119], &cp[119..123]);
+    assert_eq!(dl.len(), 188); // Header plus one front and one back record.
+    assert_eq!(&dl[148..152], &dl[172..176]);
+    for forged in [1.0_f32, 3.0] {
+        let mut bad_cp = cp.clone();
+        bad_cp[119..123].copy_from_slice(&forged.to_le_bytes());
+        let digest = partial_tile_digest(&bad_cp);
+        bad_cp[32..64].copy_from_slice(&digest);
+        let mut bad_dl = dl.clone();
+        bad_dl[64..96].copy_from_slice(&digest);
+        if forged == 1.0 {
+            // Omit the patch to inherit the old logical back after a front edit.
+            bad_dl.truncate(168);
+            bad_dl[164..168].fill(0);
+        } else {
+            bad_dl[172..176].copy_from_slice(&forged.to_le_bytes());
+        }
+        assert_eq!(
+            restore_grid_wire(&mut peer, &bad_cp),
+            Err(SpatialError::InvalidField)
+        );
+        assert_eq!(
+            restore_grid_delta(&mut peer, &bad_dl),
+            Err(SpatialError::InvalidField)
+        );
+        assert_eq!(peer.canonical_digest(), before);
+        assert_eq!(peer.cow_copy_count(), 0);
+    }
+    restore_grid_delta(&mut peer, &dl).unwrap();
+    assert_eq!(peer.cow_copy_count(), 1);
+    assert_eq!(encode_grid_checkpoint_owned(&peer).unwrap(), cp);
+    peer.restore(&retained).unwrap();
+    restore_grid_wire(&mut peer, &cp).unwrap();
+    assert_eq!(peer.cow_copy_count(), 2);
+    assert_eq!(peer.canonical_digest(), g.canonical_digest());
+    peer.recycle(&mut retained).unwrap();
+    g.recycle(&mut base).unwrap();
 }
 
 #[test]

@@ -325,6 +325,7 @@ impl core::error::Error for SpatialError {
 
 pub mod eqs;
 pub mod flow;
+pub(crate) mod frontier;
 pub mod graph;
 pub mod grid;
 pub mod reservation;
@@ -350,8 +351,10 @@ pub mod prelude {
             ReachableRequirements, ReachableScratch,
         },
         graph::{
-            GraphBuffers, GraphConfig, GraphRequirements, GraphSnapshot, GraphSnapshotBuffers,
-            PreparedGraphCommit, PreparedGraphRestore, TacticalGraphField,
+            GraphBuffers, GraphConfig, GraphReachableReport, GraphReachableScratch,
+            GraphReachableScratchRequirements, GraphRequirements, GraphSnapshot,
+            GraphSnapshotBuffers, PreparedGraphCommit, PreparedGraphRestore, ReachableNode,
+            TacticalGraphField,
         },
         grid::{
             ChunkedGridField, FloorPortal, GridBuffers, GridConfig, GridRegion, GridRequirements,

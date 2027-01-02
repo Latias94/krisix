@@ -230,12 +230,18 @@ fn write_grid_checkpoint(
 
     let mut linear = 0usize;
     for l in 0..layers {
+        let is_static = cfg.is_layer_static(l as u8);
         for f in 0..floors {
             for gy in 0..height {
                 for gx in 0..width {
-                    w.f32_bits(field.read_front_canonical(l, f, gy, gx))?;
+                    let front = field.read_front_canonical(l, f, gy, gx);
+                    w.f32_bits(front)?;
                     if linear < back_count {
-                        w.f32_bits(field.read_back_canonical(l, f, gy, gx))?;
+                        w.f32_bits(if is_static {
+                            front
+                        } else {
+                            field.read_back_canonical(l, f, gy, gx)
+                        })?;
                     }
                     linear += 1;
                 }
@@ -468,7 +474,10 @@ pub fn prepare_grid_wire_restore<'a>(
         h.update(&fv.to_bits().to_le_bytes());
         if i < back_count {
             let bv = read_nonnegative(&mut r)?;
-            if is_wall && bv.to_bits() != 0 {
+            if (is_wall && bv.to_bits() != 0)
+                || (cfg.is_layer_static((i / cells_per_layer) as u8)
+                    && bv.to_bits() != fv.to_bits())
+            {
                 return Err(SpatialError::InvalidField);
             }
             h.update(&bv.to_bits().to_le_bytes());
@@ -538,6 +547,7 @@ pub fn publish_grid_wire_restore(
     let mut vr = WireReader::new(prepared.values_bytes);
     let mut linear = 0usize;
     for l in 0..layers {
+        let is_static = cfg.is_layer_static(l as u8);
         for f in 0..floors {
             for gy in 0..height {
                 for gx in 0..width {
@@ -545,7 +555,9 @@ pub fn publish_grid_wire_restore(
                     field.write_front_wire_cell(l, f, gy, gx, fv);
                     if linear < prepared.back_count {
                         let bv = vr.canon_nonneg_f32().expect("pre-validated back float");
-                        field.write_back_wire_cell(l, f, gy, gx, bv);
+                        if !is_static {
+                            field.write_back_wire_cell(l, f, gy, gx, bv);
+                        }
                     }
                     linear += 1;
                 }
@@ -989,11 +1001,6 @@ fn write_dirty_tiles(
     let old_count = base.metadata().back_count(total);
     let new_count = target.metadata().back_count(total);
     let same_origin = target.origin_chunk() == (base.origin_chunk_x, base.origin_chunk_y);
-    let old_pages = if back {
-        &base.back_pages
-    } else {
-        &base.front_pages
-    };
     w.u32(0)?;
     // GridConfig requires at least two pages per tile and fewer than u32::MAX pages.
     let mut dirty = 0u32;
@@ -1007,13 +1014,14 @@ fn write_dirty_tiles(
             break;
         }
         let page = target.wire_tile_page(ti, back);
+        let old_page = cfg.logical_tile_page(&base.front_pages, &base.back_pages, ti, back);
         let covered = !back || len <= cfg.tile_prefix(ti, old_count);
-        if covered && same_origin && page == old_pages[ti] {
+        if covered && same_origin && page == old_page {
             continue;
         }
         let current = target.wire_page(page);
         if covered {
-            let old = target.wire_page(old_pages[ti]);
+            let old = target.wire_page(old_page);
             if current[..len].iter().zip(old).all(|(&a, &b)| {
                 grid::canon_nonneg_f32(a).to_bits() == grid::canon_nonneg_f32(b).to_bits()
             }) {
@@ -1163,7 +1171,9 @@ impl<'a> DirtyTiles<'a> {
             if !changed {
                 return Err(SpatialError::InvalidField);
             }
-            *cow_needed += usize::from(field.wire_tile_shared(ti, back));
+            if !back || !cfg.is_static_tile(ti) {
+                *cow_needed += usize::from(field.wire_tile_shared(ti, back));
+            }
         }
         Ok(dirty)
     }
@@ -1177,7 +1187,11 @@ impl<'a> DirtyTiles<'a> {
     }
 
     fn publish(self, field: &mut ChunkedGridField<'_>, back: bool) {
+        let cfg = field.config();
         for (ti, bytes) in self.entries() {
+            if back && cfg.is_static_tile(ti) {
+                continue;
+            }
             let mut cells = WireReader::new(bytes);
             for v in field.wire_tile_mut(ti, back) {
                 *v = cells.f32_bits().expect("pre-validated tile cell");
@@ -1200,13 +1214,12 @@ pub struct PreparedGridDeltaRestore<'a> {
     back: DirtyTiles<'a>,
 }
 
-fn hash_overlay_cell(
-    h: &mut CanonicalHasher,
+fn overlay_cell(
     patch: Option<&[u8]>,
     original: &[f32],
     local: usize,
     wall: bool,
-) -> Result<(), SpatialError> {
+) -> Result<[u8; 4], SpatialError> {
     let bytes = match patch {
         Some(tile) => tile.as_chunks::<4>().0[local],
         None => grid::canon_nonneg_f32(original[local]).to_le_bytes(),
@@ -1214,8 +1227,7 @@ fn hash_overlay_cell(
     if wall && bytes != [0; 4] {
         return Err(SpatialError::InvalidField);
     }
-    h.update(&bytes);
-    Ok(())
+    Ok(bytes)
 }
 
 impl PreparedGridDeltaRestore<'_> {
@@ -1235,6 +1247,7 @@ impl PreparedGridDeltaRestore<'_> {
         // Rewind just the current chunk row for each local scanline. Both cursors
         // advance in tile order, with constant space and no per-cell searches.
         for row in (0..tiles).step_by(cols) {
+            let is_static = cfg.is_static_tile(row);
             let row_front = front.clone();
             let row_back = back.clone();
             for ly in 0..cs {
@@ -1247,13 +1260,20 @@ impl PreparedGridDeltaRestore<'_> {
                     let old_b = field.wire_page(field.wire_tile_page(ti, true));
                     for local in ly * cs..(ly + 1) * cs {
                         let wall = mask[linear % mask.len()] == 0;
-                        hash_overlay_cell(&mut h, f, old_f, local, wall)?;
+                        let front_cell = overlay_cell(f, old_f, local, wall)?;
+                        h.update(&front_cell);
                         if linear < target_back {
                             if b.is_none() && linear >= base_back {
                                 // Physical bytes beyond the old prefix are not logical state.
                                 return Err(SpatialError::InvalidField);
                             }
-                            hash_overlay_cell(&mut h, b, old_b, local, wall)?;
+                            let back_cell = overlay_cell(b, old_b, local, wall)?;
+                            // A missing patch inherits the base's logical back. Check
+                            // it too, since the target front may have changed.
+                            if is_static && back_cell != front_cell {
+                                return Err(SpatialError::InvalidField);
+                            }
+                            h.update(&back_cell);
                         }
                         linear += 1;
                     }
