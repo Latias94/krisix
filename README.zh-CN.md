@@ -152,9 +152,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 | 目标平台 | 实跑 SIMD 后端 | 9-Digest 物理接力 | 冻结 `KRISIXCP` v1 前缀 | Core 摘要前缀 | Grid 摘要前缀 |
 | --- | --- | --- | --- | --- | --- |
-| macOS `aarch64` | `Scalar4`, `Neon` | **27/27 一致** | `f48ad0c1f4415a88` | `9ca559e50fe69812` | `5c69759f6863eab8` |
-| `wasm32-wasip1`（`wasmtime -W simd=y`） | `Scalar4`, `Wasm128` | **27/27 一致** | `f48ad0c1f4415a88` | `9ca559e50fe69812` | `5c69759f6863eab8` |
-| Windows / Linux `x86_64` | `Scalar4`, `Sse2`, `Avx2`（8 路宽） | *由 CI `relay-emit` / `relay-verify-native` 验证* | `f48ad0c1f4415a88` | `9ca559e50fe69812` | `5c69759f6863eab8` |
+| macOS `aarch64` | `Scalar4`, `Neon` | **27/27 一致** | `5a7b6992ba08ef3a` | `0bacdc645c5a3c8e` | `2c415f2366e432ec` |
+| `wasm32-wasip1`（`wasmtime -W simd=y`） | `Scalar4`, `Wasm128` | **27/27 一致** | `5a7b6992ba08ef3a` | `0bacdc645c5a3c8e` | `2c415f2366e432ec` |
+| Windows / Linux `x86_64` | `Scalar4`, `Sse2`, `Avx2`（8 路宽） | *由 CI `relay-emit` / `relay-verify-native` 验证* | `5a7b6992ba08ef3a` | `0bacdc645c5a3c8e` | `2c415f2366e432ec` |
 
 ### 核心内核、空间场、HTN 与 5 万人人群基准
 

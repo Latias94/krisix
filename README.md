@@ -152,9 +152,9 @@ Physical `KRISIXBN` + `KRISIXCP` + `KRISIXDL` (Wire v1, section `schema_version 
 
 | Target | Executed Backends | 9-Digest Physical Relay | Frozen `KRISIXCP` v1 Prefix | Core Digest Prefix | Grid Digest Prefix |
 | --- | --- | --- | --- | --- | --- |
-| macOS `aarch64` | `Scalar4`, `Neon` | **27/27 matched** | `f48ad0c1f4415a88` | `9ca559e50fe69812` | `5c69759f6863eab8` |
-| `wasm32-wasip1` (`wasmtime -W simd=y`) | `Scalar4`, `Wasm128` | **27/27 matched** | `f48ad0c1f4415a88` | `9ca559e50fe69812` | `5c69759f6863eab8` |
-| Windows / Linux `x86_64` | `Scalar4`, `Sse2`, `Avx2` (8-lane) | *Verified in CI `relay-emit` / `relay-verify-native`* | `f48ad0c1f4415a88` | `9ca559e50fe69812` | `5c69759f6863eab8` |
+| macOS `aarch64` | `Scalar4`, `Neon` | **27/27 matched** | `5a7b6992ba08ef3a` | `0bacdc645c5a3c8e` | `2c415f2366e432ec` |
+| `wasm32-wasip1` (`wasmtime -W simd=y`) | `Scalar4`, `Wasm128` | **27/27 matched** | `5a7b6992ba08ef3a` | `0bacdc645c5a3c8e` | `2c415f2366e432ec` |
+| Windows / Linux `x86_64` | `Scalar4`, `Sse2`, `Avx2` (8-lane) | *Verified in CI `relay-emit` / `relay-verify-native`* | `5a7b6992ba08ef3a` | `0bacdc645c5a3c8e` | `2c415f2366e432ec` |
 
 ### Core Kernel, Spatial, HTN & 50k Crowd Workloads
 

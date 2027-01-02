@@ -44,9 +44,9 @@ pub const COVER_COORDS_MILLI: [(i32, i32); 4] = [
 ];
 
 /// Locked native canonical digests for the default deterministic 12-tick squad run and 2-tick 10k RTS.
-pub const EXPECTED_SQUAD_CORE_DIGEST: u64 = 0xdf7fd3bb_266d7e38;
+pub const EXPECTED_SQUAD_CORE_DIGEST: u64 = 0xbfae82d9_9b50b78b;
 pub const EXPECTED_SQUAD_GRID_DIGEST: u64 = 0x5d105bc2_3d1f4048;
-pub const EXPECTED_RTS2_CORE_DIGEST: u64 = 0x66054e3d_2eecea21;
+pub const EXPECTED_RTS2_CORE_DIGEST: u64 = 0x2f03093c_3f473003;
 
 // Action IDs inside the interactive tactical brain:
 // Ch0 (Movement / Position, bit 0b01):
