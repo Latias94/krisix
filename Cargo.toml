@@ -5,6 +5,7 @@ members = [
     "crates/krisix-spatial",
     "crates/krisix-htn",
     "crates/krisix-crowd",
+    "crates/krisix-search",
     "crates/krisix-cook",
     "crates/krisix-oracle",
 ]
@@ -24,6 +25,7 @@ krisix = { version = "0.2.0", path = "crates/krisix", default-features = false }
 krisix-spatial = { version = "0.2.0", path = "crates/krisix-spatial", default-features = false }
 krisix-htn = { version = "0.2.0", path = "crates/krisix-htn", default-features = false }
 krisix-crowd = { version = "0.2.0", path = "crates/krisix-crowd", default-features = false }
+krisix-search = { version = "0.2.0", path = "crates/krisix-search", default-features = false }
 krisix-cook = { version = "0.2.0", path = "crates/krisix-cook", default-features = false }
 verim = { version = "0.4.2", default-features = false }
 blake3 = { version = "1.8", default-features = false, features = ["pure"] }

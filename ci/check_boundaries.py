@@ -13,7 +13,8 @@ ROOT = Path(__file__).resolve().parents[1]
 CORE, SPATIAL, HTN, CROWD, COOK, ORACLE = (
     "krisix", "krisix-spatial", "krisix-htn", "krisix-crowd", "krisix-cook", "krisix-oracle"
 )
-RUNTIME = {CORE, SPATIAL, HTN, CROWD}
+SEARCH = "krisix-search"
+RUNTIME = {CORE, SPATIAL, HTN, CROWD, SEARCH}
 PUBLISHED = RUNTIME | {COOK}
 MEMBERS = PUBLISHED | {ORACLE}
 BANNED = {
@@ -30,6 +31,7 @@ DIRECT = {
     SPATIAL: {CORE, "verim"},
     HTN: {CORE, "verim"},
     CROWD: {CORE, "verim"},
+    SEARCH: {CORE, "verim"},
     COOK: {CORE, SPATIAL, HTN, CROWD, "serde"},
 }
 COOK_OPTIONAL = {SPATIAL, HTN, CROWD, "serde"}
@@ -49,9 +51,9 @@ ORACLE_REF_MODULES = (
     "reference.rs", "m1_ref.rs", "m2_ref.rs", "m3_ref.rs", "flow_ref.rs", "crowd_ref.rs",
 )
 ORACLE_REF_FORBIDDEN = re.compile(
-    r"\b(?:use|extern\s+crate)\s+(?:::\s*)?(?:krisix(?:_spatial|_htn|_crowd|_cook)?|verim)\b|"
-    r"\buse\s+\{[^}]*\b(?:krisix(?:_spatial|_htn|_crowd|_cook)?|verim)\b|"
-    r"\b(?:krisix(?:_spatial|_htn|_crowd|_cook)?|verim)\s*::|"
+    r"\b(?:use|extern\s+crate)\s+(?:::\s*)?(?:krisix(?:_spatial|_htn|_crowd|_search|_cook)?|verim)\b|"
+    r"\buse\s+\{[^}]*\b(?:krisix(?:_spatial|_htn|_crowd|_search|_cook)?|verim)\b|"
+    r"\b(?:krisix(?:_spatial|_htn|_crowd|_search|_cook)?|verim)\s*::|"
     r"\bcrate\s*::\s*adapter\b"
 )
 
@@ -564,13 +566,17 @@ def self_test() -> None:
         {"packages": [{"name": "verim", "version": "0.3.0"}, {"name": "verim", "version": EXPECTED_VERIM_VERSION}]},
         "dup",
     )
+    assert ORACLE_REF_FORBIDDEN.search("use krisix_search::SearchScore;")
+    assert ORACLE_REF_FORBIDDEN.search("use {krisix_search as search};")
+    assert ORACLE_REF_FORBIDDEN.search("let x = krisix_search::SearchScore::ZERO;")
     assert ORACLE_REF_FORBIDDEN.search("use krisix_crowd::CrowdWorld;")
     assert ORACLE_REF_FORBIDDEN.search("use {krisix::tick::Tick};")
     assert ORACLE_REF_FORBIDDEN.search("use crate::adapter::to_ref_brain;")
     assert not ORACLE_REF_FORBIDDEN.search("use std::collections::BTreeMap;")
     for leak in [f"verim v{EXPECTED_VERIM_VERSION}|std", "blake3 v1.8|pure,std", "krisix v0.1|alloc,std",
                  "krisix-htn v0.1|default,std", "hecs v1|", "krisix-simd-dispatch v1|",
-                 "serde v1|", "bevy_ecs v1|", "krisix-spatial v0.1|", "krisix-crowd v0.1|"]:
+                 "serde v1|", "bevy_ecs v1|", "krisix-spatial v0.1|", "krisix-crowd v0.1|",
+                 "krisix-search v0.2|"]:
         assert check_tree(HTN, "default", tree + "\n" + leak), leak
     packages = metadata("--no-deps")["packages"]
     assert not check_dag(packages)
@@ -588,14 +594,16 @@ def self_test() -> None:
             deps.append(dict(deps[0], name=name, rename="alias"))
             assert check_dag(packages), (root, name)
             deps.pop()
-    for root, name in [(CORE, "verim"), (HTN, CORE), (COOK, "serde")]:
+    for root, name in [(CORE, "verim"), (HTN, CORE), (SEARCH, CORE), (COOK, "serde")]:
         dep = next(d for d in by_name[root]["dependencies"] if d["name"] == name)
         dep["optional"] = not dep["optional"]
         assert check_dag(packages)
         dep["optional"] = not dep["optional"]
-    by_name[HTN]["dependencies"].append(dict(by_name[HTN]["dependencies"][0], name=SPATIAL))
-    assert check_dag(packages)
-    by_name[HTN]["dependencies"].pop()
+    for root in (HTN, SEARCH):
+        deps = by_name[root]["dependencies"]
+        deps.append(dict(deps[0], name=SPATIAL))
+        assert check_dag(packages)
+        deps.pop()
     by_name[COOK]["dependencies"].append(dict(by_name[COOK]["dependencies"][0], name=ORACLE))
     assert check_dag(packages)
     by_name[COOK]["dependencies"].pop()
